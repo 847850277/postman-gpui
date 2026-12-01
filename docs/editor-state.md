@@ -51,6 +51,82 @@ part of keystroke processing.
 Keep Kit entities and subscriptions alive in their owning view. Let Kit handle selection, IME,
 clipboard, and editing history; keep request validation and draft mutations in application code.
 
+## Body, Scripts and Tests migration (#191)
+
+The ignored `BodyInput::with_placeholder(self, _placeholder: &str) -> Self` builder and its
+repository callers were removed in [#204](https://github.com/847850277/postman-gpui/pull/204)
+(`8c79b15`). [#212](https://github.com/847850277/postman-gpui/pull/212) subsequently replaced
+the custom text editor with Kit `TextareaState`; Scripts and Tests now compose `MultilineInput`
+directly. [#234](https://github.com/847850277/postman-gpui/pull/234) preserves caret and undo
+within a request while resetting editing ownership when changing requests.
+
+Removing the public builder was a Rust source API change despite its lack of runtime effect.
+Downstream callers must remove `.with_placeholder(...)`; the absence of repository callers
+does not establish downstream compatibility. Do not restore an ignored compatibility builder.
+Custom placeholder text belongs on an editor that actually accepts and applies it.
+
+The current empty-state contract is:
+
+| Surface | Accessible editor name | Visible placeholder |
+| --- | --- | --- |
+| Body / JSON and Raw | `Request body` | `Enter request body…` |
+| Scripts | `Pre-request script` | `Enter script…` |
+| Tests | `Response tests` | `Enter script…` |
+
+These are effective Kit placeholders, not draft values. Body / None presents the separate
+`This request has no body` state. Form and file modes retain their own controls. The original
+issue's expectation of unchanged pre-migration presentation is superseded by the intentional
+Kit migration; it does not require restoring old copy, inner Body tabs, or the Script adapter.
+
+### Focused acceptance — December 1, 2026
+
+Reviewed production source: `5d400a7ea165af32707bfb7726245946c3600871`, GPUI Kit 0.7.3,
+macOS 14.6 (23G80), arm64, Rust 1.97.0. No product-code change was needed for this acceptance.
+
+The following commands passed on that source, with **62 tests passed and no failures**:
+
+```bash
+cargo test --locked -p postman-gpui --lib ui::components::input
+cargo test --locked -p postman-gpui --test ui_body_modes --test ui_multiline_editors --test ui_request_panels --test ui_workspace --test ui_body_input --test ui_clipboard --test ui_keyboard
+```
+
+| Suite | Passed | Relevant contract |
+| --- | ---: | --- |
+| Input component unit tests | 21 | Silent projection, change forwarding, IME protocol, grapheme selection, undo and form-row identity |
+| `ui_body_modes` | 7 | Independent Body modes, validation, form layout and file-selection boundaries |
+| `ui_multiline_editors` | 2 | Body/Scripts/Tests newlines, focus traversal, same-request caret/undo retention and equal-valued request isolation |
+| `ui_request_panels` | 3 | Pane projection, editing history, retained rows and compact presentation |
+| `ui_workspace` | 12 | Active edits, independent request drafts and Scripts/Tests ownership |
+| `ui_body_input` | 4 | Body clipboard/context menus, mode switching, Unicode and form editing |
+| `ui_clipboard` / `ui_keyboard` | 6 / 7 | Clipboard and shortcut dispatch through real Kit controls |
+
+Native desktop checks used a temporary host of the production `PostmanApp::with_view_model`,
+Kit Root and embedded fonts, with an isolated temporary database and no installed Appearance
+preference store. The window was 1200 × 800 logical pixels. Screenshots and the macOS
+accessibility tree were inspected; these were development-window checks, not installed-release
+or cross-platform certification.
+
+- All four empty text surfaces matched the table in light and dark themes. Body's empty
+  byte count was `0 B`; Scripts and Tests retained their distinct visible labels.
+- Native typing and multiline Unicode paste replaced the placeholder. Cmd+C / Cmd+V copied
+  `issue191 中文\nsecond line` from Tests to Scripts and Body through the system clipboard.
+- Cmd+Z restored the empty Scripts placeholder; Cmd+Shift+Z restored the pasted content.
+  Leaving Scripts for Headers and returning preserved the content and its undo history.
+- In Raw Body, Cmd+X cleared the text and restored the placeholder and `0 B`; Cmd+Z restored
+  the content and byte count. Clearing Tests also restored its placeholder.
+- **Native Chinese IME candidate/composition verification remains unverified.** Unicode paste
+  and direct key input did not establish a native candidate-window session. The passing
+  `kit_ime_commits_one_undo_unit_and_projection_is_silent_even_when_equal` test exercises the
+  input-handler protocol, not an OS input method.
+
+This records the delivered removal and the current editor contract for
+[#191](https://github.com/847850277/postman-gpui/issues/191), replacing the obsolete
+pre-migration acceptance wording. Native IME and installed-platform acceptance remain with
+[#49](https://github.com/847850277/postman-gpui/issues/49) and the
+[release smoke checklist](release-smoke-test.md); physical display-scale coverage was not
+measured here. Keep [#180](https://github.com/847850277/postman-gpui/issues/180) open for
+ongoing maintenance. These focused results do not certify the full workspace or other platforms.
+
 ## Regression checks
 
 | Coverage | Tests |
@@ -58,6 +134,8 @@ clipboard, and editing history; keep request validation and draft mutations in a
 | Flow checks/exports/conditions, stable rows, cached hints, source isolation, and native codecs | [Inspector tests](../src/app/postman_app/flows/request_inspector/tests/definitions.rs) and [field codec tests](../crates/postman-flow/tests/field_expressions.rs) |
 | Active URL, Params, Headers, JSON/Raw, URL-encoded and multipart edits reach the outgoing request | [ui_send.rs](../tests/ui_send.rs) |
 | Authorization, per-tab drafts, row restoration, Scripts and Tests | [ui_workspace.rs](../tests/ui_workspace.rs) |
+| Body modes, same-request caret/undo retention and request-context boundaries | [ui_body_modes.rs](../tests/ui_body_modes.rs), [ui_multiline_editors.rs](../tests/ui_multiline_editors.rs) and [ui_request_panels.rs](../tests/ui_request_panels.rs) |
+| Body context menus, Unicode and clipboard round trips | [ui_body_input.rs](../tests/ui_body_input.rs) and [ui_clipboard.rs](../tests/ui_clipboard.rs) |
 | Cut/paste, deletion, focus traversal and keyboard actions | [ui_keyboard.rs](../tests/ui_keyboard.rs) |
 | Silent projection, IME, selection and undo boundaries | Unit tests in [TableCellInput](../src/ui/components/input/table_cell_input.rs) and [MultilineInput](../src/ui/components/input/multiline_input/tests.rs) |
 | Large response reuse, background completion, Pretty/Raw races, tab lifecycle, readonly copy and scrolling | [Response panel tests](../src/app/postman_app/request_workspace/response_panel/tests.rs) and unit tests in [ResponseBody](../src/app/postman_app/request_workspace/response_panel/body.rs) |
