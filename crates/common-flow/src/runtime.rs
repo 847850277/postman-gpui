@@ -1,0 +1,1019 @@
+use crate::{
+    expression::{Analysis, Reference, Resolver},
+    inspection::sensitive_name,
+    plan::{ActionPlan, StepPlan},
+    *,
+};
+use futures::{
+    channel::mpsc,
+    future::{select, BoxFuture, Either},
+    task::AtomicWaker,
+    SinkExt, Stream, StreamExt,
+};
+use std::{
+    collections::BTreeMap,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub fn is_builtin_variable(name: &str) -> bool {
+    matches!(
+        name,
+        "$timestamp" | "$timestamp_ms" | "$uuid" | "$guid" | "$randomInt"
+    )
+}
+/// Wall time, monotonic deadlines, and sleep share an injectable clock. Virtual
+/// clocks must advance monotonically and wake sleepers when deadlines elapse.
+pub trait Clock: Send + Sync {
+    fn unix_time_ms(&self) -> u64;
+    fn monotonic_ms(&self) -> u64;
+    fn sleep(&self, milliseconds: u64) -> BoxFuture<'static, ()>;
+}
+pub struct SystemClock {
+    epoch: Instant,
+}
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self {
+            epoch: Instant::now(),
+        }
+    }
+}
+impl Clock for SystemClock {
+    fn unix_time_ms(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+    fn monotonic_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+    fn sleep(&self, milliseconds: u64) -> BoxFuture<'static, ()> {
+        Box::pin(futures_timer::Delay::new(Duration::from_millis(
+            milliseconds,
+        )))
+    }
+}
+pub trait RandomProvider: Send + Sync {
+    fn uuid(&self) -> uuid::Uuid;
+    /// The runtime normalizes to the v1 range 0..1000.
+    fn random_int(&self) -> u64;
+}
+#[derive(Default)]
+pub struct SystemRandom;
+impl RandomProvider for SystemRandom {
+    fn uuid(&self) -> uuid::Uuid {
+        uuid::Uuid::new_v4()
+    }
+    fn random_int(&self) -> u64 {
+        use std::{
+            collections::hash_map::RandomState,
+            hash::{BuildHasher, Hasher},
+        };
+        RandomState::new().build_hasher().finish() % 1000
+    }
+}
+/// Hooks run in the caller's stream polling task. Finish is awaited for normal
+/// completion/failure/explicit cancellation, including a failed or cancelled start.
+/// Direct stream drop cannot await hooks: resources must provide synchronous safety.
+pub trait RunHooks: Send + Sync {
+    fn on_run_start<'a>(
+        &'a self,
+        _resources: &'a mut ResourceBag,
+    ) -> BoxFuture<'a, Result<(), StepError>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn on_run_finish<'a>(
+        &'a self,
+        _outcome: RunOutcome,
+        _resources: &'a mut ResourceBag,
+    ) -> BoxFuture<'a, Result<(), StepError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+struct NoHooks;
+impl RunHooks for NoHooks {}
+#[derive(Clone)]
+pub struct FlowSessionEnvironment {
+    pub inputs: FlowInputs,
+    pub clock: Arc<dyn Clock>,
+    pub random: Arc<dyn RandomProvider>,
+    pub hooks: Arc<dyn RunHooks>,
+    /// Normalize report duration to zero without disabling real/virtual deadlines.
+    pub normalize_durations: bool,
+}
+impl Default for FlowSessionEnvironment {
+    fn default() -> Self {
+        Self {
+            inputs: BTreeMap::new(),
+            clock: Arc::new(SystemClock::default()),
+            random: Arc::new(SystemRandom),
+            hooks: Arc::new(NoHooks),
+            normalize_durations: false,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowError {
+    pub message: String,
+}
+impl std::fmt::Display for FlowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for FlowError {}
+
+#[derive(Clone, Default)]
+pub struct CancellationToken {
+    inner: Arc<CancelState>,
+}
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    waker: AtomicWaker,
+}
+impl CancellationToken {
+    /// Signals cancellation; keep polling, or call RunStream::cancel, to await finish.
+    pub fn cancel(&self) {
+        self.inner.cancelled.store(true, Ordering::Release);
+        self.inner.waker.wake();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+    async fn cancelled(&self) {
+        futures::future::poll_fn(|cx| {
+            self.inner.waker.register(cx.waker());
+            if self.is_cancelled() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+/// Lazy, bounded event stream. No spawned task survives this value. Dropping it
+/// drops the in-flight future and resource bag synchronously. Explicit cancel
+/// drives the stream through on_run_finish and returns the terminal report.
+pub struct RunStream {
+    receiver: mpsc::Receiver<FlowEvent>,
+    driver: Option<BoxFuture<'static, RunReport>>,
+    cancellation: CancellationToken,
+    report: Option<RunReport>,
+}
+impl RunStream {
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
+    pub fn report(&self) -> Option<&RunReport> {
+        self.report.as_ref()
+    }
+    pub async fn cancel(&mut self) -> RunReport {
+        self.cancellation.cancel();
+        while self.next().await.is_some() {}
+        self.report.clone().expect("driver completed")
+    }
+}
+impl Stream for RunStream {
+    type Item = FlowEvent;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(driver) = self.driver.as_mut() {
+            if let Poll::Ready(report) = driver.as_mut().poll(cx) {
+                self.report = Some(report);
+                self.driver = None;
+            }
+        }
+        Pin::new(&mut self.receiver).poll_next(cx)
+    }
+}
+impl Drop for RunStream {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        // Drop the future first: cancel its borrows before resources are destroyed.
+        self.driver.take();
+    }
+}
+
+pub fn execute_flow(
+    plan: FlowPlan,
+    environment: FlowSessionEnvironment,
+) -> Result<RunStream, FlowError> {
+    let mut inputs = BTreeMap::new();
+    for name in environment.inputs.keys() {
+        if !plan.inputs.iter().any(|i| &i.name == name) {
+            return Err(FlowError {
+                message: "provided input is not declared by the plan".into(),
+            });
+        }
+    }
+    for input in &plan.inputs {
+        let value = environment
+            .inputs
+            .get(&input.name)
+            .cloned()
+            .or_else(|| input.default.clone())
+            .ok_or_else(|| FlowError {
+                message: format!("required input '{}' is missing", input.name),
+            })?;
+        inputs.insert(
+            input.name.clone(),
+            value.taint(input.sensitive || sensitive_name(&input.name)),
+        );
+    }
+    let context = Bindings {
+        inputs,
+        outputs: BTreeMap::new(),
+        failures: vec![],
+        control_sensitive: false,
+        clock: environment.clock.clone(),
+        random: environment.random.clone(),
+    };
+    let (sender, receiver) = mpsc::channel(1);
+    let cancellation = CancellationToken::default();
+    let driver = Box::pin(drive(
+        plan,
+        environment,
+        context,
+        sender,
+        cancellation.clone(),
+    ));
+    Ok(RunStream {
+        receiver,
+        driver: Some(driver),
+        cancellation,
+        report: None,
+    })
+}
+#[derive(Clone)]
+struct Bindings {
+    inputs: FlowInputs,
+    outputs: BTreeMap<(String, String), FlowValue>,
+    failures: Vec<IterationFailure>,
+    control_sensitive: bool,
+    clock: Arc<dyn Clock>,
+    random: Arc<dyn RandomProvider>,
+}
+impl Resolver for Bindings {
+    fn resolve(&self, r: &Reference) -> Result<FlowValue, String> {
+        match r {
+            Reference::Symbol(name) => {
+                if self.inputs.contains_key(name) || is_builtin_variable(name) {
+                    self.resolve(&Reference::Input(name.clone()))
+                } else if let Some((step, output)) = name.split_once('.') {
+                    self.resolve(&Reference::Output(step.into(), output.into()))
+                } else {
+                    Err("calc reference is unavailable".into())
+                }
+            }
+            Reference::Input(name) => self
+                .inputs
+                .get(name)
+                .cloned()
+                .or_else(|| match name.as_str() {
+                    "$timestamp" => {
+                        Some(FlowValue::from((self.clock.unix_time_ms() / 1000) as i128))
+                    }
+                    "$timestamp_ms" => Some(FlowValue::from(self.clock.unix_time_ms() as i128)),
+                    "$uuid" | "$guid" => Some(FlowValue::from(self.random.uuid().to_string())),
+                    "$randomInt" => Some(FlowValue::from((self.random.random_int() % 1000) as i64)),
+                    _ => None,
+                })
+                .ok_or_else(|| "input is unavailable".into()),
+            Reference::Output(step, name) => self
+                .outputs
+                .get(&(step.clone(), name.clone()))
+                .cloned()
+                .ok_or_else(|| "step output is unavailable (failed or skipped step)".into()),
+        }
+    }
+    fn sensitive(&self, r: &Reference) -> bool {
+        match r {
+            Reference::Symbol(name) => {
+                if self.inputs.contains_key(name) {
+                    self.sensitive(&Reference::Input(name.clone()))
+                } else {
+                    name.split_once('.').is_some_and(|(s, n)| {
+                        self.sensitive(&Reference::Output(s.into(), n.into()))
+                    })
+                }
+            }
+            Reference::Input(n) => self.inputs.get(n).is_some_and(FlowValue::is_sensitive),
+            Reference::Output(s, n) => self
+                .outputs
+                .get(&(s.clone(), n.clone()))
+                .is_some_and(FlowValue::is_sensitive),
+        }
+    }
+    fn failures(&self) -> FlowValue {
+        FlowValue::from_json(serde_json::to_value(&self.failures).expect("failure metadata"))
+    }
+}
+impl Bindings {
+    fn condition_sensitive(&self, condition: &ConditionExpr) -> bool {
+        let mut a = Analysis::default();
+        let _ = a.condition(condition, 0);
+        a.sensitive || a.references.iter().any(|r| self.sensitive(r))
+    }
+}
+#[derive(Default)]
+struct Redactor {
+    secrets: Vec<String>,
+    bytes: usize,
+    exhausted: bool,
+}
+impl Redactor {
+    fn remember(&mut self, value: &FlowValue) {
+        if !value.is_sensitive() {
+            return;
+        }
+        self.remember_kind(value.value());
+    }
+    fn remember_kind(&mut self, value: &FlowValueKind) {
+        match value {
+            FlowValueKind::Array(items) => {
+                for item in items {
+                    self.remember_kind(item.value());
+                }
+            }
+            FlowValueKind::Object(fields) => {
+                for value in fields.values() {
+                    self.remember_kind(value.value());
+                }
+            }
+            _ => {
+                let text = FlowValue::new(value.clone()).as_text();
+                if text.is_empty() {
+                    return;
+                }
+                let json = serde_json::to_string(&text).expect("string");
+                for text in [text, json] {
+                    if self.secrets.contains(&text) {
+                        continue;
+                    }
+                    self.bytes = self.bytes.saturating_add(text.len());
+                    if self.bytes > 256 * 1024 || self.secrets.len() >= 2048 {
+                        self.exhausted = true;
+                        return;
+                    }
+                    self.secrets.push(text);
+                }
+            }
+        }
+    }
+    fn contains(&self, text: &str) -> bool {
+        self.exhausted || self.secrets.iter().any(|s| text.contains(s))
+    }
+    fn protect(&self, value: FlowValue) -> FlowValue {
+        let sensitive = self.contains(&value.as_text());
+        value.taint(sensitive)
+    }
+    fn text(&self, text: &str) -> String {
+        if self.exhausted {
+            return "[REDACTED]".into();
+        }
+        let mut result = text.to_owned();
+        // Longest first avoids partially revealing a longer credential with a shared prefix.
+        let mut secrets = self.secrets.iter().collect::<Vec<_>>();
+        secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        for secret in secrets {
+            result = result.replace(secret, "[REDACTED]");
+        }
+        result
+    }
+}
+struct Runner {
+    context: Bindings,
+    resources: ResourceBag,
+    sender: mpsc::Sender<FlowEvent>,
+    failures: Vec<IterationFailure>,
+    path: Vec<IterationLocation>,
+    redactor: Redactor,
+}
+struct ExecutionError {
+    error: Option<StepError>,
+    reason: LoopFinishReason,
+}
+impl ExecutionError {
+    fn new(code: &str, message: &str, reason: LoopFinishReason) -> Self {
+        Self {
+            error: Some(StepError::new(code, message)),
+            reason,
+        }
+    }
+    fn failed() -> Self {
+        Self {
+            error: None,
+            reason: LoopFinishReason::StepFailed,
+        }
+    }
+    fn timeout() -> Self {
+        Self::new(
+            "Timeout",
+            "repeat_until timed out",
+            LoopFinishReason::Timeout,
+        )
+    }
+}
+async fn drive(
+    plan: FlowPlan,
+    environment: FlowSessionEnvironment,
+    context: Bindings,
+    sender: mpsc::Sender<FlowEvent>,
+    cancel: CancellationToken,
+) -> RunReport {
+    let started = environment.clock.monotonic_ms();
+    let mut runner = Runner {
+        context,
+        resources: ResourceBag::default(),
+        sender,
+        failures: vec![],
+        path: vec![],
+        redactor: Redactor::default(),
+    };
+    for value in runner.context.inputs.values() {
+        runner.redactor.remember(value);
+    }
+    let result = {
+        let run = async {
+            runner
+                .emit(FlowEvent::FlowStarted {
+                    name: plan.name.clone(),
+                })
+                .await;
+            if let Err(error) = environment.hooks.on_run_start(&mut runner.resources).await {
+                runner.failure("$run_start", error, true);
+                return Err(ExecutionError::failed());
+            }
+            runner
+                .sequence(&plan.steps, LoopErrorPolicy::FailFast, None)
+                .await
+        };
+        if cancel.is_cancelled() {
+            None
+        } else {
+            match select(Box::pin(run), Box::pin(cancel.cancelled())).await {
+                Either::Left((result, _)) => Some(result),
+                Either::Right(_) => None,
+            }
+        }
+    };
+    let mut outcome = match result {
+        None => RunOutcome::Cancelled,
+        Some(Err(error)) if error.reason == LoopFinishReason::Cancelled => RunOutcome::Cancelled,
+        Some(Err(_)) => RunOutcome::Failed,
+        Some(Ok(())) if runner.failures.is_empty() => RunOutcome::Succeeded,
+        Some(Ok(())) => RunOutcome::CompletedWithErrors,
+    };
+    let mut outputs = BTreeMap::new();
+    if matches!(
+        outcome,
+        RunOutcome::Succeeded | RunOutcome::CompletedWithErrors
+    ) {
+        for (output, sensitive) in &plan.outputs {
+            match output.value.evaluate(&runner.context) {
+                Ok(value) => {
+                    outputs.insert(
+                        output.name.clone(),
+                        runner.redactor.protect(value.taint(*sensitive)),
+                    );
+                }
+                Err(message) => {
+                    runner.failure(
+                        "$outputs",
+                        StepError::new("UnavailableOutput", message),
+                        *sensitive,
+                    );
+                    outcome = RunOutcome::Failed;
+                }
+            }
+        }
+    }
+    if let Err(error) = environment
+        .hooks
+        .on_run_finish(outcome, &mut runner.resources)
+        .await
+    {
+        runner.failure("$run_finish", error, true);
+        if outcome != RunOutcome::Cancelled {
+            outcome = RunOutcome::Failed;
+        }
+    }
+    // Final events are emitted only after hook completion and synchronous cleanup.
+    drop(std::mem::take(&mut runner.resources));
+    let report = RunReport {
+        outcome,
+        outputs,
+        failures: runner.failures.clone(),
+        elapsed_ms: if environment.normalize_durations {
+            0
+        } else {
+            environment.clock.monotonic_ms().saturating_sub(started)
+        },
+    };
+    runner
+        .emit(FlowEvent::FlowFinished {
+            report: report.clone(),
+        })
+        .await;
+    report
+}
+impl Runner {
+    async fn emit(&mut self, event: FlowEvent) {
+        let _ = self.sender.send(event).await;
+    }
+    fn failure(&mut self, step: &str, error: StepError, sensitive: bool) {
+        let code = if error.code.len() <= 128
+            && error
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            self.redactor.text(&error.code)
+        } else {
+            "DomainError".into()
+        };
+        let message = if sensitive || error.message.is_sensitive() {
+            "[REDACTED]".into()
+        } else {
+            self.redactor.text(&error.message.as_text())
+        };
+        let failure = IterationFailure {
+            iteration: self.path.clone(),
+            failed_step: step.into(),
+            code,
+            message,
+        };
+        if !self.path.is_empty() {
+            self.context.failures.push(failure.clone());
+        }
+        self.failures.push(failure);
+    }
+    fn sequence<'a>(
+        &'a mut self,
+        steps: &'a [Arc<StepPlan>],
+        policy: LoopErrorPolicy,
+        deadline: Option<u64>,
+    ) -> BoxFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move {
+            for step in steps {
+                if let Err(error) = self.step(step, deadline).await {
+                    if policy == LoopErrorPolicy::FailFast
+                        || matches!(
+                            error.reason,
+                            LoopFinishReason::Timeout | LoopFinishReason::Cancelled
+                        )
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    async fn step(&mut self, step: &StepPlan, deadline: Option<u64>) -> Result<(), ExecutionError> {
+        let mut sensitive = step.sensitive || self.context.control_sensitive;
+        if let Some(when) = &step.when {
+            sensitive |= self.context.condition_sensitive(when);
+            match when.evaluate(&self.context) {
+                Ok(false) => {
+                    self.emit(FlowEvent::StepSkipped {
+                        step_id: step.id.clone(),
+                    })
+                    .await;
+                    return Ok(());
+                }
+                Ok(true) => {}
+                Err(message) => {
+                    self.failure(
+                        &step.id,
+                        StepError::new("ConditionFailed", message),
+                        sensitive,
+                    );
+                    self.emit(FlowEvent::StepFinished {
+                        step_id: step.id.clone(),
+                        success: false,
+                    })
+                    .await;
+                    return Err(ExecutionError::failed());
+                }
+            }
+        }
+        self.emit(FlowEvent::StepStarted {
+            step_id: step.id.clone(),
+        })
+        .await;
+        let result = if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
+            Err(ExecutionError::timeout())
+        } else {
+            self.action(step, sensitive, deadline).await
+        };
+        if let Err(error) = &result {
+            if let Some(error) = &error.error {
+                self.failure(&step.id, error.clone(), sensitive);
+            }
+        }
+        self.emit(FlowEvent::StepFinished {
+            step_id: step.id.clone(),
+            success: result.is_ok(),
+        })
+        .await;
+        result
+    }
+    async fn action(
+        &mut self,
+        step: &StepPlan,
+        sensitive: bool,
+        deadline: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        match &step.action {
+            ActionPlan::Domain {
+                reads,
+                writes,
+                executor,
+            } => {
+                let mut bindings = BTreeMap::new();
+                let mut taint = sensitive;
+                for (name, value) in reads {
+                    let value =
+                        value
+                            .evaluate(&self.context)
+                            .map_err(|message| ExecutionError {
+                                error: Some(StepError::new("UnavailableInput", message)),
+                                reason: LoopFinishReason::StepFailed,
+                            })?;
+                    taint |= value.is_sensitive();
+                    bindings.insert(name.clone(), value);
+                }
+                let mut logs = Vec::new();
+                let future = executor.execute(StepContext {
+                    inputs: &bindings,
+                    resources: &mut self.resources,
+                    failures: &self.context.failures,
+                    logs: &mut logs,
+                });
+                let mut deadline_expired = false;
+                let result = if let Some(deadline) = deadline {
+                    let sleep = self
+                        .context
+                        .clock
+                        .sleep(deadline.saturating_sub(self.context.clock.monotonic_ms()));
+                    match select(future, sleep).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => {
+                            deadline_expired = true;
+                            Err(StepError::new(
+                                "Timeout",
+                                "step exceeded the repeat_until deadline",
+                            ))
+                        }
+                    }
+                } else {
+                    future.await
+                };
+                let declared_sensitive = writes.values().any(|w| w.sensitive);
+                // Register every sensitive sibling before projecting any output/log.
+                if let Ok(outputs) = &result {
+                    for (name, value) in outputs {
+                        self.redactor.remember(
+                            &value
+                                .clone()
+                                .taint(taint || writes.get(name).is_some_and(|w| w.sensitive)),
+                        );
+                    }
+                }
+                for value in logs {
+                    let value = self
+                        .redactor
+                        .protect(value.taint(taint || declared_sensitive));
+                    self.emit(FlowEvent::Log {
+                        step_id: step.id.clone(),
+                        value,
+                    })
+                    .await;
+                }
+                let outputs = match result {
+                    Ok(outputs) => outputs,
+                    Err(error) => {
+                        let cancelled = error.kind == StepErrorKind::Cancelled;
+                        self.failure(&step.id, error, taint || declared_sensitive);
+                        return Err(ExecutionError {
+                            error: None,
+                            reason: if cancelled {
+                                LoopFinishReason::Cancelled
+                            } else if deadline_expired {
+                                LoopFinishReason::Timeout
+                            } else {
+                                LoopFinishReason::StepFailed
+                            },
+                        });
+                    }
+                };
+                if outputs.len() != writes.len()
+                    || outputs.keys().any(|name| !writes.contains_key(name))
+                {
+                    return Err(ExecutionError::new(
+                        "OutputContractViolation",
+                        "domain must return exactly its declared outputs",
+                        LoopFinishReason::StepFailed,
+                    ));
+                }
+                for (name, value) in outputs {
+                    let value = self
+                        .redactor
+                        .protect(value.taint(taint || writes[&name].sensitive));
+                    self.redactor.remember(&value);
+                    self.context
+                        .outputs
+                        .insert((step.id.clone(), name.clone()), value.clone());
+                    self.emit(FlowEvent::OutputExported {
+                        step_id: step.id.clone(),
+                        name,
+                        value,
+                    })
+                    .await;
+                }
+                Ok(())
+            }
+            ActionPlan::ForEach {
+                items,
+                item_name,
+                index_name,
+                max_iterations,
+                on_error,
+                steps,
+                collect,
+                sensitivity,
+            } => {
+                let items = items.evaluate(&self.context).map_err(|_| {
+                    ExecutionError::new(
+                        "InvalidItems",
+                        "for_each items unavailable",
+                        LoopFinishReason::StepFailed,
+                    )
+                })?;
+                let FlowValueKind::Array(values) = items.value() else {
+                    return Err(ExecutionError::new(
+                        "InvalidItems",
+                        "for_each items must be an array",
+                        LoopFinishReason::StepFailed,
+                    ));
+                };
+                let outer = self.context.clone();
+                let failure_start = self.failures.len();
+                let mut collected: BTreeMap<String, Vec<FlowValue>> =
+                    collect.iter().map(|c| (c.name.clone(), vec![])).collect();
+                let mut result = Ok(());
+                let mut executed = 0;
+                for (index, item) in values.iter().take(*max_iterations).enumerate() {
+                    self.context = outer.clone();
+                    self.context.failures.clear();
+                    self.context.control_sensitive |= sensitive || items.is_sensitive();
+                    self.context
+                        .inputs
+                        .insert(item_name.clone(), item.clone().taint(items.is_sensitive()));
+                    if let Some(name) = index_name {
+                        self.context.inputs.insert(
+                            name.clone(),
+                            FlowValue::from(index as i128).taint(items.is_sensitive()),
+                        );
+                    }
+                    self.path.push(IterationLocation {
+                        step_id: step.id.clone(),
+                        index,
+                    });
+                    self.emit(FlowEvent::IterationStarted {
+                        step_id: step.id.clone(),
+                        index,
+                    })
+                    .await;
+                    result = self.sequence(steps, *on_error, deadline).await;
+                    executed += 1;
+                    // As in v1, unavailable/skipped outputs do not add collection items.
+                    // Continue can collect successful recovery steps; summary paths retain
+                    // original iteration indices independently of compact collections.
+                    for c in collect {
+                        if let Some(value) = self
+                            .context
+                            .outputs
+                            .get(&(c.step_id.clone(), c.output.clone()))
+                            .cloned()
+                        {
+                            collected
+                                .get_mut(&c.name)
+                                .expect("compiled collection")
+                                .push(value);
+                        }
+                    }
+                    self.emit(FlowEvent::IterationFinished {
+                        step_id: step.id.clone(),
+                        index,
+                        failures: self.context.failures.clone(),
+                    })
+                    .await;
+                    self.path.pop();
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                self.context = outer;
+                if !self.path.is_empty() {
+                    self.context
+                        .failures
+                        .extend_from_slice(&self.failures[failure_start..]);
+                }
+                if result.is_ok() && values.len() > *max_iterations {
+                    result = Err(ExecutionError::new(
+                        "MaxIterations",
+                        "for_each reached max_iterations before consuming all items",
+                        LoopFinishReason::MaxIterations,
+                    ));
+                }
+                let reason = result
+                    .as_ref()
+                    .map_or_else(|e| e.reason, |_| LoopFinishReason::Completed);
+                if result.is_ok() {
+                    for (name, values) in collected {
+                        let value = FlowValue::new(FlowValueKind::Array(values))
+                            .taint(sensitivity[&name] || sensitive || items.is_sensitive());
+                        self.context
+                            .outputs
+                            .insert((step.id.clone(), name.clone()), value.clone());
+                        self.emit(FlowEvent::OutputExported {
+                            step_id: step.id.clone(),
+                            name,
+                            value,
+                        })
+                        .await;
+                    }
+                }
+                self.emit(FlowEvent::LoopFinished {
+                    step_id: step.id.clone(),
+                    total_executed: executed,
+                    reason,
+                })
+                .await;
+                result
+            }
+            ActionPlan::RepeatUntil {
+                max_iterations,
+                interval_ms,
+                timeout_ms,
+                until,
+                fail_when,
+                carry,
+                steps,
+            } => {
+                let deadline = self
+                    .context
+                    .clock
+                    .monotonic_ms()
+                    .saturating_add(*timeout_ms)
+                    .min(deadline.unwrap_or(u64::MAX));
+                let outer = self.context.clone();
+                let failure_start = self.failures.len();
+                let mut locals = BTreeMap::new();
+                for c in carry {
+                    locals.insert(
+                        c.name.clone(),
+                        c.initial.evaluate(&self.context).map_err(|_| {
+                            ExecutionError::new(
+                                "UnavailableCarry",
+                                "initial carry unavailable",
+                                LoopFinishReason::StepFailed,
+                            )
+                        })?,
+                    );
+                }
+                let mut result = Err(ExecutionError::new(
+                    "MaxIterations",
+                    "repeat_until reached max_iterations",
+                    LoopFinishReason::MaxIterations,
+                ));
+                let mut executed = 0;
+                for index in 0..*max_iterations {
+                    self.context = outer.clone();
+                    self.context.failures.clear();
+                    self.context.control_sensitive |= sensitive;
+                    self.context.inputs.extend(locals.clone());
+                    self.path.push(IterationLocation {
+                        step_id: step.id.clone(),
+                        index,
+                    });
+                    self.emit(FlowEvent::IterationStarted {
+                        step_id: step.id.clone(),
+                        index,
+                    })
+                    .await;
+                    let body = self
+                        .sequence(steps, LoopErrorPolicy::FailFast, Some(deadline))
+                        .await;
+                    executed += 1;
+                    self.emit(FlowEvent::IterationFinished {
+                        step_id: step.id.clone(),
+                        index,
+                        failures: self.context.failures.clone(),
+                    })
+                    .await;
+                    self.path.pop();
+                    if let Err(error) = body {
+                        result = Err(error);
+                        break;
+                    }
+                    let condition = (|| {
+                        if self.context.clock.monotonic_ms() >= deadline {
+                            return Err(ExecutionError::timeout());
+                        }
+                        if let Some(fail) = fail_when {
+                            if fail.evaluate(&self.context).map_err(|_| {
+                                ExecutionError::new(
+                                    "ConditionFailed",
+                                    "repeat failure condition unavailable",
+                                    LoopFinishReason::StepFailed,
+                                )
+                            })? {
+                                return Err(ExecutionError::new(
+                                    "FailureCondition",
+                                    "repeat_until failure condition matched",
+                                    LoopFinishReason::FailureCondition,
+                                ));
+                            }
+                        }
+                        until.evaluate(&self.context).map_err(|_| {
+                            ExecutionError::new(
+                                "ConditionFailed",
+                                "repeat condition unavailable",
+                                LoopFinishReason::StepFailed,
+                            )
+                        })
+                    })();
+                    match condition {
+                        Ok(true) => {
+                            result = Ok(());
+                            break;
+                        }
+                        Err(error) => {
+                            result = Err(error);
+                            break;
+                        }
+                        Ok(false) => {}
+                    }
+                    if index + 1 == *max_iterations {
+                        break;
+                    }
+                    for c in carry {
+                        if let Some(value) = self
+                            .context
+                            .outputs
+                            .get(&(c.step_id.clone(), c.output.clone()))
+                        {
+                            locals.insert(c.name.clone(), value.clone());
+                        } else {
+                            result = Err(ExecutionError::new(
+                                "UnavailableCarry",
+                                "carry source unavailable",
+                                LoopFinishReason::StepFailed,
+                            ));
+                            break;
+                        }
+                    }
+                    if result
+                        .as_ref()
+                        .is_err_and(|e| e.reason != LoopFinishReason::MaxIterations)
+                    {
+                        break;
+                    }
+                    let remaining = deadline.saturating_sub(self.context.clock.monotonic_ms());
+                    self.context
+                        .clock
+                        .sleep((*interval_ms).min(remaining))
+                        .await;
+                }
+                self.context = outer;
+                if !self.path.is_empty() {
+                    self.context
+                        .failures
+                        .extend_from_slice(&self.failures[failure_start..]);
+                }
+                let reason = result
+                    .as_ref()
+                    .map_or_else(|e| e.reason, |_| LoopFinishReason::ConditionMet);
+                self.emit(FlowEvent::LoopFinished {
+                    step_id: step.id.clone(),
+                    total_executed: executed,
+                    reason,
+                })
+                .await;
+                result
+            }
+        }
+    }
+}

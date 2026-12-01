@@ -1,0 +1,402 @@
+use crate::{
+    calc::{ArithmeticMode, Expression},
+    FlowValue, FlowValueKind,
+};
+use bigdecimal::BigDecimal;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Shared typed expression AST. `JsonTemplate` is the migration-friendly alias.
+/// Coalesce selects the first *available* value (including null), as in v1.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValueReference {
+    Input(String),
+    StepOutput {
+        step_id: String,
+        name: String,
+    },
+    Literal(FlowValue),
+    Coalesce(Vec<ValueReference>),
+    String(TextTemplate),
+    Array(Vec<ValueReference>),
+    Object(BTreeMap<String, ValueReference>),
+    Calc(Expression),
+    /// Sanitized failures so far in the current iteration, empty outside a loop.
+    IterationFailures,
+}
+pub type JsonTemplate = ValueReference;
+impl ValueReference {
+    pub fn input(name: impl Into<String>) -> Self {
+        Self::Input(name.into())
+    }
+    pub fn step_output(step_id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::StepOutput {
+            step_id: step_id.into(),
+            name: name.into(),
+        }
+    }
+    pub fn literal(value: impl Into<FlowValue>) -> Self {
+        Self::Literal(value.into())
+    }
+    pub fn coalesce(candidates: impl IntoIterator<Item = Self>) -> Self {
+        Self::Coalesce(candidates.into_iter().collect())
+    }
+    pub fn array(items: impl IntoIterator<Item = Self>) -> Self {
+        Self::Array(items.into_iter().collect())
+    }
+    pub fn object<K: Into<String>>(items: impl IntoIterator<Item = (K, Self)>) -> Self {
+        Self::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextTemplate {
+    pub parts: Vec<TemplatePart>,
+}
+impl TextTemplate {
+    pub fn literal(value: impl Into<String>) -> Self {
+        Self {
+            parts: vec![TemplatePart::Literal(value.into())],
+        }
+    }
+    pub fn parts(parts: impl IntoIterator<Item = TemplatePart>) -> Self {
+        Self {
+            parts: parts.into_iter().collect(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum TemplatePart {
+    Literal(String),
+    Input(String),
+    StepOutput { step_id: String, name: String },
+    Coalesce(Vec<TextTemplate>),
+    Calc(Expression),
+}
+impl TemplatePart {
+    pub fn input(name: impl Into<String>) -> Self {
+        Self::Input(name.into())
+    }
+    pub fn step_output(step_id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::StepOutput {
+            step_id: step_id.into(),
+            name: name.into(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConditionExpr {
+    Eq(JsonTemplate, JsonTemplate),
+    Ne(JsonTemplate, JsonTemplate),
+    Gt(JsonTemplate, JsonTemplate),
+    Gte(JsonTemplate, JsonTemplate),
+    Lt(JsonTemplate, JsonTemplate),
+    Lte(JsonTemplate, JsonTemplate),
+    In(JsonTemplate, JsonTemplate),
+    And(Vec<ConditionExpr>),
+    Or(Vec<ConditionExpr>),
+    Not(Box<ConditionExpr>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Reference {
+    Input(String),
+    Output(String, String),
+    Symbol(String),
+}
+#[derive(Default)]
+pub(crate) struct Analysis {
+    pub references: BTreeSet<Reference>,
+    pub sensitive: bool,
+}
+impl Analysis {
+    fn calc(&mut self, expr: &Expression) {
+        self.references.extend(expr.variables().map(calc_reference));
+    }
+    fn depth(depth: usize) -> Result<(), String> {
+        if depth > 64 {
+            Err("expressions may nest at most 64 levels".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn text(&mut self, text: &TextTemplate, depth: usize) -> Result<(), String> {
+        Self::depth(depth)?;
+        for part in &text.parts {
+            match part {
+                TemplatePart::Literal(_) => {}
+                TemplatePart::Input(name) => {
+                    self.references.insert(Reference::Input(name.clone()));
+                }
+                TemplatePart::StepOutput { step_id, name } => {
+                    self.references
+                        .insert(Reference::Output(step_id.clone(), name.clone()));
+                }
+                TemplatePart::Calc(expr) => self.calc(expr),
+                TemplatePart::Coalesce(items) => {
+                    if items.is_empty() {
+                        return Err("coalesce requires at least one candidate".into());
+                    }
+                    for item in items {
+                        self.text(item, depth + 1)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
+        Self::depth(depth)?;
+        match value {
+            ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
+            ValueReference::Input(name) => {
+                self.references.insert(Reference::Input(name.clone()));
+            }
+            ValueReference::StepOutput { step_id, name } => {
+                self.references
+                    .insert(Reference::Output(step_id.clone(), name.clone()));
+            }
+            ValueReference::IterationFailures => {}
+            ValueReference::Calc(expr) => self.calc(expr),
+            ValueReference::String(text) => self.text(text, depth + 1)?,
+            ValueReference::Array(items) | ValueReference::Coalesce(items) => {
+                if matches!(value, ValueReference::Coalesce(_)) && items.is_empty() {
+                    return Err("coalesce requires at least one candidate".into());
+                }
+                for item in items {
+                    self.value(item, depth + 1)?;
+                }
+            }
+            ValueReference::Object(fields) => {
+                for (key, value) in fields {
+                    self.sensitive |= crate::inspection::sensitive_name(key);
+                    self.value(value, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
+        Self::depth(depth)?;
+        match expr {
+            ConditionExpr::Eq(a, b)
+            | ConditionExpr::Ne(a, b)
+            | ConditionExpr::Gt(a, b)
+            | ConditionExpr::Gte(a, b)
+            | ConditionExpr::Lt(a, b)
+            | ConditionExpr::Lte(a, b)
+            | ConditionExpr::In(a, b) => {
+                self.value(a, depth + 1)?;
+                self.value(b, depth + 1)?;
+            }
+            ConditionExpr::And(items) | ConditionExpr::Or(items) => {
+                for item in items {
+                    self.condition(item, depth + 1)?;
+                }
+            }
+            ConditionExpr::Not(inner) => self.condition(inner, depth + 1)?,
+        }
+        Ok(())
+    }
+}
+pub(crate) fn calc_reference(name: &str) -> Reference {
+    Reference::Symbol(name.into())
+}
+pub(crate) trait Resolver {
+    fn resolve(&self, reference: &Reference) -> Result<FlowValue, String>;
+    fn sensitive(&self, reference: &Reference) -> bool;
+    fn failures(&self) -> FlowValue;
+}
+impl ValueReference {
+    pub(crate) fn evaluate(&self, context: &impl Resolver) -> Result<FlowValue, String> {
+        let mut analysis = Analysis::default();
+        analysis.value(self, 0)?;
+        let taint = analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r));
+        let value = match self {
+            Self::Literal(v) => v.clone(),
+            Self::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
+            Self::StepOutput { step_id, name } => {
+                context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
+            }
+            Self::IterationFailures => context.failures(),
+            Self::Coalesce(items) => items
+                .iter()
+                .find_map(|v| v.evaluate(context).ok())
+                .ok_or("none of the coalesce candidates were available at runtime")?,
+            Self::String(text) => text.evaluate(context)?,
+            Self::Calc(expr) => evaluate_calc(expr, context)?,
+            Self::Array(items) => FlowValue::new(FlowValueKind::Array(
+                items
+                    .iter()
+                    .map(|v| v.evaluate(context))
+                    .collect::<Result<_, _>>()?,
+            )),
+            Self::Object(fields) => FlowValue::new(FlowValueKind::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| Ok((k.clone(), v.evaluate(context)?)))
+                    .collect::<Result<_, String>>()?,
+            )),
+        };
+        Ok(value.taint(taint))
+    }
+}
+impl TextTemplate {
+    fn evaluate(&self, context: &impl Resolver) -> Result<FlowValue, String> {
+        let mut result = String::new();
+        let mut sensitive = false;
+        for part in &self.parts {
+            let value = match part {
+                TemplatePart::Literal(v) => FlowValue::from(v.clone()),
+                TemplatePart::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
+                TemplatePart::StepOutput { step_id, name } => {
+                    context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
+                }
+                TemplatePart::Coalesce(items) => items
+                    .iter()
+                    .find_map(|v| v.evaluate(context).ok())
+                    .ok_or("no available text candidate")?,
+                TemplatePart::Calc(expr) if expr.mode() == ArithmeticMode::LegacyF64 => {
+                    let value = legacy_calc(expr, context)?;
+                    let text = if value.fract() == 0.0 && value.abs() < 1e15 {
+                        (value as i64).to_string()
+                    } else {
+                        value.to_string()
+                    };
+                    FlowValue::from(text).taint(
+                        expr.variables()
+                            .any(|n| context.sensitive(&calc_reference(n))),
+                    )
+                }
+                TemplatePart::Calc(expr) => evaluate_calc(expr, context)?,
+            };
+            sensitive |= value.is_sensitive();
+            result.push_str(&value.as_text());
+        }
+        Ok(FlowValue::from(result).taint(sensitive))
+    }
+}
+fn legacy_calc(expr: &Expression, context: &impl Resolver) -> Result<f64, String> {
+    expr.evaluate(|name| {
+        let value = context.resolve(&calc_reference(name))?;
+        match value.value() {
+            FlowValueKind::Int(_) | FlowValueKind::Decimal(_) | FlowValueKind::String(_) => value
+                .as_text()
+                .trim()
+                .parse::<f64>()
+                .map_err(|_| "calc requires a numeric value".into()),
+            _ => Err("calc requires a numeric value".into()),
+        }
+    })
+    .map_err(|_| "legacy calculation failed".into())
+}
+fn evaluate_calc(expr: &Expression, context: &impl Resolver) -> Result<FlowValue, String> {
+    let lookup = |name: &str| context.resolve(&calc_reference(name));
+    let sensitive = expr
+        .variables()
+        .any(|n| context.sensitive(&calc_reference(n)));
+    let result = match expr.mode() {
+        ArithmeticMode::LegacyF64 => {
+            let value = legacy_calc(expr, context)?;
+            if value.fract() == 0.0 && value.abs() < 1e15 { FlowValue::from(value as i64) }
+            else { FlowValue::from(value.to_string().parse::<BigDecimal>().expect("finite f64")) }
+        }
+        ArithmeticMode::Decimal(_) => FlowValue::from(expr.evaluate_decimal(|name| {
+            match lookup(name)?.value() {
+                FlowValueKind::Int(v) => Ok(BigDecimal::from(*v)),
+                FlowValueKind::Decimal(v) => Ok(v.clone()),
+                _ => Err("Decimal calc requires Int or Decimal; strings require explicit domain conversion".into()),
+            }
+        }).map_err(|_| "decimal calculation failed")?),
+    };
+    Ok(result.taint(sensitive))
+}
+impl ConditionExpr {
+    pub(crate) fn evaluate(&self, context: &impl Resolver) -> Result<bool, String> {
+        Ok(match self {
+            Self::And(items) => {
+                for item in items {
+                    if !item.evaluate(context)? {
+                        return Ok(false);
+                    }
+                }
+                true
+            }
+            Self::Or(items) => {
+                for item in items {
+                    if item.evaluate(context)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
+            Self::Not(v) => !v.evaluate(context)?,
+            Self::Eq(a, b) => equal(&a.evaluate(context)?, &b.evaluate(context)?),
+            Self::Ne(a, b) => !equal(&a.evaluate(context)?, &b.evaluate(context)?),
+            Self::Gt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
+            Self::Gte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
+            Self::Lt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
+            Self::Lte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
+            Self::In(a, b) => {
+                let a = a.evaluate(context)?;
+                match b.evaluate(context)?.value() {
+                    FlowValueKind::Array(items) => items.iter().any(|b| equal(&a, b)),
+                    FlowValueKind::String(text) => text.contains(&a.as_text()),
+                    _ => return Err("in expects an array or string".into()),
+                }
+            }
+        })
+    }
+}
+fn number(value: &FlowValueKind) -> Option<BigDecimal> {
+    match value {
+        FlowValueKind::Int(v) => Some((*v).into()),
+        FlowValueKind::Decimal(v) => Some(v.clone()),
+        FlowValueKind::String(v) => {
+            let unsigned = v.strip_prefix(['+', '-']).unwrap_or(v);
+            let mantissa = if let Some((m, e)) = unsigned.split_once(['e', 'E']) {
+                let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+                if e.is_empty() || !e.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                m
+            } else {
+                unsigned
+            };
+            if !mantissa.bytes().any(|b| b.is_ascii_digit())
+                || mantissa.bytes().filter(|b| *b == b'.').count() > 1
+                || !mantissa.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                return None;
+            }
+            v.parse().ok()
+        }
+        _ => None,
+    }
+}
+fn equal(a: &FlowValue, b: &FlowValue) -> bool {
+    if a.value() == b.value() {
+        return true;
+    }
+    match (a.value(), b.value()) {
+        (FlowValueKind::Bool(a), FlowValueKind::String(b))
+        | (FlowValueKind::String(b), FlowValueKind::Bool(a)) => b.parse::<bool>().ok() == Some(*a),
+        (FlowValueKind::Array(a), FlowValueKind::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+        }
+        (FlowValueKind::Object(a), FlowValueKind::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| equal(a, b)))
+        }
+        (FlowValueKind::String(_), FlowValueKind::String(_)) => false,
+        _ => number(a.value())
+            .zip(number(b.value()))
+            .is_some_and(|(a, b)| a == b),
+    }
+}
+fn compare(a: &FlowValue, b: &FlowValue) -> Result<std::cmp::Ordering, String> {
+    if let Some((a, b)) = number(a.value()).zip(number(b.value())) {
+        return Ok(a.cmp(&b));
+    }
+    if let (FlowValueKind::String(a), FlowValueKind::String(b)) = (a.value(), b.value()) {
+        return Ok(a.cmp(b));
+    }
+    Err("cannot compare these value types".into())
+}

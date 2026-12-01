@@ -1,0 +1,204 @@
+# common-flow
+
+The F1 microkernel for Epic #267 / Issue #268. This crate owns compilation,
+expressions, typed values, ordered execution, bounded loops, and run resources.
+It has no HTTP/SQL drivers. `postman-flow` remains independent until F2 (#269).
+
+## Compile and domain contract
+
+`FlowDefinition → compile_flow → FlowPlan → execute_flow` is mandatory. Plans
+have private fields and no public constructor, mutation API, or deserializer.
+A plan retains compiled executor snapshots; execution cannot substitute a runtime
+registry with different reads or writes.
+
+`DomainStep::compile` is synchronous and must be pure. It validates domain syntax
+and returns either `Diagnostic { code, location, message, hint }` values or a
+`StepContract` containing:
+
+- `Reads`: local parameter names mapped to the kernel's shared expression AST.
+- `Writes`: exported names and sensitivity flags.
+- An immutable, owned `StepExecutor` snapshot, with async execution.
+
+The host validates every AST branch, including unused coalesce/boolean branches,
+against declared inputs and earlier, in-scope exports. The executor receives only
+resolved declared bindings, iteration failures, its run's typed resource bag, and
+a buffered logging API. Returned keys must exactly match `Writes`. Domain
+adapters must include *all* external dependencies in `Reads`; executor snapshots
+must not retain mutable editor configuration. Domain diagnostics, error codes,
+step IDs, and names are metadata and must never contain credentials.
+
+```rust
+use common_flow::*;
+use futures::{future::BoxFuture, StreamExt};
+use std::{collections::BTreeMap, sync::Arc};
+
+struct Echo;
+impl DomainStep for Echo {
+    fn compile(&self, _: &DiagnosticLocation) -> Result<StepContract, Vec<Diagnostic>> {
+        Ok(StepContract {
+            reads: BTreeMap::from([("argument".into(), ValueReference::input("message"))]),
+            writes: BTreeMap::from([("value".into(), OutputSpec::default())]),
+            executor: Arc::new(Echo),
+        })
+    }
+}
+impl StepExecutor for Echo {
+    fn execute<'a>(&'a self, cx: StepContext<'a>)
+        -> BoxFuture<'a, Result<FlowOutputs, StepError>>
+    {
+        Box::pin(async move {
+            Ok(BTreeMap::from([("value".into(), cx.inputs["argument"].clone())]))
+        })
+    }
+}
+let mut definition = FlowDefinition::new("example");
+definition.inputs.push(FlowInputSpec::with_default("message", "hello"));
+definition.steps.push(StepDefinition::new("echo", StepAction::Domain(Arc::new(Echo))));
+definition.outputs.push(FlowOutputSpec {
+    name: "result".into(), value: ValueReference::step_output("echo", "value"),
+});
+let plan = compile_flow(&definition, &CompileEnvironment::default()).unwrap();
+let events = futures::executor::block_on(
+    execute_flow(plan, FlowSessionEnvironment::default()).unwrap().collect::<Vec<_>>()
+);
+assert!(matches!(events.last(), Some(FlowEvent::FlowFinished { report })
+    if report.outcome == RunOutcome::Succeeded));
+```
+
+## Values, projection, and sensitivity
+
+`FlowValue` wraps `FlowValueKind` and monotonic `sensitive` metadata. Its variants
+are Null, Bool, Int (`i128`), Decimal (`BigDecimal`), String, Bytes, Array, Object,
+and Timestamp. All maps use `BTreeMap` ordering.
+
+| Operation | Contract |
+| --- | --- |
+| `value()` | Explicit raw typed access for execution. |
+| `inspection()`, `Debug`, `Serialize` | Redacted JSON projection; a sensitive value becomes `"[REDACTED]"`. |
+| `to_json()` | Explicit **unredacted** projection described below. |
+| `to_typed_json()` / `from_typed_json()` | Explicit **unredacted**, tagged, lossless round-trip, including sensitivity and Decimal coefficient/scale. Store only where raw data is authorized. |
+| `from_json()` | Ordinary JSON import; never interprets strings or tagged-looking objects as other types. JSON floating-point numbers have already incurred the JSON parser's precision limits. |
+
+JSON projection uses natural null/bool/string/array/object values. Int values in
+±(2^53−1) are JSON numbers; larger integers are
+`{"$flow":"int","value":"9007199254740992"}`. Every Decimal uses
+`{"$flow":"decimal","value":"1.2300"}`, never a binary float. Bytes use
+`{"$flow":"bytes","encoding":"hex","value":"00ff"}`. Timestamps use a
+`$flow: "timestamp"` tag with an RFC3339 `value` preserving nanoseconds and the
+fixed UTC offset, plus optional `timezone` metadata. Named zones are preserved
+verbatim, not inferred or checked against an IANA database. Timestamp-like strings
+remain strings. Projection is for display/interchange, not round-trip decoding:
+user object keys can resemble projection tags; the separate typed wire format
+encodes every object explicitly and avoids that ambiguity.
+
+Sensitivity propagates from declared/default/runtime input values, credential
+names (the same policy as `postman-flow`), nested objects/arrays, guards, all read
+expressions, domain writes, loop collections, and flow exports. Compilation solves
+repeat carry taint to a fixed point without rerunning domain compilation. Runtime
+also preserves sensitivity acquired from actual values. There is no declassification
+API. This intentionally errs toward redaction when a step has mixed public and
+private dependencies.
+
+The host sanitizes buffered logs and errors and remembers sensitive output
+siblings before emitting any of them. Reports and events serialize safely; their
+FlowValue objects still support explicit raw access. Adapters must use `cx.log`
+and mark independently obtained secrets in `Writes`/FlowValue, rather than writing
+raw driver errors to a separate logger. Already-emitted data cannot be retroactively
+redacted when an adapter later discovers a new secret.
+
+## Arithmetic and v1 compatibility
+
+`calc::Expression` is a bounded, flat arithmetic AST shared by reference analysis
+and evaluation: at most 64 nested levels, 4096 tokens, and 64 KiB source.
+
+- `Expression::parse`, `evaluate`, and `evaluate_calc` preserve v1 **f64** behavior,
+  including finite checks, division by zero errors, quoted names, subtraction,
+  input-before-output lookup, and single-argument `round(x)` (ties away from zero).
+  Text templates preserve v1 f64 formatting. `evaluate_legacy_json` explicitly
+  reproduces v1 JSON number projection for adapters; do not silently replace it
+  with Decimal projection during F2. A typed legacy calc result stores the finite
+  f64 result's shortest decimal representation, so subsequent legacy evaluation
+  round-trips back to that same f64. This does not imply exact decimal arithmetic.
+- `Expression::parse_decimal(source, DecimalContext)` selects Decimal semantics.
+  Operands must be Int or Decimal; domains must explicitly convert numeric strings.
+  Addition, subtraction, and multiplication are exact. `precision` is a maximum
+  significant-digit budget (default 38); exceeding it is an error. Division rounds
+  the exact integer quotient/remainder directly to `division_scale` (default 18),
+  using the explicit rounding mode (default HalfEven), without intermediate f64
+  conversion or BigDecimal's environment-dependent default precision.
+- Decimal `round(value, scale)` supports scale −1000..=1000; `round(value)` uses
+  scale zero. Precision is bounded to 1..=1000 and division scale to 0..=1000.
+  Intermediate coefficient digits and absolute scale are bounded to 4096.
+  `round(max / current, 4)` is supported; the division scale still applies first.
+  Floor/ceil/abs are available in both modes. Modes cannot be mixed implicitly.
+
+## Ordered control flow and failure capture
+
+`when`, typed conditions, short-circuit And/Or, and first-*available* coalesce
+(including null) follow v1 semantics. Numeric/string comparisons retain v1 numeric
+coercion without losing large integer bits. A skipped step has no outputs.
+
+Both loop kinds require 1..=10000 iterations and permit at most three nesting
+levels. Loop bodies get fresh output scope each iteration. For-each item/index
+bindings are restored afterward; only explicit collections escape the body.
+Unavailable/skipped outputs are omitted from collections as in v1. Repeat uses
+explicit carries, tests `fail_when` before `until`, and fails on exhaustion or
+timeout. Intervals are 1..=60000 ms and timeouts 1..=86400000 ms. Parent deadlines
+also bound nested bodies and pending domain futures.
+
+F1 extends `on_error: continue`: later steps in the **same** iteration continue
+and can read `StepContext::failures` or `ValueReference::IterationFailures`.
+Failures contain the failed step, code, sanitized message, and full nested
+iteration path. Successful recovery outputs can be collected. All failures stay
+in `RunReport::failures`, and a completed batch with failures reports
+`CompletedWithErrors`. Failed/skipped outputs remain unavailable; use coalesce
+for an explicit fallback. FailFast stops the body and run. Domain-requested
+`StepError::cancelled()` and kernel loop deadlines unwind Continue bodies;
+ordinary domain errors (even one coded `Timeout`) follow the error policy.
+
+## Run lifecycle and drop safety
+
+Execution is a lazy, bounded `Stream`; no background task is spawned. All polling,
+work, hooks, and cleanup occur in the caller's task. `on_run_start` and
+`on_run_finish(outcome)` share a fresh `ResourceBag` for each execution. Finish
+runs after success, failure, failed start, or explicit cancellation; its errors
+are reported. Resources are destroyed before the final FlowFinished event.
+
+`stream.cancel().await` signals cancellation, drops pending execution, and drains
+the stream until finish completes. A cloned `CancellationToken` can signal from
+elsewhere, but the caller must keep polling to await finish. Finish itself is not
+aborted by repeated cancellation. Dropping an unpolled stream starts nothing.
+
+**Direct stream drop cannot await anything.** It drops the in-flight future and
+its resource bag immediately, including while start/finish are suspended. Every
+bag entry implements `RunResource::on_run_drop`, a synchronous, non-panicking,
+runtime-independent safety hook. Resource destruction order is unspecified.
+Handles held locally across an await need the same protection before insertion.
+
+For pooled transactions, use `DirtyResource<T: Discard>`:
+
+1. Construct it dirty immediately when acquiring/beginning stateful work.
+2. Perform changes through `dirty_mut`, which marks dirty before asynchronous I/O.
+3. Await successful commit/rollback before calling `mark_clean`.
+4. Implement `Discard::discard(self)` to detach/poison the connection synchronously
+   before destruction, so its ordinary Drop cannot return it as a clean pooled
+   handle. Scheduling async rollback alone is insufficient.
+
+Dropping dirty guards consumes the handle through Discard. Clean handles use
+normal Drop. A finish-hook failure or dropping cancellation/finish mid-await still
+falls back to synchronous discard. The kernel never opens a transaction: ordinary
+single-step writes retain domain autocommit behavior. An explicit multi-step
+transaction is domain policy using the bag, not a flow-wide implicit transaction.
+
+## Deterministic execution
+
+`Clock` injects wall time, monotonic time, and asynchronous sleep. `RandomProvider`
+injects UUID and random values for `$timestamp`, `$timestamp_ms`, `$uuid`, `$guid`,
+and `$randomInt` (0..999). Defaults retain production SystemTime, UUID v4, and
+RandomState behavior. Built-in names cannot be shadowed; inject providers instead.
+For bit-identical offline reports, use fresh controlled providers per run and a
+virtual clock, or `normalize_durations` to zero report durations without disabling
+deadlines. Domain executors/hooks must also be deterministic. Tests compare the
+serialized full event stream and report bytes, not just final output values.
+
+There are no schedulers, queues, concurrency throttles, or dynamic plugins here.
