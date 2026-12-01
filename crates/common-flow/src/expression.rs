@@ -22,6 +22,12 @@ pub enum ValueReference {
     Calc(Expression),
     /// Sanitized failures so far in the current iteration, empty outside a loop.
     IterationFailures,
+    /// Lazy lexical parameters, evaluated in the caller scope. Only declared
+    /// parameters and built-ins are visible to the inner expression.
+    Scope {
+        bindings: BTreeMap<String, ValueReference>,
+        value: Box<ValueReference>,
+    },
 }
 pub type JsonTemplate = ValueReference;
 impl ValueReference {
@@ -104,6 +110,8 @@ pub(crate) enum Reference {
 }
 #[derive(Default)]
 pub(crate) struct Analysis {
+    pub(crate) legacy: bool,
+    pub(crate) scope_depth: usize,
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
 }
@@ -154,9 +162,43 @@ impl Analysis {
                 self.references
                     .insert(Reference::Output(step_id.clone(), name.clone()));
             }
+            ValueReference::Scope { bindings, value } => {
+                Self::depth(self.scope_depth + 1)?;
+                self.scope_depth += 1;
+                for binding in bindings.values() {
+                    self.value(binding, 0)?;
+                }
+                let mut inner = Analysis {
+                    legacy: self.legacy,
+                    scope_depth: self.scope_depth,
+                    ..Default::default()
+                };
+                inner.value(value, depth)?;
+                self.scope_depth -= 1;
+                self.sensitive |= inner.sensitive;
+                for reference in inner.references {
+                    match &reference {
+                        Reference::Input(name) | Reference::Symbol(name)
+                            if bindings.contains_key(name) => {}
+                        Reference::Input(name) | Reference::Symbol(name)
+                            if crate::is_builtin_variable(name) =>
+                        {
+                            self.references.insert(reference);
+                        }
+                        _ => {
+                            return Err(
+                                "scoped expression must use declared parameters or built-ins"
+                                    .into(),
+                            )
+                        }
+                    }
+                }
+            }
             ValueReference::IterationFailures => {}
             ValueReference::Calc(expr) => self.calc(expr),
-            ValueReference::String(text) => self.text(text, depth + 1)?,
+            ValueReference::String(text) => {
+                self.text(text, if self.legacy { 0 } else { depth + 1 })?
+            }
             ValueReference::Array(items) | ValueReference::Coalesce(items) => {
                 if matches!(value, ValueReference::Coalesce(_)) && items.is_empty() {
                     return Err("coalesce requires at least one candidate".into());
@@ -201,15 +243,25 @@ pub(crate) fn calc_reference(name: &str) -> Reference {
     Reference::Symbol(name.into())
 }
 pub(crate) trait Resolver {
+    fn legacy(&self) -> bool {
+        false
+    }
     fn resolve(&self, reference: &Reference) -> Result<FlowValue, String>;
     fn sensitive(&self, reference: &Reference) -> bool;
+    fn inspection_sensitive(&self, reference: &Reference) -> bool {
+        self.sensitive(reference)
+    }
     fn failures(&self) -> FlowValue;
 }
 impl ValueReference {
-    pub(crate) fn evaluate(&self, context: &impl Resolver) -> Result<FlowValue, String> {
-        let mut analysis = Analysis::default();
-        analysis.value(self, 0)?;
-        let taint = analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r));
+    pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<FlowValue, String> {
+        let taint = if context.legacy() {
+            false
+        } else {
+            let mut analysis = Analysis::default();
+            analysis.value(self, 0)?;
+            analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r))
+        };
         let value = match self {
             Self::Literal(v) => v.clone(),
             Self::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
@@ -217,30 +269,55 @@ impl ValueReference {
                 context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
             }
             Self::IterationFailures => context.failures(),
+            Self::Scope { bindings, value } => value.evaluate(&ScopedResolver {
+                bindings,
+                parent: context,
+            })?,
             Self::Coalesce(items) => items
                 .iter()
                 .find_map(|v| v.evaluate(context).ok())
                 .ok_or("none of the coalesce candidates were available at runtime")?,
             Self::String(text) => text.evaluate(context)?,
             Self::Calc(expr) => evaluate_calc(expr, context)?,
-            Self::Array(items) => FlowValue::new(FlowValueKind::Array(
-                items
-                    .iter()
-                    .map(|v| v.evaluate(context))
-                    .collect::<Result<_, _>>()?,
-            )),
-            Self::Object(fields) => FlowValue::new(FlowValueKind::Object(
-                fields
-                    .iter()
-                    .map(|(k, v)| Ok((k.clone(), v.evaluate(context)?)))
-                    .collect::<Result<_, String>>()?,
-            )),
+            Self::Array(items) => make_value(
+                context.legacy(),
+                FlowValueKind::Array(
+                    items
+                        .iter()
+                        .map(|v| v.evaluate(context))
+                        .collect::<Result<_, _>>()?,
+                ),
+            ),
+            Self::Object(fields) => make_value(
+                context.legacy(),
+                FlowValueKind::Object(
+                    fields
+                        .iter()
+                        .map(|(k, v)| Ok((k.clone(), v.evaluate(context)?)))
+                        .collect::<Result<_, String>>()?,
+                ),
+            ),
         };
-        Ok(value.taint(taint))
+        if context.legacy() {
+            let mut analysis = Analysis {
+                legacy: true,
+                ..Default::default()
+            };
+            analysis.value(self, 0)?;
+            Ok(value.taint_inspection(
+                analysis.sensitive
+                    || analysis
+                        .references
+                        .iter()
+                        .any(|r| context.inspection_sensitive(r)),
+            ))
+        } else {
+            Ok(value.taint(taint))
+        }
     }
 }
 impl TextTemplate {
-    fn evaluate(&self, context: &impl Resolver) -> Result<FlowValue, String> {
+    fn evaluate(&self, context: &dyn Resolver) -> Result<FlowValue, String> {
         let mut result = String::new();
         let mut sensitive = false;
         for part in &self.parts {
@@ -253,7 +330,11 @@ impl TextTemplate {
                 TemplatePart::Coalesce(items) => items
                     .iter()
                     .find_map(|v| v.evaluate(context).ok())
-                    .ok_or("no available text candidate")?,
+                    .ok_or(if context.legacy() {
+                        "none of the coalesce candidates were available at runtime"
+                    } else {
+                        "no available text candidate"
+                    })?,
                 TemplatePart::Calc(expr) if expr.mode() == ArithmeticMode::LegacyF64 => {
                     let value = legacy_calc(expr, context)?;
                     let text = if value.fract() == 0.0 && value.abs() < 1e15 {
@@ -268,32 +349,71 @@ impl TextTemplate {
                 }
                 TemplatePart::Calc(expr) => evaluate_calc(expr, context)?,
             };
-            sensitive |= value.is_sensitive();
-            result.push_str(&value.as_text());
+            sensitive |= if context.legacy() {
+                value.is_legacy_sensitive()
+            } else {
+                value.is_sensitive()
+            };
+            result.push_str(&if context.legacy() {
+                value.legacy_text()
+            } else {
+                value.as_text()
+            });
         }
         Ok(FlowValue::from(result).taint(sensitive))
     }
 }
-fn legacy_calc(expr: &Expression, context: &impl Resolver) -> Result<f64, String> {
+fn legacy_calc(expr: &Expression, context: &dyn Resolver) -> Result<f64, String> {
     expr.evaluate(|name| {
         let value = context.resolve(&calc_reference(name))?;
-        match value.value() {
-            FlowValueKind::Int(_) | FlowValueKind::Decimal(_) | FlowValueKind::String(_) => value
-                .as_text()
-                .trim()
-                .parse::<f64>()
-                .map_err(|_| "calc requires a numeric value".into()),
-            _ => Err("calc requires a numeric value".into()),
+        if context.legacy() {
+            legacy_number(&value)
+        } else {
+            match value.value() {
+                FlowValueKind::Int(_) | FlowValueKind::Decimal(_) | FlowValueKind::String(_) => {
+                    value
+                        .as_text()
+                        .trim()
+                        .parse::<f64>()
+                        .map_err(|_| "calc requires a numeric value".into())
+                }
+                _ => Err("calc requires a numeric value".into()),
+            }
         }
     })
-    .map_err(|_| "legacy calculation failed".into())
+    .map_err(|error| {
+        if context.legacy() {
+            error.to_string()
+        } else {
+            "legacy calculation failed".into()
+        }
+    })
 }
-fn evaluate_calc(expr: &Expression, context: &impl Resolver) -> Result<FlowValue, String> {
+fn legacy_number(value: &FlowValue) -> Result<f64, String> {
+    let value = value.to_legacy_json();
+    match &value {
+        serde_json::Value::Number(n) => n
+            .as_f64()
+            .ok_or_else(|| "number cannot convert to f64".to_owned()),
+        serde_json::Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|e| format!("cannot parse string '{s}' as number: {e}")),
+        _ => Err(format!(
+            "cannot use non-numeric value '{value:?}' in calculation"
+        )),
+    }
+}
+fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue, String> {
     let lookup = |name: &str| context.resolve(&calc_reference(name));
     let sensitive = expr
         .variables()
         .any(|n| context.sensitive(&calc_reference(n)));
     let result = match expr.mode() {
+        ArithmeticMode::LegacyF64 if context.legacy() => FlowValue::from_legacy_json(
+            expr.evaluate_legacy_json(|name| legacy_number(&context.resolve(&calc_reference(name))?))
+                .map_err(|error| error.to_string())?
+        ),
         ArithmeticMode::LegacyF64 => {
             let value = legacy_calc(expr, context)?;
             if value.fract() == 0.0 && value.abs() < 1e15 { FlowValue::from(value as i64) }
@@ -310,7 +430,7 @@ fn evaluate_calc(expr: &Expression, context: &impl Resolver) -> Result<FlowValue
     Ok(result.taint(sensitive))
 }
 impl ConditionExpr {
-    pub(crate) fn evaluate(&self, context: &impl Resolver) -> Result<bool, String> {
+    pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<bool, String> {
         Ok(match self {
             Self::And(items) => {
                 for item in items {
@@ -329,18 +449,59 @@ impl ConditionExpr {
                 false
             }
             Self::Not(v) => !v.evaluate(context)?,
-            Self::Eq(a, b) => equal(&a.evaluate(context)?, &b.evaluate(context)?),
-            Self::Ne(a, b) => !equal(&a.evaluate(context)?, &b.evaluate(context)?),
-            Self::Gt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
-            Self::Gte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
-            Self::Lt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
-            Self::Lte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
+            Self::Eq(a, b) => equal_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            ),
+            Self::Ne(a, b) => !equal_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            ),
+            Self::Gt(a, b) => compare_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            )?
+            .is_gt(),
+            Self::Gte(a, b) => !compare_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            )?
+            .is_lt(),
+            Self::Lt(a, b) => compare_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            )?
+            .is_lt(),
+            Self::Lte(a, b) => !compare_mode(
+                &a.evaluate(context)?,
+                &b.evaluate(context)?,
+                context.legacy(),
+            )?
+            .is_gt(),
             Self::In(a, b) => {
                 let a = a.evaluate(context)?;
                 match b.evaluate(context)?.value() {
-                    FlowValueKind::Array(items) => items.iter().any(|b| equal(&a, b)),
-                    FlowValueKind::String(text) => text.contains(&a.as_text()),
-                    _ => return Err("in expects an array or string".into()),
+                    FlowValueKind::Array(items) => {
+                        items.iter().any(|b| equal_mode(&a, b, context.legacy()))
+                    }
+                    FlowValueKind::String(text) => text.contains(&if context.legacy() {
+                        a.legacy_text()
+                    } else {
+                        a.as_text()
+                    }),
+                    _ => {
+                        return Err(if context.legacy() {
+                            "`in` condition expects an array or string on the right-hand side"
+                        } else {
+                            "in expects an array or string"
+                        }
+                        .into())
+                    }
                 }
             }
         })
@@ -399,4 +560,83 @@ fn compare(a: &FlowValue, b: &FlowValue) -> Result<std::cmp::Ordering, String> {
         return Ok(a.cmp(b));
     }
     Err("cannot compare these value types".into())
+}
+
+fn make_value(legacy: bool, kind: FlowValueKind) -> FlowValue {
+    if legacy {
+        FlowValue::legacy(kind)
+    } else {
+        FlowValue::new(kind)
+    }
+}
+fn equal_mode(a: &FlowValue, b: &FlowValue, legacy: bool) -> bool {
+    if legacy {
+        crate::legacy_json::values_equal(&a.to_legacy_json(), &b.to_legacy_json())
+    } else {
+        equal(a, b)
+    }
+}
+fn compare_mode(a: &FlowValue, b: &FlowValue, legacy: bool) -> Result<std::cmp::Ordering, String> {
+    if legacy {
+        crate::legacy_json::compare_values(&a.to_legacy_json(), &b.to_legacy_json())
+    } else {
+        compare(a, b)
+    }
+}
+struct ScopedResolver<'a> {
+    bindings: &'a BTreeMap<String, ValueReference>,
+    parent: &'a dyn Resolver,
+}
+impl Resolver for ScopedResolver<'_> {
+    fn legacy(&self) -> bool {
+        self.parent.legacy()
+    }
+    fn resolve(&self, reference: &Reference) -> Result<FlowValue, String> {
+        match reference {
+            Reference::Input(name) | Reference::Symbol(name) => {
+                if let Some(value) = self.bindings.get(name) {
+                    value.evaluate(self.parent)
+                } else if crate::is_builtin_variable(name) {
+                    self.parent.resolve(&Reference::Input(name.clone()))
+                } else {
+                    Err(format!("parameter `{name}` is not bound"))
+                }
+            }
+            Reference::Output(_, _) => {
+                Err("outputs must be supplied through a parameter binding".into())
+            }
+        }
+    }
+    fn sensitive(&self, reference: &Reference) -> bool {
+        match reference {
+            Reference::Input(name) | Reference::Symbol(name) => {
+                self.bindings.get(name).is_some_and(|value| {
+                    let mut analysis = Analysis::default();
+                    let _ = analysis.value(value, 0);
+                    analysis.sensitive
+                        || analysis.references.iter().any(|r| self.parent.sensitive(r))
+                })
+            }
+            _ => false,
+        }
+    }
+    fn inspection_sensitive(&self, reference: &Reference) -> bool {
+        match reference {
+            Reference::Input(name) | Reference::Symbol(name) => {
+                self.bindings.get(name).is_some_and(|value| {
+                    let mut analysis = Analysis::default();
+                    let _ = analysis.value(value, 0);
+                    analysis.sensitive
+                        || analysis
+                            .references
+                            .iter()
+                            .any(|r| self.parent.inspection_sensitive(r))
+                })
+            }
+            _ => false,
+        }
+    }
+    fn failures(&self) -> FlowValue {
+        self.parent.failures()
+    }
 }

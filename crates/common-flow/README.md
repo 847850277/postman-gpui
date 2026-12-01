@@ -2,7 +2,9 @@
 
 The F1 microkernel for Epic #267 / Issue #268. This crate owns compilation,
 expressions, typed values, ordered execution, bounded loops, and run resources.
-It has no HTTP/SQL drivers. `postman-flow` remains independent until F2 (#269).
+It has no HTTP/SQL drivers or domain dependencies. F2 (#269) adds the
+[`http-flow`](../http-flow/README.md) adapter and keeps `postman-flow` as the
+compatible v1 facade above it.
 
 ## Compile and domain contract
 
@@ -21,11 +23,26 @@ and returns either `Diagnostic { code, location, message, hint }` values or a
 
 The host validates every AST branch, including unused coalesce/boolean branches,
 against declared inputs and earlier, in-scope exports. The executor receives only
-resolved declared bindings, iteration failures, its run's typed resource bag, and
+declared bindings, iteration failures, its run's typed resource bag, and
 a buffered logging API. Returned keys must exactly match `Writes`. Domain
 adapters must include *all* external dependencies in `Reads`; executor snapshots
 must not retain mutable editor configuration. Domain diagnostics, error codes,
 step IDs, and names are metadata and must never contain credentials.
+
+Bindings are eager by default. `StepExecutor::lazy_reads()` opts into resolving
+only the declared expressions requested through `StepContext::resolve(name)`;
+compilation still validates every branch. This supports conditional checks and
+lazy catalog-like parameters without adding another expression evaluator.
+`ValueReference::Scope` supplies bounded lexical parameter bindings, evaluated
+in the caller scope, while its inner expression sees only those parameters and
+built-ins. `StepContext::remaining_ms` exposes the enclosing deadline and
+`redact` sanitizes diagnostics with the current scope.
+
+`RunHooks::on_inspection_context` receives borrowed, raw lexical bindings before
+domain execution and value events. An authorized host can build its existing
+inspection projection from them, including temporary loop bindings. This is a
+projection hook, not an execution dependency mechanism: domain reads must still
+be declared. The default hook does nothing and retains no data.
 
 ```rust
 use common_flow::*;
@@ -132,6 +149,22 @@ and evaluation: at most 64 nested levels, 4096 tokens, and 64 KiB source.
   `round(max / current, 4)` is supported; the division scale still applies first.
   Floor/ceil/abs are available in both modes. Modes cannot be mixed implicitly.
 
+`compile_legacy_flow` is an explicit compatibility policy on the same compiler
+and runtime, not a second engine. It permits v1 built-in shadowing, preserves
+explicit sensitivity flags and JSON comparison/error semantics, and makes
+`Continue` skip the rest of a failed iteration before advancing to the next.
+Successful completion of such a loop remains successful even with captured
+failures. Default `compile_flow` retains the typed F1 behavior described below.
+
+`FlowValue::from_legacy_json` retains JSON numeric provenance (including `1.0`,
+`-0.0` and full `u64` integers). `to_legacy_json` and `legacy_text` are explicit,
+unredacted compatibility projections; normal `to_json` remains typed/tagged.
+`is_legacy_sensitive` reports v1 explicit execution taint separately from inferred
+credential taint. Safe `Serialize`, `Debug` and `inspection` continue honoring
+all inferred taint. Tagged round-trips preserve optional legacy provenance and
+reject a number that disagrees with its typed value. The public `sensitive_name`
+helper includes the CORS `Access-Control-Allow-*` exception.
+
 ## Ordered control flow and failure capture
 
 `when`, typed conditions, short-circuit And/Or, and first-*available* coalesce
@@ -155,6 +188,10 @@ in `RunReport::failures`, and a completed batch with failures reports
 for an explicit fallback. FailFast stops the body and run. Domain-requested
 `StepError::cancelled()` and kernel loop deadlines unwind Continue bodies;
 ordinary domain errors (even one coded `Timeout`) follow the error policy.
+
+Step failures and loop start/wait boundaries have structured `StepFailed`,
+`LoopStarted`, and `LoopWaiting` events. Hosts can project these onto an existing
+event API without reproducing scheduling or inferring failures from log strings.
 
 ## Run lifecycle and drop safety
 

@@ -1,0 +1,1514 @@
+[
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"UUID and JSON echo\", total_steps: 3 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"generate-id\", name: \"Generate UUID\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"generate-id\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [Object {\"Accept\": String(\"application/json\")}], \"method\": String(\"GET\"), \"query\": Array [], \"url\": String(\"https://httpbingo.org/uuid\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    }\n  ],\n  \"method\": \"GET\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/uuid\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    }\n  ],\n  \"method\": \"GET\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/uuid\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"generate-id\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(13), \"kind\": String(\"text\"), \"value\": Object {\"uuid\": String(\"id\")}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 13,\n    \"kind\": \"text\",\n    \"value\": {\n      \"uuid\": \"id\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 13,\n    \"kind\": \"text\",\n    \"value\": {\n      \"uuid\": \"id\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"generate-id\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 200\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"generate-id\", name: \"request_id\", value: InspectionValue { value: Some(String(\"id\")), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"generate-id\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"echo-json\", name: \"Echo JSON\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"echo-json\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(30), \"kind\": String(\"json\"), \"value\": Object {\"id\": String(\"id\"), \"name\": String(\"Maya Chen\")}}, \"headers\": Array [Object {\"Accept\": String(\"application/json\")}, Object {\"Content-Type\": String(\"application/json\")}], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://httpbingo.org/post\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 30,\n    \"kind\": \"json\",\n    \"value\": {\n      \"id\": \"id\",\n      \"name\": \"Maya Chen\"\n    }\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    },\n    {\n      \"Content-Type\": \"application/json\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/post\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 30,\n    \"kind\": \"json\",\n    \"value\": {\n      \"id\": \"id\",\n      \"name\": \"Maya Chen\"\n    }\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    },\n    {\n      \"Content-Type\": \"application/json\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/post\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"echo-json\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(39), \"kind\": String(\"text\"), \"value\": Object {\"json\": Object {\"id\": String(\"id\"), \"name\": String(\"Maya Chen\")}}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 39,\n    \"kind\": \"text\",\n    \"value\": {\n      \"json\": {\n        \"id\": \"id\",\n        \"name\": \"Maya Chen\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 39,\n    \"kind\": \"text\",\n    \"value\": {\n      \"json\": {\n        \"id\": \"id\",\n        \"name\": \"Maya Chen\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"echo-json\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 200\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"echo-json\", name: \"request_id\", value: InspectionValue { value: Some(String(\"id\")), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"echo-json\", name: \"name\", value: InspectionValue { value: Some(String(\"Maya Chen\")), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"echo-json\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"echo-status\", name: \"Echo status\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"echo-status\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(29), \"kind\": String(\"json\"), \"value\": Object {\"id\": String(\"id\"), \"status\": String(\"active\")}}, \"headers\": Array [Object {\"Accept\": String(\"application/json\")}, Object {\"Content-Type\": String(\"application/json\")}], \"method\": String(\"PATCH\"), \"query\": Array [], \"url\": String(\"https://httpbingo.org/patch\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 29,\n    \"kind\": \"json\",\n    \"value\": {\n      \"id\": \"id\",\n      \"status\": \"active\"\n    }\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    },\n    {\n      \"Content-Type\": \"application/json\"\n    }\n  ],\n  \"method\": \"PATCH\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/patch\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 29,\n    \"kind\": \"json\",\n    \"value\": {\n      \"id\": \"id\",\n      \"status\": \"active\"\n    }\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    },\n    {\n      \"Content-Type\": \"application/json\"\n    }\n  ],\n  \"method\": \"PATCH\",\n  \"query\": [],\n  \"url\": \"https://httpbingo.org/patch\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"echo-status\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(28), \"kind\": String(\"text\"), \"value\": Object {\"json\": Object {\"status\": String(\"active\")}}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 28,\n    \"kind\": \"text\",\n    \"value\": {\n      \"json\": {\n        \"status\": \"active\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 28,\n    \"kind\": \"text\",\n    \"value\": {\n      \"json\": {\n        \"status\": \"active\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"echo-status\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 200\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"echo-status\", name: \"status\", value: InspectionValue { value: Some(String(\"active\")), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"echo-status\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {\"request_id\": FlowValue { value: InspectionValue { value: Some(String(\"id\")), redacted_paths: [], .. }, sensitive: false }, \"status\": FlowValue { value: InspectionValue { value: Some(String(\"active\")), redacted_paths: [], .. }, sensitive: false }} })",
+        "raw": {
+          "request_id": {
+            "sensitive": false,
+            "value": "id"
+          },
+          "status": {
+            "sensitive": false,
+            "value": "active"
+          }
+        }
+      }
+    ],
+    "name": "echo-chain",
+    "plan": "FlowPlan { name: \"UUID and JSON echo\", inputs: [FlowInputSpec { name: \"base_url\", default: Some(String(\"https://httpbingo.org\")), sensitive: false }, FlowInputSpec { name: \"user_name\", default: Some(String(\"Maya Chen\")), sensitive: false }], steps: [HttpStepPlan { id: \"generate-id\", name: \"Generate UUID\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: GET, url: TextTemplate { parts: [Input(\"base_url\"), Literal(\"/uuid\")] }, headers: [(TextTemplate { parts: [Literal(\"Accept\")] }, TextTemplate { parts: [Literal(\"application/json\")] })], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [CompiledExport { name: \"request_id\", path: JsonPath { source: \"$.uuid\", segments: [Key(\"uuid\")] }, sensitive: false }] } }, HttpStepPlan { id: \"echo-json\", name: \"Echo JSON\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Input(\"base_url\"), Literal(\"/post\")] }, headers: [(TextTemplate { parts: [Literal(\"Accept\")] }, TextTemplate { parts: [Literal(\"application/json\")] }), (TextTemplate { parts: [Literal(\"Content-Type\")] }, TextTemplate { parts: [Literal(\"application/json\")] })], body: JsonValue(Object({\"id\": StepOutput { step_id: \"generate-id\", name: \"request_id\" }, \"name\": Input(\"user_name\")})), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [CompiledExport { name: \"request_id\", path: JsonPath { source: \"$.json.id\", segments: [Key(\"json\"), Key(\"id\")] }, sensitive: false }, CompiledExport { name: \"name\", path: JsonPath { source: \"$.json.name\", segments: [Key(\"json\"), Key(\"name\")] }, sensitive: false }] } }, HttpStepPlan { id: \"echo-status\", name: \"Echo status\", when: Some(Ne(StepOutput { step_id: \"echo-json\", name: \"name\" }, Literal(String(\"\")))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: PATCH, url: TextTemplate { parts: [Input(\"base_url\"), Literal(\"/patch\")] }, headers: [(TextTemplate { parts: [Literal(\"Accept\")] }, TextTemplate { parts: [Literal(\"application/json\")] }), (TextTemplate { parts: [Literal(\"Content-Type\")] }, TextTemplate { parts: [Literal(\"application/json\")] })], body: JsonValue(Object({\"id\": StepOutput { step_id: \"echo-json\", name: \"request_id\" }, \"status\": Literal(String(\"active\"))})), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [CompiledExport { name: \"status\", path: JsonPath { source: \"$.json.status\", segments: [Key(\"json\"), Key(\"status\")] }, sensitive: false }] } }], outputs: [FlowOutputSpec { name: \"request_id\", value: StepOutput { step_id: \"generate-id\", name: \"request_id\" } }, FlowOutputSpec { name: \"status\", value: Coalesce([StepOutput { step_id: \"echo-status\", name: \"status\" }, Literal(String(\"not echoed\"))]) }] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [
+          [
+            "Accept",
+            "application/json"
+          ]
+        ],
+        "method": "GET",
+        "url": "https://httpbingo.org/uuid"
+      },
+      {
+        "body": "Json(\"{\\\"id\\\":\\\"id\\\",\\\"name\\\":\\\"Maya Chen\\\"}\")",
+        "headers": [
+          [
+            "Accept",
+            "application/json"
+          ],
+          [
+            "Content-Type",
+            "application/json"
+          ]
+        ],
+        "method": "POST",
+        "url": "https://httpbingo.org/post"
+      },
+      {
+        "body": "Json(\"{\\\"id\\\":\\\"id\\\",\\\"status\\\":\\\"active\\\"}\")",
+        "headers": [
+          [
+            "Accept",
+            "application/json"
+          ],
+          [
+            "Content-Type",
+            "application/json"
+          ]
+        ],
+        "method": "PATCH",
+        "url": "https://httpbingo.org/patch"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default: https://httpbingo.org\n    name: base_url\n  - default: Maya Chen\n    name: user_name\n  name: UUID and JSON echo\n  outputs:\n  - name: request_id\n    value:\n      output:\n        name: request_id\n        step: generate-id\n  - name: status\n    value:\n      coalesce:\n      - output:\n          name: status\n          step: echo-status\n      - literal: not echoed\n  steps:\n  - checks:\n    - equals: 200\n      kind: status\n    exports:\n    - name: request_id\n      path: $.uuid\n    id: generate-id\n    name: Generate UUID\n    request:\n      headers:\n      - name:\n          literal: Accept\n        value:\n          literal: application/json\n      kind: http\n      method: GET\n      url:\n        concat:\n        - input: base_url\n        - literal: /uuid\n  - checks:\n    - equals: 200\n      kind: status\n    exports:\n    - name: request_id\n      path: $.json.id\n    - name: name\n      path: $.json.name\n    id: echo-json\n    name: Echo JSON\n    request:\n      body:\n        kind: json\n        value:\n          object:\n            id:\n              output:\n                name: request_id\n                step: generate-id\n            name:\n              input: user_name\n      headers:\n      - name:\n          literal: Accept\n        value:\n          literal: application/json\n      - name:\n          literal: Content-Type\n        value:\n          literal: application/json\n      kind: http\n      method: POST\n      url:\n        concat:\n        - input: base_url\n        - literal: /post\n  - checks:\n    - equals: 200\n      kind: status\n    exports:\n    - name: status\n      path: $.json.status\n    id: echo-status\n    name: Echo status\n    request:\n      body:\n        kind: json\n        value:\n          object:\n            id:\n              output:\n                name: request_id\n                step: echo-json\n            status:\n              literal: active\n      headers:\n      - name:\n          literal: Accept\n        value:\n          literal: application/json\n      - name:\n          literal: Content-Type\n        value:\n          literal: application/json\n      kind: http\n      method: PATCH\n      url:\n        concat:\n        - input: base_url\n        - literal: /patch\n    when:\n      ne:\n      - output:\n          name: name\n          step: echo-json\n      - literal: ''\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"Poll echoed status\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"wait-ready\", name: \"Wait for echoed ready status\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"wait-ready\", kind: RepeatUntil, limit: 3 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"wait-ready\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"query-status\", name: \"Echo ready status\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"query-status\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [Object {\"Accept\": String(\"application/json\")}], \"method\": String(\"GET\"), \"query\": Array [Object {\"status\": String(\"ready\")}], \"url\": String(\"https://httpbingo.org/anything/health\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    }\n  ],\n  \"method\": \"GET\",\n  \"query\": [\n    {\n      \"status\": \"ready\"\n    }\n  ],\n  \"url\": \"https://httpbingo.org/anything/health\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Accept\": \"application/json\"\n    }\n  ],\n  \"method\": \"GET\",\n  \"query\": [\n    {\n      \"status\": \"ready\"\n    }\n  ],\n  \"url\": \"https://httpbingo.org/anything/health\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"query-status\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(29), \"kind\": String(\"text\"), \"value\": Object {\"args\": Object {\"status\": Array [String(\"ready\")]}}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 29,\n    \"kind\": \"text\",\n    \"value\": {\n      \"args\": {\n        \"status\": [\n          \"ready\"\n        ]\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 29,\n    \"kind\": \"text\",\n    \"value\": {\n      \"args\": {\n        \"status\": [\n          \"ready\"\n        ]\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"query-status\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 200\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"query-status\", name: \"status\", value: InspectionValue { value: Some(String(\"ready\")), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"query-status\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"wait-ready\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"wait-ready\", total_executed: 1, reason: ConditionMet, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"wait-ready\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "poll-status",
+    "plan": "FlowPlan { name: \"Poll echoed status\", inputs: [FlowInputSpec { name: \"base_url\", default: Some(String(\"https://httpbingo.org\")), sensitive: false }], steps: [HttpStepPlan { id: \"wait-ready\", name: \"Wait for echoed ready status\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 3, interval_ms: 1000, timeout_ms: 10000, until: Eq(StepOutput { step_id: \"query-status\", name: \"status\" }, Literal(String(\"ready\"))), fail_when: None, carry: [], steps: [HttpStepPlan { id: \"query-status\", name: \"Echo ready status\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: GET, url: TextTemplate { parts: [Input(\"base_url\"), Literal(\"/anything/health?status=ready\")] }, headers: [(TextTemplate { parts: [Literal(\"Accept\")] }, TextTemplate { parts: [Literal(\"application/json\")] })], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [CompiledExport { name: \"status\", path: JsonPath { source: \"$.args.status[0]\", segments: [Key(\"args\"), Key(\"status\"), Index(0)] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [
+          [
+            "Accept",
+            "application/json"
+          ]
+        ],
+        "method": "GET",
+        "url": "https://httpbingo.org/anything/health?status=ready"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default: https://httpbingo.org\n    name: base_url\n  name: Poll echoed status\n  steps:\n  - id: wait-ready\n    interval_ms: 1000\n    kind: repeat_until\n    max_iterations: 3\n    name: Wait for echoed ready status\n    steps:\n    - checks:\n      - equals: 200\n        kind: status\n      exports:\n      - name: status\n        path: $.args.status[0]\n      id: query-status\n      name: Echo ready status\n      request:\n        headers:\n        - name:\n            literal: Accept\n          value:\n            literal: application/json\n        kind: http\n        method: GET\n        url:\n          concat:\n          - input: base_url\n          - literal: /anything/health?status=ready\n    timeout_ms: 10000\n    until:\n      eq:\n      - output:\n          name: status\n          step: query-status\n      - literal: ready\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"float-projection\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(71), \"kind\": String(\"json\"), \"value\": Array [Number(0.30000000000000004), Number(0.3333333333333333), Number(3), Number(-3), Number(1000000000000000.0), Number(1e-9), Number(0)]}, \"headers\": Array [Object {\"X-Numbers\": String(\"0.30000000000000004/0.000000001\")}], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 71,\n    \"kind\": \"json\",\n    \"value\": [\n      0.30000000000000004,\n      0.3333333333333333,\n      3,\n      -3,\n      1000000000000000.0,\n      1e-9,\n      0\n    ]\n  },\n  \"headers\": [\n    {\n      \"X-Numbers\": \"0.30000000000000004/0.000000001\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 71,\n    \"kind\": \"json\",\n    \"value\": [\n      0.30000000000000004,\n      0.3333333333333333,\n      3,\n      -3,\n      1000000000000000.0,\n      1e-9,\n      0\n    ]\n  },\n  \"headers\": [\n    {\n      \"X-Numbers\": \"0.30000000000000004/0.000000001\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(77), \"kind\": String(\"text\"), \"value\": Object {\"a\": Number(2), \"data\": Array [Number(18446744073709551615), Number(1.0), Number(-0.0), Number(1e-9), Number(0.30000000000000004)], \"z\": Number(1)}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 77,\n    \"kind\": \"text\",\n    \"value\": {\n      \"a\": 2,\n      \"data\": [\n        18446744073709551615,\n        1.0,\n        -0.0,\n        1e-9,\n        0.30000000000000004\n      ],\n      \"z\": 1\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 77,\n    \"kind\": \"text\",\n    \"value\": {\n      \"a\": 2,\n      \"data\": [\n        18446744073709551615,\n        1.0,\n        -0.0,\n        1e-9,\n        0.30000000000000004\n      ],\n      \"z\": 1\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"z\", value: InspectionValue { value: Some(Number(1)), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"a\", value: InspectionValue { value: Some(Number(2)), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"data\", value: InspectionValue { value: Some(Array [Number(18446744073709551615), Number(1.0), Number(-0.0), Number(1e-9), Number(0.30000000000000004)]), redacted_paths: [], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {\"data\": FlowValue { value: InspectionValue { value: Some(Array [Number(18446744073709551615), Number(1.0), Number(-0.0), Number(1e-9), Number(0.30000000000000004)]), redacted_paths: [], .. }, sensitive: false }, \"float\": FlowValue { value: InspectionValue { value: Some(Number(1.0)), redacted_paths: [], .. }, sensitive: false }} })",
+        "raw": {
+          "data": {
+            "sensitive": false,
+            "value": [
+              18446744073709551615,
+              1.0,
+              -0.0,
+              1e-9,
+              0.30000000000000004
+            ]
+          },
+          "float": {
+            "sensitive": false,
+            "value": 1.0
+          }
+        }
+      }
+    ],
+    "name": "float-projection",
+    "plan": "FlowPlan { name: \"float-projection\", inputs: [FlowInputSpec { name: \"float\", default: Some(Number(1.0)), sensitive: false }], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [(TextTemplate { parts: [Literal(\"X-Numbers\")] }, TextTemplate { parts: [Calc(\"0.1+0.2\"), Literal(\"/\"), Calc(\"1e-9\")] })], body: JsonValue(Array([Calc(\"0.1+0.2\"), Calc(\"1/3\"), Calc(\"round(2.5)\"), Calc(\"round(-2.5)\"), Calc(\"1e15\"), Calc(\"1e-9\"), Calc(\"-0.0\")])), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"z\", path: JsonPath { source: \"$.z\", segments: [Key(\"z\")] }, sensitive: false }, CompiledExport { name: \"a\", path: JsonPath { source: \"$.a\", segments: [Key(\"a\")] }, sensitive: false }, CompiledExport { name: \"data\", path: JsonPath { source: \"$.data\", segments: [Key(\"data\")] }, sensitive: false }] } }], outputs: [FlowOutputSpec { name: \"data\", value: StepOutput { step_id: \"fetch\", name: \"data\" } }, FlowOutputSpec { name: \"float\", value: Input(\"float\") }] }",
+    "requests": [
+      {
+        "body": "Json(\"[0.30000000000000004,0.3333333333333333,3,-3,1000000000000000.0,1e-9,0]\")",
+        "headers": [
+          [
+            "X-Numbers",
+            "0.30000000000000004/0.000000001"
+          ]
+        ],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default: 1.0\n    name: float\n  name: float-projection\n  outputs:\n  - name: data\n    value:\n      output:\n        name: data\n        step: fetch\n  - name: float\n    value:\n      input: float\n  steps:\n  - exports:\n    - name: z\n      path: $.z\n    - name: a\n      path: $.a\n    - name: data\n      path: $.data\n    id: fetch\n    name: fetch\n    request:\n      body:\n        kind: json\n        value:\n          array:\n          - calc: 0.1+0.2\n          - calc: 1/3\n          - calc: round(2.5)\n          - calc: round(-2.5)\n          - calc: '1e15'\n          - calc: '1e-9'\n          - calc: '-0.0'\n      headers:\n      - name:\n          literal: X-Numbers\n        value:\n          concat:\n          - calc: 0.1+0.2\n          - literal: /\n          - calc: '1e-9'\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"inspection\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [Object {\"Authorization\": String(\"[REDACTED]\")}], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [\"/headers/0/Authorization\"], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Authorization\": \"[REDACTED]\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [\n    {\n      \"Authorization\": \"Bearer synthetic-credential\"\n    }\n  ],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(110), \"kind\": String(\"text\"), \"value\": Object {\"echo\": String(\"[REDACTED]\"), \"private\": String(\"[REDACTED]\"), \"public\": Object {\"ok\": Bool(true), \"token\": String(\"[REDACTED]\")}}}, \"elapsed_ms\": Number(0), \"headers\": Array [Object {\"Access-Control-Allow-Credentials\": String(\"true\")}, Object {\"Access-Control-Allow-Headers\": String(\"Authorization\")}, Object {\"Access-Control-Allow-Origin\": String(\"*\")}], \"status\": Number(200)}), redacted_paths: [\"/body/value/echo\", \"/body/value/private\", \"/body/value/public/token\"], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 110,\n    \"kind\": \"text\",\n    \"value\": {\n      \"echo\": \"[REDACTED]\",\n      \"private\": \"[REDACTED]\",\n      \"public\": {\n        \"ok\": true,\n        \"token\": \"[REDACTED]\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [\n    {\n      \"Access-Control-Allow-Credentials\": \"true\"\n    },\n    {\n      \"Access-Control-Allow-Headers\": \"Authorization\"\n    },\n    {\n      \"Access-Control-Allow-Origin\": \"*\"\n    }\n  ],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 110,\n    \"kind\": \"text\",\n    \"value\": {\n      \"echo\": \"synthetic-private\",\n      \"private\": \"synthetic-private\",\n      \"public\": {\n        \"ok\": true,\n        \"token\": \"synthetic-credential\"\n      }\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [\n    {\n      \"Access-Control-Allow-Credentials\": \"true\"\n    },\n    {\n      \"Access-Control-Allow-Headers\": \"Authorization\"\n    },\n    {\n      \"Access-Control-Allow-Origin\": \"*\"\n    }\n  ],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"private\", value: InspectionValue { value: Some(String(\"[REDACTED]\")), redacted_paths: [\"\"], .. } })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"public\", value: InspectionValue { value: Some(Object {\"ok\": Bool(true), \"token\": String(\"[REDACTED]\")}), redacted_paths: [\"/token\"], .. } })"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"echo\", value: InspectionValue { value: Some(String(\"[REDACTED]\")), redacted_paths: [\"\"], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {\"private\": FlowValue { value: \"[REDACTED]\", sensitive: true }, \"public\": FlowValue { value: InspectionValue { value: Some(Object {\"ok\": Bool(true), \"token\": String(\"[REDACTED]\")}), redacted_paths: [\"/token\"], .. }, sensitive: false }} })",
+        "raw": {
+          "private": {
+            "sensitive": true,
+            "value": "synthetic-private"
+          },
+          "public": {
+            "sensitive": false,
+            "value": {
+              "ok": true,
+              "token": "synthetic-credential"
+            }
+          }
+        }
+      }
+    ],
+    "name": "inspection",
+    "plan": "FlowPlan { name: \"inspection\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [(TextTemplate { parts: [Literal(\"Authorization\")] }, TextTemplate { parts: [Literal(\"Bearer synthetic-credential\")] })], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"private\", path: JsonPath { source: \"$.private\", segments: [Key(\"private\")] }, sensitive: true }, CompiledExport { name: \"public\", path: JsonPath { source: \"$.public\", segments: [Key(\"public\")] }, sensitive: false }, CompiledExport { name: \"echo\", path: JsonPath { source: \"$.echo\", segments: [Key(\"echo\")] }, sensitive: false }] } }], outputs: [FlowOutputSpec { name: \"private\", value: StepOutput { step_id: \"fetch\", name: \"private\" } }, FlowOutputSpec { name: \"public\", value: StepOutput { step_id: \"fetch\", name: \"public\" } }] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [
+          [
+            "Authorization",
+            "Bearer synthetic-credential"
+          ]
+        ],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: inspection\n  outputs:\n  - name: private\n    value:\n      output:\n        name: private\n        step: fetch\n  - name: public\n    value:\n      output:\n        name: public\n        step: fetch\n  steps:\n  - exports:\n    - name: private\n      path: $.private\n      sensitive: true\n    - name: public\n      path: $.public\n    - name: echo\n      path: $.echo\n    id: fetch\n    name: fetch\n    request:\n      headers:\n      - name:\n          literal: Authorization\n        value:\n          literal: Bearer synthetic-credential\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"missing-guard\", total_steps: 2 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"guard\", name: \"guard\" })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"guard\", outcome: Failed { message: \"failed to evaluate condition: output `fetch.value` is not available at runtime\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "missing-guard",
+    "plan": "FlowPlan { name: \"missing-guard\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }, HttpStepPlan { id: \"guard\", name: \"guard\", when: Some(Eq(StepOutput { step_id: \"fetch\", name: \"value\" }, Literal(Number(1)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: missing-guard\n  steps:\n  - exports:\n    - name: value\n      path: $.value\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - literal: false\n      - literal: true\n  - id: guard\n    name: guard\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - output:\n          name: value\n          step: fetch\n      - literal: 1\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"condition-types-list\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"failed to evaluate condition: cannot compare values of types array and number\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "condition-types-list",
+    "plan": "FlowPlan { name: \"condition-types-list\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Gt(Literal(Array [Number(1)]), Literal(Number(0)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: condition-types-list\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      gt:\n      - literal:\n        - 1\n      - literal: 0\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"condition-types-dict\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"failed to evaluate condition: cannot compare values of types object and number\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "condition-types-dict",
+    "plan": "FlowPlan { name: \"condition-types-dict\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Gt(Literal(Object {\"x\": Number(1)}), Literal(Number(0)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: condition-types-dict\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      gt:\n      - literal:\n          x: 1\n      - literal: 0\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"condition-types-NoneType\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"failed to evaluate condition: cannot compare values of types null and number\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "condition-types-NoneType",
+    "plan": "FlowPlan { name: \"condition-types-NoneType\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Gt(Literal(Null), Literal(Number(0)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: condition-types-NoneType\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      gt:\n      - literal: null\n      - literal: 0\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"condition-types-bool\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"failed to evaluate condition: cannot compare values of types boolean and number\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "condition-types-bool",
+    "plan": "FlowPlan { name: \"condition-types-bool\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Gt(Literal(Bool(true)), Literal(Number(0)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: condition-types-bool\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      gt:\n      - literal: true\n      - literal: 0\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"nested-equality\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "nested-equality",
+    "plan": "FlowPlan { name: \"nested-equality\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Array [Number(1)]), Literal(Array [String(\"1\")]))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: nested-equality\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - literal:\n        - 1\n      - literal:\n        - '1'\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"missing-flow-output\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Err(InvariantViolation(\"compiled flow output 'missing' is unavailable\"))"
+      }
+    ],
+    "name": "missing-flow-output",
+    "plan": "FlowPlan { name: \"missing-flow-output\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }], outputs: [FlowOutputSpec { name: \"missing\", value: StepOutput { step_id: \"fetch\", name: \"value\" } }] }",
+    "requests": [],
+    "yaml": "flow:\n  name: missing-flow-output\n  outputs:\n  - name: missing\n    value:\n      output:\n        name: value\n        step: fetch\n  steps:\n  - exports:\n    - name: value\n      path: $.value\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"invalid-items\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 0, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Failed { message: \"for_each items must resolve to a JSON array\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "invalid-items",
+    "plan": "FlowPlan { name: \"invalid-items\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Null), item_name: \"item\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], collect: [] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: invalid-items\n  steps:\n  - as: item\n    id: each\n    items:\n      literal: null\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"missing-items\", total_steps: 2 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 0, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Failed { message: \"failed to resolve for_each items: output `fetch.value` is not available at runtime\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "missing-items",
+    "plan": "FlowPlan { name: \"missing-items\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }, HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: StepOutput { step_id: \"fetch\", name: \"value\" }, item_name: \"item\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"child\", name: \"child\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], collect: [] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: missing-items\n  steps:\n  - exports:\n    - name: value\n      path: $.value\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - literal: false\n      - literal: true\n  - as: item\n    id: each\n    items:\n      output:\n        name: value\n        step: fetch\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - id: child\n      name: child\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"max-items\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 1, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 2, reason: MaxIterations, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Failed { message: \"for_each reached max_iterations before consuming all items\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "max-items",
+    "plan": "FlowPlan { name: \"max-items\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [Number(1), Number(2), Number(3)]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      },
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: max-items\n  steps:\n  - as: item\n    id: each\n    items:\n      literal:\n      - 1\n      - 2\n      - 3\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"continue-skips-rest\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"first\", name: \"first\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"first\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"first\", status: 500, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(500)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"first\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 500\", success: false, message: Some(\"response status was 500, expected 200\") })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"first\", outcome: Failed { message: \"one or more response checks failed\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"first\", name: \"first\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"first\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"first\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"first\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 200\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"first\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"second\", name: \"second\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"second\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"second\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"second\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 1, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 2, reason: Completed, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "continue-skips-rest",
+    "plan": "FlowPlan { name: \"continue-skips-rest\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [Number(1), Number(2)]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: Continue, steps: [HttpStepPlan { id: \"first\", name: \"first\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [] } }, HttpStepPlan { id: \"second\", name: \"second\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      },
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      },
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: continue-skips-rest\n  steps:\n  - as: item\n    id: each\n    items:\n      literal:\n      - 1\n      - 2\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: continue\n    steps:\n    - checks:\n      - equals: 200\n        kind: status\n      id: first\n      name: first\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n    - id: second\n      name: second\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"nested-continue\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"inner\", name: \"inner\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"inner\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"inner\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"child\", name: \"child\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"child\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"child\", status: 500, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(500)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"child\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 500\", success: false, message: Some(\"response status was 500, expected 200\") })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"child\", outcome: Failed { message: \"one or more response checks failed\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"inner\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"inner\", total_executed: 1, reason: Completed, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"inner\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"inner\", name: \"inner\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"inner\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"inner\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"child\", name: \"child\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"child\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"child\", status: 500, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(500)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"child\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 500\", success: false, message: Some(\"response status was 500, expected 200\") })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"child\", outcome: Failed { message: \"one or more response checks failed\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"inner\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"inner\", total_executed: 1, reason: Completed, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"inner\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 1, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 2, reason: Completed, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "nested-continue",
+    "plan": "FlowPlan { name: \"nested-continue\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [Number(1), Number(2)]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"inner\", name: \"inner\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [Number(1)]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: Continue, steps: [HttpStepPlan { id: \"child\", name: \"child\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [] } }], collect: [] }) }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      },
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: nested-continue\n  steps:\n  - as: item\n    id: each\n    items:\n      literal:\n      - 1\n      - 2\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - as: item\n      id: inner\n      items:\n        literal:\n        - 1\n      kind: for_each\n      max_iterations: 2\n      name: inner\n      on_error: continue\n      steps:\n      - checks:\n        - equals: 200\n          kind: status\n        id: child\n        name: child\n        request:\n          kind: http\n          method: POST\n          url:\n            literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"until-unavailable\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Failed { message: \"condition evaluation failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"failed to evaluate repeat_until condition: output `fetch.value` is not available at runtime\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "until-unavailable",
+    "plan": "FlowPlan { name: \"until-unavailable\", inputs: [], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(StepOutput { step_id: \"fetch\", name: \"value\" }, Literal(Number(1))), fail_when: None, carry: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: until-unavailable\n  steps:\n  - id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n      when:\n        eq:\n        - literal: false\n        - literal: true\n    timeout_ms: 1000\n    until:\n      eq:\n      - output:\n          name: value\n          step: fetch\n      - literal: 1\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"fail-when-unavailable\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Failed { message: \"condition evaluation failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"failed to evaluate repeat_until failure condition: output `fetch.value` is not available at runtime\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "fail-when-unavailable",
+    "plan": "FlowPlan { name: \"fail-when-unavailable\", inputs: [], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: Some(Eq(StepOutput { step_id: \"fetch\", name: \"value\" }, Literal(Number(1)))), carry: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: fail-when-unavailable\n  steps:\n  - fail_when:\n      eq:\n      - output:\n          name: value\n          step: fetch\n      - literal: 1\n    id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n      when:\n        eq:\n        - literal: false\n        - literal: true\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"carry-initial-unavailable\", total_steps: 2 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 0, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"failed to initialize carry 'cursor': output `fetch.value` is not available at runtime\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "carry-initial-unavailable",
+    "plan": "FlowPlan { name: \"carry-initial-unavailable\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }, HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: None, carry: [CompiledCarry { name: \"cursor\", initial: StepOutput { step_id: \"fetch\", name: \"value\" }, step_id: \"child\", output: \"value\" }], steps: [HttpStepPlan { id: \"child\", name: \"child\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: carry-initial-unavailable\n  steps:\n  - exports:\n    - name: value\n      path: $.value\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\n    when:\n      eq:\n      - literal: false\n      - literal: true\n  - carry:\n    - from:\n        name: value\n        step: child\n      initial:\n        output:\n          name: value\n          step: fetch\n      name: cursor\n    id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: child\n      name: child\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"carry-source-unavailable\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepSkipped { step_id: \"fetch\", name: \"fetch\", reason: \"condition evaluated to false\" })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"carry 'cursor' source 'fetch.value' is unavailable\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "carry-source-unavailable",
+    "plan": "FlowPlan { name: \"carry-source-unavailable\", inputs: [], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: None, carry: [CompiledCarry { name: \"cursor\", initial: Literal(Number(0)), step_id: \"fetch\", output: \"value\" }], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: Some(Eq(Literal(Bool(false)), Literal(Bool(true)))), action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [],
+    "yaml": "flow:\n  name: carry-source-unavailable\n  steps:\n  - carry:\n    - from:\n        name: value\n        step: fetch\n      initial:\n        literal: 0\n      name: cursor\n    id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n      when:\n        eq:\n        - literal: false\n        - literal: true\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"max-poll\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopWaiting { step_id: \"poll\", index: 0, interval_ms: 1 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 1, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 2, reason: MaxIterations, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"repeat_until reached max_iterations\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "max-poll",
+    "plan": "FlowPlan { name: \"max-poll\", inputs: [], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: None, carry: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      },
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: max-poll\n  steps:\n  - id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"failed-poll\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 500, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(500)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 500\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"fetch\", check: \"status == 200\", inspection: \"HTTP status · Expected 200 · Actual 500\", success: false, message: Some(\"response status was 500, expected 200\") })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"one or more response checks failed\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"repeat_until body failed\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "failed-poll",
+    "plan": "FlowPlan { name: \"failed-poll\", inputs: [], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: None, carry: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Status(200)], exports: [] } }] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: failed-poll\n  steps:\n  - id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - checks:\n      - equals: 200\n        kind: status\n      id: fetch\n      name: fetch\n      request:\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: false\n      - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"cancelled-nested\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"HTTP request was cancelled\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: Cancelled, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Failed { message: \"repeat_until body failed\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 1, reason: Cancelled, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Failed { message: \"for_each iteration failed\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "cancelled-nested",
+    "plan": "FlowPlan { name: \"cancelled-nested\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [Number(1), Number(2)]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: Continue, steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(false)), Literal(Bool(true))), fail_when: None, carry: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }] }) }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: cancelled-nested\n  steps:\n  - as: item\n    id: each\n    items:\n      literal:\n      - 1\n      - 2\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: continue\n    steps:\n    - id: poll\n      interval_ms: 1\n      kind: repeat_until\n      max_iterations: 2\n      name: poll\n      steps:\n      - id: fetch\n        name: fetch\n        request:\n          kind: http\n          method: POST\n          url:\n            literal: https://example.test/\n      timeout_ms: 1000\n      until:\n        eq:\n        - literal: false\n        - literal: true\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"lazy-check-failure\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(2), \"kind\": String(\"text\"), \"value\": Object {}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 2,\n    \"kind\": \"text\",\n    \"value\": {}\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"fetch\", check: \"jsonpath \\\"$\\\" == expected value\", inspection: \"JSON value equals expected value\", success: false, message: Some(\"calc eval error: division by zero\") })"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"fetch\", check: \"body contains expected value\", inspection: \"Body contains expected value\", success: false, message: Some(\"response body did not contain the expected value\") })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"one or more response checks failed\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "lazy-check-failure",
+    "plan": "FlowPlan { name: \"lazy-check-failure\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [JsonValue { path: JsonPath { source: \"$\", segments: [] }, expected: Calc(\"1/0\") }, BodyContains { expected: TextTemplate { parts: [Literal(\"x\")] } }], exports: [] } }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: lazy-check-failure\n  steps:\n  - checks:\n    - equals:\n        calc: 1/0\n      kind: jsonpath\n      path: $\n    - equals:\n        literal: x\n      kind: body_contains\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"expected-error\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(CheckFinished { step_id: \"fetch\", check: \"error == network\", inspection: \"Transport error · Expected network\", success: true, message: None })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "expected-error",
+    "plan": "FlowPlan { name: \"expected-error\", inputs: [], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [Error(Network)], exports: [] } }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: expected-error\n  steps:\n  - checks:\n    - equals: network\n      kind: error\n    id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"escaped-secret\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"kind\": String(\"none\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"kind\": \"none\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"HTTP network error: {\\\"note\\\":\\\"Your secret was [REDACTED], please remember\\\"}\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "escaped-secret",
+    "plan": "FlowPlan { name: \"escaped-secret\", inputs: [FlowInputSpec { name: \"private\", default: Some(String(\"p\\\"a\\\\s:s\")), sensitive: true }], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: None, options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [] } }], outputs: [] }",
+    "requests": [
+      {
+        "body": "None",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default: p\"a\\s:s\n    name: private\n    sensitive: true\n  name: escaped-secret\n  steps:\n  - id: fetch\n    name: fetch\n    request:\n      kind: http\n      method: POST\n      url:\n        literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "diagnostics": "[Diagnostic { code: InvalidExpression, location: DiagnosticLocation { field: \"flow.steps[0].request.url.parts[0]\", step_id: Some(\"fetch\"), api_id: None }, message: \"calc parse error: unexpected character ','\" }]",
+    "display": [
+      "flow.steps[0].request.url.parts[0] (step fetch): calc parse error: unexpected character ','"
+    ],
+    "name": "diagnostic-round(1,2)"
+  },
+  {
+    "diagnostics": "[Diagnostic { code: InvalidExpression, location: DiagnosticLocation { field: \"flow.steps[0].request.url.parts[0]\", step_id: Some(\"fetch\"), api_id: None }, message: \"calc parse error: expected a number, reference or '('\" }]",
+    "display": [
+      "flow.steps[0].request.url.parts[0] (step fetch): calc parse error: expected a number, reference or '('"
+    ],
+    "name": "diagnostic-("
+  },
+  {
+    "diagnostics": "[Diagnostic { code: UnknownInput, location: DiagnosticLocation { field: \"flow.steps[0].request.url.parts[0]\", step_id: Some(\"fetch\"), api_id: None }, message: \"undeclared input 'unknown'\" }]",
+    "display": [
+      "flow.steps[0].request.url.parts[0] (step fetch): undeclared input 'unknown'"
+    ],
+    "name": "diagnostic-unknown+1"
+  },
+  {
+    "diagnostics": "[Diagnostic { code: UnavailableOutput, location: DiagnosticLocation { field: \"flow.steps[0].request.url.parts[0]\", step_id: Some(\"fetch\"), api_id: None }, message: \"output 'future.x' must refer to an export of an earlier step\" }]",
+    "display": [
+      "flow.steps[0].request.url.parts[0] (step fetch): output 'future.x' must refer to an export of an earlier step"
+    ],
+    "name": "diagnostic-future.x*2"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"coalesce-item-sensitivity\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(15), \"kind\": String(\"raw\"), \"value\": String(\"selected-public\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Failed { message: \"HTTP network error: bad [REDACTED]\" } })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Failed { message: \"iteration failed\" } })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 1, reason: StepFailed, success: false })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Failed { message: \"for_each iteration failed\" } })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: false, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "coalesce-item-sensitivity",
+    "plan": "FlowPlan { name: \"coalesce-item-sensitivity\", inputs: [FlowInputSpec { name: \"private\", default: Some(Array [String(\"unused-secret\")]), sensitive: true }], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Coalesce([Literal(Array [String(\"selected-public\")]), Input(\"private\")]), item_name: \"item\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: Raw(TextTemplate { parts: [Input(\"item\")] }), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "Raw(\"selected-public\")",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default:\n    - unused-secret\n    name: private\n    sensitive: true\n  name: coalesce-item-sensitivity\n  steps:\n  - as: item\n    id: each\n    items:\n      coalesce:\n      - literal:\n        - selected-public\n      - input: private\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        body:\n          kind: raw\n          value:\n            input: item\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"local-name-inspection\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"each\", name: \"each\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"each\", kind: ForEach, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"each\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(15), \"kind\": String(\"raw\"), \"value\": String(\"selected-public\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(27), \"kind\": String(\"text\"), \"value\": Object {\"value\": String(\"selected-public\")}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 27,\n    \"kind\": \"text\",\n    \"value\": {\n      \"value\": \"selected-public\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 27,\n    \"kind\": \"text\",\n    \"value\": {\n      \"value\": \"selected-public\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"value\", value: InspectionValue { value: Some(String(\"[REDACTED]\")), redacted_paths: [\"\"], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"each\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"each\", total_executed: 1, reason: Completed, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"each\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "local-name-inspection",
+    "plan": "FlowPlan { name: \"local-name-inspection\", inputs: [], steps: [HttpStepPlan { id: \"each\", name: \"each\", when: None, action: ForEach(ForEachPlan { items: Literal(Array [String(\"selected-public\")]), item_name: \"token\", index_name: None, max_iterations: 2, on_error: FailFast, steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: Raw(TextTemplate { parts: [Input(\"token\")] }), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }], collect: [] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "Raw(\"selected-public\")",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  name: local-name-inspection\n  steps:\n  - as: token\n    id: each\n    items:\n      literal:\n      - selected-public\n    kind: for_each\n    max_iterations: 2\n    name: each\n    on_error: fail_fast\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        body:\n          kind: raw\n          value:\n            input: token\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\nschema_version: 1\n"
+  },
+  {
+    "events": [
+      {
+        "event": "Ok(FlowStarted { name: \"carry-coalesce-sensitivity\", total_steps: 1 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"poll\", name: \"poll\" })"
+      },
+      {
+        "event": "Ok(LoopStarted { step_id: \"poll\", kind: RepeatUntil, limit: 2 })"
+      },
+      {
+        "event": "Ok(IterationStarted { step_id: \"poll\", index: 0 })"
+      },
+      {
+        "event": "Ok(StepStarted { step_id: \"fetch\", name: \"fetch\" })"
+      },
+      {
+        "event": "Ok(RequestPrepared { step_id: \"fetch\", inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(15), \"kind\": String(\"raw\"), \"value\": String(\"selected-public\")}, \"headers\": Array [], \"method\": String(\"POST\"), \"query\": Array [], \"url\": String(\"https://example.test/\")}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 15,\n    \"kind\": \"raw\",\n    \"value\": \"selected-public\"\n  },\n  \"headers\": [],\n  \"method\": \"POST\",\n  \"query\": [],\n  \"url\": \"https://example.test/\"\n}"
+      },
+      {
+        "event": "Ok(ResponseReceived { step_id: \"fetch\", status: 200, elapsed_ms: 0, inspection: InspectionValue { value: Some(Object {\"body\": Object {\"bytes\": Number(27), \"kind\": String(\"text\"), \"value\": Object {\"value\": String(\"selected-public\")}}, \"elapsed_ms\": Number(0), \"headers\": Array [], \"status\": Number(200)}), redacted_paths: [], .. } })",
+        "json": "{\n  \"body\": {\n    \"bytes\": 27,\n    \"kind\": \"text\",\n    \"value\": {\n      \"value\": \"selected-public\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}",
+        "original": "{\n  \"body\": {\n    \"bytes\": 27,\n    \"kind\": \"text\",\n    \"value\": {\n      \"value\": \"selected-public\"\n    }\n  },\n  \"elapsed_ms\": 0,\n  \"headers\": [],\n  \"status\": 200\n}"
+      },
+      {
+        "event": "Ok(OutputExported { step_id: \"fetch\", name: \"value\", value: InspectionValue { value: Some(String(\"[REDACTED]\")), redacted_paths: [\"\"], .. } })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"fetch\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(IterationFinished { step_id: \"poll\", index: 0, outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(LoopFinished { step_id: \"poll\", total_executed: 1, reason: ConditionMet, success: true })"
+      },
+      {
+        "event": "Ok(StepFinished { step_id: \"poll\", outcome: Succeeded })"
+      },
+      {
+        "event": "Ok(FlowFinished { success: true, outputs: {} })",
+        "raw": {}
+      }
+    ],
+    "name": "carry-coalesce-sensitivity",
+    "plan": "FlowPlan { name: \"carry-coalesce-sensitivity\", inputs: [FlowInputSpec { name: \"private\", default: Some(String(\"unused-secret\")), sensitive: true }], steps: [HttpStepPlan { id: \"poll\", name: \"poll\", when: None, action: RepeatUntil(RepeatUntilPlan { max_iterations: 2, interval_ms: 1, timeout_ms: 1000, until: Eq(Literal(Bool(true)), Literal(Bool(true))), fail_when: None, carry: [CompiledCarry { name: \"cursor\", initial: Coalesce([Literal(String(\"selected-public\")), Input(\"private\")]), step_id: \"fetch\", output: \"value\" }], steps: [HttpStepPlan { id: \"fetch\", name: \"fetch\", when: None, action: Http { request: CompiledRequest { template: HttpRequestTemplate { method: POST, url: TextTemplate { parts: [Literal(\"https://example.test/\")] }, headers: [], body: Raw(TextTemplate { parts: [Input(\"cursor\")] }), options: RequestOptionOverrides { timeout_ms: None, redirect_policy: None, max_redirect_hops: None }, auth: None }, bindings: None }, checks: [], exports: [CompiledExport { name: \"value\", path: JsonPath { source: \"$.value\", segments: [Key(\"value\")] }, sensitive: false }] } }] }) }], outputs: [] }",
+    "requests": [
+      {
+        "body": "Raw(\"selected-public\")",
+        "headers": [],
+        "method": "POST",
+        "url": "https://example.test/"
+      }
+    ],
+    "yaml": "flow:\n  inputs:\n  - default: unused-secret\n    name: private\n    sensitive: true\n  name: carry-coalesce-sensitivity\n  steps:\n  - carry:\n    - from:\n        name: value\n        step: fetch\n      initial:\n        coalesce:\n        - literal: selected-public\n        - input: private\n      name: cursor\n    id: poll\n    interval_ms: 1\n    kind: repeat_until\n    max_iterations: 2\n    name: poll\n    steps:\n    - exports:\n      - name: value\n        path: $.value\n      id: fetch\n      name: fetch\n      request:\n        body:\n          kind: raw\n          value:\n            input: cursor\n        kind: http\n        method: POST\n        url:\n          literal: https://example.test/\n    timeout_ms: 1000\n    until:\n      eq:\n      - literal: true\n      - literal: true\nschema_version: 1\n"
+  }
+]

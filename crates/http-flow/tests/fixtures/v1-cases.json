@@ -1,0 +1,1775 @@
+[
+  {
+    "name": "echo-chain",
+    "fixture": "echo-chain",
+    "responses": [
+      {
+        "body": {
+          "uuid": "id"
+        },
+        "status": 200,
+        "headers": []
+      },
+      {
+        "body": {
+          "json": {
+            "id": "id",
+            "name": "Maya Chen"
+          }
+        },
+        "status": 200,
+        "headers": []
+      },
+      {
+        "body": {
+          "json": {
+            "status": "active"
+          }
+        },
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "poll-status",
+    "fixture": "poll-status",
+    "responses": [
+      {
+        "body": {
+          "args": {
+            "status": [
+              "ready"
+            ]
+          }
+        },
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "float-projection",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "float-projection",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              },
+              "body": {
+                "kind": "json",
+                "value": {
+                  "array": [
+                    {
+                      "calc": "0.1+0.2"
+                    },
+                    {
+                      "calc": "1/3"
+                    },
+                    {
+                      "calc": "round(2.5)"
+                    },
+                    {
+                      "calc": "round(-2.5)"
+                    },
+                    {
+                      "calc": "1e15"
+                    },
+                    {
+                      "calc": "1e-9"
+                    },
+                    {
+                      "calc": "-0.0"
+                    }
+                  ]
+                }
+              },
+              "headers": [
+                {
+                  "name": {
+                    "literal": "X-Numbers"
+                  },
+                  "value": {
+                    "concat": [
+                      {
+                        "calc": "0.1+0.2"
+                      },
+                      {
+                        "literal": "/"
+                      },
+                      {
+                        "calc": "1e-9"
+                      }
+                    ]
+                  }
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "z",
+                "path": "$.z",
+                "sensitive": false
+              },
+              {
+                "name": "a",
+                "path": "$.a",
+                "sensitive": false
+              },
+              {
+                "name": "data",
+                "path": "$.data",
+                "sensitive": false
+              }
+            ]
+          }
+        ],
+        "inputs": [
+          {
+            "name": "float",
+            "default": 1.0
+          }
+        ],
+        "outputs": [
+          {
+            "name": "data",
+            "value": {
+              "output": {
+                "step": "fetch",
+                "name": "data"
+              }
+            }
+          },
+          {
+            "name": "float",
+            "value": {
+              "input": "float"
+            }
+          }
+        ]
+      }
+    },
+    "responses": [
+      {
+        "body": {
+          "z": 1,
+          "a": 2,
+          "data": [
+            18446744073709551615,
+            1.0,
+            -0.0,
+            1e-09,
+            0.30000000000000004
+          ]
+        },
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "inspection",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "inspection",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              },
+              "headers": [
+                {
+                  "name": {
+                    "literal": "Authorization"
+                  },
+                  "value": {
+                    "literal": "Bearer synthetic-credential"
+                  }
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "private",
+                "path": "$.private",
+                "sensitive": true
+              },
+              {
+                "name": "public",
+                "path": "$.public",
+                "sensitive": false
+              },
+              {
+                "name": "echo",
+                "path": "$.echo",
+                "sensitive": false
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "private",
+            "value": {
+              "output": {
+                "step": "fetch",
+                "name": "private"
+              }
+            }
+          },
+          {
+            "name": "public",
+            "value": {
+              "output": {
+                "step": "fetch",
+                "name": "public"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "responses": [
+      {
+        "body": {
+          "private": "synthetic-private",
+          "public": {
+            "token": "synthetic-credential",
+            "ok": true
+          },
+          "echo": "synthetic-private"
+        },
+        "status": 200,
+        "headers": [
+          [
+            "Access-Control-Allow-Credentials",
+            "true"
+          ],
+          [
+            "Access-Control-Allow-Headers",
+            "Authorization"
+          ],
+          [
+            "Access-Control-Allow-Origin",
+            "*"
+          ]
+        ]
+      }
+    ]
+  },
+  {
+    "name": "missing-guard",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "missing-guard",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "value",
+                "path": "$.value",
+                "sensitive": false
+              }
+            ]
+          },
+          {
+            "id": "guard",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "output": {
+                    "step": "fetch",
+                    "name": "value"
+                  }
+                },
+                {
+                  "literal": 1
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "condition-types-list",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "condition-types-list",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "gt": [
+                {
+                  "literal": [
+                    1
+                  ]
+                },
+                {
+                  "literal": 0
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "condition-types-dict",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "condition-types-dict",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "gt": [
+                {
+                  "literal": {
+                    "x": 1
+                  }
+                },
+                {
+                  "literal": 0
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "condition-types-NoneType",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "condition-types-NoneType",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "gt": [
+                {
+                  "literal": null
+                },
+                {
+                  "literal": 0
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "condition-types-bool",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "condition-types-bool",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "gt": [
+                {
+                  "literal": true
+                },
+                {
+                  "literal": 0
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "nested-equality",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "nested-equality",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "literal": [
+                    1
+                  ]
+                },
+                {
+                  "literal": [
+                    "1"
+                  ]
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "missing-flow-output",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "missing-flow-output",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "value",
+                "path": "$.value",
+                "sensitive": false
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "missing",
+            "value": {
+              "output": {
+                "step": "fetch",
+                "name": "value"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "invalid-items",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "invalid-items",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": null
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                }
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "missing-items",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "missing-items",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "value",
+                "path": "$.value",
+                "sensitive": false
+              }
+            ]
+          },
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "output": {
+                "step": "fetch",
+                "name": "value"
+              }
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "child",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                }
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "max-items",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "max-items",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": [
+                1,
+                2,
+                3
+              ]
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                }
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      },
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "continue-skips-rest",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "continue-skips-rest",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": [
+                1,
+                2
+              ]
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "continue",
+            "steps": [
+              {
+                "id": "first",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "checks": [
+                  {
+                    "kind": "status",
+                    "equals": 200
+                  }
+                ]
+              },
+              {
+                "id": "second",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                }
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 500,
+        "headers": []
+      },
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      },
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "nested-continue",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "nested-continue",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": [
+                1,
+                2
+              ]
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "inner",
+                "kind": "for_each",
+                "items": {
+                  "literal": [
+                    1
+                  ]
+                },
+                "as": "item",
+                "max_iterations": 2,
+                "on_error": "continue",
+                "steps": [
+                  {
+                    "id": "child",
+                    "request": {
+                      "kind": "http",
+                      "method": "POST",
+                      "url": {
+                        "literal": "https://example.test/"
+                      }
+                    },
+                    "checks": [
+                      {
+                        "kind": "status",
+                        "equals": 200
+                      }
+                    ]
+                  }
+                ],
+                "exports": []
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 500,
+        "headers": []
+      },
+      {
+        "body": {},
+        "status": 500,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "until-unavailable",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "until-unavailable",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "literal": false
+                    },
+                    {
+                      "literal": true
+                    }
+                  ]
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "output": {
+                    "step": "fetch",
+                    "name": "value"
+                  }
+                },
+                {
+                  "literal": 1
+                }
+              ]
+            },
+            "carry": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "fail-when-unavailable",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "fail-when-unavailable",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "literal": false
+                    },
+                    {
+                      "literal": true
+                    }
+                  ]
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": [],
+            "fail_when": {
+              "eq": [
+                {
+                  "output": {
+                    "step": "fetch",
+                    "name": "value"
+                  }
+                },
+                {
+                  "literal": 1
+                }
+              ]
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "carry-initial-unavailable",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "carry-initial-unavailable",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "when": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "exports": [
+              {
+                "name": "value",
+                "path": "$.value",
+                "sensitive": false
+              }
+            ]
+          },
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "child",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": [
+              {
+                "name": "cursor",
+                "initial": {
+                  "output": {
+                    "step": "fetch",
+                    "name": "value"
+                  }
+                },
+                "from": {
+                  "step": "child",
+                  "name": "value"
+                }
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "carry-source-unavailable",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "carry-source-unavailable",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "when": {
+                  "eq": [
+                    {
+                      "literal": false
+                    },
+                    {
+                      "literal": true
+                    }
+                  ]
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": [
+              {
+                "name": "cursor",
+                "initial": {
+                  "literal": 0
+                },
+                "from": {
+                  "step": "fetch",
+                  "name": "value"
+                }
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "max-poll",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "max-poll",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                }
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      },
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "failed-poll",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "failed-poll",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  }
+                },
+                "checks": [
+                  {
+                    "kind": "status",
+                    "equals": 200
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": false
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 500,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "cancelled-nested",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "cancelled-nested",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": [
+                1,
+                2
+              ]
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "continue",
+            "steps": [
+              {
+                "id": "poll",
+                "kind": "repeat_until",
+                "max_iterations": 2,
+                "interval_ms": 1,
+                "timeout_ms": 1000,
+                "steps": [
+                  {
+                    "id": "fetch",
+                    "request": {
+                      "kind": "http",
+                      "method": "POST",
+                      "url": {
+                        "literal": "https://example.test/"
+                      }
+                    }
+                  }
+                ],
+                "until": {
+                  "eq": [
+                    {
+                      "literal": false
+                    },
+                    {
+                      "literal": true
+                    }
+                  ]
+                },
+                "carry": []
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "error": "cancelled"
+      }
+    ]
+  },
+  {
+    "name": "lazy-check-failure",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "lazy-check-failure",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "checks": [
+              {
+                "kind": "jsonpath",
+                "path": "$",
+                "equals": {
+                  "calc": "1/0"
+                }
+              },
+              {
+                "kind": "body_contains",
+                "equals": {
+                  "literal": "x"
+                }
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {},
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "expected-error",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "expected-error",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            },
+            "checks": [
+              {
+                "kind": "error",
+                "equals": "network"
+              }
+            ]
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "error": "network",
+        "message": "synthetic failure"
+      }
+    ]
+  },
+  {
+    "name": "escaped-secret",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "escaped-secret",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "literal": "https://example.test/"
+              }
+            }
+          }
+        ],
+        "inputs": [
+          {
+            "name": "private",
+            "default": "p\"a\\s:s",
+            "sensitive": true
+          }
+        ],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "error": "network",
+        "message": "{\"note\":\"Your secret was p\\\"a\\\\s:s, please remember\"}"
+      }
+    ]
+  },
+  {
+    "name": "diagnostic-round(1,2)",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "diagnostic-round(1,2)",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "calc": "round(1,2)"
+              }
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "diagnostic-(",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "diagnostic-(",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "calc": "("
+              }
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "diagnostic-unknown+1",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "diagnostic-unknown+1",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "calc": "unknown+1"
+              }
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "diagnostic-future.x*2",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "diagnostic-future.x*2",
+        "steps": [
+          {
+            "id": "fetch",
+            "request": {
+              "kind": "http",
+              "method": "POST",
+              "url": {
+                "calc": "future.x*2"
+              }
+            }
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": []
+  },
+  {
+    "name": "coalesce-item-sensitivity",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "coalesce-item-sensitivity",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "coalesce": [
+                {
+                  "literal": [
+                    "selected-public"
+                  ]
+                },
+                {
+                  "input": "private"
+                }
+              ]
+            },
+            "as": "item",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  },
+                  "body": {
+                    "kind": "raw",
+                    "value": {
+                      "input": "item"
+                    }
+                  }
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [
+          {
+            "name": "private",
+            "default": [
+              "unused-secret"
+            ],
+            "sensitive": true
+          }
+        ],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "error": "network",
+        "message": "bad selected-public"
+      }
+    ]
+  },
+  {
+    "name": "local-name-inspection",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "local-name-inspection",
+        "steps": [
+          {
+            "id": "each",
+            "kind": "for_each",
+            "items": {
+              "literal": [
+                "selected-public"
+              ]
+            },
+            "as": "token",
+            "max_iterations": 2,
+            "on_error": "fail_fast",
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  },
+                  "body": {
+                    "kind": "raw",
+                    "value": {
+                      "input": "token"
+                    }
+                  }
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "exports": []
+          }
+        ],
+        "inputs": [],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {
+          "value": "selected-public"
+        },
+        "status": 200,
+        "headers": []
+      }
+    ]
+  },
+  {
+    "name": "carry-coalesce-sensitivity",
+    "document": {
+      "schema_version": 1,
+      "flow": {
+        "name": "carry-coalesce-sensitivity",
+        "steps": [
+          {
+            "id": "poll",
+            "kind": "repeat_until",
+            "max_iterations": 2,
+            "interval_ms": 1,
+            "timeout_ms": 1000,
+            "steps": [
+              {
+                "id": "fetch",
+                "request": {
+                  "kind": "http",
+                  "method": "POST",
+                  "url": {
+                    "literal": "https://example.test/"
+                  },
+                  "body": {
+                    "kind": "raw",
+                    "value": {
+                      "input": "cursor"
+                    }
+                  }
+                },
+                "exports": [
+                  {
+                    "name": "value",
+                    "path": "$.value",
+                    "sensitive": false
+                  }
+                ]
+              }
+            ],
+            "until": {
+              "eq": [
+                {
+                  "literal": true
+                },
+                {
+                  "literal": true
+                }
+              ]
+            },
+            "carry": [
+              {
+                "name": "cursor",
+                "initial": {
+                  "coalesce": [
+                    {
+                      "literal": "selected-public"
+                    },
+                    {
+                      "input": "private"
+                    }
+                  ]
+                },
+                "from": {
+                  "step": "fetch",
+                  "name": "value"
+                }
+              }
+            ]
+          }
+        ],
+        "inputs": [
+          {
+            "name": "private",
+            "default": "unused-secret",
+            "sensitive": true
+          }
+        ],
+        "outputs": []
+      }
+    },
+    "responses": [
+      {
+        "body": {
+          "value": "selected-public"
+        },
+        "status": 200,
+        "headers": []
+      }
+    ]
+  }
+]

@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, sync::Arc};
 /// ```
 #[derive(Clone)]
 pub struct FlowPlan {
+    pub(crate) legacy: bool,
     pub(crate) name: String,
     pub(crate) inputs: Vec<FlowInputSpec>,
     pub(crate) steps: Vec<Arc<StepPlan>>,

@@ -1,0 +1,142 @@
+use futures::{
+    future::{select, Either},
+    StreamExt,
+};
+use http_flow::*;
+use postman_http::{
+    request::{Request, RequestOptions},
+    HttpError, HttpResponse, HttpTransport,
+};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::Duration;
+
+struct Pending {
+    polled: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+struct DropFlag(Arc<AtomicBool>);
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+impl HttpTransport for Pending {
+    async fn execute(
+        &self,
+        _: Request,
+        options: RequestOptions,
+    ) -> Result<HttpResponse, HttpError> {
+        assert!(options.timeout_ms.is_some_and(|ms| (1..=20).contains(&ms)));
+        let _guard = DropFlag(self.dropped.clone());
+        self.polled.store(true, Ordering::SeqCst);
+        futures::future::pending().await
+    }
+}
+fn poll_plan() -> FlowPlan {
+    let document = parse_flow_yaml(
+        r#"
+schema_version: 1
+flow:
+  name: bounded pending transport
+  steps:
+  - id: poll
+    kind: repeat_until
+    max_iterations: 2
+    interval_ms: 1
+    timeout_ms: 20
+    until: {eq: [{literal: false}, {literal: true}]}
+    steps:
+    - id: fetch
+      request:
+        kind: http
+        method: GET
+        url: {literal: 'https://example.test'}
+        options: {timeout_ms: 0}
+"#,
+    )
+    .unwrap();
+    compile_flow(
+        &document.flow,
+        &document.apis,
+        &CompileEnvironment::default(),
+    )
+    .unwrap()
+}
+#[tokio::test]
+async fn kernel_deadline_drops_a_transport_that_ignores_timeout_options() {
+    let polled = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let transport = Pending {
+        polled: polled.clone(),
+        dropped: dropped.clone(),
+    };
+    let stream = execute_flow(poll_plan(), transport, FlowSessionEnvironment::default()).unwrap();
+    let result = select(
+        Box::pin(stream.collect::<Vec<_>>()),
+        Box::pin(futures_timer::Delay::new(Duration::from_secs(1))),
+    )
+    .await;
+    let Either::Left((events, _)) = result else {
+        panic!("kernel failed to enforce deadline")
+    };
+    assert!(polled.load(Ordering::SeqCst));
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Ok(FlowEvent::LoopFinished {
+            reason: LoopFinishReason::Timeout,
+            success: false,
+            ..
+        })
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(Ok(FlowEvent::FlowFinished { success: false, .. }))
+    ));
+}
+#[tokio::test]
+async fn dropping_an_inflight_stream_synchronously_drops_the_borrowed_transport_future() {
+    let polled = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let transport = Pending {
+        polled: polled.clone(),
+        dropped: dropped.clone(),
+    };
+    let mut stream =
+        Box::pin(execute_flow(poll_plan(), transport, FlowSessionEnvironment::default()).unwrap());
+    while !matches!(
+        stream.next().await,
+        Some(Ok(FlowEvent::RequestPrepared { .. }))
+    ) {}
+    assert!(!polled.load(Ordering::SeqCst));
+    assert!(futures::poll!(stream.next()).is_pending());
+    assert!(polled.load(Ordering::SeqCst));
+    drop(stream);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+#[test]
+fn facade_schema_stays_byte_for_byte_identical() {
+    assert_eq!(
+        FLOW_DOCUMENT_SCHEMA_JSON,
+        include_str!("../../postman-flow/flow-v1.schema.json")
+    );
+}
+
+#[test]
+fn immutable_plan_preserves_v1_public_traits() {
+    fn compatible<
+        T: Clone
+            + std::fmt::Debug
+            + PartialEq
+            + Send
+            + Sync
+            + Unpin
+            + std::panic::UnwindSafe
+            + std::panic::RefUnwindSafe,
+    >() {
+    }
+    compatible::<FlowPlan>();
+}

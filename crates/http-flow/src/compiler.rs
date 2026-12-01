@@ -119,7 +119,9 @@ pub fn compile_flow(
         compiler.value_reference(&output.value, &inputs, &available, &at.child("value"));
     }
     if compiler.errors.is_empty() {
+        let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs)?;
         Ok(FlowPlan {
+            kernel,
             name: source.name.clone(),
             inputs: source.inputs.clone(),
             steps,

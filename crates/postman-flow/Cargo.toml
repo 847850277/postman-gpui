@@ -9,6 +9,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+common-flow = { path = "../common-flow" }
+http-flow = { path = "../http-flow" }
+
+[dev-dependencies]
 bigdecimal = "0.4.10"
 uuid = { version = "1", features = ["v4"] }
 hmac = "0.12"
@@ -25,8 +29,6 @@ yaml_serde = "0.10.7"
 tracing = "0.1"
 url = "2"
 percent-encoding = "2"
-
-[dev-dependencies]
 postman-request = { path = "../postman-request" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
