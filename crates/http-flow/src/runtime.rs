@@ -141,6 +141,22 @@ pub fn execute_flow<T: HttpTransport>(
     http_transport: T,
     session_environment: FlowSessionEnvironment,
 ) -> Result<impl Stream<Item = Result<FlowEvent, FlowError>> + Send, FlowError> {
+    execute_flow_with_cancellation(plan, http_transport, session_environment)
+        .map(|(_, events)| events)
+}
+
+/// Return the same lazy v1 event stream together with its kernel cancellation token.
+pub fn execute_flow_with_cancellation<T: HttpTransport>(
+    plan: FlowPlan,
+    http_transport: T,
+    session_environment: FlowSessionEnvironment,
+) -> Result<
+    (
+        core::CancellationToken,
+        impl Stream<Item = Result<FlowEvent, FlowError>> + Send,
+    ),
+    FlowError,
+> {
     let mut inspection = crate::inspection::Redactor::default();
     let mut inputs = core::FlowInputs::new();
     for name in session_environment.inputs.values.keys() {
@@ -203,6 +219,7 @@ pub fn execute_flow<T: HttpTransport>(
         }
     }
     visit(&plan.steps, &mut metadata);
+    let token = kernel.cancellation_token();
     let state = Pump {
         kernel,
         receiver,
@@ -213,7 +230,7 @@ pub fn execute_flow<T: HttpTransport>(
         total_steps: plan.step_count(),
         finished: false,
     };
-    Ok(stream::unfold(state, |mut state| async move {
+    let events = stream::unfold(state, |mut state| async move {
         if state.finished {
             return None;
         }
@@ -252,7 +269,8 @@ pub fn execute_flow<T: HttpTransport>(
                 return Some((event, state));
             }
         }
-    }))
+    });
+    Ok((token, events))
 }
 struct Pump<T> {
     kernel: core::RunStream,

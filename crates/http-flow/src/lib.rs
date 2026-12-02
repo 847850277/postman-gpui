@@ -21,6 +21,8 @@ mod lower;
 mod model;
 mod plan;
 mod runtime;
+mod schema;
+pub use schema::http_step_schema_json;
 mod validation;
 
 pub use catalog::{ApiCatalog, ApiDefinition};
@@ -43,7 +45,10 @@ pub use model::{
     ValueReference,
 };
 pub use plan::FlowPlan;
-pub use runtime::{execute_flow, is_builtin_variable, FlowError, FlowSessionEnvironment};
+pub use runtime::{
+    execute_flow, execute_flow_with_cancellation, is_builtin_variable, FlowError,
+    FlowSessionEnvironment,
+};
 pub use validation::{validate_definition_name, validate_json_path, validate_response_status};
 
 /// HTTP protocol primitives shared with typed flow hosts. Checks accept a host-resolved

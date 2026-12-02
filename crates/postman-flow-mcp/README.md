@@ -1,55 +1,116 @@
 # postman-flow-mcp
 
-`postman-flow-mcp` lets MCP clients create, inspect, and compile `postman-flow` YAML documents
-without copying secrets into prompts or executing network requests. Agent-generated documents are
-accepted as structured JSON, compiled by `postman-flow`, and only then written as canonical YAML.
+This stdio MCP server lets an agent draft, validate, inspect and save versioned flow documents. It starts with execution disabled. Both the legacy HTTP v1 DSL and the composable v2 DSL use the same compilers as the headless CLI. Standard output carries MCP messages and logs go to standard error.
 
-The document Schema is maintained by the engine at
-[`postman-flow/flow-v1.schema.json`](../postman-flow/flow-v1.schema.json) and embedded through
-`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON`. This crate does not maintain a separate copy.
+```sh
+cargo run --locked -p postman-flow-mcp -- --root ./flows --domains http,sql
+```
 
-## Tools
+## Host configuration
 
-- `get_dsl_schema`: exact Flow v1 JSON Schema plus generation rules.
-- `get_dsl_reference`: full DSL reference from `postman-flow`.
-- `list_flow_examples`: validated minimal and API catalog examples.
-- `validate_flow`: parse and compile a relative file, JSON document, or YAML draft.
-- `inspect_flow`: return inputs, ordered steps, checks, exports, and outputs.
-- `create_flow`: compile a JSON document and save canonical YAML.
+| Flag | Meaning |
+| --- | --- |
+| `--root DIRECTORY` | Existing directory for reading and saving flow files. Defaults to the current directory. |
+| `--max-steps N` | Maximum number of step definitions including nested steps. Positive integer, default 256. |
+| `--domains LIST` | `http`, `sql`, `http,sql` (default), or `none`. Kernel steps remain available in v2. Version 1 requires HTTP. |
+| `--datasources FILE` | Optional YAML or JSON compile catalog. Repeat to load multiple files with distinct profile names. |
+| `--enable-run` | Enable the execution tool together with an explicit host policy. |
+| `--policy FILE` | YAML or JSON host policy for execution. Supplying either execution flag alone fails startup. |
 
-The server never sends HTTP requests. Every file operation is confined to `--root`; absolute paths,
-parent traversal, unsupported extensions, and symlinked paths are rejected. Existing files are not
-replaced unless `overwrite: true` is passed to `create_flow`.
+A static catalog lets an author check datasource names, dialects, sensitivity and write permissions before a host grants database access. Its only top-level key is `datasources`. An entry requires `dialect` and accepts optional `sensitive` and `write_policy`. Credential or connection fields fail startup. For example,
 
-## Build and run
+```yaml
+datasources:
+  accounts:
+    dialect: sqlite
+    sensitive: true
+  audit:
+    dialect: mysql
+    write_policy:
+      insert: true
+      table_allowlist: [app.audit_log]
+```
 
-```bash
-cargo build --locked -p postman-flow-mcp
+With no host catalog, authoring tools check flows against their own credential-free declarations. With a policy, the host profiles supply the compile catalog. An additional static catalog restricts which profiles authors can use and must be covered by the policy. Each flow still declares its own permissions. Static validation opens zero database connections.
 
+### Execution policy
+
+Only the host process reads this file. Keep it and its environment variables outside the agent-writable workspace. Unknown policy fields fail startup. This example shows all configuration sections.
+
+```yaml
+# Optional subset of --domains. An empty list permits kernel operations only.
+domains: [http, sql]
+
+# Each rule names one exact ASCII hostname or IP. An empty list denies all HTTP.
+http_allowlist:
+  - schemes: [https]
+    host: api.example.org
+    # Omitted or empty ports selects the scheme default.
+    allow_redirects: true
+  - schemes: [http]
+    host: 127.0.0.1
+    ports: [8080]
+    allow_redirects: false
+
+# Only these named profiles can supply runtime connections.
+datasources:
+  accounts:
+    dialect: sqlite
+    path: data/accounts.sqlite    # Relative to this policy file
+    sensitive: true              # Redact database-derived outputs
+  audit:
+    dialect: mysql
+    url_env: AUDIT_DATABASE_URL  # Exactly one of url or url_env
+    write_policy:
+      insert: true
+      update: false
+      delete: false
+      upsert: false
+      table_allowlist: [app.audit_log]
+
+# Positive integers. These values are the defaults for omitted fields.
+budgets:
+  max_steps: 64
+  max_request_timeout_ms: 10000
+  run_timeout_ms: 30000
+```
+
+All four top-level sections are optional. Omitted `domains` uses the CLI selection. Omitted `http_allowlist` and `datasources` are empty. Each HTTP rule requires a nonempty list of `http` or `https` schemes and a host. Default ports are 80 and 443 respectively. An explicit `ports` list matches exactly. The first matching rule supplies `allow_redirects`, which defaults to false.
+
+A SQLite profile requires `path`. A MySQL profile requires a MySQL connection URL supplied by `url_env` or `url`. Both accept `sensitive` (default false) and `write_policy`. All four write switches default to false and the table list defaults to empty. Enabling writes requires exact table names and the corresponding operation. An overwriting upsert requires insert, update and upsert permission. Grant the database login only the privileges needed by its flows.
+
+```sh
 cargo run --locked -p postman-flow-mcp -- \
-  --root /absolute/path/to/your/flow-project \
-  --max-steps 256
+  --root ./flows --max-steps 100 --domains http,sql \
+  --enable-run --policy /etc/postman-flow/host.yaml
 ```
 
-The server uses MCP stdio transport, so stdout is reserved for protocol messages. Logs go to stderr.
+The default `http-client` feature supplies the live RequestClient. A build with `--no-default-features` supports authoring, SQL execution and an embedding application's injected HTTP transport without OpenSSL. Injected transports pass through the same policy wrapper and must honor its single-exchange DoNotFollow setting.
 
-Example MCP client configuration after a release build:
+### Execution boundaries
 
-```json
-{
-  "mcpServers": {
-    "postman-flow": {
-      "command": "/absolute/path/to/postman-gpui/target/release/postman-flow-mcp",
-      "args": ["--root", "/absolute/path/to/flow-project"]
-    }
-  }
-}
-```
+- The server checks every run's domains, recursive step budget and datasource metadata during compilation. The effective step budget is the smaller CLI or policy limit. Execution takes the resulting immutable FlowPlan. MCP arguments can supply only the flow source and its declared inputs.
+- The HTTP policy checks rendered URLs immediately before each exchange. Userinfo, host overrides, file bodies and multipart file parts are rejected. The inner transport receives `DoNotFollow` on every call. A follow-enabled step and host rule can follow bounded redirects after resolving and checking each Location. Cross-origin hops drop credential and custom headers. The live client uses direct connections without a shared cookie jar. Host operators control DNS and the services behind allowlisted names.
+- Each request uses the smaller positive step timeout or host cap. A zero or omitted step timeout uses the cap. A wall-clock deadline covers the run across loops, database work and HTTP calls. On expiry the server cancels the stream, briefly polls its cleanup hooks and drops remaining work. An open transaction rolls back. A previously committed transaction or completed HTTP side effect persists.
+- SQL compilation checks the dialect, one-statement rule, bound parameters, mode, table and operation permissions. Document metadata only narrows the host permissions. `UPDATE` and `DELETE` require a WHERE clause. Queries enlist in a transaction by name. A write transaction specifies `mode: write` on begin and its writes. Commit and rollback carry the transaction name and default mode.
+- The run result contains the outcome, flow name, version, step outcomes, inspected outputs, redacted output names and categorical diagnostics. Sensitive values appear as `[REDACTED]`. It omits raw requests, headers, driver errors and SQL text. Use sensitive inputs for credentials. Canonical YAML returned by authoring tools contains the literals supplied by its author.
+- Tool file paths are relative to `--root` and end in `.http.yml`, `.http.yaml`, `.flow.yml` or `.flow.yaml`. The server rejects dot components, absolute or prefixed paths and symlinked ancestors or destinations. It validates the directory chain around directory creation and publication. Successful saves publish a complete file atomically. Replacing an existing flow requires `overwrite: true`.
 
-Recommended Agent sequence:
+## Agent workflow
 
-1. Call `get_dsl_schema` or `list_flow_examples`.
-2. Build a complete JSON document with `schema_version: 1`.
-3. Call `validate_flow` with the structured `document`.
-4. Correct any parser or compiler diagnostics.
-5. Call `create_flow` to save the canonical `.http.yml` file.
+1. Call `get_dsl_schema` with an empty object for v2 and the active domains. Optional `domains` is a list such as `["http"]`. For the legacy DSL pass `{"schema_version":1}`. Disabled domains are rejected. `get_dsl_reference` reports the active domains and describes both DSL versions. `list_flow_examples` returns documents that compile within the current host scope.
+2. Draft JSON with `schema_version` and `flow`. V2 supports `http` (inline or an `apis` binding), `sql`, `sql_transaction`, `for_each`, `repeat_until` and `iteration_outcome`. Use `literal`, `typed`, `input`, step outputs and `calc` in expression fields. SQL values belong in named or positional `params`.
+3. Call `validate_flow` with exactly one of `document`, `yaml` or `path`. An invalid draft returns `valid: false`, the schema version when known, null summary and canonical YAML, and diagnostics. Each diagnostic supplies a stable code, field location, message and repair hint. YAML errors can include line and column. For example,
+
+   ```json
+   {
+     "code": "SqlInterpolation",
+     "location": {"field": "flow.steps[0].sql", "step_id": "lookup"},
+     "message": "SQL text interpolation is forbidden",
+     "hint": "replace {{...}} with :name or ? and bind its value in params"
+   }
+   ```
+
+4. Revise the field and validate again. A valid result includes the summary and verified canonical YAML. `inspect_flow` returns a validated summary with ordered nested steps, check or assertion counts, exports, inputs and outputs. `step_count` counts top-level steps.
+5. Call `create_flow` with `path`, `document` and optional `overwrite`. Compilation and a canonical round trip must succeed before a file is written.
+6. On an execution-enabled host call `run_flow` with one flow source and optional `inputs`, for example `{"path":"account.flow.yaml","inputs":{"customer":"Ada"}}`. Host policy, budgets and connection details come exclusively from the server configuration.

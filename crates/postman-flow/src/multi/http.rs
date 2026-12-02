@@ -1,4 +1,9 @@
-use super::{expr::Expr, runtime::HttpSession};
+use super::{
+    diagnostic::{decode, diagnostic, from_core, safe_id},
+    expr::Expr,
+    runtime::HttpSession,
+    FlowDiagnosticLocation as Location, FlowProblem,
+};
 use common_flow as core;
 use core::{
     DomainStep, FlowOutputs, FlowValue, FlowValueKind, Reads, StepContract, StepError,
@@ -13,62 +18,71 @@ use postman_http::{
     request::{HttpMethod, RedirectPolicy, Request, RequestBody, RequestOptions},
     HttpError, HttpResponse,
 };
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Api {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parameters: Vec<String>,
     request: Template,
 }
-#[derive(Deserialize)]
+#[derive(Serialize)]
 pub(super) struct Http {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checks: Vec<Check>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Export>,
     #[serde(flatten)]
     source: Source,
 }
-#[derive(Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum Source {
     Inline(Box<Template>),
     Api(Call),
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
     api: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     bindings: BTreeMap<String, Expr>,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Template {
+    #[serde(serialize_with = "uppercase_method")]
     method: String,
     url: Expr,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     headers: Vec<Header>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Body::is_none")]
     body: Body,
+    #[serde(
+        default,
+        deserialize_with = "super::document::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     auth: Option<Auth>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Options::is_empty")]
     options: Options,
 }
-#[derive(Clone, Deserialize)]
+fn uppercase_method<S: serde::Serializer>(method: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&method.to_ascii_uppercase())
+}
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     name: Expr,
     value: Expr,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Body {
     None {},
@@ -77,6 +91,11 @@ enum Body {
     Raw { value: Expr },
     File { value: Expr },
     UrlEncoded { value: Expr },
+}
+impl Body {
+    fn is_none(&self) -> bool {
+        matches!(self, Self::None {})
+    }
 }
 impl Default for Body {
     fn default() -> Self {
@@ -92,7 +111,7 @@ enum BodyKind {
     File,
     UrlEncoded,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Auth {
     HmacSha256 {
@@ -104,20 +123,42 @@ enum Auth {
 fn signature() -> String {
     "signature".into()
 }
-#[derive(Clone, Copy, Deserialize, Default)]
+#[derive(Clone, Copy, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Options {
+    #[serde(
+        default,
+        deserialize_with = "super::document::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     timeout_ms: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "super::document::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     redirect_policy: Option<Redirect>,
+    #[serde(
+        default,
+        deserialize_with = "super::document::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     max_redirect_hops: Option<u32>,
 }
-#[derive(Clone, Copy, Deserialize)]
+impl Options {
+    fn is_empty(&self) -> bool {
+        self.timeout_ms.is_none()
+            && self.redirect_policy.is_none()
+            && self.max_redirect_hops.is_none()
+    }
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Redirect {
     Follow,
     DoNotFollow,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Check {
     Status { equals: u16 },
@@ -128,12 +169,12 @@ enum Check {
     BodyContains { equals: Expr },
     Jsonpath { path: String, equals: Expr },
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
     name: String,
     path: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sensitive: bool,
 }
 
@@ -173,16 +214,36 @@ impl DomainStep for Domain {
     }
 }
 
-pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), String> {
+pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
+    if let Some(i) = read.strip_prefix("check_") {
+        return Some(format!("checks[{i}].equals"));
+    }
+    if api_call {
+        return Some("bindings".into());
+    }
+    if let Some((i, part)) = read.strip_prefix("header_").and_then(|s| s.split_once('_')) {
+        return Some(format!("headers[{i}].{part}"));
+    }
+    match read {
+        "url" => Some("url".into()),
+        "body" => Some("body.value".into()),
+        "hmac_key" => Some("auth.secret".into()),
+        _ => None,
+    }
+}
+
+pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProblem> {
     // Compile unused entries too, in their own parameter scope.
     for (id, api) in apis {
-        http_flow::validate_definition_name(id)?;
+        let mut at = Location::at("apis").child(safe_id(id).as_deref().unwrap_or("[key]"));
+        at.api_id = safe_id(id);
+        http_flow::validate_definition_name(id).map_err(|_| diagnostic("InvalidName", &at))?;
         let domain = Http {
             source: Source::Inline(Box::new(api.request.clone())),
             checks: vec![],
             exports: vec![],
         }
-        .compile(id, apis)?;
+        .compile(id, apis, &at.child("request"))?;
         let mut definition = core::FlowDefinition::new(id);
         definition.inputs = api
             .parameters
@@ -193,63 +254,139 @@ pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), String> 
             id,
             core::StepAction::Domain(domain),
         ));
-        core::compile_flow(&definition, &Default::default())
-            .map_err(|e| format!("apis.{id}: {}", e[0]))?;
+        core::compile_flow(&definition, &Default::default()).map_err(|e| {
+            let original = &e[0];
+            let mut d = from_core(original);
+            d.location = if original.location.field.starts_with("flow.inputs") {
+                at.child("parameters")
+            } else {
+                at.child("request").child(
+                    original
+                        .location
+                        .field
+                        .split_once(".reads.")
+                        .and_then(|(_, key)| read_field(key, false))
+                        .as_deref()
+                        .unwrap_or(""),
+                )
+            };
+            d
+        })?;
     }
     Ok(())
 }
 impl Http {
+    pub(super) fn parse(
+        mut fields: Map<String, Value>,
+        at: &Location,
+    ) -> Result<Self, FlowProblem> {
+        let checks = fields
+            .remove("checks")
+            .map(|v| decode(v, &at.child("checks")))
+            .transpose()?
+            .unwrap_or_default();
+        let exports = fields
+            .remove("exports")
+            .map(|v| decode(v, &at.child("exports")))
+            .transpose()?
+            .unwrap_or_default();
+        let source = if fields.contains_key("api") {
+            Source::Api(decode(Value::Object(fields), at)?)
+        } else {
+            Source::Inline(Box::new(decode(Value::Object(fields), at)?))
+        };
+        Ok(Self {
+            checks,
+            exports,
+            source,
+        })
+    }
+    pub(super) fn is_call(&self) -> bool {
+        matches!(self.source, Source::Api(_))
+    }
+    pub(super) fn inspection(&self) -> (&'static str, usize, Vec<String>) {
+        (
+            match self.source {
+                Source::Inline(_) => "http",
+                Source::Api(_) => "api",
+            },
+            self.checks.len(),
+            self.exports.iter().map(|e| e.name.clone()).collect(),
+        )
+    }
     pub(super) fn compile(
         self,
         id: &str,
         apis: &BTreeMap<String, Api>,
-    ) -> Result<Arc<dyn DomainStep>, String> {
+        at: &Location,
+    ) -> Result<Arc<dyn DomainStep>, FlowProblem> {
         let (template, bindings) = match self.source {
             Source::Inline(t) => (*t, None),
             Source::Api(call) => {
                 let api = apis
                     .get(&call.api)
-                    .ok_or_else(|| format!("unknown API '{}'", call.api))?;
+                    .ok_or_else(|| diagnostic("UnknownApi", &at.child("api")))?;
                 if api.parameters.iter().collect::<BTreeSet<_>>() != call.bindings.keys().collect()
                 {
-                    return Err("API bindings must match the declared parameters".into());
+                    return Err(diagnostic("HttpBindings", &at.child("bindings")).into());
                 }
                 (
                     api.request.clone(),
                     Some(
                         call.bindings
                             .into_iter()
-                            .map(|(k, v)| (k, v.0))
+                            .map(|(k, v)| (k, v.into_ref()))
                             .collect::<BTreeMap<_, _>>(),
                     ),
                 )
             }
         };
         let mut reads = Reads::new();
-        let mut bind = |name: String, expr: Expr| {
+        let mut bind = |name: String, expr: ValueReference| {
             let v = match &bindings {
-                None => expr.0,
+                None => expr,
                 Some(b) => ValueReference::Scope {
                     bindings: b.clone(),
-                    value: Box::new(expr.0),
+                    value: Box::new(expr),
                 },
             };
             reads.insert(name, v);
         };
-        let method = template
-            .method
-            .parse()
-            .map_err(|_| "unsupported HTTP method")?;
-        if let ValueReference::Literal(value) = &template.url.0 {
+        let method = template.method.parse().map_err(|_| {
+            at.child("method").error(
+                "InvalidRequest",
+                "Unsupported HTTP method",
+                "Choose a method listed in the HTTP schema.",
+            )
+        })?;
+        let url = template.url.into_ref();
+        if let ValueReference::Literal(value) = &url {
             if !matches!(value.value(), FlowValueKind::String(s) if !s.trim().is_empty()) {
-                return Err("literal HTTP URL must be a nonempty string".into());
+                return Err(at
+                    .child("url")
+                    .error(
+                        "InvalidRequest",
+                        "Literal HTTP URL must be a nonempty string",
+                        "Supply a URL or a URL expression.",
+                    )
+                    .into());
             }
         }
-        bind("url".into(), template.url);
+        bind("url".into(), url);
         let headers = template.headers.len();
         for (i, h) in template.headers.into_iter().enumerate() {
-            bind(format!("header_{i}_name"), h.name);
-            bind(format!("header_{i}_value"), h.value);
+            let name = h.name.into_ref();
+            if let ValueReference::Literal(v) = &name {
+                if !matches!(v.value(),FlowValueKind::String(s) if header_name(s)) {
+                    return Err(diagnostic(
+                        "InvalidHeader",
+                        &at.child(&format!("headers[{i}].name")),
+                    )
+                    .into());
+                }
+            }
+            bind(format!("header_{i}_name"), name);
+            bind(format!("header_{i}_value"), h.value.into_ref());
         }
         let (body, body_expr) = match template.body {
             Body::None {} => (BodyKind::None, None),
@@ -260,33 +397,57 @@ impl Http {
             Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
         };
         if let Some(value) = body_expr {
-            bind("body".into(), value);
+            bind("body".into(), value.into_ref());
         }
         let signature_param = if let Some(Auth::HmacSha256 { param, secret }) = template.auth {
-            protocol::validate_signature_param(&param)?;
+            protocol::validate_signature_param(&param).map_err(|_| {
+                at.child("auth.param").error(
+                    "InvalidRequest",
+                    "Invalid HMAC parameter name",
+                    "Use a nonempty URL-unreserved parameter name.",
+                )
+            })?;
             if !matches!(body, BodyKind::None | BodyKind::UrlEncoded) {
-                return Err("HMAC requires an empty or url_encoded body".into());
+                return Err(at
+                    .child("body")
+                    .error(
+                        "InvalidRequest",
+                        "HMAC requires an empty or url_encoded body",
+                        "Use body kind none or url_encoded with HMAC signing.",
+                    )
+                    .into());
             }
-            bind("hmac_key".into(), secret);
+            bind("hmac_key".into(), secret.into_ref());
             Some(param)
         } else {
             None
         };
         let mut checks = Vec::new();
         for (i, c) in self.checks.into_iter().enumerate() {
+            let at = at.child(&format!("checks[{i}]"));
             let (check, expected) = match c {
                 Check::Status { equals } => {
-                    http_flow::validate_response_status(equals)?;
+                    http_flow::validate_response_status(equals).map_err(|_| {
+                        at.child("equals").error(
+                            "InvalidStatus",
+                            "Invalid HTTP response status",
+                            "Choose a status between 100 and 599.",
+                        )
+                    })?;
                     (CompiledCheck::Status(equals), None)
                 }
                 Check::Redirects { equals } => (CompiledCheck::Redirects(equals), None),
                 Check::Error { equals } => (CompiledCheck::Error(equals), None),
                 Check::HeaderExists { name } => {
-                    http_flow::validate_definition_name(&name)?;
+                    if !header_name(&name) {
+                        return Err(diagnostic("InvalidHeader", &at.child("name")).into());
+                    }
                     (CompiledCheck::HeaderExists { name }, None)
                 }
                 Check::HeaderContains { name, equals } => {
-                    http_flow::validate_definition_name(&name)?;
+                    if !header_name(&name) {
+                        return Err(diagnostic("InvalidHeader", &at.child("name")).into());
+                    }
                     (
                         CompiledCheck::HeaderContains { name, expected: () },
                         Some(equals),
@@ -297,22 +458,25 @@ impl Http {
                 }
                 Check::Jsonpath { path, equals } => (
                     CompiledCheck::JsonValue {
-                        path: JsonPath::compile(&path)?,
+                        path: JsonPath::compile(&path)
+                            .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?,
                         expected: (),
                     },
                     Some(equals),
                 ),
             };
             if let Some(value) = expected {
-                reads.insert(format!("check_{i}"), value.0);
+                reads.insert(format!("check_{i}"), value.into_ref());
             }
             checks.push(check);
         }
         let mut exports = BTreeMap::new();
-        for e in self.exports {
-            let path = JsonPath::compile(&e.path)?;
+        for (i, e) in self.exports.into_iter().enumerate() {
+            let at = at.child(&format!("exports[{i}]"));
+            let path = JsonPath::compile(&e.path)
+                .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?;
             if exports.insert(e.name, (path, e.sensitive)).is_some() {
-                return Err("duplicate HTTP export".into());
+                return Err(diagnostic("DuplicateName", &at.child("name")).into());
             }
         }
         Ok(Arc::new(Domain {
@@ -329,6 +493,13 @@ impl Http {
             }),
         }))
     }
+}
+
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
 }
 
 pub(super) fn wire_value(v: &FlowValue) -> Value {

@@ -5718,6 +5718,7 @@ dependencies = [
  "postman-http",
  "postman-request",
  "rusqlite",
+ "schemars",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -5752,8 +5753,14 @@ dependencies = [
 name = "postman-flow-mcp"
 version = "0.1.4"
 dependencies = [
+ "futures",
+ "futures-timer",
  "postman-flow",
+ "postman-http",
+ "postman-request",
  "rmcp",
+ "rusqlite",
+ "rustix",
  "schemars",
  "serde",
  "serde_json",
@@ -5761,6 +5768,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "yaml_serde",
 ]
 

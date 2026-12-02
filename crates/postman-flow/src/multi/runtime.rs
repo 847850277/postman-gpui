@@ -54,8 +54,18 @@ pub enum MultiEvent {
 pub struct MultiRun<'a> {
     events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
     token: Option<core::CancellationToken>,
+    #[cfg(feature = "http")]
+    inspector: Option<Arc<Mutex<http_flow::protocol::HttpInspector>>>,
 }
 impl MultiRun<'_> {
+    /// Classify kernel outputs against credentials observed in HTTP exchanges during this run.
+    #[cfg(feature = "http")]
+    pub fn is_sensitive_output(&self, name: &str, value: &serde_json::Value) -> bool {
+        self.inspector
+            .as_ref()
+            .is_some_and(|i| i.lock().expect("HTTP inspection").is_sensitive(name, value))
+    }
+
     pub fn cancellation_token(&self) -> Option<core::CancellationToken> {
         self.token.clone()
     }
@@ -130,7 +140,8 @@ fn start(
             .sql
             .as_ref()
             .ok_or("flow requires configured datasources")?;
-        super::sql::validate_catalog(datasources, &runtime.catalog())?;
+        super::sql::validate_datasource_catalog(datasources, &runtime.catalog())
+            .map_err(|e| e.to_string())?;
     }
     let hooks = Hooks {
         #[cfg(feature = "sql")]
@@ -231,10 +242,11 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let events =
-                http_flow::execute_flow(plan, transport, env).map_err(|e| e.to_string())?;
+            let (token, events) = http_flow::execute_flow_with_cancellation(plan, transport, env)
+                .map_err(|e| e.to_string())?;
             Ok(MultiRun {
-                token: None,
+                token: Some(token),
+                inspector: None,
                 events: Box::pin(
                     events.map(|r| r.map(MultiEvent::Http).map_err(|e| e.to_string())),
                 ),
@@ -251,6 +263,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 options: session.request_options,
                 inspector: Default::default(),
             };
+            let inspector = Some(http.inspector.clone());
             let kernel = start(
                 session,
                 plan,
@@ -296,6 +309,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             Ok(MultiRun {
                 events: Box::pin(events),
                 token,
+                inspector,
             })
         }
     }

@@ -382,7 +382,7 @@ impl Budget {
 mod tests;
 
 /// Run-local inspection for hosts that only expose sanitized previews.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
     pub fn observe(&mut self, value: &Value, sensitive: bool) {
@@ -390,6 +390,11 @@ impl HttpInspector {
             self.0.remember(value);
         }
         self.0.discover(value);
+    }
+    /// Protect an entire host-supplied string, including encoded credentials if it is a URL.
+    pub fn protect(&mut self, private: &str) {
+        self.0.remember_text(private);
+        self.0.url(private);
     }
     /// Classify a full export independently of the bounded visual preview.
     pub fn is_sensitive(&self, name: &str, value: &Value) -> bool {

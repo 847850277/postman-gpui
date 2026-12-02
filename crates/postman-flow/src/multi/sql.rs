@@ -1,5 +1,11 @@
-use super::{expr::Expr, yaml};
-use serde::{Deserialize, Deserializer};
+use super::{
+    diagnostic::{decode, safe_id},
+    expr::Expr,
+    yaml, FlowDiagnosticLocation as Location, FlowProblem,
+};
+pub(super) mod wire;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use sql_flow::*;
 use std::{
     collections::BTreeMap,
@@ -9,43 +15,49 @@ use std::{
 
 /// Preserve sql-flow's definition and checks, adapting the expression-bearing fields
 /// and enforcing the v2 wire shape for SQL projections.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 pub(super) struct Query {
-    #[serde(default)]
-    exports: BTreeMap<String, Export>,
-    #[serde(default)]
-    params: Params,
-    #[serde(default)]
-    assertions: Vec<Assertion>,
-    #[serde(flatten)]
+    #[serde(flatten, serialize_with = "wire::QueryFields::serialize")]
     base: SqlStepDefinition,
+    #[serde(skip_serializing_if = "Params::is_empty")]
+    params: Params,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    exports: BTreeMap<String, Export>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    assertions: Vec<Assertion>,
 }
-#[derive(Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum Params {
     Named(BTreeMap<String, Expr>),
     Positional(Vec<Expr>),
 }
-impl Default for Params {
-    fn default() -> Self {
-        Self::Named(BTreeMap::new())
+impl Params {
+    fn is_empty(&self) -> bool {
+        matches!(self,Self::Named(m) if m.is_empty())
     }
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Assertion {
-    #[serde(deserialize_with = "projection")]
+    #[serde(
+        deserialize_with = "projection",
+        serialize_with = "wire::ProjectionWire::serialize"
+    )]
     actual: Projection,
+    #[serde(serialize_with = "wire::Comparison::serialize")]
     predicate: Predicate,
     expected: Expr,
 }
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
-    #[serde(deserialize_with = "projection")]
+    #[serde(
+        deserialize_with = "projection",
+        serialize_with = "wire::ProjectionWire::serialize"
+    )]
     projection: Projection,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sensitive: bool,
 }
 
@@ -66,6 +78,44 @@ fn projection<'de, D: Deserializer<'de>>(d: D) -> Result<Projection, D::Error> {
 }
 
 impl Query {
+    pub(super) fn parse(
+        mut fields: Map<String, Value>,
+        at: &Location,
+    ) -> Result<Self, FlowProblem> {
+        let exports = fields
+            .remove("exports")
+            .map(|v| decode(v, &at.child("exports")))
+            .transpose()?
+            .unwrap_or_default();
+        let assertions = fields
+            .remove("assertions")
+            .map(|v| decode(v, &at.child("assertions")))
+            .transpose()?
+            .unwrap_or_default();
+        let params = match fields.remove("params") {
+            Some(v @ Value::Array(_)) => Params::Positional(decode(v, &at.child("params"))?),
+            Some(v) => Params::Named(decode(v, &at.child("params"))?),
+            None => Params::Named(Default::default()),
+        };
+        Ok(Self {
+            base: decode(Value::Object(fields), at)?,
+            params,
+            exports,
+            assertions,
+        })
+    }
+    pub(super) fn parameter_names(&self) -> Option<Vec<String>> {
+        match &self.params {
+            Params::Named(m) if !m.is_empty() => Some(m.keys().cloned().collect()),
+            _ => None,
+        }
+    }
+    pub(super) fn inspection(&self) -> (usize, Vec<String>) {
+        (
+            self.assertions.len(),
+            self.exports.keys().cloned().collect(),
+        )
+    }
     pub fn definition(self) -> SqlStepDefinition {
         SqlStepDefinition {
             exports: self
@@ -82,11 +132,13 @@ impl Query {
                 })
                 .collect(),
             params: match self.params {
-                Params::Named(v) => {
-                    SqlParams::Named(v.into_iter().map(|(k, e)| (k, e.0.into())).collect())
-                }
+                Params::Named(v) => SqlParams::Named(
+                    v.into_iter()
+                        .map(|(k, e)| (k, e.into_ref().into()))
+                        .collect(),
+                ),
                 Params::Positional(v) => {
-                    SqlParams::Positional(v.into_iter().map(|e| e.0.into()).collect())
+                    SqlParams::Positional(v.into_iter().map(|e| e.into_ref().into()).collect())
                 }
             },
             assertions: self
@@ -95,7 +147,7 @@ impl Query {
                 .map(|a| SqlAssertion {
                     actual: a.actual,
                     predicate: a.predicate,
-                    expected: a.expected.0.into(),
+                    expected: a.expected.into_ref().into(),
                 })
                 .collect(),
             ..self.base
@@ -103,26 +155,44 @@ impl Query {
     }
 }
 
-pub(super) fn validate_catalog(
+pub fn validate_datasource_catalog(
     expected: &SqlCompileCatalog,
     configured: &SqlCompileCatalog,
-) -> Result<(), String> {
+) -> Result<(), FlowProblem> {
     for (name, spec) in &expected.profiles {
+        let at = Location::at("datasources").child(safe_id(name).as_deref().unwrap_or("[key]"));
+        if name.trim().is_empty() {
+            return Err(super::diagnostic::diagnostic("InvalidName", &at).into());
+        }
         let actual = configured.profiles.get(name).ok_or_else(|| {
-            format!("datasource '{name}' is missing from the runtime configuration")
+            at.error(
+                "SqlDatasource",
+                "Datasource is missing from the host catalog",
+                "Use a configured profile or register its metadata on the host.",
+            )
         })?;
         if actual.dialect != spec.dialect {
-            return Err(format!("datasource '{name}' has a different dialect"));
+            return Err(at
+                .child("dialect")
+                .error(
+                    "SqlDatasource",
+                    "Datasource has a different dialect",
+                    "Match the dialect in the host catalog.",
+                )
+                .into());
         }
         if spec.sensitive && !actual.sensitive {
-            return Err(format!(
-                "datasource '{name}' must be configured as sensitive"
-            ));
+            return Err(at
+                .child("sensitive")
+                .error(
+                    "SqlDatasource",
+                    "Datasource must be configured as sensitive",
+                    "Mark this profile sensitive on the host.",
+                )
+                .into());
         }
         if !write_policy_covers(&actual.write_policy, &spec.write_policy) {
-            return Err(format!(
-                "datasource '{name}' does not cover the document's write policy"
-            ));
+            return Err(at.child("write_policy").error("SqlWriteDenied","Host policy does not cover the document's write policy","Restrict operations and table_allowlist to the permissions granted by the host.").into());
         }
     }
     Ok(())
@@ -134,6 +204,26 @@ fn write_policy_covers(actual: &WritePolicy, required: &WritePolicy) -> bool {
         && (!required.delete || actual.delete)
         && (!required.upsert || actual.upsert)
         && required.table_allowlist.is_subset(&actual.table_allowlist)
+}
+
+/// Host-only connection file entries. Values are decoded directly into redacted profiles.
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+pub struct DatasourceProfiles(BTreeMap<String, Profile>);
+impl DatasourceProfiles {
+    /// Register private connection strings with the embedding host's output redactor
+    /// while resolving profiles. The runtime receives only redacted profile objects.
+    pub fn resolve(
+        self,
+        base: &Path,
+        mut protect: impl FnMut(&str),
+    ) -> Result<DatasourceConfig, String> {
+        let mut config = DatasourceConfig::default();
+        for (name, profile) in self.0 {
+            config.insert(name, profile, base, &mut protect)?;
+        }
+        Ok(config)
+    }
 }
 
 /// Connection details are retained only inside sql-flow's redacted profiles and lazy pools.
@@ -164,7 +254,7 @@ impl DatasourceConfig {
                 .ok()
                 .and_then(|v| serde_json::from_value(v).ok())
                 .ok_or("invalid datasource override")?;
-            config.insert(name.into(), profile, Path::new("."))?;
+            config.insert(name.into(), profile, Path::new("."), &mut |_| {})?;
         }
         Ok(config)
     }
@@ -180,12 +270,18 @@ impl DatasourceConfig {
             .ok_or("invalid datasource configuration")?;
         let mut next = self.clone();
         for (name, profile) in file.datasources {
-            next.insert(name, profile, base)?;
+            next.insert(name, profile, base, &mut |_| {})?;
         }
         *self = next;
         Ok(())
     }
-    fn insert(&mut self, name: String, profile: Profile, base: &Path) -> Result<(), String> {
+    fn insert(
+        &mut self,
+        name: String,
+        profile: Profile,
+        base: &Path,
+        protect: &mut impl FnMut(&str),
+    ) -> Result<(), String> {
         if name.trim().is_empty() {
             return Err("empty datasource name".into());
         }
@@ -198,8 +294,10 @@ impl DatasourceConfig {
                 if path.as_os_str().is_empty() {
                     return Err("empty SQLite datasource path".into());
                 }
+                protect(&path.to_string_lossy());
                 let path = std::path::absolute(base.join(path))
                     .map_err(|_| "cannot resolve SQLite datasource path")?;
+                protect(&path.to_string_lossy());
                 (DatasourceProfile::sqlite(path, write_policy), sensitive)
             }
             Profile::Mysql {
@@ -210,16 +308,16 @@ impl DatasourceConfig {
             } => {
                 let url = match (url, url_env) {
                     (Some(url), None) => url,
-                    (None, Some(var)) => {
-                        let raw = std::env::var(&var)
-                            .map_err(|_| "datasource environment variable is unavailable")?;
-                        validate_mysql_url(&raw)?;
-                        SensitiveString::from_env(&var)
-                            .map_err(|_| "datasource environment variable is unavailable")?
-                    }
+                    (None, Some(var)) => std::env::var(&var)
+                        .map_err(|_| "datasource environment variable is unavailable")?,
                     _ => return Err("MySQL profile requires exactly one of url or url_env".into()),
                 };
-                (DatasourceProfile::mysql(url, write_policy), sensitive)
+                validate_mysql_url(&url)?;
+                protect(&url);
+                (
+                    DatasourceProfile::mysql(SensitiveString::new(url), write_policy),
+                    sensitive,
+                )
             }
         };
         self.profiles
@@ -241,8 +339,8 @@ enum Profile {
         sensitive: bool,
     },
     Mysql {
-        #[serde(default, deserialize_with = "secret_url")]
-        url: Option<SensitiveString>,
+        #[serde(default, deserialize_with = "explicit_url")]
+        url: Option<String>,
         url_env: Option<String>,
         #[serde(default)]
         write_policy: WritePolicy,
@@ -257,8 +355,6 @@ fn validate_mysql_url(v: &str) -> Result<(), &'static str> {
         Err("invalid MySQL datasource URL")
     }
 }
-fn secret_url<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SensitiveString>, D::Error> {
-    let raw = String::deserialize(d)?;
-    validate_mysql_url(&raw).map_err(serde::de::Error::custom)?;
-    Ok(Some(SensitiveString::new(raw)))
+fn explicit_url<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }

@@ -1,4 +1,5 @@
 //! Versioned authoring, static domain selection and caller-polled execution.
+mod diagnostic;
 mod document;
 mod expr;
 #[cfg(feature = "http")]
@@ -10,15 +11,20 @@ mod schema;
 mod sql;
 mod yaml;
 
-pub use document::{input_value, parse_document, Document, Layout, MultiDocument, Position};
+pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
+pub use document::summary::{FlowSummary, InputSummary, StepSummary};
+pub use document::{
+    input_value, parse_document, parse_versioned_document, write_document_yaml, Document, Layout,
+    MultiDocument, Position,
+};
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
-pub use sql::DatasourceConfig;
+pub use sql::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles};
 
 use common_flow as core;
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt};
+use std::collections::BTreeMap;
 
 /// Available domain variants are always intersected with the Cargo features.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +33,16 @@ pub struct DomainSet {
     pub sql: bool,
 }
 impl DomainSet {
+    pub fn intersection(self, other: Self) -> Self {
+        Self {
+            http: self.http && other.http,
+            sql: self.sql && other.sql,
+        }
+    }
+    pub fn contains(self, other: Self) -> bool {
+        self.intersection(other) == other
+    }
+
     pub const ALL: Self = Self {
         http: true,
         sql: true,
@@ -53,39 +69,10 @@ impl Default for DomainSet {
 #[derive(Default, Clone)]
 pub struct CompileOptions {
     pub domains: DomainSet,
+    pub max_steps: Option<usize>,
     #[cfg(feature = "sql")]
     pub catalog: Option<std::sync::Arc<sql_flow::SqlCompileCatalog>>,
 }
-
-#[derive(Debug)]
-pub enum FlowProblem {
-    Document(String),
-    Compile(Vec<core::Diagnostic>),
-    #[cfg(feature = "http")]
-    LegacyDocument(http_flow::DocumentError),
-    #[cfg(feature = "http")]
-    LegacyCompile(Vec<http_flow::Diagnostic>),
-}
-impl fmt::Display for FlowProblem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fn diagnostics<T: fmt::Display>(values: &[T]) -> String {
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-        match self {
-            Self::Document(v) => f.write_str(v),
-            Self::Compile(v) => f.write_str(&diagnostics(v)),
-            #[cfg(feature = "http")]
-            Self::LegacyDocument(v) => v.fmt(f),
-            #[cfg(feature = "http")]
-            Self::LegacyCompile(v) => f.write_str(&diagnostics(v)),
-        }
-    }
-}
-impl std::error::Error for FlowProblem {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

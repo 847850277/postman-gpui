@@ -1,22 +1,22 @@
+mod compile;
+pub(super) mod summary;
+use super::FlowDiagnosticLocation as Location;
 use super::{
+    diagnostic::{decode, diagnostic, safe_id},
     expr::{Condition, Expr, StepRef},
-    outcome::IterationOutcome,
     *,
 };
-use common_flow::{
-    FlowDefinition, FlowInputSpec, FlowOutputSpec, FlowValue, StepAction, StepDefinition,
-};
-use serde::{de::Error, Deserialize, Deserializer};
+use common_flow::FlowValue;
+use serde::{de::Error, Deserialize, Deserializer, Serializer};
 use serde_json::Value;
-use std::sync::Arc;
 
-#[derive(Deserialize, Default, Clone, Debug)]
+#[derive(Deserialize, Serialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     #[serde(default)]
     pub nodes: BTreeMap<String, Position>,
 }
-#[derive(Deserialize, Clone, Copy, Debug)]
+#[derive(Deserialize, Serialize, Clone, Copy, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Position {
     pub x: f64,
@@ -31,124 +31,166 @@ pub enum Document {
 
 /// Parse a draft. Cross-step validation occurs when the caller selects domains and compiles.
 pub fn parse_document(source: &str) -> Result<Document, FlowProblem> {
-    #[cfg(feature = "http")]
-    {
-        #[derive(Deserialize)]
-        struct Version {
-            schema_version: u64,
-        }
-        // Let the legacy codec own its drafts, size limits and diagnostic locations.
-        if source.len() > yaml::LIMIT
-            || !yaml_serde::from_str::<Version>(source).is_ok_and(|v| v.schema_version == 2)
-        {
-            return http_flow::parse_flow_yaml(source)
-                .map(Document::V1)
-                .map_err(FlowProblem::LegacyDocument);
-        }
-    }
-    let tree = yaml::read(source).map_err(FlowProblem::Document)?;
-    if tree.get("schema_version").and_then(Value::as_u64) != Some(2) {
-        return Err(FlowProblem::Document(
-            "unsupported flow schema_version for the selected features".into(),
-        ));
-    }
-    serde_path_to_error::deserialize(tree)
-        .map(Document::V2)
-        .map_err(|e| {
-            let path=e.path().to_string();
-            if path=="datasources" || path.starts_with("datasources.") {
-                // Serde may quote an accidentally supplied DSN as an invalid enum value.
-                FlowProblem::Document(format!("{path}: invalid datasource metadata (expected dialect, write_policy and sensitive)"))
-            } else {
-                FlowProblem::Document(format!("{path}: {}", e.inner()))
-            }
-        })
+    parse_versioned_document(source).1
 }
 
-impl Document {
-    pub fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
-        match self {
-            #[cfg(feature = "http")]
-            Self::V1(d) => {
-                if !options.domains.http {
-                    return Err(FlowProblem::Document("HTTP domain is disabled".into()));
-                }
-                let plan = http_flow::compile_flow(&d.flow, &d.apis, &Default::default())
-                    .map_err(FlowProblem::LegacyCompile)?;
-                let mut steps = BTreeMap::new();
-                legacy_steps(&d.flow.steps, &mut steps);
-                Ok(CompiledFlow {
-                    plan: VersionedPlan::Legacy(plan),
-                    steps,
-                })
-            }
-            Self::V2(d) => d.compile(options),
-        }
-    }
+/// Also return the declared schema version when a structurally invalid draft has one.
+pub fn parse_versioned_document(source: &str) -> (Option<u64>, Result<Document, FlowProblem>) {
+    let mut tree = match yaml::read(source) {
+        Ok(v) => v,
+        Err(e) => return (None, Err(e)),
+    };
+    let version = tree.get("schema_version").and_then(Value::as_u64);
+    let result = match version {
+        #[cfg(feature = "http")]
+        Some(1) => http_flow::parse_flow_yaml(source)
+            .map(Document::V1)
+            .map_err(FlowProblem::LegacyDocument),
+        #[cfg(not(feature = "http"))]
+        Some(1) => Err(disabled("HTTP domain", &Location::at("schema_version"))),
+        Some(2) => MultiDocument::parse(&mut tree).map(Document::V2),
+        _ => Err(diagnostic("UnsupportedVersion", &Location::at("schema_version")).into()),
+    };
+    (version, result)
 }
-#[cfg(feature = "http")]
-fn legacy_steps(source: &[http_flow::HttpStepDefinition], steps: &mut BTreeMap<String, StepInfo>) {
-    for step in source {
-        let (kind, limit) = match &step.request {
-            http_flow::HttpRequestSource::ForEach(l) => {
-                legacy_steps(&l.steps, steps);
-                (StepKind::ForEach, Some(l.max_iterations))
+
+pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
+    match document {
+        #[cfg(feature = "http")]
+        Document::V1(doc) => http_flow::write_flow_yaml(doc).map_err(FlowProblem::LegacyDocument),
+        Document::V2(doc) => {
+            let at = Location::at("$");
+            if doc
+                .editor
+                .nodes
+                .values()
+                .any(|p| !p.x.is_finite() || !p.y.is_finite())
+            {
+                return Err(diagnostic("Serialization", &at.child("editor.nodes")).into());
             }
-            http_flow::HttpRequestSource::RepeatUntil(l) => {
-                legacy_steps(&l.steps, steps);
-                (StepKind::RepeatUntil, Some(l.max_iterations))
+            // Serialize through JSON so enum variants are maps, never YAML tags.
+            let mut wire =
+                serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
+            wire.sort_all_objects();
+            #[derive(Serialize)]
+            struct Canonical {
+                schema_version: u8,
+                #[serde(flatten)]
+                fields: serde_json::Map<String, Value>,
             }
-            _ => (StepKind::Http, None),
-        };
-        steps.insert(
-            step.id.clone(),
-            StepInfo {
-                name: step.name.clone(),
-                kind,
-                limit,
-            },
-        );
+            let Value::Object(mut fields) = wire else {
+                return Err(diagnostic("Serialization", &at).into());
+            };
+            fields.remove("schema_version");
+            let source = yaml_serde::to_string(&Canonical {
+                schema_version: 2,
+                fields,
+            })
+            .map_err(|_| diagnostic("Serialization", &at))?;
+            if source.len() > yaml::LIMIT {
+                return Err(at
+                    .error(
+                        "DocumentTooLarge",
+                        "Canonical YAML exceeds 2 MiB",
+                        "Reduce the document size.",
+                    )
+                    .into());
+            }
+            Ok(source)
+        }
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 pub struct MultiDocument {
-    schema_version: u8,
-    flow: Flow,
-    #[cfg(feature = "http")]
-    #[serde(default, deserialize_with = "catalog_section")]
-    apis: Option<BTreeMap<String, http::Api>>,
-    #[cfg(feature = "sql")]
-    #[serde(default, deserialize_with = "catalog_section")]
-    datasources: Option<BTreeMap<String, sql_flow::DatasourceProfileSpec>>,
-    #[serde(default)]
+    #[serde(flatten)]
+    source: Source<Step>,
+    #[serde(skip_serializing_if = "Layout::is_empty")]
     pub editor: Layout,
 }
-#[cfg(any(feature = "sql", feature = "http"))]
-fn catalog_section<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<BTreeMap<String, T>>, D::Error> {
-    BTreeMap::deserialize(d).map(Some)
+impl<'de> Deserialize<'de> for MultiDocument {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut tree = Value::deserialize(d)?;
+        if tree.get("schema_version").and_then(Value::as_u64) != Some(2) {
+            return Err(D::Error::custom("expected schema_version 2"));
+        }
+        Self::parse(&mut tree).map_err(D::Error::custom)
+    }
 }
-#[derive(Deserialize)]
+impl Layout {
+    fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+}
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Flow {
+struct Source<S> {
+    schema_version: u8,
+    #[cfg(feature = "http")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    apis: Option<BTreeMap<String, http::Api>>,
+    #[cfg(feature = "sql")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        serialize_with = "sql::wire::catalog",
+        skip_serializing_if = "Option::is_none"
+    )]
+    datasources: Option<BTreeMap<String, sql_flow::DatasourceProfileSpec>>,
+    flow: Flow<S>,
+}
+/// An optional wire field may be omitted. A supplied field must have its declared type.
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Flow<S> {
     name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inputs: Vec<Input>,
-    steps: Vec<Step>,
-    #[serde(default)]
+    steps: Vec<S>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outputs: Vec<Output>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     name: String,
-    #[serde(default, deserialize_with = "input_default")]
+    #[serde(
+        default,
+        deserialize_with = "input_default",
+        serialize_with = "write_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     default: Option<FlowValue>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sensitive: bool,
+}
+fn write_default<S: Serializer>(v: &Option<FlowValue>, s: S) -> Result<S::Ok, S::Error> {
+    let Some(v) = v else {
+        return s.serialize_none();
+    };
+    let literal = v.to_json();
+    if *v == FlowValue::from_json(literal.clone()) {
+        if literal
+            .as_object()
+            .is_some_and(|m| m.len() == 1 && (m.contains_key("literal") || m.contains_key("typed")))
+        {
+            serde_json::json!({"literal":literal}).serialize(s)
+        } else {
+            literal.serialize(s)
+        }
+    } else {
+        serde_json::json!({"typed":v.to_typed_json()}).serialize(s)
+    }
 }
 fn input_default<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FlowValue>, D::Error> {
     input_value(Value::deserialize(d)?)
@@ -168,67 +210,100 @@ pub fn input_value(mut value: Value) -> Result<FlowValue, String> {
     }
     Ok(FlowValue::from_json(value))
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     name: String,
     value: Expr,
 }
-#[derive(Deserialize)]
+
+#[derive(Serialize)]
 struct Step {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<Condition>,
     #[serde(flatten)]
     action: Action,
 }
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
     #[cfg(feature = "http")]
     Http(Box<http::Http>),
     #[cfg(feature = "sql")]
     Sql(Box<sql::Query>),
     #[cfg(feature = "sql")]
-    SqlTransaction(sql_flow::TransactionStepDefinition),
+    SqlTransaction(
+        #[serde(serialize_with = "sql::wire::Transaction::serialize")]
+        sql_flow::TransactionStepDefinition,
+    ),
     IterationOutcome {},
     ForEach {
-        items: Expr,
-        #[serde(rename = "as")]
-        item: String,
-        index_as: Option<String>,
-        max_iterations: usize,
-        #[serde(default)]
-        on_error: Policy,
+        #[serde(flatten)]
+        fields: ForEach,
         steps: Vec<Step>,
-        #[serde(default)]
-        exports: Vec<Collection>,
     },
     RepeatUntil {
-        max_iterations: usize,
-        interval_ms: u64,
-        timeout_ms: u64,
-        until: Condition,
-        fail_when: Option<Condition>,
+        #[serde(flatten)]
+        fields: Box<RepeatUntil>,
         steps: Vec<Step>,
-        #[serde(default)]
-        carry: Vec<Carry>,
     },
 }
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ForEach {
+    items: Expr,
+    #[serde(rename = "as")]
+    item: String,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    index_as: Option<String>,
+    max_iterations: usize,
+    #[serde(default, skip_serializing_if = "Policy::fail_fast")]
+    on_error: Policy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exports: Vec<Collection>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RepeatUntil {
+    max_iterations: usize,
+    interval_ms: u64,
+    timeout_ms: u64,
+    until: Condition,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fail_when: Option<Condition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    carry: Vec<Carry>,
+}
+#[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Policy {
     #[default]
     FailFast,
     Continue,
 }
-#[derive(Deserialize)]
+impl Policy {
+    fn fail_fast(&self) -> bool {
+        matches!(self, Self::FailFast)
+    }
+}
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Collection {
     name: String,
     collect: StepRef,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Carry {
     name: String,
@@ -236,214 +311,136 @@ struct Carry {
     from: StepRef,
 }
 
-struct Compiler {
-    #[cfg(any(feature = "http", feature = "sql"))]
-    domains: DomainSet,
-    #[cfg(feature = "http")]
-    apis: BTreeMap<String, http::Api>,
-    #[cfg(feature = "sql")]
-    catalog: Arc<sql_flow::SqlCompileCatalog>,
-    info: BTreeMap<String, StepInfo>,
+fn disabled(subject: &str, at: &Location) -> FlowProblem {
+    at.error(
+        "DomainDisabled",
+        &format!("{subject} is disabled"),
+        "Use a domain enabled on this host.",
+    )
+    .into()
 }
-impl MultiDocument {
-    fn compile(self, _options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
-        if self.schema_version != 2 {
-            return Err(FlowProblem::Document("expected schema_version 2".into()));
-        }
-        #[cfg(feature = "sql")]
-        let catalog = {
-            if self.datasources.is_some() && !_options.domains.sql {
-                return Err(FlowProblem::Document("SQL catalog is disabled".into()));
-            }
-            let catalog = Arc::new(sql_flow::SqlCompileCatalog {
-                profiles: self.datasources.unwrap_or_default(),
-            });
-            if let Some(runtime) = &_options.catalog {
-                sql::validate_catalog(&catalog, runtime).map_err(FlowProblem::Document)?;
-            }
-            catalog
-        };
-        #[cfg(feature = "http")]
-        if self.apis.is_some() && !_options.domains.http {
-            return Err(FlowProblem::Document("HTTP catalog is disabled".into()));
-        }
-        let mut compiler = Compiler {
-            #[cfg(any(feature = "http", feature = "sql"))]
-            domains: _options.domains,
-            #[cfg(feature = "http")]
-            apis: self.apis.unwrap_or_default(),
-            #[cfg(feature = "sql")]
-            catalog: catalog.clone(),
-            info: BTreeMap::new(),
-        };
-        #[cfg(feature = "http")]
-        http::validate_apis(&compiler.apis).map_err(FlowProblem::Document)?;
-        let definition = FlowDefinition {
-            name: self.flow.name,
-            inputs: self
-                .flow
-                .inputs
-                .into_iter()
-                .map(|v| FlowInputSpec {
-                    name: v.name,
-                    default: v.default,
-                    sensitive: v.sensitive,
-                })
-                .collect(),
-            steps: compiler
-                .steps(self.flow.steps)
-                .map_err(FlowProblem::Document)?,
-            outputs: self
-                .flow
-                .outputs
-                .into_iter()
-                .map(|v| FlowOutputSpec {
-                    name: v.name,
-                    value: v.value.0,
-                })
-                .collect(),
-        };
-        let plan =
-            core::compile_flow(&definition, &Default::default()).map_err(FlowProblem::Compile)?;
-        Ok(CompiledFlow {
-            plan: VersionedPlan::Multi {
-                plan,
-                #[cfg(feature = "sql")]
-                datasources: catalog,
-            },
-            steps: compiler.info,
+
+fn parse_steps(steps: Vec<Value>, at: &Location) -> Result<Vec<Step>, FlowProblem> {
+    steps
+        .into_iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let mut loc = at.child(&format!("[{i}]"));
+            loc.step_id = value.get("id").and_then(Value::as_str).and_then(safe_id);
+            parse_step(value, &loc)
         })
-    }
+        .collect()
 }
-impl Compiler {
-    fn steps(&mut self, steps: Vec<Step>) -> Result<Vec<StepDefinition>, String> {
-        steps.into_iter().map(|s| self.step(s)).collect()
+
+fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
+    #[derive(Deserialize)]
+    struct Draft {
+        id: String,
+        #[serde(default, deserialize_with = "present")]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "present")]
+        when: Option<Condition>,
+        kind: String,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
     }
-    fn step(&mut self, step: Step) -> Result<StepDefinition, String> {
-        let id = step.id;
-        let (kind, limit, action) = match step.action {
-            #[cfg(feature = "http")]
-            Action::Http(h) => {
-                if !self.domains.http {
-                    return Err(format!("{id}: HTTP domain is disabled"));
+    let Draft {
+        id,
+        name,
+        when,
+        kind,
+        mut fields,
+    } = decode(value, at)?;
+    let action = match kind.as_str() {
+        #[cfg(feature = "http")]
+        "http" => Action::Http(Box::new(http::Http::parse(fields, at)?)),
+        #[cfg(not(feature = "http"))]
+        "http" => return Err(disabled("HTTP domain", &at.child("kind"))),
+        #[cfg(feature = "sql")]
+        "sql" => Action::Sql(Box::new(sql::Query::parse(fields, at)?)),
+        #[cfg(feature = "sql")]
+        "sql_transaction" => Action::SqlTransaction(decode(Value::Object(fields), at)?),
+        #[cfg(not(feature = "sql"))]
+        "sql" | "sql_transaction" => return Err(disabled("SQL domain", &at.child("kind"))),
+        "for_each" | "repeat_until" => {
+            let children = fields
+                .remove("steps")
+                .ok_or_else(|| diagnostic("MissingField", &at.child("steps")))?;
+            let steps = parse_steps(decode(children, &at.child("steps"))?, &at.child("steps"))?;
+            if kind == "for_each" {
+                Action::ForEach {
+                    fields: decode(Value::Object(fields), at)?,
+                    steps,
                 }
-                (
-                    StepKind::Http,
-                    None,
-                    StepAction::Domain(
-                        h.compile(&id, &self.apis)
-                            .map_err(|e| format!("{id}: {e}"))?,
-                    ),
-                )
-            }
-            #[cfg(feature = "sql")]
-            Action::Sql(s) => {
-                if !self.domains.sql {
-                    return Err(format!("{id}: SQL domain is disabled"));
+            } else {
+                Action::RepeatUntil {
+                    fields: decode(Value::Object(fields), at)?,
+                    steps,
                 }
-                (
-                    StepKind::Sql,
-                    None,
-                    StepAction::Domain(Arc::new(sql_flow::SqlStep::new(
-                        s.definition(),
-                        self.catalog.clone(),
-                    ))),
-                )
             }
-            #[cfg(feature = "sql")]
-            Action::SqlTransaction(s) => {
-                if !self.domains.sql {
-                    return Err(format!("{id}: SQL domain is disabled"));
-                }
-                (
-                    StepKind::SqlTransaction,
-                    None,
-                    StepAction::Domain(Arc::new(sql_flow::TransactionStep::new(
-                        s,
-                        self.catalog.clone(),
-                    ))),
+        }
+        "iteration_outcome" => {
+            if let Some(key) = fields.keys().next() {
+                return Err(diagnostic(
+                    "UnknownField",
+                    &at.child(safe_id(key).as_deref().unwrap_or("[key]")),
                 )
+                .into());
             }
-            Action::IterationOutcome {} => (
-                StepKind::IterationOutcome,
-                None,
-                StepAction::Domain(Arc::new(IterationOutcome)),
-            ),
-            Action::ForEach {
-                items,
-                item,
-                index_as,
-                max_iterations,
-                on_error,
-                steps,
-                exports,
-            } => (
-                StepKind::ForEach,
-                Some(max_iterations),
-                StepAction::ForEach(core::ForEachDefinition {
-                    items: items.0,
-                    item_name: item,
-                    index_name: index_as,
-                    max_iterations,
-                    on_error: match on_error {
-                        Policy::FailFast => core::LoopErrorPolicy::FailFast,
-                        Policy::Continue => core::LoopErrorPolicy::Continue,
-                    },
-                    steps: self.steps(steps)?,
-                    collect: exports
-                        .into_iter()
-                        .map(|v| core::LoopCollection {
-                            name: v.name,
-                            step_id: v.collect.step,
-                            output: v.collect.name,
-                        })
-                        .collect(),
-                }),
-            ),
-            Action::RepeatUntil {
-                max_iterations,
-                interval_ms,
-                timeout_ms,
-                until,
-                fail_when,
-                steps,
-                carry,
-            } => (
-                StepKind::RepeatUntil,
-                Some(max_iterations),
-                StepAction::RepeatUntil(core::RepeatUntilDefinition {
-                    max_iterations,
-                    interval_ms,
-                    timeout_ms,
-                    until: until.into(),
-                    fail_when: fail_when.map(Into::into),
-                    steps: self.steps(steps)?,
-                    carry: carry
-                        .into_iter()
-                        .map(|v| core::LoopCarry {
-                            name: v.name,
-                            initial: v.initial.0,
-                            step_id: v.from.step,
-                            output: v.from.name,
-                        })
-                        .collect(),
-                }),
-            ),
-        };
-        let name = step.name.unwrap_or_else(|| id.clone());
-        self.info.insert(
-            id.clone(),
-            StepInfo {
-                name: name.clone(),
-                kind,
-                limit,
-            },
-        );
-        Ok(StepDefinition {
-            id,
+            Action::IterationOutcome {}
+        }
+        _ => return Err(diagnostic("UnknownStepKind", &at.child("kind")).into()),
+    };
+    Ok(Step {
+        id,
+        name,
+        when,
+        action,
+    })
+}
+
+impl MultiDocument {
+    fn parse(tree: &mut Value) -> Result<Self, FlowProblem> {
+        let root = Location::at("$");
+        let fields = tree
+            .as_object_mut()
+            .ok_or_else(|| diagnostic("Schema", &root))?;
+        let editor = fields
+            .remove("editor")
+            .map(|v| decode(v, &root.child("editor")))
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(not(feature = "http"))]
+        if fields.contains_key("apis") {
+            return Err(disabled("HTTP catalog", &root.child("apis")));
+        }
+        #[cfg(not(feature = "sql"))]
+        if fields.contains_key("datasources") {
+            return Err(disabled("SQL catalog", &root.child("datasources")));
+        }
+        let raw: Source<Value> = decode(tree.take(), &root)?;
+        let Flow {
             name,
-            when: step.when.map(Into::into),
-            action,
+            inputs,
+            outputs,
+            steps,
+        } = raw.flow;
+        let steps = parse_steps(steps, &Location::at("flow.steps"))?;
+        Ok(Self {
+            editor,
+            source: Source {
+                schema_version: raw.schema_version,
+                #[cfg(feature = "http")]
+                apis: raw.apis,
+                #[cfg(feature = "sql")]
+                datasources: raw.datasources,
+                flow: Flow {
+                    name,
+                    inputs,
+                    outputs,
+                    steps,
+                },
+            },
         })
     }
 }
