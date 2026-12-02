@@ -380,7 +380,11 @@ impl<T> Pump<T> {
             },
             core::FlowEvent::FlowFinished { report } => {
                 self.finished = true;
-                if let Some(error) = report.failures.iter().find(|e| e.failed_step == "$outputs") {
+                if let Some(error) = report
+                    .failures
+                    .iter()
+                    .find(|e| e.origin == core::FailureOrigin::FlowOutput)
+                {
                     return Some(Err(FlowError::InvariantViolation(error.message.clone())));
                 }
                 let success = report.outcome == core::RunOutcome::Succeeded;
@@ -499,7 +503,7 @@ impl HttpDomain {
         }
         tracing::info!(target:"postman_flow::runtime", step_id=%self.id,method=%request.method,url=%cx.redact(&sanitize_url_for_log(&request.url)),"executing HTTP step");
         for (name, value) in &request.headers {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if is_sensitive_name(name) {"[REDACTED]".into()} else {cx.redact(value)},"request header");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if redact_log_field(name) {"[REDACTED]".into()} else {cx.redact(value)},"request header");
         }
         if let Some(body) = request.body.as_text().filter(|v| !v.is_empty()) {
             tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(body),"request body");
@@ -532,15 +536,17 @@ impl HttpDomain {
                 }
                 tracing::error!(target:"postman_flow::runtime",step_id=%self.id,error=%cx.redact(&error.to_string()),"HTTP step execution error");
                 let mut failure = failure(error.to_string());
-                if matches!(error, HttpError::Cancelled) {
-                    failure.kind = core::StepErrorKind::Cancelled;
-                }
+                failure.kind = match error {
+                    HttpError::Cancelled => core::StepErrorKind::Cancelled,
+                    HttpError::Timeout { .. } => core::StepErrorKind::Timeout,
+                    _ => core::StepErrorKind::Failure,
+                };
                 return Err(failure);
             }
         };
         tracing::info!(target:"postman_flow::runtime",step_id=%self.id,status=response.status,elapsed_ms=response.elapsed_ms,"HTTP response received");
         for (name, value) in &response.headers {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if is_sensitive_name(name) {"[REDACTED]".into()} else {cx.redact(value)},"response header");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if redact_log_field(name) {"[REDACTED]".into()} else {cx.redact(value)},"response header");
         }
         if !response.body.is_empty() {
             tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(&response.body),"response body");
@@ -942,8 +948,20 @@ fn compute_hmac_sha256(secret: &str, data: &str) -> String {
     hex::encode(result.into_bytes())
 }
 
-fn is_sensitive_name(name: &str) -> bool {
+fn redact_log_field(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("access-control-allow-credentials") {
+        return false;
+    }
+    // Keep v1 tracing's conservative match for vendor and versioned credential names.
+    let compact: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect();
     crate::inspection::sensitive_name(name)
+        || ["token", "secret", "password", "credential", "apikey"]
+            .iter()
+            .any(|word| compact.contains(word))
 }
 
 fn sanitize_url_for_log(value: &str) -> String {
@@ -971,7 +989,7 @@ fn sanitize_query_and_fragment(url: &url::Url, output: &mut String) {
     let query = url
         .query_pairs()
         .map(|(name, value)| {
-            let value = if is_sensitive_name(&name) {
+            let value = if redact_log_field(&name) {
                 "[REDACTED]".to_string()
             } else {
                 value.into_owned()
@@ -998,6 +1016,15 @@ fn value_as_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracing_masks_versioned_credential_fields_and_keeps_cors_policy_visible() {
+        assert!(redact_log_field("X-Access-Token-V2"));
+        assert!(!redact_log_field("Access-Control-Allow-Credentials"));
+        assert_eq!(
+            sanitize_url_for_log("https://example.test/?access_token_v2=sample&page=2"),
+            "https://example.test/?access_token_v2=[REDACTED]&page=2"
+        );
+    }
     #[test]
     fn test_sanitize_url_for_log_userinfo_and_query() {
         let url = "https://user:secretpass@example.com/api/v1/users?token=super_secret&page=2&api_key=key123&name=john";

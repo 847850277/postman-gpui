@@ -548,6 +548,23 @@ async fn loop_deadline_bounds_unlimited_and_finite_request_timeouts() {
 }
 
 #[tokio::test]
+async fn request_timeout_before_the_loop_deadline_is_a_step_failure() {
+    let events = run(
+        compile(POLL_FLOW),
+        FlowInputs::new().with("transaction_id", "0xabc"),
+        FakeTransport::new([Err(postman_http::HttpError::Timeout { timeout_ms: 5 })]),
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        FlowEvent::LoopFinished {
+            reason: LoopFinishReason::StepFailed,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
 async fn standalone_request_keeps_an_explicit_unlimited_timeout() {
     let source = r#"
 schema_version: 1
@@ -572,6 +589,7 @@ flow:
 
 #[tokio::test]
 async fn for_each_continue_skips_failed_iteration_collections() {
+    // A user step may share the display name used for final output failures.
     let source = r#"
 schema_version: 1
 flow:
@@ -585,7 +603,7 @@ flow:
       as: item
       on_error: continue
       steps:
-        - id: fetch
+        - id: $outputs
           request:
             kind: http
             method: GET
@@ -594,7 +612,7 @@ flow:
           exports: [{ name: value, path: $.value }]
       exports:
         - name: values
-          collect: { step: fetch, name: value }
+          collect: { step: $outputs, name: value }
   outputs:
     - name: values
       value: { output: { step: loop, name: values } }

@@ -70,6 +70,8 @@ impl StepContext<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepErrorKind {
     Failure,
+    /// A domain timeout. It ends the loop only if its deadline has elapsed.
+    Timeout,
     Cancelled,
 }
 #[derive(Clone)]
@@ -255,8 +257,18 @@ pub struct IterationLocation {
     pub step_id: String,
     pub index: usize,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureOrigin {
+    Step,
+    RunStart,
+    RunFinish,
+    FlowOutput,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationFailure {
+    /// Typed provenance for adapters. Keep the existing failure JSON shape.
+    #[serde(skip)]
+    pub origin: FailureOrigin,
     pub iteration: Vec<IterationLocation>,
     pub failed_step: String,
     pub code: String,

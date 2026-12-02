@@ -130,6 +130,13 @@ type failures, unavailable outputs, loop limits, Continue, nested cancellation,
 polling/carry failures, lazy checks, expected transport errors and escaped-secret
 redaction. Deterministic mocks avoid live services and wall-clock-dependent snapshots.
 
+The desktop dependency tree enables `serde_json/preserve_order`, which changes
+the original engine's YAML and inspection strings. The ordered reference uses
+the same runner against `postman-flow` at `0d857c8` with that feature enabled.
+To reproduce `tests/fixtures/v1-ordered-sha256.json`, call `sort_all_objects()`
+on the snapshot array and hash each case's `serde_json::to_vec` bytes with SHA-256.
+JSON and YAML strings inside each snapshot are compared byte for byte.
+
 ## Downstream caller audit
 
 The entire requested trees were searched for `postman_flow`, then direct and

@@ -75,16 +75,36 @@ pub fn snapshots() -> Value {
 }
 #[test]
 fn exact_v1_snapshots_match_the_base_engine() {
-    let expected: Value = serde_json::from_str(include_str!("fixtures/v1-golden.json")).unwrap();
-    let actual = snapshots();
-    let differences = expected.as_array().unwrap().iter().zip(actual.as_array().unwrap()).filter(|(e,a)| e!=a).map(|(e,a)| json!({"name":a["name"],"events_expected":e["events"],"events_actual":a["events"],"fields":e.as_object().unwrap().keys().filter(|k| e[*k]!=a[*k]).collect::<Vec<_>>()})).collect::<Vec<_>>();
-    assert!(
-        differences.is_empty(),
-        "{}",
-        serde_json::to_string_pretty(&differences).unwrap()
-    );
-    assert_eq!(
-        expected.as_array().unwrap().len(),
-        actual.as_array().unwrap().len()
-    );
+    let mut actual = snapshots();
+    // GPUI enables serde_json/preserve_order for the whole workspace. V1's
+    // canonical YAML and inspection text are byte-sensitive to that feature.
+    let probe = json!({"z": 0, "a": 0});
+    if !probe.as_object().unwrap().keys().is_sorted() {
+        use sha2::{Digest, Sha256};
+        let mut expected: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("fixtures/v1-ordered-sha256.json")).unwrap();
+        actual.sort_all_objects();
+        let cases = actual.as_array().unwrap();
+        assert_eq!(cases.len(), expected.len());
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let digest = hex::encode(Sha256::digest(serde_json::to_vec(case).unwrap()));
+            assert_eq!(
+                digest,
+                expected
+                    .remove(name)
+                    .expect("case missing from ordered v1 baseline"),
+                "ordered v1 snapshot changed for {name}: {case:#}"
+            );
+        }
+    } else {
+        let expected: Value =
+            serde_json::from_str(include_str!("fixtures/v1-golden.json")).unwrap();
+        let cases = actual.as_array().unwrap();
+        let baseline = expected.as_array().unwrap();
+        assert_eq!(cases.len(), baseline.len());
+        for (case, expected) in cases.iter().zip(baseline) {
+            assert_eq!(case, expected, "v1 snapshot changed for {}", case["name"]);
+        }
+    }
 }

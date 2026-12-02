@@ -571,7 +571,7 @@ async fn drive(
                 })
                 .await;
             if let Err(error) = environment.hooks.on_run_start(&mut runner.resources).await {
-                runner.failure("$run_start", error, true);
+                runner.failure(FailureOrigin::RunStart, "$run_start", error, true);
                 return Err(ExecutionError::failed());
             }
             runner
@@ -617,6 +617,7 @@ async fn drive(
                 }
                 Err(message) => {
                     runner.failure(
+                        FailureOrigin::FlowOutput,
                         "$outputs",
                         StepError::new(
                             "UnavailableOutput",
@@ -638,7 +639,7 @@ async fn drive(
         .on_run_finish(outcome, &mut runner.resources)
         .await
     {
-        runner.failure("$run_finish", error, true);
+        runner.failure(FailureOrigin::RunFinish, "$run_finish", error, true);
         if outcome != RunOutcome::Cancelled {
             outcome = RunOutcome::Failed;
         }
@@ -686,7 +687,7 @@ impl Runner {
         self.hooks
             .on_inspection_context(&self.context.inputs, &self.context.outputs);
     }
-    fn failure(&mut self, step: &str, error: StepError, sensitive: bool) {
+    fn failure(&mut self, origin: FailureOrigin, step: &str, error: StepError, sensitive: bool) {
         let code = if error.code.len() <= 128
             && error
                 .code
@@ -705,6 +706,7 @@ impl Runner {
             self.redactor.text(&error.message.as_text())
         };
         let failure = IterationFailure {
+            origin,
             iteration: self.path.clone(),
             failed_step: step.into(),
             code,
@@ -782,6 +784,7 @@ impl Runner {
                         message
                     };
                     self.failure(
+                        FailureOrigin::Step,
                         &step.id,
                         StepError::new("ConditionFailed", message),
                         sensitive,
@@ -811,7 +814,7 @@ impl Runner {
         };
         if let Err(error) = &result {
             if let Some(error) = &error.error {
-                self.failure(&step.id, error.clone(), sensitive);
+                self.failure(FailureOrigin::Step, &step.id, error.clone(), sensitive);
             }
         }
         if result.is_err() {
@@ -892,7 +895,13 @@ impl Runner {
                         .clock
                         .sleep(deadline.saturating_sub(self.context.clock.monotonic_ms()));
                     match select(future, sleep).await {
-                        Either::Left((result, _)) => result,
+                        Either::Left((result, _)) => {
+                            deadline_expired = result.as_ref().is_err_and(|error| {
+                                error.kind == StepErrorKind::Timeout
+                                    && self.context.clock.monotonic_ms() >= deadline
+                            });
+                            result
+                        }
                         Either::Right(_) => {
                             deadline_expired = true;
                             Err(StepError::new(
@@ -939,7 +948,12 @@ impl Runner {
                     Ok(outputs) => outputs,
                     Err(error) => {
                         let cancelled = error.kind == StepErrorKind::Cancelled;
-                        self.failure(&step.id, error, taint || declared_sensitive);
+                        self.failure(
+                            FailureOrigin::Step,
+                            &step.id,
+                            error,
+                            taint || declared_sensitive,
+                        );
                         return Err(ExecutionError {
                             error: None,
                             reason: if cancelled {
@@ -1316,6 +1330,7 @@ impl Runner {
                                 .is_some_and(|e| e.code == "ConditionFailed")
                         }) {
                             vec![IterationFailure {
+                                origin: FailureOrigin::Step,
                                 iteration: self.path.clone(),
                                 failed_step: step.id.clone(),
                                 code: "ConditionFailed".into(),

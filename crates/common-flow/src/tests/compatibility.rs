@@ -24,6 +24,25 @@ fn legacy_json_preserves_numeric_spelling_and_native_projection_stays_tagged() {
     );
 }
 
+#[test]
+fn legacy_objects_keep_the_callers_json_order_across_typed_storage() {
+    let raw: serde_json::Value =
+        serde_json::from_str(r#"{"z":[{"y":0,"b":1}],"a":false}"#).unwrap();
+    let value = FlowValue::from_legacy_json(raw.clone());
+    let restored = FlowValue::from_typed_json(value.to_typed_json()).unwrap();
+    assert_eq!(restored.legacy_text(), raw.to_string());
+    assert_eq!(
+        restored.to_json().to_string(),
+        r#"{"a":false,"z":[{"b":1,"y":0}]}"#
+    );
+
+    let mut wire = value.to_typed_json();
+    for invalid in [json!(["a"]), json!(["z", "z"]), json!(["a", "unknown"])] {
+        wire["legacy_key_order"] = invalid;
+        assert!(FlowValue::from_typed_json(wire.clone()).is_err());
+    }
+}
+
 #[tokio::test]
 async fn legacy_calculation_projection_rounding_and_shadowed_builtins_are_explicit() {
     let mut flow = definition(vec![echo(

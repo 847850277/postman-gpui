@@ -24,13 +24,19 @@ pub enum FlowValueKind {
     },
 }
 
+#[derive(PartialEq, Eq)]
+enum LegacyJsonFormat {
+    Number(serde_json::Number),
+    ObjectOrder(Vec<String>),
+}
+
 /// A typed value with monotonic sensitivity. Debug/Serialize use redacted JSON projection.
 /// Raw access and lossless persistence are explicitly named operations.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FlowValue {
     value: FlowValueKind,
     sensitive: bool,
-    legacy_number: Option<Arc<serde_json::Number>>,
+    legacy_format: Option<Arc<LegacyJsonFormat>>,
     legacy_sensitive: Option<bool>,
 }
 
@@ -46,7 +52,7 @@ impl FlowValue {
         Self {
             value,
             sensitive,
-            legacy_number: None,
+            legacy_format: None,
             legacy_sensitive: None,
         }
     }
@@ -154,7 +160,13 @@ impl FlowValue {
     /// Import v1 JSON, retaining its integer/float spelling and explicit sensitivity policy.
     /// Credential discovery for display belongs to the legacy facade's bounded inspector.
     pub fn from_legacy_json(value: Value) -> Self {
-        let number = value.as_number().cloned();
+        let format = match &value {
+            Value::Number(n) => Some(LegacyJsonFormat::Number(n.clone())),
+            Value::Object(fields) if !fields.keys().is_sorted() => Some(
+                LegacyJsonFormat::ObjectOrder(fields.keys().cloned().collect()),
+            ),
+            _ => None,
+        };
         let kind = match value {
             Value::Array(v) => {
                 FlowValueKind::Array(v.into_iter().map(Self::from_legacy_json).collect())
@@ -167,7 +179,7 @@ impl FlowValue {
             v => Self::from_json(v).value,
         };
         let mut result = Self::legacy(kind);
-        result.legacy_number = number.map(Arc::new);
+        result.legacy_format = format.map(Arc::new);
         result
     }
     pub(crate) fn legacy(value: FlowValueKind) -> Self {
@@ -183,8 +195,8 @@ impl FlowValue {
     }
     /// Explicit unredacted v1 projection. Native Decimal/large Int projection is unchanged.
     pub fn to_legacy_json(&self) -> Value {
-        if let Some(number) = &self.legacy_number {
-            return Value::Number((**number).clone());
+        if let Some(LegacyJsonFormat::Number(number)) = self.legacy_format.as_deref() {
+            return Value::Number(number.clone());
         }
         match &self.value {
             FlowValueKind::Int(v) => i64::try_from(*v)
@@ -199,11 +211,21 @@ impl FlowValue {
                 .map(Value::Number)
                 .unwrap_or_else(|| self.to_json()),
             FlowValueKind::Array(v) => Value::Array(v.iter().map(Self::to_legacy_json).collect()),
-            FlowValueKind::Object(v) => Value::Object(
-                v.iter()
-                    .map(|(k, v)| (k.clone(), v.to_legacy_json()))
-                    .collect(),
-            ),
+            FlowValueKind::Object(fields) => {
+                let object = if let Some(LegacyJsonFormat::ObjectOrder(keys)) =
+                    self.legacy_format.as_deref()
+                {
+                    keys.iter()
+                        .map(|key| (key.clone(), fields[key].to_legacy_json()))
+                        .collect()
+                } else {
+                    fields
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.to_legacy_json()))
+                        .collect()
+                };
+                Value::Object(object)
+            }
             _ => self.to_json(),
         }
     }
@@ -287,6 +309,8 @@ struct WireValue {
     legacy_sensitive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_number: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_key_order: Option<Vec<String>>,
     sensitive: bool,
     value: WireKind,
 }
@@ -316,9 +340,15 @@ enum WireKind {
 }
 impl From<&FlowValue> for WireValue {
     fn from(v: &FlowValue) -> Self {
+        let (legacy_number, legacy_key_order) = match v.legacy_format.as_deref() {
+            Some(LegacyJsonFormat::Number(n)) => (Some(n.clone()), None),
+            Some(LegacyJsonFormat::ObjectOrder(keys)) => (None, Some(keys.clone())),
+            None => (None, None),
+        };
         Self {
             legacy_sensitive: v.legacy_sensitive,
-            legacy_number: v.legacy_number.as_deref().cloned(),
+            legacy_number,
+            legacy_key_order,
             sensitive: v.sensitive,
             value: match &v.value {
                 FlowValueKind::Null => WireKind::Null,
@@ -373,12 +403,23 @@ impl TryFrom<WireValue> for FlowValue {
             WireKind::Timestamp { value, timezone } => FlowValueKind::Timestamp { value, timezone },
         })
         .taint(w.sensitive);
-        if let Some(number) = &w.legacy_number {
+        if let Some(number) = w.legacy_number {
             if Self::from_json(Value::Number(number.clone())).value != value.value {
                 return Err("legacy number does not match typed value".into());
             }
+            value.legacy_format = Some(Arc::new(LegacyJsonFormat::Number(number)));
         }
-        value.legacy_number = w.legacy_number.map(Arc::new);
+        if let Some(keys) = w.legacy_key_order {
+            let FlowValueKind::Object(fields) = &value.value else {
+                return Err("legacy key order requires an object".into());
+            };
+            let mut ordered: Vec<_> = keys.iter().collect();
+            ordered.sort_unstable();
+            if !ordered.into_iter().eq(fields.keys()) {
+                return Err("legacy key order does not match object fields".into());
+            }
+            value.legacy_format = Some(Arc::new(LegacyJsonFormat::ObjectOrder(keys)));
+        }
         value.legacy_sensitive = w.legacy_sensitive;
         Ok(value)
     }
