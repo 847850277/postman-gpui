@@ -318,19 +318,7 @@ impl Redactor {
                 .map(Value::Array),
             Value::String(text) => {
                 budget.consume(text.len())?;
-                if self.contains_secret(text) {
-                    return Some(redact(paths));
-                }
-                // Encoded JSON strings and URLs can contain credentials under otherwise benign keys.
-                if self.encoded_sensitive(text, 0) {
-                    return Some(redact(paths));
-                }
-                if url::Url::parse(text).is_ok_and(|u| {
-                    !u.username().is_empty()
-                        || u.password().is_some()
-                        || u.query().is_some()
-                        || u.fragment().is_some()
-                }) {
+                if self.sensitive_text(text) {
                     return Some(redact(paths));
                 }
                 Some(value.clone())
@@ -344,6 +332,16 @@ impl Redactor {
                 Some(value.clone())
             }
         }
+    }
+    fn sensitive_text(&self, text: &str) -> bool {
+        self.contains_secret(text)
+            || self.encoded_sensitive(text, 0)
+            || url::Url::parse(text).is_ok_and(|url| {
+                !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+            })
     }
     fn encoded_sensitive(&self, text: &str, depth: usize) -> bool {
         if depth >= 8 {
@@ -382,3 +380,43 @@ impl Budget {
 }
 #[cfg(test)]
 mod tests;
+
+/// Run-local inspection for hosts that only expose sanitized previews.
+#[derive(Default)]
+pub struct HttpInspector(Redactor);
+impl HttpInspector {
+    pub fn observe(&mut self, value: &Value, sensitive: bool) {
+        if sensitive {
+            self.0.remember(value);
+        }
+        self.0.discover(value);
+    }
+    /// Classify a full export independently of the bounded visual preview.
+    pub fn is_sensitive(&self, name: &str, value: &Value) -> bool {
+        if self.0.exhausted || sensitive_name(name) {
+            return true;
+        }
+        match value {
+            Value::Object(fields) => fields
+                .iter()
+                .any(|(key, v)| self.0.contains_secret(key) || self.is_sensitive(key, v)),
+            Value::Array(items) => items.iter().any(|v| self.is_sensitive("", v)),
+            Value::String(text) => self.0.sensitive_text(text),
+            scalar => self.0.secrets.contains(&scalar.to_string()),
+        }
+    }
+    pub fn request(&mut self, request: &postman_http::request::Request) -> InspectionValue {
+        self.0.url(&request.url);
+        self.0.headers(&request.headers);
+        self.0.body(&request.body);
+        let mut preview = self.0.request(request);
+        preview.original_json = None;
+        preview
+    }
+    pub fn response(&mut self, response: &postman_http::HttpResponse) -> InspectionValue {
+        self.0.headers(&response.headers);
+        let mut preview = self.0.response(response);
+        preview.original_json = None;
+        preview
+    }
+}

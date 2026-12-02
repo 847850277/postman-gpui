@@ -660,7 +660,7 @@ impl HttpDomain {
         Ok(request)
     }
 }
-fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), String> {
+pub fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), String> {
     crate::model::validate_signature_param(param)?;
     let mut url =
         url::Url::parse(&request.url).map_err(|error| format!("invalid signing URL: {error}"))?;
@@ -706,13 +706,13 @@ fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), 
     Ok(())
 }
 
-struct CheckResult {
-    description: String,
-    success: bool,
-    message: Option<String>,
+pub struct CheckResult {
+    pub description: String,
+    pub success: bool,
+    pub message: Option<String>,
 }
 
-fn inspect_check(check: &CompiledCheck, response: Option<&HttpResponse>) -> String {
+pub fn inspect_check<J, T>(check: &CompiledCheck<J, T>, response: Option<&HttpResponse>) -> String {
     match check {
         CompiledCheck::Status(expected) => response.map_or_else(
             || format!("HTTP status · Expected {expected} · Response unavailable"),
@@ -746,8 +746,8 @@ fn inspect_check(check: &CompiledCheck, response: Option<&HttpResponse>) -> Stri
     }
 }
 
-fn evaluate_check(
-    check: &CompiledCheck,
+pub fn evaluate_check<J, T>(
+    check: &CompiledCheck<J, T>,
     response: &HttpResponse,
     expected: impl Fn() -> Result<Value, String>,
 ) -> CheckResult {
@@ -852,7 +852,7 @@ fn evaluate_check(
     }
 }
 
-fn evaluate_error_check(check: &CompiledCheck, error: &HttpError) -> CheckResult {
+pub fn evaluate_error_check<J, T>(check: &CompiledCheck<J, T>, error: &HttpError) -> CheckResult {
     match check {
         CompiledCheck::Error(expected) => {
             let success = expected_error_matches(*expected, error);
@@ -911,7 +911,7 @@ fn expected_error_name(error: ExpectedError) -> &'static str {
     }
 }
 
-fn check_description(check: &CompiledCheck) -> String {
+fn check_description<J, T>(check: &CompiledCheck<J, T>) -> String {
     match check {
         CompiledCheck::Status(expected) => format!("status == {expected}"),
         CompiledCheck::Redirects(expected) => format!("redirects == {expected}"),

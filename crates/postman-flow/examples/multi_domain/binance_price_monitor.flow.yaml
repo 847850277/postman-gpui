@@ -1,0 +1,91 @@
+schema_version: 2
+datasources:
+  quotes:
+    dialect: sqlite
+    write_policy: {insert: true, table_allowlist: [prices]}
+flow:
+  name: Record one spot-price sample
+  inputs:
+    - {name: spot_host, default: "https://api.binance.com"}
+    - {name: bark_url, sensitive: true}
+    # Set only for replay. The first step samples the run clock once.
+    - {name: run_at_ms, default: null}
+  steps:
+    - id: capture
+      kind: sql
+      datasource: quotes
+      dialect: sqlite
+      sql: SELECT at_ms, at_ms / 60000 AS bucket FROM (SELECT coalesce(:replay, :clock) AS at_ms) AS run
+      params: {replay: {input: run_at_ms}, clock: {input: $timestamp_ms}}
+      exports:
+        at_ms: {projection: {kind: cell, row: 0, column: at_ms}}
+        minute: {projection: {kind: cell, row: 0, column: bucket}}
+    - id: sample
+      kind: for_each
+      items: {literal: [ETH, BNB, UNI, BTC]}
+      as: symbol
+      max_iterations: 4
+      steps:
+        - id: spot
+          kind: http
+          method: GET
+          url: {concat: [{input: spot_host}, "/api/v3/ticker/price?symbol=", {input: symbol}, USDT]}
+          checks: [{kind: status, equals: 200}]
+          exports: [{name: price, path: $.price}]
+        - id: store
+          kind: sql
+          datasource: quotes
+          dialect: sqlite
+          mode: write
+          sql: |
+            INSERT INTO prices(symbol, minute_bucket, price) VALUES (:symbol, :minute, :price)
+            ON CONFLICT(symbol, minute_bucket) DO NOTHING
+          params:
+            symbol: {input: symbol}
+            minute: {step: capture, output: minute}
+            price: {step: spot, output: price}
+        - id: window
+          kind: sql
+          when: {eq: [{input: symbol}, BTC]}
+          datasource: quotes
+          dialect: sqlite
+          # Rank canonical positive decimal strings by integer-part length, then digits.
+          # This preserves the ordering of fractional digits beyond binary64 precision.
+          sql: |
+            SELECT price AS max_price, :live AS current_price FROM prices
+            WHERE symbol = :symbol AND minute_bucket BETWEEN :minute - 14 AND :minute
+            ORDER BY length(price) - length(ltrim(price, '0123456789')) DESC, price COLLATE BINARY DESC
+            LIMIT 1
+          params:
+            symbol: {input: symbol}
+            minute: {step: capture, output: minute}
+            live: {step: spot, output: price}
+          column_types: {max_price: decimal, current_price: decimal}
+          assertions: [{actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}]
+          exports:
+            max_price: {projection: {kind: cell, row: 0, column: max_price}}
+            current_price: {projection: {kind: cell, row: 0, column: current_price}}
+        - id: bark
+          kind: http
+          when:
+            and:
+              - {eq: [{input: symbol}, BTC]}
+              - gt: [{calc: "round(window.max_price / window.current_price, 4)"}, {calc: "1.02"}]
+          method: POST
+          url: {input: bark_url}
+          body:
+            kind: json
+            value:
+              object:
+                title: BTC price alert
+                body:
+                  concat: ["BTC current ", {step: window, output: current_price}, ", max ", {step: window, output: max_price}, ", ratio ", {calc: "round(window.max_price / window.current_price, 4)"}]
+          checks: [{kind: status, equals: 200}]
+      exports:
+        - {name: prices, collect: {step: spot, name: price}}
+        - {name: maxima, collect: {step: window, name: max_price}}
+  outputs:
+    - {name: run_at_ms, value: {step: capture, output: at_ms}}
+    - {name: minute_bucket, value: {step: capture, output: minute}}
+    - {name: spot_prices, value: {step: sample, output: prices}}
+    - {name: btc_maxima, value: {step: sample, output: maxima}}

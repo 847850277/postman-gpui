@@ -45,3 +45,15 @@ pub use model::{
 pub use plan::FlowPlan;
 pub use runtime::{execute_flow, is_builtin_variable, FlowError, FlowSessionEnvironment};
 pub use validation::{validate_definition_name, validate_json_path, validate_response_status};
+
+/// HTTP protocol primitives shared with typed flow hosts. Checks accept a host-resolved
+/// expectation; JSONPath compilation, signing and inspection use the same v1 implementations.
+pub mod protocol {
+    pub use crate::inspection::HttpInspector;
+    pub use crate::json_path::JsonPath;
+    pub use crate::model::validate_signature_param;
+    pub use crate::plan::CompiledCheck;
+    pub use crate::runtime::{
+        evaluate_check, evaluate_error_check, inspect_check, sign_request, CheckResult,
+    };
+}

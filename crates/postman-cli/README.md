@@ -1,8 +1,6 @@
 # postman-cli
 
-`postman-cli` is the UI-free host for `.http` files and native `.http.yml` flows. The binary is
-`postman-g`. Both file kinds compile to a `postman-flow` plan and run through the shared
-`postman-http` / `postman-request` transport.
+`postman-g` runs plain HTTP files, HTTP v1 documents and multi-domain v2 flows. All domain compilation and execution use the shared flow library. [Multi-domain DSL and reference flows](../postman-flow/README.md)
 
 ## Installation
 
@@ -73,6 +71,40 @@ versioned machine-readable suite report, `--timeout-ms N` for a default request 
 `--no-follow-redirects` to return the first redirect response, or `-v`/`--verbose` for Flow debug
 logs on stderr. A passing file exits with code `0`, an assertion or transport failure exits with
 code `1`, and invalid CLI/file/compile input exits with code `2`.
+
+## Datasource profiles and reports
+
+```sh
+postman-g check flows/ --json
+postman-g check flows/ --datasources profiles.yaml
+postman-g run flows/controlled_batch_renewal.flow.yaml --check --datasources profiles.yaml
+postman-g run flows/controlled_batch_renewal.flow.yaml --datasources profiles.yaml --input host=http://127.0.0.1:8080 --json
+```
+
+Check mode accepts the document's credential-free datasource declarations on their own. A runtime profile must match the declared dialect, permit every declared write operation and table, and preserve any required sensitivity. A shared profile can grant additional permissions or mark more data sensitive. Each flow still enforces its own write policy. Run mode requires a profile for every declared datasource. The CLI compiles the whole suite before sending any requests or queries.
+
+Runtime configuration accepts YAML or JSON. Relative SQLite paths resolve against the configuration file's directory. MySQL accepts `url_env` or a literal `url`, held as a sensitive string. Profile files are applied in command-line order, followed by repeatable `--datasource 'name={profile}'` overrides. Later definitions replace earlier definitions of the same name. SQLite paths in inline overrides resolve against the working directory.
+
+```yaml
+datasources:
+  roster_db:
+    dialect: sqlite
+    path: data/roster.sqlite
+    write_policy: {update: true, table_allowlist: [roster]}
+  service_db:
+    dialect: sqlite
+    path: data/service.sqlite
+  quotes:
+    dialect: sqlite
+    path: data/quotes.sqlite
+    write_policy: {insert: true, table_allowlist: [prices]}
+  billing:
+    dialect: mysql
+    url_env: BILLING_DATABASE_URL
+    sensitive: true
+```
+
+Write permissions default to deny. A policy can specify `insert`, `update`, `delete`, `upsert` and `table_allowlist`. The v2 per-file JSON report includes `outcome`, step statuses and loop paths, sanitized failures, outputs and redacted output names. Recovered iteration failures yield `completed_with_errors` and retain the declared outputs. Exit code 0 indicates a successful check or execution, 1 an execution failure, partial completion or cancellation, and 2 an argument, configuration, file or static compilation error.
 
 ## Supported `.http` subset
 

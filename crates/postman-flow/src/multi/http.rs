@@ -1,0 +1,545 @@
+use super::{expr::Expr, runtime::HttpSession};
+use common_flow as core;
+use core::{
+    DomainStep, FlowOutputs, FlowValue, FlowValueKind, Reads, StepContract, StepError,
+    ValueReference,
+};
+use futures::future::BoxFuture;
+use http_flow::{
+    protocol::{self, CompiledCheck, JsonPath},
+    ExpectedError, FlowEvent,
+};
+use postman_http::{
+    request::{HttpMethod, RedirectPolicy, Request, RequestBody, RequestOptions},
+    HttpError, HttpResponse,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Api {
+    #[serde(default)]
+    parameters: Vec<String>,
+    request: Template,
+}
+#[derive(Deserialize)]
+pub(super) struct Http {
+    #[serde(default)]
+    checks: Vec<Check>,
+    #[serde(default)]
+    exports: Vec<Export>,
+    #[serde(flatten)]
+    source: Source,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Inline(Box<Template>),
+    Api(Call),
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Call {
+    api: String,
+    #[serde(default)]
+    bindings: BTreeMap<String, Expr>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Template {
+    method: String,
+    url: Expr,
+    #[serde(default)]
+    headers: Vec<Header>,
+    #[serde(default)]
+    body: Body,
+    auth: Option<Auth>,
+    #[serde(default)]
+    options: Options,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Header {
+    name: Expr,
+    value: Expr,
+}
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Body {
+    None {},
+    Json { value: Expr },
+    JsonTemplate { value: Expr },
+    Raw { value: Expr },
+    File { value: Expr },
+    UrlEncoded { value: Expr },
+}
+impl Default for Body {
+    fn default() -> Self {
+        Self::None {}
+    }
+}
+#[derive(Clone, Copy)]
+enum BodyKind {
+    None,
+    Json,
+    JsonTemplate,
+    Raw,
+    File,
+    UrlEncoded,
+}
+#[derive(Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum Auth {
+    HmacSha256 {
+        secret: Expr,
+        #[serde(default = "signature")]
+        param: String,
+    },
+}
+fn signature() -> String {
+    "signature".into()
+}
+#[derive(Clone, Copy, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Options {
+    timeout_ms: Option<u64>,
+    redirect_policy: Option<Redirect>,
+    max_redirect_hops: Option<u32>,
+}
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Redirect {
+    Follow,
+    DoNotFollow,
+}
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Check {
+    Status { equals: u16 },
+    Redirects { equals: usize },
+    Error { equals: ExpectedError },
+    HeaderExists { name: String },
+    HeaderContains { name: String, equals: Expr },
+    BodyContains { equals: Expr },
+    Jsonpath { path: String, equals: Expr },
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    name: String,
+    path: String,
+    #[serde(default)]
+    sensitive: bool,
+}
+
+struct Domain {
+    reads: Reads,
+    executor: Arc<Executable>,
+}
+struct Executable {
+    id: String,
+    method: HttpMethod,
+    body: BodyKind,
+    headers: usize,
+    signature_param: Option<String>,
+    options: Options,
+    checks: Vec<CompiledCheck<(), ()>>,
+    exports: BTreeMap<String, (JsonPath, bool)>,
+}
+impl DomainStep for Domain {
+    fn compile(&self, _: &core::DiagnosticLocation) -> Result<StepContract, Vec<core::Diagnostic>> {
+        Ok(StepContract {
+            reads: self.reads.clone(),
+            writes: self
+                .executor
+                .exports
+                .iter()
+                .map(|(name, (_, sensitive))| {
+                    (
+                        name.clone(),
+                        core::OutputSpec {
+                            sensitive: *sensitive,
+                        },
+                    )
+                })
+                .collect(),
+            executor: self.executor.clone(),
+        })
+    }
+}
+
+pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), String> {
+    // Compile unused entries too, in their own parameter scope.
+    for (id, api) in apis {
+        http_flow::validate_definition_name(id)?;
+        let domain = Http {
+            source: Source::Inline(Box::new(api.request.clone())),
+            checks: vec![],
+            exports: vec![],
+        }
+        .compile(id, apis)?;
+        let mut definition = core::FlowDefinition::new(id);
+        definition.inputs = api
+            .parameters
+            .iter()
+            .map(core::FlowInputSpec::required)
+            .collect();
+        definition.steps.push(core::StepDefinition::new(
+            id,
+            core::StepAction::Domain(domain),
+        ));
+        core::compile_flow(&definition, &Default::default())
+            .map_err(|e| format!("apis.{id}: {}", e[0]))?;
+    }
+    Ok(())
+}
+impl Http {
+    pub(super) fn compile(
+        self,
+        id: &str,
+        apis: &BTreeMap<String, Api>,
+    ) -> Result<Arc<dyn DomainStep>, String> {
+        let (template, bindings) = match self.source {
+            Source::Inline(t) => (*t, None),
+            Source::Api(call) => {
+                let api = apis
+                    .get(&call.api)
+                    .ok_or_else(|| format!("unknown API '{}'", call.api))?;
+                if api.parameters.iter().collect::<BTreeSet<_>>() != call.bindings.keys().collect()
+                {
+                    return Err("API bindings must match the declared parameters".into());
+                }
+                (
+                    api.request.clone(),
+                    Some(
+                        call.bindings
+                            .into_iter()
+                            .map(|(k, v)| (k, v.0))
+                            .collect::<BTreeMap<_, _>>(),
+                    ),
+                )
+            }
+        };
+        let mut reads = Reads::new();
+        let mut bind = |name: String, expr: Expr| {
+            let v = match &bindings {
+                None => expr.0,
+                Some(b) => ValueReference::Scope {
+                    bindings: b.clone(),
+                    value: Box::new(expr.0),
+                },
+            };
+            reads.insert(name, v);
+        };
+        let method = template
+            .method
+            .parse()
+            .map_err(|_| "unsupported HTTP method")?;
+        if let ValueReference::Literal(value) = &template.url.0 {
+            if !matches!(value.value(), FlowValueKind::String(s) if !s.trim().is_empty()) {
+                return Err("literal HTTP URL must be a nonempty string".into());
+            }
+        }
+        bind("url".into(), template.url);
+        let headers = template.headers.len();
+        for (i, h) in template.headers.into_iter().enumerate() {
+            bind(format!("header_{i}_name"), h.name);
+            bind(format!("header_{i}_value"), h.value);
+        }
+        let (body, body_expr) = match template.body {
+            Body::None {} => (BodyKind::None, None),
+            Body::Json { value } => (BodyKind::Json, Some(value)),
+            Body::JsonTemplate { value } => (BodyKind::JsonTemplate, Some(value)),
+            Body::Raw { value } => (BodyKind::Raw, Some(value)),
+            Body::File { value } => (BodyKind::File, Some(value)),
+            Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
+        };
+        if let Some(value) = body_expr {
+            bind("body".into(), value);
+        }
+        let signature_param = if let Some(Auth::HmacSha256 { param, secret }) = template.auth {
+            protocol::validate_signature_param(&param)?;
+            if !matches!(body, BodyKind::None | BodyKind::UrlEncoded) {
+                return Err("HMAC requires an empty or url_encoded body".into());
+            }
+            bind("hmac_key".into(), secret);
+            Some(param)
+        } else {
+            None
+        };
+        let mut checks = Vec::new();
+        for (i, c) in self.checks.into_iter().enumerate() {
+            let (check, expected) = match c {
+                Check::Status { equals } => {
+                    http_flow::validate_response_status(equals)?;
+                    (CompiledCheck::Status(equals), None)
+                }
+                Check::Redirects { equals } => (CompiledCheck::Redirects(equals), None),
+                Check::Error { equals } => (CompiledCheck::Error(equals), None),
+                Check::HeaderExists { name } => {
+                    http_flow::validate_definition_name(&name)?;
+                    (CompiledCheck::HeaderExists { name }, None)
+                }
+                Check::HeaderContains { name, equals } => {
+                    http_flow::validate_definition_name(&name)?;
+                    (
+                        CompiledCheck::HeaderContains { name, expected: () },
+                        Some(equals),
+                    )
+                }
+                Check::BodyContains { equals } => {
+                    (CompiledCheck::BodyContains { expected: () }, Some(equals))
+                }
+                Check::Jsonpath { path, equals } => (
+                    CompiledCheck::JsonValue {
+                        path: JsonPath::compile(&path)?,
+                        expected: (),
+                    },
+                    Some(equals),
+                ),
+            };
+            if let Some(value) = expected {
+                reads.insert(format!("check_{i}"), value.0);
+            }
+            checks.push(check);
+        }
+        let mut exports = BTreeMap::new();
+        for e in self.exports {
+            let path = JsonPath::compile(&e.path)?;
+            if exports.insert(e.name, (path, e.sensitive)).is_some() {
+                return Err("duplicate HTTP export".into());
+            }
+        }
+        Ok(Arc::new(Domain {
+            reads,
+            executor: Arc::new(Executable {
+                id: id.into(),
+                method,
+                headers,
+                body,
+                signature_param,
+                options: template.options,
+                checks,
+                exports,
+            }),
+        }))
+    }
+}
+
+pub(super) fn wire_value(v: &FlowValue) -> Value {
+    match v.value() {
+        FlowValueKind::Decimal(n) => Value::String(n.to_string()),
+        FlowValueKind::Int(n) => i64::try_from(*n)
+            .map(Value::from)
+            .or_else(|_| u64::try_from(*n).map(Value::from))
+            .unwrap_or_else(|_| Value::String(n.to_string())),
+        FlowValueKind::Timestamp { value, .. } => Value::String(value.to_rfc3339()),
+        FlowValueKind::Object(m) => {
+            Value::Object(m.iter().map(|(k, v)| (k.clone(), wire_value(v))).collect())
+        }
+        FlowValueKind::Array(a) => Value::Array(a.iter().map(wire_value).collect()),
+        _ => v.to_json(),
+    }
+}
+fn text_value(v: &FlowValue) -> String {
+    match wire_value(v) {
+        Value::String(s) => s,
+        v => v.to_string(),
+    }
+}
+impl Executable {
+    fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
+        let text = |name: &str| text_value(&inputs[name]);
+        let url = text("url");
+        if url.trim().is_empty() {
+            return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
+        }
+        let mut r = Request::new(self.method, url);
+        for i in 0..self.headers {
+            r.add_header(
+                text(&format!("header_{i}_name")),
+                text(&format!("header_{i}_value")),
+            );
+        }
+        r.body = match self.body {
+            BodyKind::None => RequestBody::None,
+            BodyKind::Json => RequestBody::Json(wire_value(&inputs["body"]).to_string()),
+            BodyKind::JsonTemplate => {
+                let body = text("body");
+                serde_json::from_str::<Value>(&body)
+                    .map_err(|_| StepError::new("HttpRequest", "invalid rendered JSON body"))?;
+                RequestBody::Json(body)
+            }
+            BodyKind::File => RequestBody::File(text("body").into()),
+            BodyKind::Raw => RequestBody::Raw(text("body")),
+            BodyKind::UrlEncoded => RequestBody::UrlEncoded(text("body")),
+        };
+        if let Some(param) = &self.signature_param {
+            protocol::sign_request(&mut r, &text("hmac_key"), param)
+                .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
+        }
+        Ok(r)
+    }
+    fn options(&self, mut options: RequestOptions, remaining: Option<u64>) -> RequestOptions {
+        if let Some(p) = self.options.redirect_policy {
+            options.redirect_policy = match p {
+                Redirect::Follow => RedirectPolicy::Follow,
+                Redirect::DoNotFollow => RedirectPolicy::DoNotFollow,
+            };
+        }
+        if let Some(n) = self.options.max_redirect_hops {
+            options.max_redirect_hops = n;
+        }
+        options.timeout_ms = self.options.timeout_ms.or(options.timeout_ms);
+        if let Some(ms) = remaining {
+            options.timeout_ms = Some(
+                options
+                    .timeout_ms
+                    .filter(|v| *v > 0)
+                    .unwrap_or(u64::MAX)
+                    .min(ms.max(1)),
+            );
+        }
+        options
+    }
+    async fn checks(
+        &self,
+        session: &mut HttpSession,
+        response: Result<&HttpResponse, &HttpError>,
+        cx: &mut core::StepContext<'_>,
+    ) -> Result<bool, StepError> {
+        let mut passed = true;
+        for (i, check) in self.checks.iter().enumerate() {
+            let result = match response {
+                Ok(r) => protocol::evaluate_check(check, r, || {
+                    Ok(wire_value(&cx.inputs[&format!("check_{i}")]))
+                }),
+                Err(e) => protocol::evaluate_error_check(check, e),
+            };
+            passed &= result.success;
+            session
+                .emit(FlowEvent::CheckFinished {
+                    step_id: self.id.clone(),
+                    check: cx.redact(&result.description),
+                    inspection: protocol::inspect_check(check, response.ok()),
+                    success: result.success,
+                    message: result.message.map(|message| cx.redact(&message)),
+                })
+                .await?;
+        }
+        Ok(passed)
+    }
+}
+impl core::StepExecutor for Executable {
+    fn execute<'a>(
+        &'a self,
+        mut cx: core::StepContext<'a>,
+    ) -> BoxFuture<'a, Result<FlowOutputs, StepError>> {
+        Box::pin(async move {
+            let mut session = cx
+                .resources
+                .get_mut::<HttpSession>()
+                .ok_or_else(|| StepError::new("HttpSession", "missing HTTP run hooks"))?
+                .clone();
+            let request = self.prepare(cx.inputs)?;
+            let inspection = {
+                let mut inspector = session.inspector.lock().expect("HTTP inspection");
+                for (name, v) in cx.inputs {
+                    inspector.observe(&wire_value(v), v.is_sensitive() || name == "hmac_key");
+                }
+                if let Some(param) = &self.signature_param {
+                    let encoded = request
+                        .body
+                        .as_text()
+                        .filter(|v| !v.is_empty())
+                        .and_then(|v| v.rsplit('&').next())
+                        .or_else(|| request.url.rsplit(['?', '&']).next());
+                    if let Some(value) = encoded
+                        .and_then(|v| v.split_once('='))
+                        .filter(|(k, _)| k == param)
+                        .map(|(_, v)| v)
+                    {
+                        inspector.observe(&Value::from(value), true);
+                    }
+                }
+                inspector.request(&request)
+            };
+            session
+                .emit(FlowEvent::RequestPrepared {
+                    step_id: self.id.clone(),
+                    inspection,
+                })
+                .await?;
+            let options = self.options(session.options, cx.remaining_ms);
+            let response = match session.request(request, options).await {
+                Ok(r) => r,
+                Err(e) => {
+                    if self
+                        .checks
+                        .iter()
+                        .any(|c| matches!(c, CompiledCheck::Error(_)))
+                    {
+                        let matched = self.checks(&mut session, Err(&e), &mut cx).await?;
+                        if matched && self.exports.is_empty() {
+                            return Ok(FlowOutputs::new());
+                        }
+                    }
+                    let mut failure = StepError::new("HttpTransport", "HTTP transport failed");
+                    failure.kind = match e {
+                        HttpError::Timeout { .. } => core::StepErrorKind::Timeout,
+                        HttpError::Cancelled => core::StepErrorKind::Cancelled,
+                        _ => core::StepErrorKind::Failure,
+                    };
+                    return Err(failure);
+                }
+            };
+            let json = serde_json::from_str::<Value>(&response.body).ok();
+            let (inspection, outputs) = {
+                let mut inspector = session.inspector.lock().expect("HTTP inspection");
+                if let Some(v) = &json {
+                    inspector.observe(v, false);
+                    for (name, (path, sensitive)) in &self.exports {
+                        if let Ok(value) = path.resolve(v) {
+                            inspector.observe(value, *sensitive || core::sensitive_name(name));
+                        }
+                    }
+                }
+                let inspection = inspector.response(&response);
+                let outputs = self
+                    .exports
+                    .iter()
+                    .map(|(name, (path, sensitive))| {
+                        let v = json
+                            .as_ref()
+                            .and_then(|r| path.resolve(r).ok())
+                            .ok_or_else(|| {
+                                StepError::new("HttpExport", "declared HTTP export is unavailable")
+                            })?;
+                        let sensitive = *sensitive || inspector.is_sensitive(name, v);
+                        let value = FlowValue::from_json(v.clone());
+                        let value = if sensitive { value.sensitive() } else { value };
+                        Ok((name.clone(), value))
+                    })
+                    .collect::<Result<FlowOutputs, StepError>>();
+                (inspection, outputs)
+            };
+            session
+                .emit(FlowEvent::ResponseReceived {
+                    step_id: self.id.clone(),
+                    status: response.status,
+                    elapsed_ms: response.elapsed_ms,
+                    inspection,
+                })
+                .await?;
+            if !self.checks(&mut session, Ok(&response), &mut cx).await? {
+                return Err(StepError::new("HttpCheck", "HTTP response check failed"));
+            }
+            outputs
+        })
+    }
+}

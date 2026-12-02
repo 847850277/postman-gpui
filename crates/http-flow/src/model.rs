@@ -274,7 +274,7 @@ pub enum AuthTemplate {
     HmacSha256 { secret: TextTemplate, param: String },
 }
 
-pub(crate) fn validate_signature_param(param: &str) -> Result<(), String> {
+pub fn validate_signature_param(param: &str) -> Result<(), String> {
     if param.is_empty()
         || !param
             .bytes()
