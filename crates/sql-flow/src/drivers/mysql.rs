@@ -39,10 +39,15 @@ impl MySqlPool {
     }
 
     pub async fn acquire(&self) -> Result<MySqlLease, StepError> {
-        let idle = lock(&self.state).idle.pop();
-        let connection = if let Some(connection) = idle {
-            connection
-        } else {
+        let connection = loop {
+            let idle = lock(&self.state).idle.pop();
+            if let Some(mut connection) = idle {
+                // The server may have closed an idle session. Check before sending user SQL.
+                if connection.ping().await.is_ok() {
+                    break connection;
+                }
+                continue;
+            }
             let opts = self.opts.clone().ok_or_else(|| {
                 error("SqlConfiguration", "invalid MySQL connection configuration")
             })?;
@@ -57,7 +62,7 @@ impl MySqlPool {
                 .query_drop("SET autocommit = 1")
                 .await
                 .map_err(|_| driver_error())?;
-            connection
+            break connection;
         };
         lock(&self.state).acquired();
         Ok(MySqlLease {
@@ -547,6 +552,34 @@ mod tests {
             Value::Bytes(b"123456789012.12340000".to_vec())
         );
     }
+    #[tokio::test]
+    async fn mysql_replaces_a_disconnected_idle_session_before_checkout() {
+        let Ok(url) = std::env::var("SQL_FLOW_TEST_MYSQL_URL") else {
+            eprintln!("MySQL test skipped: SQL_FLOW_TEST_MYSQL_URL is unset");
+            return;
+        };
+        let mut admin = Conn::new(Opts::from_url(&url).unwrap()).await.unwrap();
+        let pool = MySqlPool::new(SensitiveString::new(url));
+        let lease = pool.acquire().await.unwrap();
+        let idle_id = lease.connection.as_ref().unwrap().id();
+        drop(lease);
+        let reused = pool.acquire().await.unwrap();
+        assert_eq!(reused.connection.as_ref().unwrap().id(), idle_id);
+        drop(reused);
+
+        admin
+            .query_drop(format!("KILL CONNECTION {idle_id}"))
+            .await
+            .unwrap();
+        let mut next = pool.acquire().await.unwrap();
+        let conn = next.connection.as_mut().unwrap();
+        assert_ne!(conn.id(), idle_id);
+        assert_eq!(
+            conn.query_first::<u64, _>("SELECT 42").await.unwrap(),
+            Some(42)
+        );
+    }
+
     #[tokio::test]
     async fn mysql_engine_rejects_writes_in_read_only_transaction_without_ast() {
         let Ok(url) = std::env::var("SQL_FLOW_TEST_MYSQL_URL") else {

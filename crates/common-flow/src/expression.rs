@@ -52,6 +52,18 @@ impl ValueReference {
     pub fn object<K: Into<String>>(items: impl IntoIterator<Item = (K, Self)>) -> Self {
         Self::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
+
+    /// Resolve a valid expression only if it is independent of session inputs,
+    /// outputs, built-ins and iteration failures. Defaults are never assumed.
+    /// Dynamic or invalid expressions return `None` and retain runtime evaluation.
+    pub fn constant_value(&self) -> Option<FlowValue> {
+        let mut analysis = Analysis::default();
+        analysis.value(self, 0).ok()?;
+        if !analysis.references.is_empty() || analysis.iteration_failures {
+            return None;
+        }
+        self.evaluate(&ConstantResolver).ok()
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextTemplate {
@@ -114,6 +126,7 @@ pub(crate) struct Analysis {
     pub(crate) scope_depth: usize,
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
+    pub(crate) iteration_failures: bool,
 }
 impl Analysis {
     fn calc(&mut self, expr: &Expression) {
@@ -176,6 +189,7 @@ impl Analysis {
                 inner.value(value, depth)?;
                 self.scope_depth -= 1;
                 self.sensitive |= inner.sensitive;
+                self.iteration_failures |= inner.iteration_failures;
                 for reference in inner.references {
                     match &reference {
                         Reference::Input(name) | Reference::Symbol(name)
@@ -194,7 +208,7 @@ impl Analysis {
                     }
                 }
             }
-            ValueReference::IterationFailures => {}
+            ValueReference::IterationFailures => self.iteration_failures = true,
             ValueReference::Calc(expr) => self.calc(expr),
             ValueReference::String(text) => {
                 self.text(text, if self.legacy { 0 } else { depth + 1 })?
@@ -252,6 +266,19 @@ pub(crate) trait Resolver {
         self.sensitive(reference)
     }
     fn failures(&self) -> FlowValue;
+}
+
+struct ConstantResolver;
+impl Resolver for ConstantResolver {
+    fn resolve(&self, _: &Reference) -> Result<FlowValue, String> {
+        Err("constant expression cannot reference runtime values".into())
+    }
+    fn sensitive(&self, _: &Reference) -> bool {
+        false
+    }
+    fn failures(&self) -> FlowValue {
+        unreachable!("constant analysis excludes iteration failures")
+    }
 }
 impl ValueReference {
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<FlowValue, String> {

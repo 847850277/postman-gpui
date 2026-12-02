@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
 
 use postman_http::request::{HttpMethod, RedirectPolicy};
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,7 @@ impl FlowInputSpec {
 #[derive(Clone, Default, PartialEq)]
 pub struct FlowInputs {
     pub(crate) values: BTreeMap<String, Value>,
+    pub(crate) sensitive: BTreeSet<String>,
 }
 
 impl fmt::Debug for FlowInputs {
@@ -55,7 +59,16 @@ impl FlowInputs {
     }
 
     pub fn insert(&mut self, name: impl Into<String>, value: impl Into<Value>) {
-        self.values.insert(name.into(), value.into());
+        let name = name.into();
+        self.sensitive.remove(&name);
+        self.values.insert(name, value.into());
+    }
+
+    /// Supply a secret for this session, independently of the plan's input declaration.
+    pub fn insert_sensitive(&mut self, name: impl Into<String>, value: impl Into<Value>) {
+        let name = name.into();
+        self.insert(name.clone(), value);
+        self.sensitive.insert(name);
     }
 
     pub fn with(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
@@ -70,14 +83,19 @@ impl FlowInputs {
 
     /// Drop bindings the plan did not declare so a mixed suite can share CLI flags.
     pub fn declared_only(&self, declared: impl Fn(&str) -> bool) -> Self {
-        Self {
-            values: self
-                .values
-                .iter()
-                .filter(|(name, _)| declared(name.as_str()))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
-        }
+        let values: BTreeMap<_, _> = self
+            .values
+            .iter()
+            .filter(|(name, _)| declared(name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        let sensitive = self
+            .sensitive
+            .iter()
+            .filter(|name| values.contains_key(*name))
+            .cloned()
+            .collect();
+        Self { values, sensitive }
     }
 }
 

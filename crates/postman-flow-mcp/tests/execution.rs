@@ -390,6 +390,88 @@ async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
     assert!(error.contains("StepLimitExceeded"));
 }
 
+#[tokio::test]
+async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = Connection::open(temp.path().join("data.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE t(id INTEGER)").unwrap();
+    let write = json!({"insert":true,"table_allowlist":["t"]});
+    let server = configured(
+        temp.path(),
+        &json!({
+            "http_allowlist":[{"schemes":["https"],"host":"ok.test"}],
+            "datasources":{"db":{"dialect":"sqlite","path":"data.sqlite","write_policy":write}}
+        }),
+    );
+    for api_call in [false, true] {
+        let mut step = http("https://ok.test");
+        step["method"] = json!("POST");
+        step["body"] = json!({"kind":"json_template","value":"{private-body-canary"});
+        let mut doc = draft(json!([
+            {"id":"insert","kind":"sql","datasource":"db","dialect":"sqlite",
+             "mode":"write","sql":"INSERT INTO t VALUES (1)"},
+            step
+        ]));
+        doc["datasources"] = json!({"db":{"dialect":"sqlite","write_policy":write}});
+        let field = if api_call {
+            doc["apis"] = json!({"post":{"parameters":["body"],"request":{
+                "method":"POST","url":"https://ok.test",
+                "body":{"kind":"json_template","value":{"input":"body"}}
+            }}});
+            doc["flow"]["steps"][1] = json!({
+                "id":"fetch","kind":"http","api":"post",
+                "bindings":{"body":"{private-body-canary"}
+            });
+            "flow.steps[1].bindings"
+        } else {
+            "flow.steps[1].body.value"
+        };
+        let source = FlowSource {
+            document: Some(serde_json::from_value(doc.clone()).unwrap()),
+            ..Default::default()
+        };
+        let validation = server.validate_flow(Parameters(source)).unwrap().0;
+        assert!(!validation.valid);
+        assert_eq!(validation.diagnostics.len(), 1);
+        assert_eq!(validation.diagnostics[0].code, "InvalidRequest");
+        assert_eq!(validation.diagnostics[0].location.field, field);
+        assert_eq!(
+            validation.diagnostics[0].location.step_id.as_deref(),
+            Some("fetch")
+        );
+        assert!(!serde_json::to_string(&validation)
+            .unwrap()
+            .contains("private-body-canary"));
+
+        let save_error = server
+            .create_flow(Parameters(CreateFlowArguments {
+                path: "rejected.flow.yaml".into(),
+                document: serde_json::from_value(doc.clone()).unwrap(),
+                overwrite: false,
+            }))
+            .err()
+            .unwrap();
+        assert!(!temp.path().join("rejected.flow.yaml").exists());
+        let mock = Script::default();
+        let run_error = server
+            .run_with_transport(args(json!({"document":doc})), mock.clone())
+            .await
+            .err()
+            .unwrap();
+        for error in [save_error, run_error] {
+            assert!(error.contains("InvalidRequest"));
+            assert!(error.contains(field));
+            assert!(!error.contains("private-body-canary"));
+        }
+        assert_eq!(mock.calls(), 0);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
 #[derive(Default, Clone)]
 struct Stall(Arc<std::sync::atomic::AtomicBool>);
 impl HttpTransport for Stall {

@@ -4,8 +4,8 @@ use crate::{
     model::*,
 };
 use common_flow::{
-    DirtyResource, FlowInputs, FlowOutputs, IterationFailure, ResourceBag, RunHooks, RunOutcome,
-    RunResource, StepContext, StepError, StepExecutor,
+    DirtyResource, FlowInputs, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource,
+    StepContext, StepError, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -130,6 +130,7 @@ struct Transaction {
     datasource: String,
     mode: ExecutionMode,
     dry_run: bool,
+    failures_at_begin: usize,
     failed: bool,
     lease: DirtyResource<Lease>,
 }
@@ -138,22 +139,22 @@ struct RunState {
     transactions: BTreeMap<String, Transaction>,
 }
 impl RunState {
-    fn observe_failures(&mut self, failures: &[IterationFailure]) {
-        if !failures.is_empty() {
-            for tx in self.transactions.values_mut() {
-                tx.failed = true;
-            }
-        }
-    }
-
-    fn arm_query(&mut self, d: &SqlStepDefinition) -> Result<(), StepError> {
+    fn arm_query(
+        &mut self,
+        d: &SqlStepDefinition,
+        run_failure_count: usize,
+    ) -> Result<(), StepError> {
         if let Some(id) = &d.transaction {
             let tx = self
                 .transactions
                 .get_mut(id)
                 .ok_or_else(|| guard_error("SqlTransaction"))?;
             let was_failed = std::mem::replace(&mut tx.failed, true);
-            if was_failed || tx.datasource != d.datasource || tx.mode != d.mode {
+            if was_failed
+                || run_failure_count != tx.failures_at_begin
+                || tx.datasource != d.datasource
+                || tx.mode != d.mode
+            {
                 return Err(guard_error("SqlTransaction"));
             }
         } else if let Some(tx) = self
@@ -326,8 +327,7 @@ impl StepExecutor for CompiledQuery {
         Box::pin(async move {
             let d = &self.definition;
             let state = state(cx.resources)?;
-            state.observe_failures(cx.failures);
-            state.arm_query(d)?;
+            state.arm_query(d, cx.run_failure_count)?;
             let profile = state
                 .profiles
                 .get(&d.datasource)
@@ -374,7 +374,6 @@ impl StepExecutor for CompiledTransaction {
         Box::pin(async move {
             let d = &self.0;
             let state = state(cx.resources)?;
-            state.observe_failures(cx.failures);
             let profile = state
                 .profiles
                 .get(&d.datasource)
@@ -402,6 +401,7 @@ impl StepExecutor for CompiledTransaction {
                             datasource: d.datasource.clone(),
                             mode: d.mode,
                             dry_run: d.dry_run,
+                            failures_at_begin: cx.run_failure_count,
                             failed: false,
                             lease,
                         },
@@ -419,7 +419,7 @@ impl StepExecutor for CompiledTransaction {
                         .transactions
                         .remove(&d.transaction)
                         .expect("checked transaction");
-                    let failed = tx.failed;
+                    let failed = tx.failed || cx.run_failure_count != tx.failures_at_begin;
                     let commit = d.action == TransactionAction::Commit && !tx.dry_run && !failed;
                     finish(&mut tx.lease, commit).await?;
                     if failed && d.action == TransactionAction::Commit {

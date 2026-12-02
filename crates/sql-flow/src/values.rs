@@ -121,6 +121,9 @@ fn compare(a: &FlowValueKind, b: &FlowValueKind) -> Option<Ordering> {
         (FlowValueKind::Int(a), FlowValueKind::Decimal(b)) => Some(BigDecimal::from(*a).cmp(b)),
         (FlowValueKind::Decimal(a), FlowValueKind::Int(b)) => Some(a.cmp(&BigDecimal::from(*b))),
         (FlowValueKind::String(a), FlowValueKind::String(b)) => Some(a.cmp(b)),
+        (FlowValueKind::Timestamp { value: a, .. }, FlowValueKind::Timestamp { value: b, .. }) => {
+            Some(a.cmp(b))
+        }
         _ => None,
     }
 }

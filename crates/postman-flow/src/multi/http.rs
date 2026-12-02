@@ -359,6 +359,33 @@ impl Http {
                 "Choose a method listed in the HTTP schema.",
             )
         })?;
+        if let Body::JsonTemplate { value } = &template.body {
+            let value = match &bindings {
+                Some(bindings) => ValueReference::Scope {
+                    bindings: bindings.clone(),
+                    value: Box::new(value.clone().into_ref()),
+                },
+                None => value.clone().into_ref(),
+            };
+            if value
+                .constant_value()
+                .is_some_and(|value| serde_json::from_str::<Value>(&text_value(&value)).is_err())
+            {
+                let field = if bindings.is_some() {
+                    "bindings"
+                } else {
+                    "body.value"
+                };
+                return Err(at
+                    .child(field)
+                    .error(
+                        "InvalidRequest",
+                        "literal JSON template is not valid JSON",
+                        "Supply a valid JSON value or correct the template.",
+                    )
+                    .into());
+            }
+        }
         let url = template.url.into_ref();
         if let ValueReference::Literal(value) = &url {
             if !matches!(value.value(), FlowValueKind::String(s) if !s.trim().is_empty()) {
@@ -523,6 +550,39 @@ fn text_value(v: &FlowValue) -> String {
         v => v.to_string(),
     }
 }
+
+// Request encoding turns Decimal into strings; JSON assertions must retain the
+// number/string distinction and compare numbers without an f64 round-trip.
+fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
+    match expected.value() {
+        FlowValueKind::Int(_) | FlowValueKind::Decimal(_) => {
+            if !actual.is_number() {
+                return false;
+            }
+            let actual = FlowValue::from_json(actual.clone());
+            match (actual.value(), expected.value()) {
+                (FlowValueKind::Int(a), FlowValueKind::Int(b)) => a == b,
+                (FlowValueKind::Decimal(a), FlowValueKind::Decimal(b)) => a == b,
+                (FlowValueKind::Int(a), FlowValueKind::Decimal(b)) => b.cmp(&(*a).into()).is_eq(),
+                (FlowValueKind::Decimal(a), FlowValueKind::Int(b)) => a.cmp(&(*b).into()).is_eq(),
+                _ => false,
+            }
+        }
+        FlowValueKind::Array(expected) => actual.as_array().is_some_and(|actual| {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected).all(|(a, b)| json_matches(a, b))
+        }),
+        FlowValueKind::Object(expected) => actual.as_object().is_some_and(|actual| {
+            actual.len() == expected.len()
+                && expected.iter().all(|(name, value)| {
+                    actual
+                        .get(name)
+                        .is_some_and(|actual| json_matches(actual, value))
+                })
+        }),
+        _ => actual == &wire_value(expected),
+    }
+}
 impl Executable {
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
         let text = |name: &str| text_value(&inputs[name]);
@@ -586,11 +646,17 @@ impl Executable {
     ) -> Result<bool, StepError> {
         let mut passed = true;
         for (i, check) in self.checks.iter().enumerate() {
-            let result = match response {
-                Ok(r) => protocol::evaluate_check(check, r, || {
+            let result = match (response, check) {
+                (Ok(r), CompiledCheck::JsonValue { path, .. }) => {
+                    protocol::evaluate_json_check(path, r, || {
+                        let expected = &cx.inputs[&format!("check_{i}")];
+                        Ok(move |actual: &Value| json_matches(actual, expected))
+                    })
+                }
+                (Ok(r), _) => protocol::evaluate_check(check, r, || {
                     Ok(wire_value(&cx.inputs[&format!("check_{i}")]))
                 }),
-                Err(e) => protocol::evaluate_error_check(check, e),
+                (Err(e), _) => protocol::evaluate_error_check(check, e),
             };
             passed &= result.success;
             session

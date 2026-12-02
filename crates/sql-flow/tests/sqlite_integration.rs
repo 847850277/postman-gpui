@@ -1211,3 +1211,116 @@ async fn named_markers_execute_in_occurrence_order_and_decimal_affinity_loss_is_
     assert_eq!(report.outcome, RunOutcome::Failed);
     assert_eq!(report.failures[0].code, "SqlType");
 }
+
+fn continue_once(steps: Vec<StepDefinition>) -> StepDefinition {
+    StepDefinition::new(
+        "batch",
+        StepAction::ForEach(ForEachDefinition {
+            items: ValueReference::array([ValueReference::literal(1_i64)]),
+            item_name: "item".into(),
+            index_name: None,
+            max_iterations: 1,
+            on_error: LoopErrorPolicy::Continue,
+            steps,
+            collect: vec![],
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_kernel_failure_at_the_end_of_a_loop_prevents_an_outer_commit() {
+    let fixture = Fixture::new();
+    let mut plan = transaction_flow(&fixture, None, false);
+    let invalid = ValueReference::Calc(
+        common_flow::calc::Expression::parse_decimal("1 / 0", Default::default()).unwrap(),
+    );
+    let guarded = sql("guarded", enlisted(fixture.insert(3)), &fixture.runtime)
+        .when(ConditionExpr::Eq(invalid, ValueReference::literal(0_i64)));
+    plan.steps.push(continue_once(vec![guarded]));
+    plan.steps.push(tx(
+        "commit",
+        TransactionAction::Commit,
+        ExecutionMode::ReadOnly,
+        false,
+        SqlDialect::Sqlite,
+        &fixture.runtime,
+    ));
+
+    let (_, report) = run(&plan, &fixture.runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Failed);
+    assert_eq!(
+        report
+            .failures
+            .iter()
+            .map(|f| f.code.as_str())
+            .collect::<Vec<_>>(),
+        ["ConditionFailed", "SqlTransactionFailed"]
+    );
+    assert_eq!(fixture.count(), 0);
+}
+
+#[tokio::test]
+async fn a_handled_failure_before_begin_does_not_poison_a_new_transaction() {
+    let fixture = Fixture::new();
+    let runtime = &fixture.runtime;
+    let mut earlier = query("SELECT 1", SqlDialect::Sqlite);
+    earlier
+        .assertions
+        .push(assert_eq_projection(Projection::Scalar, 2_i64));
+    let plan = flow(vec![continue_once(vec![
+        sql("earlier", earlier, runtime),
+        tx(
+            "begin",
+            TransactionAction::Begin,
+            ExecutionMode::Write,
+            false,
+            SqlDialect::Sqlite,
+            runtime,
+        ),
+        sql("insert", enlisted(fixture.insert(1)), runtime),
+        tx(
+            "commit",
+            TransactionAction::Commit,
+            ExecutionMode::ReadOnly,
+            false,
+            SqlDialect::Sqlite,
+            runtime,
+        ),
+    ])]);
+    let (_, report) = run(&plan, runtime).await;
+    assert_eq!(report.outcome, RunOutcome::CompletedWithErrors);
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].code, "SqlAssertion");
+    assert_eq!(fixture.count(), 1);
+}
+
+#[tokio::test]
+async fn timestamp_assertions_compare_instants_with_different_offsets_and_zone_labels() {
+    let fixture = Fixture::new();
+    let mut read = query(
+        "SELECT '2025-06-10 12:00:00.123456' AS stamp",
+        SqlDialect::Sqlite,
+    );
+    read.column_types
+        .insert("stamp".into(), ColumnType::Timestamp);
+    for (predicate, expected) in [
+        (Predicate::Eq, "2025-06-10T20:00:00.123456+08:00"),
+        (Predicate::Gt, "2025-06-10T12:00:00.123455999Z"),
+        (Predicate::Lt, "2025-06-10T12:00:00.123456001Z"),
+    ] {
+        read.assertions.push(SqlAssertion {
+            actual: Projection::Scalar,
+            predicate,
+            expected: SqlValueRef::literal(FlowValue::new(FlowValueKind::Timestamp {
+                value: chrono::DateTime::parse_from_rfc3339(expected).unwrap(),
+                timezone: None,
+            })),
+        });
+    }
+    let (_, report) = run(
+        &flow(vec![sql("read", read, &fixture.runtime)]),
+        &fixture.runtime,
+    )
+    .await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+}
