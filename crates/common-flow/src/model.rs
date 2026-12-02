@@ -45,6 +45,8 @@ pub struct StepContext<'a> {
     pub resources: &'a mut ResourceBag,
     /// Structured, already-redacted failures in the current iteration.
     pub failures: &'a [IterationFailure],
+    /// Total failures recorded since the run started, including completed loop iterations.
+    pub run_failure_count: usize,
     /// Remaining enclosing-loop deadline, independent of any domain timeout.
     pub remaining_ms: Option<u64>,
     pub(crate) redact: &'a (dyn Fn(&str) -> String + Sync),

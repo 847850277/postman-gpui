@@ -1,0 +1,299 @@
+# sql-flow
+
+SQL domain adapter for `common-flow` (Issue #270 / Epic #267). SQLite and MySQL
+8.4 are built in. There are no HTTP, UI, OpenSSL, or native TLS dependencies.
+The crate forbids unsafe code. Compilation is synchronous, pure, and performs no
+connection or credential lookup.
+
+## Host integration
+
+1. Construct a `SqlRuntime` from named `DatasourceProfile`s at runtime. Get
+   credentials from environment variables, a secret store, or sensitive host
+   inputs. Never put DSNs/passwords in a SQL step definition.
+2. Pass its credential-free `SqlCompileCatalog` (or independently assembled
+   `DatasourceProfileSpec` metadata) to `SqlStep::new` / `TransactionStep::new`.
+3. Embed those domain steps in `common_flow::StepDefinition`, then `compile_flow`.
+4. Install `Arc::new(runtime)` as `FlowSessionEnvironment::hooks`, then execute.
+   A multi-domain host can delegate both lifecycle methods from its composite
+   hooks. The current kernel calls this trait `RunHooks`; its timestamp variant
+   is `FlowValueKind::Timestamp { value, timezone }`.
+
+```rust
+use common_flow::{DomainStep, DiagnosticLocation};
+use sql_flow::*;
+use std::{collections::BTreeMap, sync::Arc};
+
+// Metadata only: no file is opened by this example or by compilation.
+let catalog = Arc::new(SqlCompileCatalog { profiles: BTreeMap::from([
+    ("analytics".into(), DatasourceProfileSpec {
+        dialect: SqlDialect::Sqlite,
+        write_policy: WritePolicy::default(),
+        sensitive: false,
+    })
+]) });
+let mut definition = SqlStepDefinition::new("analytics", SqlDialect::Sqlite,
+    "SELECT :customer AS customer");
+definition.params = SqlParams::Named(BTreeMap::from([
+    ("customer".into(), common_flow::ValueReference::input("customer_id").into())
+]));
+let contract = SqlStep::new(definition, catalog)
+    .compile(&DiagnosticLocation::root("step")).unwrap();
+assert_eq!(contract.reads.len(), 1);
+assert!(contract.writes.contains_key("rows"));
+```
+
+`SqlValueRef::Native` accepts every common-flow `ValueReference`, including array,
+object, text, coalesce and calc expressions. The SQL executor asks the kernel to
+resolve each declared parameter and assertion expectation once per step, after
+checking enlistment. Assertions accept compound values. Driver parameters accept
+scalar values.
+
+## YAML model
+
+Deserialize `SqlStepDefinition` with serde/YAML. Hosts own the surrounding flow
+schema. Unknown fields (including credential fields) are rejected.
+
+```yaml
+datasource: analytics
+dialect: sqlite                 # sqlite | mysql; must match catalog and runtime
+sql: SELECT id, amount FROM invoices WHERE customer_id = :customer
+params:
+  customer: {input: customer_id}
+mode: read_only                 # default; write must be explicit
+dry_run: false                  # default
+exports:
+  invoice_ids:
+    projection: {kind: column, column: id}
+  amount:
+    projection: {kind: cell, row: 0, column: amount}
+    sensitive: true
+assertions:
+  - actual: {kind: row_count}
+    predicate: gte
+    expected: {literal: 1}
+```
+
+Named parameters use `:name`, `@name` or `$name`, with ASCII letters/underscore
+followed by letters/digits/underscore. All three prefixes refer to the same name.
+Repeated names bind repeatedly in SQL occurrence order. A mapping supplies each
+unique name once. Positional `?` uses a params array in occurrence order. Mixing
+styles, numbered `?1`, missing/extra bindings, and MySQL session variables are
+rejected. Rewriting preserves quoted literals/identifiers and removes comments;
+quoted parameter-like text is never rewritten. Executable/nested comments and
+ambiguous backslash quoting are rejected. Use bound values for escaped strings.
+Raw `{{...}}` markers are rejected even in literals/comments.
+
+Value objects are `{input: name}`, `{step: earlier_id, output: name}`,
+`{literal: <ordinary JSON>}`, `{typed: <common-flow typed JSON>}`,
+`{coalesce: [<value objects>]}`, or `{calc: "balance * 2"}`. Calc uses the kernel's
+Decimal mode. Sensitive runtime inputs are preferable to typed secret literals.
+`sql_step_schema_json()` supplies a zero-extra-dependency JSON Schema fragment;
+when embedding it, hoist its `$defs` or rebase its local `$ref` pointers.
+
+Every query step exports `rows` (array of objects), `first_row`, `scalar` (first
+column in SQL result order), `row_count` (returned rows), and `affected_rows`
+(driver DML count, zero for SELECT). Empty first-row/scalar results are Null.
+Named projections additionally support `row {index}`, `column {column}`, and
+`cell {row, column}`. Missing rows produce Null; unknown columns fail. Duplicate
+column names fail: use SQL aliases. Results are bounded to 10,000 rows; use LIMIT
+or aggregates. `COUNT`, `MAX`, `MIN`, `SUM`, and `AVG` are supported.
+Assertions use those projections with `eq/ne/gt/gte/lt/lte` and a bound expected
+expression. Numeric Int/Decimal comparison is exact. Timestamp assertions compare
+instants at nanosecond precision across offsets and optional timezone labels.
+Failure returns the stable `SqlAssertion` error code without embedding actual/expected values.
+
+## Guardrails and write policy
+
+Read-only is checked against a dialect-specific sqlparser AST at compilation and
+again before execution. Only a single SELECT/query or explicitly permitted DML
+statement is accepted. Nested DML, SELECT INTO, locking reads, administrative
+statements, DDL, PRAGMA, ATTACH/DETACH, transaction SQL, and unapproved functions
+are rejected. Scalar/aggregate functions have a conservative built-in allowlist
+in `compiler.rs`; arbitrary UDFs and table functions are not accepted.
+
+DB enforcement is independent: SQLite uses `PRAGMA query_only = ON` in a scoped
+transaction; MySQL uses `START TRANSACTION READ ONLY`. Tests bypass AST validation
+to verify the engine rejects writes. Read-only SQL steps cannot enlist in a write
+transaction: their mode must match the begin step, preserving both enforcement
+layers. SELECT in a write transaction therefore also declares `mode: write`.
+
+`WritePolicy` denies everything by default:
+
+```yaml
+insert: true
+update: false
+delete: false
+upsert: false
+table_allowlist: [invoices, billing.payments]
+```
+
+The catalog, runtime profile, and optional step policy must all permit the write.
+Each allowlist entry matches the complete target name, including any schema.
+SQLite ignores ASCII case. MySQL requires exact case for both schema and table,
+so an entry of `App.Items` permits only that spelling, including when quoted.
+System schema names and the `sqlite_` prefix are blocked in every ASCII case
+in both dialects. A dot inside a quoted identifier is also blocked.
+UPDATE/DELETE must target a single table and include WHERE. Joins, multi-target
+writes, and wildcard permissions are unsupported.
+A WHERE clause is a supplementary check and can still match every row.
+
+Plain INSERT fails on a conflict. SQLite `INSERT OR IGNORE` / `ON CONFLICT DO
+NOTHING` and MySQL `INSERT IGNORE` provide no-overwrite behavior. MySQL IGNORE
+also has its server-defined warning/coercion semantics; use a suitable SQL mode.
+`ON DUPLICATE KEY UPDATE` / `ON CONFLICT DO UPDATE` can overwrite data and require
+all of `insert`, `update`, and `upsert`. Even a self-assignment upsert requires
+these permissions. REPLACE/INSERT OR REPLACE is forbidden.
+
+**Least-privilege database roles are the primary write boundary.** Static checks
+cannot constrain triggers, views, stored database behavior, WHERE selectivity,
+or compromised schema objects. MySQL rollback guarantees require transactional
+InnoDB tables; do not grant flow roles access to nontransactional write targets.
+
+## Explicit transactions, cleanup, and dry runs
+
+Ordinary write steps use driver autocommit. The runtime never wraps the flow or
+HTTP calls in a transaction. An explicit transaction uses separate
+`TransactionStepDefinition`s (also serde-deserializable):
+
+```yaml
+# begin step
+ datasource: billing
+ dialect: mysql
+ transaction: invoice_batch
+ action: begin
+ mode: write
+ isolation: repeatable_read      # serializable (default), read_committed, repeatable_read
+ dry_run: false
+```
+
+Every participating SQL step declares `transaction: invoice_batch`, the same
+`datasource`, and the same `mode`. End with another transaction step specifying
+`action: commit` or `action: rollback`, the datasource/dialect/scope, and no begin
+options. SQLite supports only serializable isolation. Scope IDs are unique per
+run; each datasource can have at most one active transaction. Other datasources
+can have independent scopes. Nested/duplicate begins, unknown scopes, wrong
+profiles/modes, and implicit enlistment are rejected at runtime. A single domain
+compiler cannot prove transaction ordering across arbitrary kernel loops/guards;
+these state-machine checks are intentionally enforced by the run resource.
+
+An enlisted step arms its transaction before runtime validation or expression
+resolution. A failed guard, binding, query, projection or assertion leaves the
+transaction failed. Later enlisted steps reject it, even in a new
+`on_error: continue` iteration. Commit rolls it back with `SqlTransactionFailed`.
+An attempt at implicit enlistment also fails the active transaction. A scope
+records the run's failure count at begin. Any kernel failure during its lifetime
+prevents commit, even across loop iterations. A scope opened after a handled
+failure can commit. Graceful finish, failure and `stream.cancel().await`
+clean up every unclosed transaction. Successful
+runs with unclosed scopes become `SqlUnclosedTransaction` failures after rollback.
+An explicit commit is immediate and cannot be undone by a later failure elsewhere
+in the flow. Do not place unrelated waits/HTTP work between begin and commit.
+An ordinary autocommit write is already durable when its assertions run; use an
+explicit transaction if assertion failure must prevent persistence.
+
+`dry_run: true` on a SQL step creates a scoped transaction and always rolls it back
+before returning outputs or errors. A SQL step with `dry_run` cannot enlist in
+another transaction. For multiple steps, set `dry_run` on **begin**: even an
+explicit commit then rolls the scope back. Results and affected counts describe
+the attempted statement, not persisted changes.
+
+**Dry run rolls back only the targeted database transaction(s).** It does not
+undo HTTP side effects, writes on other datasources, already committed scopes,
+or non-rollbackable database effects such as auto-increment sequence allocation.
+Transactions on different datasources are not a distributed atomic transaction.
+
+Each acquired lease is immediately wrapped in `DirtyResource<Lease>`. It is marked
+clean only after successful execution in autocommit or awaited commit/rollback.
+`RunResource::on_run_drop` synchronously destroys active guards. Guards also cover
+handles temporarily outside the bag during begin, query, or finish awaits.
+
+* SQLite operation futures guard their `spawn_blocking` workers. Dropping a
+  pending operation poisons the shared slot and interrupts SQLite immediately.
+  Each worker checks the flag after acquiring the connection, and a progress
+  callback checks it during execution. Cleanup takes the connection, rolls back
+  any open transaction, closes it, and records one discard. Direct stream drop
+  performs this cleanup synchronously. SQLite busy waits are capped at one second.
+* MySQL uses a crate-owned idle pool of standalone `Conn::new` connections.
+  Checkout pings idle sessions and replaces closed connections before executing a step.
+  Each operation guards its connection through the final response packet. A
+  cancelled command or an early exit while reading rows poisons the lease.
+  Rollback cleanup discards that connection immediately. The driver may finish
+  closing the transport asynchronously, and the server rolls back its open
+  transaction on disconnect. A COMMIT already accepted by the server is durable.
+
+When cancellation arrives between steps, graceful cleanup rolls back the open
+transaction and returns its healthy connection to the pool. Pool snapshots count
+clean returns and discards separately.
+
+Use file-backed SQLite profiles for persistent data. A private `:memory:` database
+belongs to one connection and disappears on discard; it is unsuitable for flows
+that need cross-connection persistence.
+
+## Normalization and sensitivity
+
+| Database value | Flow value / binding behavior |
+| --- | --- |
+| NULL | Null |
+| BOOL | SQLite BOOLEAN declaration or explicit bool hint; MySQL BIT(1) is Bool; TINYINT remains Int unless hinted |
+| Integer | Int(i128); MySQL unsigned BIGINT remains exact through u64::MAX |
+| DECIMAL | MySQL decimal bytes parsed directly to BigDecimal, retaining precision and trailing zeros; never through f64 |
+| FLOAT/DOUBLE/REAL | Finite shortest round-trip decimal string converted to Decimal; NaN/Infinity rejected (SQLite may itself map NaN to NULL) |
+| Timestamp | SQLite RFC3339 retains offset/nanoseconds; MySQL DATE/DATETIME/TIMESTAMP use UTC, DATE at midnight; MySQL TIME is a duration string |
+| Text / JSON | String (JSON is not implicitly decoded) |
+| Binary | Bytes; MySQL binary charset metadata distinguishes binary from text |
+
+Bind Decimal as exact text; bind signed/unsigned integer types directly within
+driver limits. SQLite i128 beyond i64 and MySQL i128 beyond u64 bind as exact text.
+SQLite requires a TEXT column and an `int`/`decimal` result hint to retain large
+integer bits or Decimal scale. SQLite NUMERIC affinity can irreversibly coerce
+text to REAL: Decimal decoding rejects REAL rather than claiming lost precision
+was preserved. NUMERIC stored as INTEGER cannot recover the original scale.
+For lossless SQLite Decimal storage use TEXT, never NUMERIC/REAL.
+
+`column_types: {amount: decimal, large_id: int, created_at: timestamp}` converts
+ambiguous text/expression columns explicitly. Supported hints: bool, int, decimal,
+timestamp, string, bytes. Failed conversion returns `SqlType`. Timestamp text
+must represent an instant exactly at nanosecond precision. MySQL binding converts
+the instant to UTC and rejects leap seconds and sub-microsecond precision. Use
+separate text columns to retain the original offset or named timezone.
+Zero/invalid MySQL dates fail conversion.
+SQLite RFC3339 preserves the fixed offset but not an optional IANA zone label.
+
+Connection configuration is wrapped in redacting types. Debug/Display never show
+URLs, userinfo, paths, or passwords. Driver/parser errors are replaced with fixed
+codes/messages; raw errors are never logged or exported. MySQL checks parameters,
+assertion expectations, and outputs for runtime credentials, including numeric
+echoes. A sensitive or credential-matching binding taints all outputs, including
+counts, and redacts subsequent step errors. Profile and per-export sensitivity
+can also protect database-derived data. Keep credentials out of SQL literals.
+Raw `FlowValue::value()` / `to_json()`
+remain explicit authorized access; Debug/Serialize/events use redacted inspection.
+
+## Dependencies and tests
+
+`mysql_async = 0.36.1` uses `default-features = false` with `minimal-rust`,
+`rustls-tls`, `ring`, and `tls12`. Compression uses the Rust backend; Decimal
+conversion uses this crate's BigDecimal 0.4, with no driver BigDecimal feature.
+TLS is configured in the runtime URL (`require_ssl=true`, with CA/hostname checks
+on by default). Use TLS for remote deployments. Local test URLs may omit TLS.
+No pkg-config or OpenSSL development package is needed by this crate.
+`sqlparser = 0.53.0` is pinned with its AST visitor feature.
+
+SQLite tests are offline and create isolated temporary files. The MySQL tests
+always compile and print a skip note when `SQL_FLOW_TEST_MYSQL_URL` is unset.
+When set, they require MySQL **8.4** and an isolated database with test fixture DDL
+permissions. Production flow roles should not have those fixture permissions.
+The suite covers real DECIMAL(20,8)/DECIMAL(60,30), unsigned BIGINT, timestamps,
+binary/boolean values, conflicts, engine read-only enforcement, explicit commit,
+rollback on error, cancellation, and direct stream-drop discard/lock release.
+
+```text
+cargo tree --locked --offline -p common-flow
+cargo tree --locked --offline -p sql-flow
+cargo test --locked --offline -p sql-flow --all-targets --all-features
+cargo test --locked --offline -p sql-flow --doc
+cargo test --locked --offline -p common-flow
+cargo test --locked --offline -p http-flow
+cargo clippy --locked --offline -p sql-flow --all-targets --all-features -- -D warnings
+cargo --locked --offline fmt -- --check
+```
