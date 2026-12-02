@@ -6,8 +6,9 @@ use crate::{
 };
 
 /// Owned, statically validated snapshot. Public code cannot construct or modify a plan.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct FlowPlan {
+    pub(crate) kernel: common_flow::FlowPlan,
     pub(crate) name: String,
     pub(crate) inputs: Vec<FlowInputSpec>,
     pub(crate) steps: Vec<HttpStepPlan>,
@@ -133,3 +134,28 @@ pub(crate) struct CompiledExport {
     pub path: JsonPath,
     pub sensitive: bool,
 }
+
+impl PartialEq for FlowPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.inputs == other.inputs
+            && self.steps == other.steps
+            && self.outputs == other.outputs
+    }
+}
+impl std::fmt::Debug for FlowPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowPlan")
+            .field("name", &self.name)
+            .field("inputs", &self.inputs)
+            .field("steps", &self.steps)
+            .field("outputs", &self.outputs)
+            .finish()
+    }
+}
+
+// Only this crate's immutable HTTP executor snapshots can enter this plan. The
+// erased kernel executor type does not express those guarantees, so retain the
+// v1 plan's unwind-safety traits explicitly; mutable run state lives elsewhere.
+impl std::panic::UnwindSafe for FlowPlan {}
+impl std::panic::RefUnwindSafe for FlowPlan {}

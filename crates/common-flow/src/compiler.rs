@@ -65,6 +65,7 @@ struct Scope {
 }
 #[derive(Default)]
 struct Compiler {
+    legacy: bool,
     errors: Vec<Diagnostic>,
     ids: BTreeSet<String>,
     count: usize,
@@ -77,7 +78,25 @@ pub fn compile_flow(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
+    compile(source, environment, false)
+}
+
+/// Compile through the same kernel with JSON v1 compatibility: explicit taint,
+/// shadowable built-ins, and Continue advancing to the next iteration.
+/// Typed/Decimal behavior remains the default `compile_flow` contract.
+pub fn compile_legacy_flow(
+    source: &FlowDefinition,
+    environment: &CompileEnvironment,
+) -> Result<FlowPlan, Vec<Diagnostic>> {
+    compile(source, environment, true)
+}
+fn compile(
+    source: &FlowDefinition,
+    environment: &CompileEnvironment,
+    legacy: bool,
+) -> Result<FlowPlan, Vec<Diagnostic>> {
     let mut c = Compiler {
+        legacy,
         max_steps: environment.max_steps,
         ..Default::default()
     };
@@ -86,7 +105,7 @@ pub fn compile_flow(
     for (index, input) in source.inputs.iter().enumerate() {
         let at = DiagnosticLocation::root(format!("flow.inputs[{index}]"));
         c.name(&input.name, &at);
-        if is_builtin_variable(&input.name) {
+        if !legacy && is_builtin_variable(&input.name) {
             c.error(
                 DiagnosticCode::InvalidName,
                 &at,
@@ -109,7 +128,7 @@ pub fn compile_flow(
         false,
     );
     // Solve carry cycles over compiled metadata, without invoking domain compilation again.
-    if c.errors.is_empty() {
+    if !legacy && c.errors.is_empty() {
         scope.outputs.clear();
         refresh_steps(&mut steps, &mut scope, false);
     }
@@ -123,6 +142,7 @@ pub fn compile_flow(
     }
     if c.errors.is_empty() {
         Ok(FlowPlan {
+            legacy,
             name: source.name.clone(),
             inputs: source.inputs.clone(),
             steps,
@@ -224,12 +244,18 @@ impl Compiler {
         sensitive
     }
     fn value(&mut self, value: &ValueReference, scope: &Scope, at: &DiagnosticLocation) -> bool {
-        let mut a = Analysis::default();
+        let mut a = Analysis {
+            legacy: self.legacy,
+            ..Default::default()
+        };
         let result = a.value(value, 0);
         self.analysis(a, result, scope, at)
     }
     fn condition(&mut self, value: &ConditionExpr, scope: &Scope, at: &DiagnosticLocation) -> bool {
-        let mut a = Analysis::default();
+        let mut a = Analysis {
+            legacy: self.legacy,
+            ..Default::default()
+        };
         let result = a.condition(value, 0);
         self.analysis(a, result, scope, at)
     }
@@ -266,7 +292,7 @@ impl Compiler {
     }
     fn binding(&mut self, name: &str, scope: &Scope, at: &DiagnosticLocation) {
         self.name(name, at);
-        if is_builtin_variable(name) || scope.inputs.contains_key(name) {
+        if (!self.legacy && is_builtin_variable(name)) || scope.inputs.contains_key(name) {
             self.error(
                 DiagnosticCode::DuplicateName,
                 at,
@@ -343,7 +369,7 @@ impl Compiler {
                     let mut writes = contract.writes;
                     for (name, output) in &mut writes {
                         self.name(name, &at.child(format!("writes.{name}")));
-                        output.sensitive |= taint || sensitive_name(name);
+                        output.sensitive |= !self.legacy && (taint || sensitive_name(name));
                         scope
                             .outputs
                             .insert((step.id.clone(), name.clone()), output.sensitive);
@@ -359,7 +385,7 @@ impl Compiler {
                     taint |= self.value(&l.items, scope, &at.child("items"));
                     let mut child = scope.clone();
                     self.name(&l.item_name, &at.child("as"));
-                    if is_builtin_variable(&l.item_name) {
+                    if !self.legacy && is_builtin_variable(&l.item_name) {
                         self.error(
                             DiagnosticCode::InvalidName,
                             &at,
@@ -370,7 +396,7 @@ impl Compiler {
                     child.inputs.insert(l.item_name.clone(), taint);
                     if let Some(name) = &l.index_name {
                         self.name(name, &at.child("index_as"));
-                        if name == &l.item_name || is_builtin_variable(name) {
+                        if name == &l.item_name || (!self.legacy && is_builtin_variable(name)) {
                             self.duplicate(&at.child("index_as"));
                         }
                         child.inputs.insert(name.clone(), taint);

@@ -548,81 +548,20 @@ async fn loop_deadline_bounds_unlimited_and_finite_request_timeouts() {
 }
 
 #[tokio::test]
-async fn unlimited_request_to_a_stalled_server_still_obeys_the_loop_deadline() {
-    use futures::{
-        future::{select, Either},
-        FutureExt,
-    };
-    use std::{
-        io::Read,
-        net::TcpListener,
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (shutdown, stopped) = mpsc::channel::<()>();
-    let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "no request reached the server");
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(error) => panic!("accept failed: {error}"),
-            }
-        };
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let received = socket.read(&mut [0; 4096]).unwrap();
-        assert!(received > 0);
-        // Keep the connection open without sending a response until the test finishes.
-        let _ = stopped.recv_timeout(Duration::from_secs(3));
-    });
-    let source = POLL_FLOW
-        .replace("timeout_ms: 1000", "timeout_ms: 100")
-        .replace("https://example.test", &format!("http://{address}"))
-        .replace(
-            "kind: http",
-            "kind: http\n            options: { timeout_ms: 0 }",
-        );
-    let stream = execute_flow(
-        compile(&source),
-        postman_request::RequestClient::try_new("loop-timeout-test").unwrap(),
-        FlowSessionEnvironment::new(FlowInputs::new().with("transaction_id", "0xabc")),
-    )
-    .unwrap();
-    let result = select(
-        stream.collect::<Vec<_>>().boxed(),
-        futures_timer::Delay::new(Duration::from_secs(1)).boxed(),
+async fn request_timeout_before_the_loop_deadline_is_a_step_failure() {
+    let events = run(
+        compile(POLL_FLOW),
+        FlowInputs::new().with("transaction_id", "0xabc"),
+        FakeTransport::new([Err(postman_http::HttpError::Timeout { timeout_ms: 5 })]),
     )
     .await;
-    drop(shutdown);
-    server.join().unwrap();
-    let Either::Left((events, _)) = result else {
-        panic!("unlimited request bypassed the 100 ms loop deadline");
-    };
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            Ok(FlowEvent::LoopFinished {
-                success: false,
-                reason: LoopFinishReason::Timeout,
-                ..
-            })
-        )),
-        "{events:?}"
-    );
-    assert!(matches!(
-        events.last(),
-        Some(Ok(FlowEvent::FlowFinished { success: false, .. }))
-    ));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        FlowEvent::LoopFinished {
+            reason: LoopFinishReason::StepFailed,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -650,6 +589,7 @@ flow:
 
 #[tokio::test]
 async fn for_each_continue_skips_failed_iteration_collections() {
+    // A user step may share the display name used for final output failures.
     let source = r#"
 schema_version: 1
 flow:
@@ -663,7 +603,7 @@ flow:
       as: item
       on_error: continue
       steps:
-        - id: fetch
+        - id: $outputs
           request:
             kind: http
             method: GET
@@ -672,7 +612,7 @@ flow:
           exports: [{ name: value, path: $.value }]
       exports:
         - name: values
-          collect: { step: fetch, name: value }
+          collect: { step: $outputs, name: value }
   outputs:
     - name: values
       value: { output: { step: loop, name: values } }

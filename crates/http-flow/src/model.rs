@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt};
 
-use postman_http::request::{HttpMethod, RedirectPolicy, RequestBody};
+use postman_http::request::{HttpMethod, RedirectPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -391,26 +391,6 @@ impl JsonTemplate {
 
     pub fn array(items: impl IntoIterator<Item = Self>) -> Self {
         Self::Array(items.into_iter().collect())
-    }
-}
-
-impl BodyTemplate {
-    pub(crate) fn render(
-        &self,
-        render: impl Fn(&TextTemplate) -> Result<String, String>,
-        render_json: impl Fn(&JsonTemplate) -> Result<Value, String>,
-    ) -> Result<RequestBody, String> {
-        Ok(match self {
-            Self::None => RequestBody::None,
-            Self::Json(template) => RequestBody::Json(render(template)?),
-            Self::JsonValue(template) => RequestBody::Json(
-                serde_json::to_string(&render_json(template)?)
-                    .map_err(|error| format!("could not serialize JSON request body: {error}"))?,
-            ),
-            Self::Raw(template) => RequestBody::Raw(render(template)?),
-            Self::UrlEncoded(template) => RequestBody::UrlEncoded(render(template)?),
-            Self::File(template) => RequestBody::File(std::path::PathBuf::from(render(template)?)),
-        })
     }
 }
 

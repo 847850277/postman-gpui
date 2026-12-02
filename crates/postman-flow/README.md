@@ -1,5 +1,22 @@
 # postman-flow
 
+`postman-flow` is the 100%-compatible HTTP v1 facade. Its public types, document
+codecs, diagnostics, inspection values, `calc` module, compiler and streaming
+execution API are reexports of [`http-flow`](../http-flow/README.md). Existing
+CLI, MCP and GPUI callers keep the same imports and one `.http.yml` DSL surface.
+
+`http-flow` owns HTTP templates, catalogs, signing, response checks, exports and
+inspection. It compiles mandatory [`common-flow`](../common-flow/README.md)
+plans and uses that kernel for expressions, conditions, ordered execution, loops,
+resource lifetime and cancellation. This facade contains no second compiler or
+runtime. V1 explicitly selects legacy **f64** calculation and JSON projection;
+Decimal arithmetic remains opt-in in `common-flow`.
+
+F4 (#271) will extend this crate into the shared multi-domain aggregation facade.
+That future work belongs here so CLI, MCP and GPUI continue sharing one DSL;
+F2 (#269) introduces no SQL domain or multi-domain entry points. See the
+[F2 migration report](../http-flow/F2-MIGRATION.md) for compatibility and verification.
+
 Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
 GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an
 immutable `FlowPlan`, which is then executed by supplying an HTTP transport and session inputs.

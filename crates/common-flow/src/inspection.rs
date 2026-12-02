@@ -1,5 +1,5 @@
 //! Shared credential-name policy, aligned with postman-flow.
-pub(crate) fn sensitive_name(name: &str) -> bool {
+pub fn sensitive_name(name: &str) -> bool {
     // This standard CORS header describes policy, not credentials. In
     // particular, its "true" value must not become a global echo pattern.
     if name.eq_ignore_ascii_case("access-control-allow-credentials") {

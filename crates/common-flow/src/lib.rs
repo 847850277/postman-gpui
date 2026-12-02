@@ -7,6 +7,7 @@ pub mod calc;
 mod compiler;
 mod expression;
 mod inspection;
+mod legacy_json;
 mod model;
 mod plan;
 mod resources;
@@ -15,6 +16,7 @@ mod value;
 
 pub use compiler::*;
 pub use expression::*;
+pub use inspection::sensitive_name;
 pub use model::*;
 pub use plan::FlowPlan;
 pub use resources::*;

@@ -3507,6 +3507,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "http-flow"
+version = "0.1.4"
+dependencies = [
+ "common-flow",
+ "futures",
+ "futures-timer",
+ "hex",
+ "hmac",
+ "jsonschema",
+ "percent-encoding",
+ "postman-http",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "yaml_serde",
+]
+
+[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5583,10 +5607,12 @@ name = "postman-flow"
 version = "0.1.4"
 dependencies = [
  "bigdecimal",
+ "common-flow",
  "futures",
  "futures-timer",
  "hex",
  "hmac",
+ "http-flow",
  "jsonschema",
  "percent-encoding",
  "postman-http",

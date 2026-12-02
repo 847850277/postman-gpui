@@ -22,7 +22,8 @@ fn minimal() -> Value {
 #[test]
 fn shipped_examples_match_schema_before_and_after_canonical_serialization() {
     let validator = validator();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/flows");
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../postman-flow/examples/flows");
     let mut checked = 0;
     for entry in std::fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();

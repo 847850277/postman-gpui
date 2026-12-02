@@ -29,6 +29,12 @@ pub struct StepContract {
     pub executor: Arc<dyn StepExecutor>,
 }
 pub trait StepExecutor: Send + Sync {
+    /// Defer declared expression resolution until `StepContext::resolve` is called.
+    /// Useful for checks and protocol parameters whose evaluation is conditional.
+    fn lazy_reads(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(
         &'a self,
         context: StepContext<'a>,
@@ -39,9 +45,22 @@ pub struct StepContext<'a> {
     pub resources: &'a mut ResourceBag,
     /// Structured, already-redacted failures in the current iteration.
     pub failures: &'a [IterationFailure],
+    /// Remaining enclosing-loop deadline, independent of any domain timeout.
+    pub remaining_ms: Option<u64>,
+    pub(crate) redact: &'a (dyn Fn(&str) -> String + Sync),
+    pub(crate) resolve: &'a (dyn Fn(&str) -> Result<FlowValue, String> + Sync),
     pub(crate) logs: &'a mut Vec<FlowValue>,
 }
 impl StepContext<'_> {
+    /// Sanitize a diagnostic with the active execution scope.
+    pub fn redact(&self, message: &str) -> String {
+        (self.redact)(message)
+    }
+    /// Resolve only a binding declared in the compiled contract. No ambient scope access.
+    pub fn resolve(&self, name: &str) -> Result<FlowValue, String> {
+        (self.resolve)(name)
+    }
+
     /// Logs are buffered until the step returns and sanitized with all sibling
     /// output sensitivities before emission. Direct domain logging is outside the kernel.
     pub fn log(&mut self, value: impl Into<FlowValue>) {
@@ -51,6 +70,8 @@ impl StepContext<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepErrorKind {
     Failure,
+    /// A domain timeout. It ends the loop only if its deadline has elapsed.
+    Timeout,
     Cancelled,
 }
 #[derive(Clone)]
@@ -216,6 +237,12 @@ pub enum RunOutcome {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum LoopKind {
+    ForEach,
+    RepeatUntil,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LoopFinishReason {
     Completed,
     ConditionMet,
@@ -230,8 +257,18 @@ pub struct IterationLocation {
     pub step_id: String,
     pub index: usize,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureOrigin {
+    Step,
+    RunStart,
+    RunFinish,
+    FlowOutput,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationFailure {
+    /// Typed provenance for adapters. Keep the existing failure JSON shape.
+    #[serde(skip)]
+    pub origin: FailureOrigin,
     pub iteration: Vec<IterationLocation>,
     pub failed_step: String,
     pub code: String,
@@ -248,6 +285,19 @@ pub struct RunReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlowEvent {
+    StepFailed {
+        failure: IterationFailure,
+    },
+    LoopStarted {
+        step_id: String,
+        kind: LoopKind,
+        limit: usize,
+    },
+    LoopWaiting {
+        step_id: String,
+        index: usize,
+        interval_ms: u64,
+    },
     FlowStarted {
         name: String,
     },
