@@ -1,0 +1,26 @@
+[package]
+name = "sql-flow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Parameterized SQL flow domain with explicit transactions and guarded SQLite/MySQL execution"
+
+[dependencies]
+common-flow = { path = "../common-flow" }
+bigdecimal = "0.4.10"
+chrono = "0.4"
+futures = "0.3"
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlparser = { version = "=0.53.0", features = ["visitor"] }
+mysql_async = { version = "=0.36.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+yaml_serde = "0.10.7"
