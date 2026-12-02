@@ -1,0 +1,582 @@
+use crate::{
+    expression::{Analysis, Reference},
+    inspection::sensitive_name,
+    plan::{ActionPlan, StepPlan},
+    *,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticCode {
+    InvalidName,
+    DuplicateName,
+    EmptyFlow,
+    StepLimitExceeded,
+    UnknownInput,
+    UnavailableOutput,
+    InvalidExpression,
+    ExpressionTooDeep,
+    InvalidLoop,
+    Domain(String),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticLocation {
+    pub field: String,
+    pub step_id: Option<String>,
+}
+impl DiagnosticLocation {
+    pub fn root(field: impl Into<String>) -> Self {
+        Self {
+            field: field.into(),
+            step_id: None,
+        }
+    }
+    pub fn child(&self, field: impl fmt::Display) -> Self {
+        Self {
+            field: format!("{}.{field}", self.field),
+            step_id: self.step_id.clone(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: DiagnosticCode,
+    pub location: DiagnosticLocation,
+    pub message: String,
+    pub hint: Option<String>,
+}
+impl fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.location.field, self.message)
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct CompileEnvironment {
+    pub max_steps: Option<usize>,
+}
+#[derive(Clone, Default)]
+struct Scope {
+    inputs: BTreeMap<String, bool>,
+    outputs: BTreeMap<(String, String), bool>,
+}
+#[derive(Default)]
+struct Compiler {
+    errors: Vec<Diagnostic>,
+    ids: BTreeSet<String>,
+    count: usize,
+    max_steps: Option<usize>,
+}
+
+/// Pure structural and domain compilation. Plans own the expression/metadata
+/// snapshot returned by each domain. No runtime registry can replace the executor.
+pub fn compile_flow(
+    source: &FlowDefinition,
+    environment: &CompileEnvironment,
+) -> Result<FlowPlan, Vec<Diagnostic>> {
+    let mut c = Compiler {
+        max_steps: environment.max_steps,
+        ..Default::default()
+    };
+    c.name(&source.name, &DiagnosticLocation::root("flow.name"));
+    let mut scope = Scope::default();
+    for (index, input) in source.inputs.iter().enumerate() {
+        let at = DiagnosticLocation::root(format!("flow.inputs[{index}]"));
+        c.name(&input.name, &at);
+        if is_builtin_variable(&input.name) {
+            c.error(
+                DiagnosticCode::InvalidName,
+                &at,
+                "built-in variables cannot be shadowed",
+                "rename the input",
+            );
+        }
+        let sensitive = input.sensitive
+            || sensitive_name(&input.name)
+            || input.default.as_ref().is_some_and(FlowValue::is_sensitive);
+        if scope.inputs.insert(input.name.clone(), sensitive).is_some() {
+            c.duplicate(&at);
+        }
+    }
+    let mut steps = c.steps(
+        &source.steps,
+        &mut scope,
+        &DiagnosticLocation::root("flow.steps"),
+        0,
+        false,
+    );
+    // Solve carry cycles over compiled metadata, without invoking domain compilation again.
+    if c.errors.is_empty() {
+        scope.outputs.clear();
+        refresh_steps(&mut steps, &mut scope, false);
+    }
+    let mut names = BTreeSet::new();
+    let mut outputs = Vec::new();
+    for (index, output) in source.outputs.iter().enumerate() {
+        let at = DiagnosticLocation::root(format!("flow.outputs[{index}]"));
+        c.unique(&output.name, &mut names, &at);
+        let taint = c.value(&output.value, &scope, &at) || sensitive_name(&output.name);
+        outputs.push((output.clone(), taint));
+    }
+    if c.errors.is_empty() {
+        Ok(FlowPlan {
+            name: source.name.clone(),
+            inputs: source.inputs.clone(),
+            steps,
+            outputs,
+        })
+    } else {
+        Err(c.errors)
+    }
+}
+impl Compiler {
+    fn error(
+        &mut self,
+        code: DiagnosticCode,
+        at: &DiagnosticLocation,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) {
+        self.errors.push(Diagnostic {
+            code,
+            location: at.clone(),
+            message: message.into(),
+            hint: Some(hint.into()),
+        });
+    }
+    fn name(&mut self, name: &str, at: &DiagnosticLocation) {
+        if name.trim().is_empty() {
+            self.error(
+                DiagnosticCode::InvalidName,
+                at,
+                "name cannot be empty",
+                "provide a nonempty name",
+            );
+        }
+    }
+    fn duplicate(&mut self, at: &DiagnosticLocation) {
+        self.error(
+            DiagnosticCode::DuplicateName,
+            at,
+            "duplicate name",
+            "use distinct names in this scope",
+        );
+    }
+    fn unique(&mut self, name: &str, names: &mut BTreeSet<String>, at: &DiagnosticLocation) {
+        self.name(name, at);
+        if !names.insert(name.into()) {
+            self.duplicate(at);
+        }
+    }
+    fn analysis(
+        &mut self,
+        analysis: Analysis,
+        result: Result<(), String>,
+        scope: &Scope,
+        at: &DiagnosticLocation,
+    ) -> bool {
+        if let Err(message) = result {
+            self.error(
+                DiagnosticCode::InvalidExpression,
+                at,
+                message,
+                "use a nonempty expression with at most 64 nested levels",
+            );
+        }
+        let mut sensitive = analysis.sensitive;
+        for reference in analysis.references {
+            match reference {
+                Reference::Symbol(name) => {
+                    if let Some(taint) = scope.inputs.get(&name) {
+                        sensitive |= taint;
+                    } else if is_builtin_variable(&name) {
+                    } else if let Some((step, output)) = name.split_once('.') {
+                        sensitive |= self.output(step, output, scope, at);
+                    } else {
+                        self.error(
+                            DiagnosticCode::UnknownInput,
+                            at,
+                            format!("undeclared input '{name}'"),
+                            "declare the calc input",
+                        );
+                    }
+                }
+                Reference::Input(name) => {
+                    if let Some(taint) = scope.inputs.get(&name) {
+                        sensitive |= taint;
+                    } else if !is_builtin_variable(&name) {
+                        self.error(
+                            DiagnosticCode::UnknownInput,
+                            at,
+                            format!("undeclared input '{name}'"),
+                            "declare the input or use an in-scope loop binding",
+                        );
+                    }
+                }
+                Reference::Output(step, name) => {
+                    sensitive |= self.output(&step, &name, scope, at);
+                }
+            }
+        }
+        sensitive
+    }
+    fn value(&mut self, value: &ValueReference, scope: &Scope, at: &DiagnosticLocation) -> bool {
+        let mut a = Analysis::default();
+        let result = a.value(value, 0);
+        self.analysis(a, result, scope, at)
+    }
+    fn condition(&mut self, value: &ConditionExpr, scope: &Scope, at: &DiagnosticLocation) -> bool {
+        let mut a = Analysis::default();
+        let result = a.condition(value, 0);
+        self.analysis(a, result, scope, at)
+    }
+    fn output(&mut self, step: &str, name: &str, scope: &Scope, at: &DiagnosticLocation) -> bool {
+        if let Some(value) = scope.outputs.get(&(step.into(), name.into())) {
+            *value
+        } else {
+            self.error(
+                DiagnosticCode::UnavailableOutput,
+                at,
+                format!("output '{step}.{name}' must refer to an export of an earlier step"),
+                "declare the output and reference it only after its step in the same scope",
+            );
+            false
+        }
+    }
+    fn loop_limit(&mut self, limit: usize, depth: usize, at: &DiagnosticLocation) {
+        if !(1..=10_000).contains(&limit) {
+            self.error(
+                DiagnosticCode::InvalidLoop,
+                at,
+                "max_iterations must be between 1 and 10000",
+                "provide an explicit bounded limit",
+            );
+        }
+        if depth >= 3 {
+            self.error(
+                DiagnosticCode::InvalidLoop,
+                at,
+                "loops may nest at most 3 levels",
+                "reduce loop nesting",
+            );
+        }
+    }
+    fn binding(&mut self, name: &str, scope: &Scope, at: &DiagnosticLocation) {
+        self.name(name, at);
+        if is_builtin_variable(name) || scope.inputs.contains_key(name) {
+            self.error(
+                DiagnosticCode::DuplicateName,
+                at,
+                "loop binding must not shadow an input or built-in",
+                "use a distinct loop binding",
+            );
+        }
+    }
+    fn steps(
+        &mut self,
+        source: &[StepDefinition],
+        scope: &mut Scope,
+        at: &DiagnosticLocation,
+        depth: usize,
+        parent_taint: bool,
+    ) -> Vec<Arc<StepPlan>> {
+        // Stop recursion on invalid definitions rather than merely reporting depth.
+        if depth > 3 {
+            return vec![];
+        }
+        if source.is_empty() {
+            self.error(
+                DiagnosticCode::EmptyFlow,
+                at,
+                "step group must not be empty",
+                "add at least one domain step",
+            );
+        }
+        let mut plans = Vec::new();
+        for (index, step) in source.iter().enumerate() {
+            let at = DiagnosticLocation {
+                field: format!("{}[{index}]", at.field),
+                step_id: Some(step.id.clone()),
+            };
+            self.count += 1;
+            if self.max_steps.is_some_and(|n| self.count > n) {
+                self.error(
+                    DiagnosticCode::StepLimitExceeded,
+                    &at,
+                    "flow exceeds the configured step limit",
+                    "reduce the number of steps",
+                );
+            }
+            self.name(&step.id, &at.child("id"));
+            self.name(&step.name, &at.child("name"));
+            if !self.ids.insert(step.id.clone()) {
+                self.duplicate(&at.child("id"));
+            }
+            let mut taint = parent_taint;
+            if let Some(when) = &step.when {
+                taint |= self.condition(when, scope, &at.child("when"));
+            }
+            let action = match &step.action {
+                StepAction::Domain(domain) => {
+                    let contract = match domain.compile(&at) {
+                        Ok(contract) => contract,
+                        Err(errors) => {
+                            if errors.is_empty() {
+                                self.error(
+                                    DiagnosticCode::Domain("InvalidContract".into()),
+                                    &at,
+                                    "domain rejected a step without diagnostics",
+                                    "return at least one diagnostic",
+                                );
+                            }
+                            self.errors.extend(errors);
+                            continue;
+                        }
+                    };
+                    for (name, read) in &contract.reads {
+                        self.name(name, &at.child(format!("reads.{name}")));
+                        taint |= self.value(read, scope, &at.child(format!("reads.{name}")));
+                    }
+                    let mut writes = contract.writes;
+                    for (name, output) in &mut writes {
+                        self.name(name, &at.child(format!("writes.{name}")));
+                        output.sensitive |= taint || sensitive_name(name);
+                        scope
+                            .outputs
+                            .insert((step.id.clone(), name.clone()), output.sensitive);
+                    }
+                    ActionPlan::Domain {
+                        reads: contract.reads,
+                        writes,
+                        executor: contract.executor,
+                    }
+                }
+                StepAction::ForEach(l) => {
+                    self.loop_limit(l.max_iterations, depth, &at);
+                    taint |= self.value(&l.items, scope, &at.child("items"));
+                    let mut child = scope.clone();
+                    self.name(&l.item_name, &at.child("as"));
+                    if is_builtin_variable(&l.item_name) {
+                        self.error(
+                            DiagnosticCode::InvalidName,
+                            &at,
+                            "loop binding cannot shadow a built-in",
+                            "rename the loop binding",
+                        );
+                    }
+                    child.inputs.insert(l.item_name.clone(), taint);
+                    if let Some(name) = &l.index_name {
+                        self.name(name, &at.child("index_as"));
+                        if name == &l.item_name || is_builtin_variable(name) {
+                            self.duplicate(&at.child("index_as"));
+                        }
+                        child.inputs.insert(name.clone(), taint);
+                    }
+                    let steps =
+                        self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
+                    let mut names = BTreeSet::new();
+                    let mut sensitivity = BTreeMap::new();
+                    for collect in &l.collect {
+                        self.unique(&collect.name, &mut names, &at.child("collect"));
+                        if scope
+                            .outputs
+                            .contains_key(&(collect.step_id.clone(), collect.output.clone()))
+                        {
+                            self.error(
+                                DiagnosticCode::UnavailableOutput,
+                                &at,
+                                "collection must reference a loop-body output",
+                                "collect an output declared inside this loop",
+                            );
+                        }
+                        let sensitive = self.output(
+                            &collect.step_id,
+                            &collect.output,
+                            &child,
+                            &at.child("collect"),
+                        ) || taint
+                            || sensitive_name(&collect.name);
+                        sensitivity.insert(collect.name.clone(), sensitive);
+                        scope
+                            .outputs
+                            .insert((step.id.clone(), collect.name.clone()), sensitive);
+                    }
+                    ActionPlan::ForEach {
+                        items: l.items.clone(),
+                        item_name: l.item_name.clone(),
+                        index_name: l.index_name.clone(),
+                        max_iterations: l.max_iterations,
+                        on_error: l.on_error,
+                        steps,
+                        collect: l.collect.clone(),
+                        sensitivity,
+                    }
+                }
+                StepAction::RepeatUntil(l) => {
+                    self.loop_limit(l.max_iterations, depth, &at);
+                    if !(1..=60_000).contains(&l.interval_ms)
+                        || !(1..=86_400_000).contains(&l.timeout_ms)
+                    {
+                        self.error(
+                            DiagnosticCode::InvalidLoop,
+                            &at,
+                            "interval_ms must be 1..=60000 and timeout_ms 1..=86400000",
+                            "provide bounded interval and timeout values",
+                        );
+                    }
+                    let mut child = scope.clone();
+                    for carry in &l.carry {
+                        self.binding(&carry.name, &child, &at.child("carry"));
+                        let initial = self.value(&carry.initial, scope, &at.child("carry.initial"));
+                        taint |= initial;
+                        child.inputs.insert(carry.name.clone(), initial);
+                    }
+                    let steps =
+                        self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
+                    for carry in &l.carry {
+                        self.output(
+                            &carry.step_id,
+                            &carry.output,
+                            &child,
+                            &at.child("carry.from"),
+                        );
+                        if scope
+                            .outputs
+                            .contains_key(&(carry.step_id.clone(), carry.output.clone()))
+                        {
+                            self.error(
+                                DiagnosticCode::UnavailableOutput,
+                                &at,
+                                "carry must reference a loop-body output",
+                                "use an output declared in the repeat body",
+                            );
+                        }
+                    }
+                    self.condition(&l.until, &child, &at.child("until"));
+                    if let Some(condition) = &l.fail_when {
+                        self.condition(condition, &child, &at.child("fail_when"));
+                    }
+                    ActionPlan::RepeatUntil {
+                        max_iterations: l.max_iterations,
+                        interval_ms: l.interval_ms,
+                        timeout_ms: l.timeout_ms,
+                        until: l.until.clone(),
+                        fail_when: l.fail_when.clone(),
+                        carry: l.carry.clone(),
+                        steps,
+                    }
+                }
+            };
+            plans.push(Arc::new(StepPlan {
+                id: step.id.clone(),
+                when: step.when.clone(),
+                sensitive: taint,
+                action,
+            }));
+        }
+        plans
+    }
+}
+
+// Sensitivity is monotonic. A repeat carry feeds the preceding iteration's output
+// back into a local input; iterate until no carry can acquire additional taint.
+fn analyzed_sensitive(analysis: Analysis, scope: &Scope) -> bool {
+    analysis.sensitive
+        || analysis.references.iter().any(|r| match r {
+            Reference::Input(n) => scope.inputs.get(n).copied().unwrap_or(false),
+            Reference::Output(s, n) => scope
+                .outputs
+                .get(&(s.clone(), n.clone()))
+                .copied()
+                .unwrap_or(false),
+            Reference::Symbol(n) => scope.inputs.get(n).copied().unwrap_or_else(|| {
+                n.split_once('.').is_some_and(|(s, n)| {
+                    scope
+                        .outputs
+                        .get(&(s.into(), n.into()))
+                        .copied()
+                        .unwrap_or(false)
+                })
+            }),
+        })
+}
+fn value_sensitive(value: &ValueReference, scope: &Scope) -> bool {
+    let mut analysis = Analysis::default();
+    let _ = analysis.value(value, 0);
+    analyzed_sensitive(analysis, scope)
+}
+fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
+    for step in steps {
+        let step = Arc::make_mut(step);
+        let mut taint = parent || step.sensitive;
+        if let Some(condition) = &step.when {
+            let mut analysis = Analysis::default();
+            let _ = analysis.condition(condition, 0);
+            taint |= analyzed_sensitive(analysis, scope);
+        }
+        match &mut step.action {
+            ActionPlan::Domain { reads, writes, .. } => {
+                taint |= reads.values().any(|v| value_sensitive(v, scope));
+                for (name, write) in writes {
+                    write.sensitive |= taint;
+                    scope
+                        .outputs
+                        .insert((step.id.clone(), name.clone()), write.sensitive);
+                }
+            }
+            ActionPlan::ForEach {
+                items,
+                item_name,
+                index_name,
+                steps,
+                collect,
+                sensitivity,
+                ..
+            } => {
+                taint |= value_sensitive(items, scope);
+                let mut child = scope.clone();
+                child.inputs.insert(item_name.clone(), taint);
+                if let Some(name) = index_name {
+                    child.inputs.insert(name.clone(), taint);
+                }
+                refresh_steps(steps, &mut child, taint);
+                for c in collect {
+                    let sensitive = taint
+                        || sensitivity[&c.name]
+                        || child.outputs[&(c.step_id.clone(), c.output.clone())];
+                    sensitivity.insert(c.name.clone(), sensitive);
+                    scope
+                        .outputs
+                        .insert((step.id.clone(), c.name.clone()), sensitive);
+                }
+            }
+            ActionPlan::RepeatUntil { carry, steps, .. } => {
+                let mut child = scope.clone();
+                for c in carry.iter() {
+                    child
+                        .inputs
+                        .insert(c.name.clone(), value_sensitive(&c.initial, scope));
+                }
+                loop {
+                    refresh_steps(steps, &mut child, taint);
+                    let mut changed = false;
+                    for c in carry.iter() {
+                        if child.outputs[&(c.step_id.clone(), c.output.clone())]
+                            && !child.inputs[&c.name]
+                        {
+                            child.inputs.insert(c.name.clone(), true);
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+        }
+        step.sensitive = taint;
+    }
+}

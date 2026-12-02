@@ -1023,6 +1023,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "common-flow"
+version = "0.1.4"
+dependencies = [
+ "bigdecimal",
+ "chrono",
+ "futures",
+ "futures-timer",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "compression-codecs"
 version = "0.4.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"

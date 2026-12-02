@@ -1,6 +1,7 @@
 [workspace]
 members = [
     ".",
+    "crates/common-flow",
     "crates/postman-cli",
     "crates/postman-flow",
     "crates/postman-flow-e2e",
