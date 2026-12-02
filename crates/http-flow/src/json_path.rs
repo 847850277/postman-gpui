@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct JsonPath {
+pub struct JsonPath {
     source: String,
     segments: Vec<Segment>,
 }

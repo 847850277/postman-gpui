@@ -1,8 +1,12 @@
-//! Backwards-compatible HTTP v1 facade over `http-flow` and the `common-flow` kernel.
-//!
-//! Existing CLI, MCP and GPUI clients keep one DSL surface. Compilation, HTTP
-//! execution and document codecs are implemented by `http-flow`; orchestration
-//! and expression evaluation run in `common-flow`. F4 (#271) will extend this
-//! facade into the shared multi-domain aggregation surface.
+//! Shared static flow compiler, domain selection and run environment.
+//! The original HTTP v1 API remains available at the crate root.
+#![deny(unsafe_code)]
 
+pub use common_flow as kernel;
+#[cfg(feature = "http")]
 pub use http_flow::*;
+#[cfg(feature = "sql")]
+pub use sql_flow as sql;
+
+pub mod multi;
+pub use multi::{multi_flow_schema_json, DomainSet};

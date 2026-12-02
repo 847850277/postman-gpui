@@ -48,23 +48,31 @@ where
         file: &HttpFile,
         overrides: &BTreeMap<String, String>,
     ) -> Result<RunReport, String> {
-        let mut effective_file = file.clone();
-        for name in overrides.keys() {
-            if let Some(default) = effective_file.variables.get_mut(name) {
-                // Keep the input declaration, but do not inline its replaced template.
-                // Overrides are literal runtime values, even if they contain `{{...}}`.
-                default.clear();
-            }
-        }
-        let plan = compile_http_file(&effective_file)?;
-        let mut merged = file.variables.clone();
-        merged.extend(overrides.clone());
-        let mut inputs = FlowInputs::new();
-        for (name, value) in merged {
-            inputs.insert(name, value);
-        }
+        let (plan, inputs) = prepare_http_file(file, overrides)?;
         run_flow_plan(self.transport.clone(), plan, inputs, self.options).await
     }
+}
+
+pub fn prepare_http_file(
+    file: &HttpFile,
+    overrides: &BTreeMap<String, String>,
+) -> Result<(FlowPlan, FlowInputs), String> {
+    let mut effective_file = file.clone();
+    for name in overrides.keys() {
+        if let Some(default) = effective_file.variables.get_mut(name) {
+            // Keep the input declaration, but do not inline its replaced template.
+            // Overrides are literal runtime values, even if they contain `{{...}}`.
+            default.clear();
+        }
+    }
+    let plan = compile_http_file(&effective_file)?;
+    let mut merged = file.variables.clone();
+    merged.extend(overrides.clone());
+    let mut inputs = FlowInputs::new();
+    for (name, value) in merged {
+        inputs.insert(name, value);
+    }
+    Ok((plan, inputs))
 }
 
 #[cfg(test)]

@@ -1,12 +1,20 @@
 use std::{collections::BTreeMap, fmt, time::Instant};
 
 use postman_flow::{
-    FlowEvent, HttpRequestSource, HttpStepDefinition, LoopFinishReason, LoopKind, StepOutcome,
+    kernel,
+    multi::{CompiledFlow, StepInfo, StepKind},
 };
+use postman_flow::{FlowEvent, LoopFinishReason, LoopKind, StepOutcome};
 use serde::{Serialize, Serializer};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RunReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<kernel::RunOutcome>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<kernel::IterationFailure>,
     pub success: bool,
     pub requests: Vec<RequestReport>,
     /// Each loop invocation, including repeated invocations inside an outer loop.
@@ -15,6 +23,22 @@ pub struct RunReport {
     /// Declared flow returns. Sensitive values are replaced before entering the report.
     pub outputs: BTreeMap<String, serde_json::Value>,
     pub redacted_outputs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StepSummary {
+    pub step_id: String,
+    pub kind: StepKind,
+    pub status: StepStatus,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub loop_path: Vec<LoopIteration>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Succeeded,
+    Failed,
+    Skipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,6 +241,8 @@ fn serialize_loop_reason<S: Serializer>(
 #[derive(Default)]
 pub(crate) struct ReportBuilder {
     report: RunReport,
+    steps: BTreeMap<String, StepInfo>,
+    step_errors: BTreeMap<String, String>,
     loop_specs: BTreeMap<String, (LoopKind, usize)>,
     requests: BTreeMap<String, RequestReport>,
     active_loops: Vec<ActiveLoop>,
@@ -230,25 +256,191 @@ struct ActiveLoop {
 }
 
 impl ReportBuilder {
-    pub(crate) fn new(steps: &[HttpStepDefinition]) -> Self {
-        let mut builder = Self::default();
-        builder.register_loops(steps);
-        builder
+    pub(crate) fn new(plan: &CompiledFlow) -> Self {
+        let loop_specs = plan
+            .steps()
+            .iter()
+            .filter_map(|(id, info)| {
+                let kind = match info.kind {
+                    StepKind::ForEach => LoopKind::ForEach,
+                    StepKind::RepeatUntil => LoopKind::RepeatUntil,
+                    _ => return None,
+                };
+                Some((id.clone(), (kind, info.limit?)))
+            })
+            .collect();
+        Self {
+            steps: plan.steps().clone(),
+            loop_specs,
+            ..Self::default()
+        }
     }
 
-    fn register_loops(&mut self, steps: &[HttpStepDefinition]) {
-        for step in steps {
-            let (kind, limit, children) = match &step.request {
-                HttpRequestSource::ForEach(plan) => {
-                    (LoopKind::ForEach, plan.max_iterations, &plan.steps)
+    fn summary(&mut self, id: &str, status: StepStatus) {
+        let mut path = self.path();
+        path.retain(|item| item.step_id != id);
+        self.report.steps.push(StepSummary {
+            step_id: id.to_owned(),
+            kind: self.steps[id].kind,
+            status,
+            loop_path: path,
+        });
+    }
+    pub(crate) fn record_kernel(
+        &mut self,
+        event: kernel::FlowEvent,
+        progress: &mut impl FnMut(LoopProgress<'_>),
+    ) {
+        use kernel::FlowEvent as E;
+        // Only HTTP and loops enter the legacy request/loop report fields.
+        let legacy_report = |kind| {
+            matches!(
+                kind,
+                StepKind::Http | StepKind::ForEach | StepKind::RepeatUntil
+            )
+        };
+        let projected = match event {
+            E::StepStarted { step_id } => {
+                self.step_errors.remove(&step_id);
+                let info = &self.steps[&step_id];
+                if !legacy_report(info.kind) {
+                    return;
                 }
-                HttpRequestSource::RepeatUntil(plan) => {
-                    (LoopKind::RepeatUntil, plan.max_iterations, &plan.steps)
+                FlowEvent::StepStarted {
+                    name: info.name.clone(),
+                    step_id,
                 }
-                HttpRequestSource::Inline(_) | HttpRequestSource::Api(_) => continue,
-            };
-            self.loop_specs.insert(step.id.clone(), (kind, limit));
-            self.register_loops(children);
+            }
+            E::StepSkipped { step_id } => {
+                self.summary(&step_id, StepStatus::Skipped);
+                let info = &self.steps[&step_id];
+                if !legacy_report(info.kind) {
+                    return;
+                }
+                FlowEvent::StepSkipped {
+                    name: info.name.clone(),
+                    step_id,
+                    reason: "condition evaluated to false".into(),
+                }
+            }
+            E::StepFailed { failure } => {
+                self.step_errors
+                    .insert(failure.failed_step, failure.message);
+                return;
+            }
+            E::StepFinished { step_id, success } => {
+                self.summary(
+                    &step_id,
+                    if success {
+                        StepStatus::Succeeded
+                    } else {
+                        StepStatus::Failed
+                    },
+                );
+                let info = &self.steps[&step_id];
+                if !legacy_report(info.kind) {
+                    return;
+                }
+                if !self.requests.contains_key(&step_id) && self.active_loop(&step_id).is_none() {
+                    self.record(
+                        FlowEvent::StepStarted {
+                            name: info.name.clone(),
+                            step_id: step_id.clone(),
+                        },
+                        progress,
+                    );
+                }
+                let outcome = if success {
+                    StepOutcome::Succeeded
+                } else {
+                    StepOutcome::Failed {
+                        message: self
+                            .step_errors
+                            .remove(&step_id)
+                            .unwrap_or_else(|| "step failed".into()),
+                    }
+                };
+                FlowEvent::StepFinished { step_id, outcome }
+            }
+            E::IterationStarted { step_id, index } => {
+                FlowEvent::IterationStarted { step_id, index }
+            }
+            E::IterationFinished {
+                step_id,
+                index,
+                failures,
+            } => FlowEvent::IterationFinished {
+                step_id,
+                index,
+                outcome: failures
+                    .first()
+                    .map_or(StepOutcome::Succeeded, |f| StepOutcome::Failed {
+                        message: f.message.clone(),
+                    }),
+            },
+            E::LoopWaiting {
+                step_id,
+                index,
+                interval_ms,
+            } => FlowEvent::LoopWaiting {
+                step_id,
+                index,
+                interval_ms,
+            },
+            E::LoopFinished {
+                step_id,
+                total_executed,
+                reason,
+            } => {
+                let reason = match reason {
+                    kernel::LoopFinishReason::Completed => LoopFinishReason::Completed,
+                    kernel::LoopFinishReason::ConditionMet => LoopFinishReason::ConditionMet,
+                    kernel::LoopFinishReason::FailureCondition => {
+                        LoopFinishReason::FailureCondition
+                    }
+                    kernel::LoopFinishReason::MaxIterations => LoopFinishReason::MaxIterations,
+                    kernel::LoopFinishReason::Timeout => LoopFinishReason::Timeout,
+                    kernel::LoopFinishReason::StepFailed => LoopFinishReason::StepFailed,
+                    kernel::LoopFinishReason::Cancelled => LoopFinishReason::Cancelled,
+                };
+                FlowEvent::LoopFinished {
+                    step_id,
+                    total_executed,
+                    reason,
+                    success: matches!(
+                        reason,
+                        LoopFinishReason::Completed | LoopFinishReason::ConditionMet
+                    ),
+                }
+            }
+            E::OutputExported { step_id, name, .. } => {
+                self.capture(&step_id, name);
+                return;
+            }
+            E::FlowFinished { report } => {
+                self.report.success = report.outcome == kernel::RunOutcome::Succeeded;
+                self.report.outcome = Some(report.outcome);
+                self.report.failures = report.failures;
+                for (name, value) in report.outputs {
+                    if value.is_sensitive() {
+                        self.report.redacted_outputs.push(name.clone());
+                    }
+                    self.report.outputs.insert(name, value.inspection());
+                }
+                return;
+            }
+            E::LoopStarted { .. } | E::Log { .. } | E::FlowStarted { .. } => return,
+        };
+        self.record(projected, progress);
+    }
+
+    fn capture(&mut self, step_id: &str, name: String) {
+        if let Some(active_index) = self.active_loop(step_id) {
+            self.report.loops[self.active_loops[active_index].report_index]
+                .captures
+                .push(name);
+        } else if let Some(request) = self.requests.get_mut(step_id) {
+            request.captures.push(name);
         }
     }
 
@@ -379,15 +571,7 @@ impl ReportBuilder {
                     });
                 }
             }
-            FlowEvent::OutputExported { step_id, name, .. } => {
-                if let Some(active_index) = self.active_loop(&step_id) {
-                    self.report.loops[self.active_loops[active_index].report_index]
-                        .captures
-                        .push(name);
-                } else if let Some(request) = self.requests.get_mut(&step_id) {
-                    request.captures.push(name);
-                }
-            }
+            FlowEvent::OutputExported { step_id, name, .. } => self.capture(&step_id, name),
             FlowEvent::StepFinished { step_id, outcome } => {
                 let (success, error) = match outcome {
                     StepOutcome::Succeeded => (true, None),

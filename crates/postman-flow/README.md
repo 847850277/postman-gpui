@@ -1,21 +1,66 @@
 # postman-flow
 
-`postman-flow` is the 100%-compatible HTTP v1 facade. Its public types, document
-codecs, diagnostics, inspection values, `calc` module, compiler and streaming
-execution API are reexports of [`http-flow`](../http-flow/README.md). Existing
-CLI, MCP and GPUI callers keep the same imports and one `.http.yml` DSL surface.
+`postman_flow::multi` parses versioned flow documents and compiles immutable plans for CLI, MCP and GPUI hosts. Both HTTP and SQL are enabled by default. Cargo features select the available adapters. A host can further restrict an individual compilation or editor schema with `DomainSet::HTTP`, `SQL`, `ALL` or `NONE`.
 
-`http-flow` owns HTTP templates, catalogs, signing, response checks, exports and
-inspection. It compiles mandatory [`common-flow`](../common-flow/README.md)
-plans and uses that kernel for expressions, conditions, ordered execution, loops,
-resource lifetime and cancellation. This facade contains no second compiler or
-runtime. V1 explicitly selects legacy **f64** calculation and JSON projection;
-Decimal arithmetic remains opt-in in `common-flow`.
+## Multi-domain documents
 
-F4 (#271) will extend this crate into the shared multi-domain aggregation facade.
-That future work belongs here so CLI, MCP and GPUI continue sharing one DSL;
-F2 (#269) introduces no SQL domain or multi-domain entry points. See the
-[F2 migration report](../http-flow/F2-MIGRATION.md) for compatibility and verification.
+Call `multi::parse_document(source)?.compile(&options)` to check a document. For v2, every step, expression, condition and export is lowered to a typed kernel plan before execution. Compilation checks API bindings in their local parameter scope, SQL syntax and write permissions, and the visibility of outputs across domain and loop boundaries. `CompileOptions::catalog` can supply credential-free runtime metadata for comparison with every declared datasource. Flows can share a profile with the same dialect, at least their declared write operations and tables, and any required sensitivity. Each flow still enforces its own write policy.
+
+`multi::execute_document(plan, transport, session)` returns a lazy stream. HTTP protocol events contain bounded, sanitized inspection values. Kernel events describe step and loop progress and end with the typed run report. A session accepts inputs, a clock, a random provider, request options and an SQL runtime. With HTTP disabled, the execution signature is `execute_document(plan, session)`. V2 streams expose a cancellation token. Polling after cancellation awaits transaction cleanup and yields the terminal report. Dropping the stream discards any dirty database lease synchronously. The transport can borrow caller-owned state.
+
+Session inputs marked sensitive retain that protection when executing either document version, including v1 request inspections and returned outputs.
+
+`multi_flow_schema_json(domains)` returns a Draft 2020-12 schema with local references, including SQL projections and write policies when selected. The document accepts `schema_version: 2`, `flow`, optional `editor.nodes` positions and the enabled domains’ `apis` and `datasources` sections. The YAML codec checks duplicate and non-string keys, tags, non-finite numbers, the 2 MiB input limit and nesting depth.
+
+### Expressions and steps
+
+| Form | Example and meaning |
+| --- | --- |
+| Literal | `{literal: [1, false, null]}` supplies ordinary JSON. A bare string is shorthand for literal text. |
+| Typed value | `{typed: {sensitive: false, value: {type: decimal, value: {coefficient: '123450', scale: 4}}}}` supplies exact Decimal 12.3450. Input defaults and v2 CLI overrides accept the same wrapper. |
+| Reference | `{input: customer}`, `{step: lookup, output: id}` or `{output: {step: lookup, name: id}}`. The step reference accepts either `name` or `output`. |
+| Composition | `coalesce` selects the first available expression, including a resolved null. `concat` joins an expression list, `string` converts one expression, and `array` and `object` construct typed collections. |
+| Calculation | `{calc: "round(window.max_price / window.current_price, 4)"}` uses the kernel's exact Decimal evaluator and default decimal context. Referenced operands must be Int or Decimal. |
+| Condition | `{gt: [{calc: "round(window.max_price / window.current_price, 4)"}, {calc: "1.02"}]}`. Other operators include `eq`, `ne`, `gte`, `lt`, `lte`, `in`, `and`, `or` and `not`. |
+| Iteration failures | `{iteration_failures: true}` returns the current iteration's sanitized failure array. It can be used in output expressions, guards, JSON bodies and SQL assertions. |
+
+`http` accepts an inline method and URL, ordered headers, body, HMAC auth and options, or an `api` and named `bindings`. Response checks and JSONPath exports sit on the calling step. At the HTTP boundary, Decimal uses a decimal string and Timestamp uses RFC 3339. JSON arrays, objects, booleans, nulls and ordinary integers keep their JSON types. For long decimal quotes, the price API supplies strings and SQL `column_types: {price: decimal}` performs the explicit lossless conversion. Kernel report JSON uses its tagged representation for Decimal and Timestamp.
+
+JSONPath assertions compare numeric JSON values with Int or Decimal expectations numerically, including values nested in arrays and objects. Numeric strings remain distinct from numbers. Constant `json_template` bodies are validated during compilation, including constant API bindings; bodies depending on session values are validated before their request is sent.
+
+`sql` accepts named or positional parameter expressions, assertions, projections and column types. `sql_transaction` provides explicit begin, commit and rollback actions. A query enlists by naming its transaction. Every document datasource declares a dialect, an optional write policy and sensitivity. Connection details come from the session. [SQL domain reference](../sql-flow/README.md)
+
+`for_each` declares `items`, `as`, optional `index_as`, an explicit iteration bound, child steps and optional collection exports. `repeat_until` declares its bound, interval, timeout and condition, and can carry a child output into the next iteration. Loops can nest three levels. Each step accepts a `when` guard. With `on_error: continue`, later steps can record business progress for an item whose earlier step failed. `iteration_outcome` exposes `has_failure`, `failure_count`, the most recent `failed_step`, `failure_code` and `failure_message`, and the complete `failures` array. The three detail fields are null before a failure. Bind the scalar fields as SQL parameters. The terminal report retains every failure and its zero-based iteration path.
+
+### Reference flows
+
+- **Verify a newly registered account.** The registration API creates an account and returns an ID and a sensitive token. A read-only SQL step checks the row count, name and state. The verification request combines those persisted fields with the authorization token. The report returns the public fields and a redacted token. [Account verification flow](examples/multi_domain/api_db_verification.flow.yaml)
+- **Record one price sample.** The first step captures the run timestamp. All four inserts share its minute bucket. The primary key on `prices(symbol, minute_bucket)` and `ON CONFLICT DO NOTHING` retain the first sample. Store `price` as SQLite TEXT containing a canonical positive decimal with no leading integer zeros. The BTC query ranks integer-part lengths and then decimal digits over the current and previous fourteen buckets. It compares that maximum with the live quote even on a rerun. A rounded ratio of 1.0200 skips Bark. A ratio of 1.0206 sends the notification. [Price monitor flow](examples/multi_domain/binance_price_monitor.flow.yaml)
+- **Reconcile renewal grants.** The roster database holds the work status and failure reason. The service database holds entities and grants with a unique business key on `grants.entity_id`. Each pending or failed item checks the service table before requesting a grant. The roster update records either the returned or existing grant ID, or the sanitized failure. If the grant succeeds and a roster update aborts, the grant remains committed and the item remains pending. On the next run the lookup finds that grant, skips the HTTP call and marks the roster item completed with the existing ID. SQL rollback affects only enlisted operations. The durable grant in the business table is the evidence the next run needs after an HTTP side effect. [Controlled renewal flow](examples/multi_domain/controlled_batch_renewal.flow.yaml)
+
+The reference tests provision temporary file-backed databases for each run. They inject a SQLite `BEFORE UPDATE` trigger to exercise the interrupted write-back, remove it, and verify both databases and the HTTP call count on retry. [Business fixtures and assertions](tests/multi_domain_support/mod.rs)
+
+### Running the monitor periodically
+
+Each invocation records one sample. Periodic scheduling stays outside `common-flow`. For the monitor, provision the quotes database once with `CREATE TABLE prices(symbol TEXT, minute_bucket INTEGER, price TEXT NOT NULL, PRIMARY KEY(symbol, minute_bucket))`. With the binary on the cron PATH, `BARK_URL` supplied by the job environment and absolute file paths, this crontab entry uses a non-overlapping lock.
+
+```cron
+* * * * * flock -n /var/lock/spot-monitor.lock postman-g run /srv/flows/binance_price_monitor.flow.yaml --datasources /srv/flows/profiles.yaml --input "bark_url=$BARK_URL" --json
+```
+
+A single foreground shell or container worker can also run the command sequentially.
+
+```sh
+while :; do
+  postman-g run /srv/flows/binance_price_monitor.flow.yaml \
+    --datasources /srv/flows/profiles.yaml --input "bark_url=$BARK_URL" --json
+  sleep 60
+done
+```
+
+## HTTP v1 compatibility
+
+The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML and legacy f64 calculations. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
 
 Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
 GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an

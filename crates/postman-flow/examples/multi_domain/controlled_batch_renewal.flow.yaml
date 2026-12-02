@@ -1,0 +1,77 @@
+schema_version: 2
+datasources:
+  roster_db:
+    dialect: sqlite
+    write_policy: {update: true, table_allowlist: [roster]}
+  service_db: {dialect: sqlite}
+flow:
+  name: Reconcile renewal grants
+  inputs: [{name: host}]
+  steps:
+    - id: roster
+      kind: sql
+      datasource: roster_db
+      dialect: sqlite
+      sql: SELECT id FROM roster WHERE status IN ('pending', 'failed') ORDER BY id LIMIT 100
+      exports:
+        ids: {projection: {kind: column, column: id}}
+    - id: renewals
+      kind: for_each
+      items: {step: roster, output: ids}
+      as: item
+      index_as: index
+      max_iterations: 100
+      on_error: continue
+      steps:
+        - id: lookup
+          kind: sql
+          datasource: service_db
+          dialect: sqlite
+          sql: |
+            SELECT e.id, g.id AS grant_id FROM entities e
+            LEFT JOIN grants g ON g.entity_id = e.id WHERE e.id = :item
+          params: {item: {input: item}}
+          assertions: [{actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}]
+          exports:
+            grant_id: {projection: {kind: cell, row: 0, column: grant_id}}
+        - id: grant
+          kind: http
+          when:
+            and:
+              - {eq: [{iteration_failures: true}, {literal: []}]}
+              - {eq: [{step: lookup, output: grant_id}, {literal: null}]}
+          method: POST
+          url: {concat: [{input: host}, /grants]}
+          body: {kind: json, value: {object: {entity_id: {input: item}}}}
+          checks: [{kind: status, equals: 201}]
+          exports: [{name: grant_id, path: $.id}]
+        - {id: outcome, kind: iteration_outcome}
+        - id: write_back
+          kind: sql
+          datasource: roster_db
+          dialect: sqlite
+          mode: write
+          sql: |
+            UPDATE roster SET status = CASE WHEN :failed THEN 'failed' ELSE 'completed' END,
+              grant_id = :grant_id, failure_code = :failure_code, failure_reason = :failure_reason
+            WHERE id = :item AND status IN ('pending', 'failed')
+          params:
+            item: {input: item}
+            failed: {step: outcome, output: has_failure}
+            failure_code: {step: outcome, output: failure_code}
+            failure_reason: {step: outcome, output: failure_message}
+            grant_id: {coalesce: [{step: grant, output: grant_id}, {step: lookup, output: grant_id}, {literal: null}]}
+          assertions: [{actual: {kind: affected_rows}, predicate: eq, expected: {literal: 1}}]
+      exports:
+        - {name: writes, collect: {step: write_back, output: affected_rows}}
+    - id: summary
+      kind: sql
+      datasource: roster_db
+      dialect: sqlite
+      sql: |
+        SELECT count(CASE WHEN status = 'completed' THEN 1 END) AS completed,
+               count(CASE WHEN status = 'failed' THEN 1 END) AS failed,
+               count(CASE WHEN status = 'pending' THEN 1 END) AS pending FROM roster
+  outputs:
+    - {name: counts, value: {step: summary, output: first_row}}
+    - {name: writes, value: {step: renewals, output: writes}}

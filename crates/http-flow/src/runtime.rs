@@ -159,12 +159,14 @@ pub fn execute_flow<T: HttpTransport>(
             .ok_or_else(|| {
                 FlowError::InvalidInputs(format!("required input `{}` is missing", input.name))
             })?;
-        if input.sensitive || crate::inspection::sensitive_name(&input.name) {
+        let sensitive =
+            input.sensitive || session_environment.inputs.sensitive.contains(&input.name);
+        if sensitive || crate::inspection::sensitive_name(&input.name) {
             inspection.remember(&value);
         }
         inspection.discover(&value);
         let mut value = core::FlowValue::from_legacy_json(value);
-        if input.sensitive {
+        if sensitive {
             value = value.sensitive();
         }
         inputs.insert(input.name.clone(), value);
@@ -660,7 +662,7 @@ impl HttpDomain {
         Ok(request)
     }
 }
-fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), String> {
+pub fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), String> {
     crate::model::validate_signature_param(param)?;
     let mut url =
         url::Url::parse(&request.url).map_err(|error| format!("invalid signing URL: {error}"))?;
@@ -706,13 +708,13 @@ fn sign_request(request: &mut Request, secret: &str, param: &str) -> Result<(), 
     Ok(())
 }
 
-struct CheckResult {
-    description: String,
-    success: bool,
-    message: Option<String>,
+pub struct CheckResult {
+    pub description: String,
+    pub success: bool,
+    pub message: Option<String>,
 }
 
-fn inspect_check(check: &CompiledCheck, response: Option<&HttpResponse>) -> String {
+pub fn inspect_check<J, T>(check: &CompiledCheck<J, T>, response: Option<&HttpResponse>) -> String {
     match check {
         CompiledCheck::Status(expected) => response.map_or_else(
             || format!("HTTP status · Expected {expected} · Response unavailable"),
@@ -746,8 +748,8 @@ fn inspect_check(check: &CompiledCheck, response: Option<&HttpResponse>) -> Stri
     }
 }
 
-fn evaluate_check(
-    check: &CompiledCheck,
+pub fn evaluate_check<J, T>(
+    check: &CompiledCheck<J, T>,
     response: &HttpResponse,
     expected: impl Fn() -> Result<Value, String>,
 ) -> CheckResult {
@@ -830,29 +832,39 @@ fn evaluate_check(
             success: false,
             message: Some("request completed without the expected transport error".to_owned()),
         },
-        CompiledCheck::JsonValue { path, .. } => {
-            let description = format!("jsonpath {:?} == expected value", path.source());
-            let outcome = (|| {
-                let expected = expected()?;
-                let body = serde_json::from_str::<Value>(&response.body)
-                    .map_err(|_| "response body is not valid JSON".to_owned())?;
-                let actual = path.resolve(&body)?;
-                if actual == &expected {
-                    Ok(())
-                } else {
-                    Err("JSONPath value did not equal the expected value".to_owned())
-                }
-            })();
-            CheckResult {
-                description,
-                success: outcome.is_ok(),
-                message: outcome.err(),
-            }
-        }
+        CompiledCheck::JsonValue { path, .. } => evaluate_json_check(path, response, || {
+            let expected = expected()?;
+            Ok(move |actual: &Value| actual == &expected)
+        }),
     }
 }
 
-fn evaluate_error_check(check: &CompiledCheck, error: &HttpError) -> CheckResult {
+/// Resolve a JSONPath check using the host's value comparison semantics.
+pub fn evaluate_json_check<C: FnOnce(&Value) -> bool>(
+    path: &crate::json_path::JsonPath,
+    response: &HttpResponse,
+    comparison: impl FnOnce() -> Result<C, String>,
+) -> CheckResult {
+    let description = format!("jsonpath {:?} == expected value", path.source());
+    let outcome = (|| {
+        let compare = comparison()?;
+        let body = serde_json::from_str::<Value>(&response.body)
+            .map_err(|_| "response body is not valid JSON".to_owned())?;
+        let actual = path.resolve(&body)?;
+        if compare(actual) {
+            Ok(())
+        } else {
+            Err("JSONPath value did not equal the expected value".to_owned())
+        }
+    })();
+    CheckResult {
+        description,
+        success: outcome.is_ok(),
+        message: outcome.err(),
+    }
+}
+
+pub fn evaluate_error_check<J, T>(check: &CompiledCheck<J, T>, error: &HttpError) -> CheckResult {
     match check {
         CompiledCheck::Error(expected) => {
             let success = expected_error_matches(*expected, error);
@@ -911,7 +923,7 @@ fn expected_error_name(error: ExpectedError) -> &'static str {
     }
 }
 
-fn check_description(check: &CompiledCheck) -> String {
+fn check_description<J, T>(check: &CompiledCheck<J, T>) -> String {
     match check {
         CompiledCheck::Status(expected) => format!("status == {expected}"),
         CompiledCheck::Redirects(expected) => format!("redirects == {expected}"),

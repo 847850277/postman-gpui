@@ -108,22 +108,12 @@ pub(crate) enum CompiledCondition {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum CompiledCheck {
+pub enum CompiledCheck<J = JsonTemplate, T = TextTemplate> {
     Status(u16),
-    JsonValue {
-        path: JsonPath,
-        expected: JsonTemplate,
-    },
-    HeaderExists {
-        name: String,
-    },
-    HeaderContains {
-        name: String,
-        expected: TextTemplate,
-    },
-    BodyContains {
-        expected: TextTemplate,
-    },
+    JsonValue { path: JsonPath, expected: J },
+    HeaderExists { name: String },
+    HeaderContains { name: String, expected: T },
+    BodyContains { expected: T },
     Redirects(usize),
     Error(ExpectedError),
 }

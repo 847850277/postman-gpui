@@ -1,0 +1,59 @@
+schema_version: 2
+datasources:
+  accounts: {dialect: sqlite}
+apis:
+  register:
+    parameters: [origin, customer]
+    request:
+      method: POST
+      url: {concat: [{input: origin}, /accounts]}
+      body: {kind: json, value: {object: {name: {input: customer}}}}
+flow:
+  name: Verify account registration
+  inputs:
+    - {name: host}
+    - {name: customer, default: Ada}
+  steps:
+    - id: register
+      kind: http
+      api: register
+      bindings: {origin: {input: host}, customer: {input: customer}}
+      checks: [{kind: status, equals: 201}]
+      exports:
+        - {name: id, path: $.id}
+        - {name: token, path: $.token, sensitive: true}
+    - id: persisted
+      kind: sql
+      datasource: accounts
+      dialect: sqlite
+      mode: read_only
+      sql: SELECT name, state FROM accounts WHERE id = :id
+      params: {id: {step: register, output: id}}
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+        - {actual: {kind: cell, row: 0, column: name}, predicate: eq, expected: {input: customer}}
+        - {actual: {kind: cell, row: 0, column: state}, predicate: eq, expected: {literal: active}}
+      exports:
+        name: {projection: {kind: cell, row: 0, column: name}}
+        state: {projection: {kind: cell, row: 0, column: state}}
+    - id: verify
+      kind: http
+      method: POST
+      url: {concat: [{input: host}, /verify]}
+      headers:
+        - {name: Authorization, value: {concat: ["Bearer ", {step: register, output: token}]}}
+      body:
+        kind: json
+        value:
+          object:
+            id: {step: register, output: id}
+            name: {step: persisted, output: name}
+            state: {step: persisted, output: state}
+      checks:
+        - {kind: status, equals: 200}
+        - {kind: jsonpath, path: $.verified, equals: {literal: true}}
+  outputs:
+    - {name: id, value: {step: register, output: id}}
+    - {name: customer, value: {step: persisted, output: name}}
+    - {name: state, value: {step: persisted, output: state}}
+    - {name: token, value: {step: register, output: token}}

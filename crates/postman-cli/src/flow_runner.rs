@@ -5,8 +5,9 @@ use std::{
 
 use futures::StreamExt;
 use postman_flow::{
-    compile_flow, execute_flow, parse_flow_yaml, CompileEnvironment, FlowInputs, FlowPlan,
-    FlowSessionEnvironment,
+    execute_flow, kernel,
+    multi::{self, CompileOptions, CompiledFlow, MultiEvent, MultiSession},
+    FlowInputs, FlowPlan, FlowSessionEnvironment,
 };
 use postman_http::{request::RequestOptions, HttpTransport};
 use serde_json::Value;
@@ -20,21 +21,7 @@ pub struct FlowCheckReport {
 }
 
 pub fn check_flow(source: &str, path: &Path) -> Result<FlowCheckReport, String> {
-    let document =
-        parse_flow_yaml(source).map_err(|error| format!("{}: {error}", path.display()))?;
-    let plan = compile_flow(
-        &document.flow,
-        &document.apis,
-        &CompileEnvironment::default(),
-    )
-    .map_err(|errors| {
-        errors
-            .iter()
-            .map(|error| format!("{}: {error}", path.display()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-
+    let plan = prepare_flow(source, path, &CompileOptions::default())?;
     Ok(FlowCheckReport {
         name: plan.name().to_string(),
         step_count: plan.step_count(),
@@ -60,36 +47,59 @@ pub async fn run_flow_with_progress<T: HttpTransport>(
     options: RequestOptions,
     progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<RunReport, String> {
-    let document =
-        parse_flow_yaml(source).map_err(|error| format!("{}: {error}", path.display()))?;
-    let plan = compile_flow(
-        &document.flow,
-        &document.apis,
-        &CompileEnvironment::default(),
-    )
-    .map_err(|errors| {
-        errors
-            .iter()
-            .map(|error| format!("{}: {error}", path.display()))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-
-    let mut inputs = FlowInputs::new();
-    for (name, value) in variables {
-        inputs.insert(name, parse_flow_input_value(value));
-    }
-
-    execute_plan(
+    let plan = prepare_flow(source, path, &CompileOptions::default())?;
+    run_compiled_flow(
         transport,
         plan,
-        inputs,
-        options,
-        ReportBuilder::new(&document.flow.steps),
+        variables,
+        MultiSession {
+            request_options: options,
+            ..Default::default()
+        },
         progress,
     )
     .await
     .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub fn prepare_flow(
+    source: &str,
+    path: &Path,
+    options: &CompileOptions,
+) -> Result<CompiledFlow, String> {
+    multi::parse_document(source)
+        .and_then(|doc| doc.compile(options))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+pub async fn run_compiled_flow<T: HttpTransport>(
+    transport: T,
+    plan: CompiledFlow,
+    variables: &BTreeMap<String, String>,
+    mut session: MultiSession,
+    mut progress: impl FnMut(LoopProgress<'_>),
+) -> Result<RunReport, String> {
+    let mut report = ReportBuilder::new(&plan);
+    for (name, value) in variables
+        .iter()
+        .filter(|(name, _)| plan.declares_input(name))
+    {
+        let json = parse_flow_input_value(value);
+        let value = if plan.typed_plan().is_some() {
+            multi::input_value(json)?
+        } else {
+            kernel::FlowValue::from_legacy_json(json)
+        };
+        session.inputs.insert(name.clone(), value);
+    }
+    let mut events = multi::execute_document(plan, transport, session)?;
+    while let Some(event) = events.next().await {
+        match event? {
+            MultiEvent::Http(e) => report.record(e, &mut progress),
+            MultiEvent::Kernel(e) => report.record_kernel(e, &mut progress),
+        }
+    }
+    Ok(report.finish())
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(

@@ -6,17 +6,23 @@ use std::{
 };
 
 use postman_cli::{
-    check_flow, compile_http_file, parse_http_file, run_flow_with_progress, HeadlessRunner,
-    RunReport,
+    parse_http_file, prepare_flow, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport,
+    StepStatus,
+};
+use postman_flow::{
+    multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
+    FlowInputs, FlowPlan,
 };
 use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::RequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g run <file-or-directory>... [--var name=value]... [--input name=value]... [--check] [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
+    configs: Vec<PathBuf>,
+    profiles: Vec<String>,
     variables: BTreeMap<String, String>,
     timeout_ms: Option<u64>,
     follow_redirects: bool,
@@ -38,16 +44,16 @@ struct DiscoveredFile {
 }
 
 #[derive(Serialize)]
-struct SuiteReport {
+struct SuiteReport<R = RunReport> {
     schema_version: u8,
     success: bool,
-    files: Vec<FileReport>,
+    files: Vec<FileReport<R>>,
 }
 
 #[derive(Serialize)]
-struct FileReport {
+struct FileReport<R = RunReport> {
     path: String,
-    report: RunReport,
+    report: R,
 }
 
 #[tokio::main]
@@ -87,27 +93,69 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     }
     let files = discover_files(&arguments.paths)?;
 
-    if arguments.check {
-        for file in &files {
-            let source = fs::read_to_string(&file.path)
-                .map_err(|error| format!("cannot read {}: {error}", file.path.display()))?;
-            match file.kind {
-                FileKind::Http => {
-                    let parsed = parse_http_file(&source)
-                        .map_err(|error| format!("{}:{error}", file.path.display()))?;
-                    compile_http_file(&parsed)
-                        .map_err(|error| format!("{}:{error}", file.path.display()))?;
-                    println!(
-                        "OK: {} ({} requests)",
-                        file.path.display(),
-                        parsed.requests.len()
-                    );
+    let config = DatasourceConfig::load(&arguments.configs, &arguments.profiles)?;
+    let runtime = config.runtime();
+    let compile = CompileOptions {
+        catalog: (!arguments.check
+            || !arguments.configs.is_empty()
+            || !arguments.profiles.is_empty())
+        .then(|| runtime.catalog()),
+        ..Default::default()
+    };
+    let mut prepared = Vec::new();
+    let mut checks = SuiteReport {
+        schema_version: 1,
+        success: true,
+        files: vec![],
+    };
+    for file in files {
+        let result = prepare(&file, &arguments, &compile);
+        let check = match result {
+            Ok(plan) => {
+                let (name, step_count) = match &plan {
+                    Prepared::Flow(p) => (p.name().to_owned(), p.step_count()),
+                    Prepared::Http(p, _) => (file.path.display().to_string(), p.step_count()),
+                };
+                if arguments.check && !arguments.json {
+                    let unit = if file.kind == FileKind::Http {
+                        "requests"
+                    } else {
+                        "steps"
+                    };
+                    println!("OK: {name} ({step_count} {unit})");
                 }
-                FileKind::Flow => {
-                    let check = check_flow(&source, &file.path)?;
-                    println!("OK: {} ({} steps)", check.name, check.step_count);
+                prepared.push((file.path.clone(), plan));
+                CheckReport {
+                    success: true,
+                    name: Some(name),
+                    step_count: Some(step_count),
+                    error: None,
                 }
             }
+            Err(error) => {
+                checks.success = false;
+                if !arguments.json {
+                    eprintln!("{error}");
+                }
+                CheckReport {
+                    success: false,
+                    name: None,
+                    step_count: None,
+                    error: Some(error),
+                }
+            }
+        };
+        checks.files.push(FileReport {
+            path: file.path.display().to_string(),
+            report: check,
+        });
+    }
+    if arguments.check || !checks.success {
+        if arguments.json {
+            print_json(&checks)?;
+        }
+        if !checks.success {
+            return Err("static check failed".into());
         }
         return Ok(true);
     }
@@ -123,43 +171,39 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         },
         ..RequestOptions::default()
     };
-    let runner = HeadlessRunner::new(client.clone()).with_options(options);
-    let mut reports = Vec::with_capacity(files.len());
-    for file in files {
-        let source = fs::read_to_string(&file.path)
-            .map_err(|error| format!("cannot read {}: {error}", file.path.display()))?;
-        let report = match file.kind {
-            FileKind::Http => {
-                let parsed = parse_http_file(&source)
-                    .map_err(|error| format!("{}:{error}", file.path.display()))?;
-                runner
-                    .run(&parsed, &arguments.variables)
-                    .await
-                    .map_err(|error| format!("{}:{error}", file.path.display()))?
+    let mut reports = Vec::new();
+    for (path, plan) in prepared {
+        let mut progress_started = false;
+        let report = match plan {
+            Prepared::Http(plan, inputs) => {
+                run_flow_plan(client.clone(), plan, inputs, options).await
             }
-            FileKind::Flow => {
-                let mut progress_started = false;
-                run_flow_with_progress(
+            Prepared::Flow(plan) => {
+                run_compiled_flow(
                     client.clone(),
-                    &file.path,
-                    &source,
+                    plan,
                     &arguments.variables,
-                    options,
+                    MultiSession {
+                        request_options: options,
+                        sql: Some(runtime.clone()),
+                        ..Default::default()
+                    },
                     |progress| {
                         if !arguments.json {
                             if !progress_started {
-                                eprintln!("\n==> {}", file.path.display());
+                                eprintln!("\n==> {}", path.display());
                                 progress_started = true;
                             }
                             eprintln!("{progress}");
                         }
                     },
                 )
-                .await?
+                .await
             }
-        };
+        }
+        .map_err(|e| format!("{}: {e}", path.display()))?;
         reports.push(FileReport {
-            path: file.path.display().to_string(),
+            path: path.display().to_string(),
             report,
         });
     }
@@ -170,11 +214,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     };
 
     if arguments.json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report)
-                .map_err(|error| format!("cannot serialize run report: {error}"))?
-        );
+        print_json(&report)?;
     } else {
         print_human_report(&report);
     }
@@ -182,19 +222,69 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     Ok(report.success)
 }
 
+#[derive(Serialize)]
+struct CheckReport {
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    step_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+fn print_json(report: &impl Serialize) -> Result<(), String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(report).map_err(|_| "could not serialize report")?
+    );
+    Ok(())
+}
+enum Prepared {
+    Http(FlowPlan, FlowInputs),
+    Flow(CompiledFlow),
+}
+fn prepare(
+    file: &DiscoveredFile,
+    arguments: &RunArguments,
+    options: &CompileOptions,
+) -> Result<Prepared, String> {
+    let source = fs::read_to_string(&file.path)
+        .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?;
+    match file.kind {
+        FileKind::Flow => prepare_flow(&source, &file.path, options).map(Prepared::Flow),
+        FileKind::Http => {
+            let file_data =
+                parse_http_file(&source).map_err(|e| format!("{}:{e}", file.path.display()))?;
+            let empty = BTreeMap::new();
+            let (plan, inputs) = prepare_http_file(
+                &file_data,
+                if arguments.check {
+                    &empty
+                } else {
+                    &arguments.variables
+                },
+            )
+            .map_err(|e| format!("{}:{e}", file.path.display()))?;
+            Ok(Prepared::Http(plan, inputs))
+        }
+    }
+}
+
 fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut arguments = arguments.into_iter();
-    match arguments.next().as_deref() {
-        Some("run") => {}
+    let mut check = match arguments.next().as_deref() {
+        Some("run") => false,
+        Some("check") => true,
         Some(command) => return Err(format!("unknown command `{command}`\n{USAGE}")),
         None => return Err(USAGE.to_owned()),
-    }
+    };
     let mut paths = Vec::new();
     let mut variables = BTreeMap::new();
     let mut timeout_ms = None;
     let mut follow_redirects = true;
     let mut json = false;
-    let mut check = false;
+    let mut configs = Vec::new();
+    let mut profiles = Vec::new();
     let mut verbose = false;
 
     while let Some(argument) = arguments.next() {
@@ -212,6 +302,16 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
                 }
                 variables.insert(name.to_owned(), value.to_owned());
             }
+            "--datasources" => configs.push(PathBuf::from(
+                arguments
+                    .next()
+                    .ok_or("--datasources requires a config file")?,
+            )),
+            "--datasource" => profiles.push(
+                arguments
+                    .next()
+                    .ok_or("--datasource requires a named profile")?,
+            ),
             "--check" => check = true,
             "--timeout-ms" => {
                 let value = arguments
@@ -242,6 +342,8 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
 
     Ok(RunArguments {
         paths,
+        configs,
+        profiles,
         variables,
         timeout_ms,
         follow_redirects,
@@ -378,6 +480,34 @@ fn print_human_report(report: &SuiteReport) {
             }
             if let Some(error) = &loop_report.error {
                 println!("  {error}");
+            }
+        }
+        if let Some(outcome) = file.report.outcome {
+            println!(
+                "  OUTCOME {}",
+                serde_json::to_value(outcome).unwrap().as_str().unwrap()
+            );
+            for step in &file.report.steps {
+                let marker = match step.status {
+                    StepStatus::Succeeded => "PASS",
+                    StepStatus::Skipped => "SKIPPED",
+                    StepStatus::Failed => "FAIL",
+                };
+                let kind = match step.kind {
+                    StepKind::Http => "http",
+                    StepKind::Sql => "sql",
+                    StepKind::SqlTransaction => "sql_transaction",
+                    StepKind::ForEach => "for_each",
+                    StepKind::RepeatUntil => "repeat_until",
+                    StepKind::IterationOutcome => "iteration_outcome",
+                };
+                println!("  {marker} {} ({kind})", step.step_id);
+            }
+            for failure in &file.report.failures {
+                println!(
+                    "  {} [{}] {}",
+                    failure.failed_step, failure.code, failure.message
+                );
             }
         }
         for (name, value) in &file.report.outputs {
