@@ -227,7 +227,11 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
         VersionedPlan::Legacy(plan) => {
             let mut inputs = http_flow::FlowInputs::new();
             for (name, value) in session.inputs {
-                inputs.insert(name, value.to_legacy_json());
+                if value.is_sensitive() {
+                    inputs.insert_sensitive(name, value.to_legacy_json());
+                } else {
+                    inputs.insert(name, value.to_legacy_json());
+                }
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);

@@ -159,12 +159,14 @@ pub fn execute_flow<T: HttpTransport>(
             .ok_or_else(|| {
                 FlowError::InvalidInputs(format!("required input `{}` is missing", input.name))
             })?;
-        if input.sensitive || crate::inspection::sensitive_name(&input.name) {
+        let sensitive =
+            input.sensitive || session_environment.inputs.sensitive.contains(&input.name);
+        if sensitive || crate::inspection::sensitive_name(&input.name) {
             inspection.remember(&value);
         }
         inspection.discover(&value);
         let mut value = core::FlowValue::from_legacy_json(value);
-        if input.sensitive {
+        if sensitive {
             value = value.sensitive();
         }
         inputs.insert(input.name.clone(), value);
@@ -830,25 +832,35 @@ pub fn evaluate_check<J, T>(
             success: false,
             message: Some("request completed without the expected transport error".to_owned()),
         },
-        CompiledCheck::JsonValue { path, .. } => {
-            let description = format!("jsonpath {:?} == expected value", path.source());
-            let outcome = (|| {
-                let expected = expected()?;
-                let body = serde_json::from_str::<Value>(&response.body)
-                    .map_err(|_| "response body is not valid JSON".to_owned())?;
-                let actual = path.resolve(&body)?;
-                if actual == &expected {
-                    Ok(())
-                } else {
-                    Err("JSONPath value did not equal the expected value".to_owned())
-                }
-            })();
-            CheckResult {
-                description,
-                success: outcome.is_ok(),
-                message: outcome.err(),
-            }
+        CompiledCheck::JsonValue { path, .. } => evaluate_json_check(path, response, || {
+            let expected = expected()?;
+            Ok(move |actual: &Value| actual == &expected)
+        }),
+    }
+}
+
+/// Resolve a JSONPath check using the host's value comparison semantics.
+pub fn evaluate_json_check<C: FnOnce(&Value) -> bool>(
+    path: &crate::json_path::JsonPath,
+    response: &HttpResponse,
+    comparison: impl FnOnce() -> Result<C, String>,
+) -> CheckResult {
+    let description = format!("jsonpath {:?} == expected value", path.source());
+    let outcome = (|| {
+        let compare = comparison()?;
+        let body = serde_json::from_str::<Value>(&response.body)
+            .map_err(|_| "response body is not valid JSON".to_owned())?;
+        let actual = path.resolve(&body)?;
+        if compare(actual) {
+            Ok(())
+        } else {
+            Err("JSONPath value did not equal the expected value".to_owned())
         }
+    })();
+    CheckResult {
+        description,
+        success: outcome.is_ok(),
+        message: outcome.err(),
     }
 }
 

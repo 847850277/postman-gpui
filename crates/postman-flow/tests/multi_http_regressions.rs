@@ -1,0 +1,171 @@
+#![cfg(feature = "http")]
+
+use futures::StreamExt;
+use postman_flow::{
+    kernel::{self, FlowValue, RunOutcome},
+    multi::{self, CompiledFlow, MultiEvent, MultiSession},
+    FlowEvent,
+};
+use postman_http::{
+    request::{Request, RequestOptions},
+    HttpError, HttpResponse, HttpTransport,
+};
+use serde_json::{json, Value};
+
+struct Reply(Value);
+impl HttpTransport for Reply {
+    async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse::new(200, vec![], self.0.to_string()))
+    }
+}
+
+fn compile(doc: &Value) -> Result<CompiledFlow, multi::FlowProblem> {
+    multi::parse_document(&doc.to_string())?.compile(&Default::default())
+}
+
+fn flow(step: Value) -> Value {
+    json!({"schema_version": 2, "flow": {"name": "regression", "steps": [step]}})
+}
+
+fn request(body: Value) -> Value {
+    json!({"kind": "http", "id": "send", "method": "POST", "url": "http://fixture.test", "body": body})
+}
+
+#[tokio::test]
+async fn legacy_session_sensitivity_survives_requests_and_returns() {
+    let doc = json!({"schema_version": 1, "flow": {
+        "name": "sensitivity",
+        "inputs": [{"name": "payload"}],
+        "steps": [{"id": "send", "request": {
+            "kind": "http", "method": "POST", "url": {"literal": "http://fixture.test"},
+            "body": {"kind": "json", "value": {"input": "payload"}}
+        }}],
+        "outputs": [{"name": "result", "value": {"input": "payload"}}]
+    }});
+    // Reusing a plan must not retain the previous session's sensitivity.
+    let plan = compile(&doc).unwrap();
+    for sensitive in [true, false] {
+        let value = FlowValue::from("session-canary-12345");
+        let mut session = MultiSession::default();
+        session.inputs.insert(
+            "payload".into(),
+            if sensitive { value.sensitive() } else { value },
+        );
+        let mut events = multi::execute_document(plan.clone(), Reply(json!({})), session).unwrap();
+        let mut finished = false;
+        while let Some(event) = events.next().await {
+            let event = event.unwrap();
+            if sensitive {
+                assert!(!format!("{event:?}").contains("session-canary-12345"));
+            }
+            if let MultiEvent::Http(FlowEvent::FlowFinished { success, outputs }) = event {
+                assert!(success);
+                assert_eq!(outputs["result"].is_sensitive(), sensitive);
+                assert_eq!(outputs["result"].value(), "session-canary-12345");
+                finished = true;
+            }
+        }
+        assert!(finished);
+    }
+}
+
+#[tokio::test]
+async fn jsonpath_compares_numbers_without_coercing_strings_or_losing_precision() {
+    for (actual, expected, success) in [
+        (json!(1.5), json!({"literal": 1.5}), true),
+        (json!(1.5), json!({"calc": "1.5"}), true),
+        (json!(2), json!({"calc": "2.0"}), true),
+        (json!(1.5), json!({"literal": "1.5"}), false),
+        (json!("1.5"), json!({"literal": 1.5}), false),
+        (json!(1.5), json!({"literal": 1.6}), false),
+        (json!(1.5), json!({"calc": "1.50000000000000000001"}), false),
+        (
+            json!({"values": [1.5, 2]}),
+            json!({"object": {"values": {"array": [{"calc": "1.5"}, {"calc": "2"}]}}}),
+            true,
+        ),
+        (
+            json!({"values": ["1.5", 2]}),
+            json!({"literal": {"values": [1.5, 2]}}),
+            false,
+        ),
+    ] {
+        let mut step = request(json!({"kind": "none"}));
+        step["checks"] = json!([{"kind": "jsonpath", "path": "$", "equals": expected}]);
+        let events = multi::execute_document(
+            compile(&flow(step)).unwrap(),
+            Reply(actual.clone()),
+            MultiSession::default(),
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+        let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) =
+            events.last().unwrap().as_ref().unwrap()
+        else {
+            panic!("missing terminal report")
+        };
+        assert_eq!(
+            report.outcome == RunOutcome::Succeeded,
+            success,
+            "actual={actual}, expected={expected}"
+        );
+    }
+}
+
+#[test]
+fn constant_json_templates_are_checked_inline_and_in_catalogs() {
+    for value in [
+        json!({"literal": "{broken"}),
+        json!({"concat": ["{", "broken"]}),
+    ] {
+        let doc = flow(request(json!({"kind": "json_template", "value": value})));
+        assert!(compile(&doc).is_err());
+        let mut catalog = flow(request(json!({"kind": "none"})));
+        catalog["apis"] = json!({"unused": {"request": {
+            "method": "POST", "url": "http://fixture.test",
+            "body": {"kind": "json_template", "value": value}
+        }}});
+        assert!(compile(&catalog).is_err());
+    }
+    let mut doc =
+        flow(json!({"kind": "http", "id": "send", "api": "post", "bindings": {"body": "{broken"}}));
+    doc["apis"] = json!({"post": {"parameters": ["body"], "request": {
+        "method": "POST", "url": "http://fixture.test",
+        "body": {"kind": "json_template", "value": {"input": "body"}}
+    }}});
+    assert!(compile(&doc).is_err());
+    doc["flow"]["steps"][0]["bindings"]["body"] = json!("{\"valid\":true}");
+    compile(&doc).unwrap();
+    doc["flow"]["inputs"] = json!([{"name": "runtime_body"}]);
+    doc["flow"]["steps"][0]["bindings"]["body"] = json!({"input": "runtime_body"});
+    compile(&doc).unwrap();
+}
+
+#[tokio::test]
+async fn dynamic_json_templates_remain_runtime_checked() {
+    let mut doc = flow(request(
+        json!({"kind": "json_template", "value": {"input": "body"}}),
+    ));
+    doc["flow"]["inputs"] = json!([{"name": "body"}]);
+    let plan = compile(&doc).unwrap();
+    struct NoRequest;
+    impl HttpTransport for NoRequest {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            panic!("invalid body reached transport")
+        }
+    }
+    let mut session = MultiSession::default();
+    session.inputs.insert("body".into(), "{broken".into());
+    let events = multi::execute_document(plan, NoRequest, session)
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) =
+        events.last().unwrap().as_ref().unwrap()
+    else {
+        panic!("missing terminal report")
+    };
+    assert_eq!(report.outcome, RunOutcome::Failed);
+    assert_eq!(report.failures[0].code, "HttpRequest");
+}

@@ -8,6 +8,8 @@ Call `multi::parse_document(source)?.compile(&options)` to check a document. For
 
 `multi::execute_document(plan, transport, session)` returns a lazy stream. HTTP protocol events contain bounded, sanitized inspection values. Kernel events describe step and loop progress and end with the typed run report. A session accepts inputs, a clock, a random provider, request options and an SQL runtime. With HTTP disabled, the execution signature is `execute_document(plan, session)`. V2 streams expose a cancellation token. Polling after cancellation awaits transaction cleanup and yields the terminal report. Dropping the stream discards any dirty database lease synchronously. The transport can borrow caller-owned state.
 
+Session inputs marked sensitive retain that protection when executing either document version, including v1 request inspections and returned outputs.
+
 `multi_flow_schema_json(domains)` returns a Draft 2020-12 schema with local references, including SQL projections and write policies when selected. The document accepts `schema_version: 2`, `flow`, optional `editor.nodes` positions and the enabled domains’ `apis` and `datasources` sections. The YAML codec checks duplicate and non-string keys, tags, non-finite numbers, the 2 MiB input limit and nesting depth.
 
 ### Expressions and steps
@@ -23,6 +25,8 @@ Call `multi::parse_document(source)?.compile(&options)` to check a document. For
 | Iteration failures | `{iteration_failures: true}` returns the current iteration's sanitized failure array. It can be used in output expressions, guards, JSON bodies and SQL assertions. |
 
 `http` accepts an inline method and URL, ordered headers, body, HMAC auth and options, or an `api` and named `bindings`. Response checks and JSONPath exports sit on the calling step. At the HTTP boundary, Decimal uses a decimal string and Timestamp uses RFC 3339. JSON arrays, objects, booleans, nulls and ordinary integers keep their JSON types. For long decimal quotes, the price API supplies strings and SQL `column_types: {price: decimal}` performs the explicit lossless conversion. Kernel report JSON uses its tagged representation for Decimal and Timestamp.
+
+JSONPath assertions compare numeric JSON values with Int or Decimal expectations numerically, including values nested in arrays and objects. Numeric strings remain distinct from numbers. Constant `json_template` bodies are validated during compilation, including constant API bindings; bodies depending on session values are validated before their request is sent.
 
 `sql` accepts named or positional parameter expressions, assertions, projections and column types. `sql_transaction` provides explicit begin, commit and rollback actions. A query enlists by naming its transaction. Every document datasource declares a dialect, an optional write policy and sensitivity. Connection details come from the session. [SQL domain reference](../sql-flow/README.md)
 

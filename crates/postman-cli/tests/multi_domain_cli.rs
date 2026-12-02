@@ -320,6 +320,115 @@ flow:
 }
 
 #[test]
+fn invalid_constant_json_stops_the_suite_before_sql_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("audit.sqlite");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute("CREATE TABLE audit (id INTEGER)", [])
+        .unwrap();
+    let config = directory.path().join("profiles.yaml");
+    let policy = json!({"insert": true, "table_allowlist": ["audit"]});
+    fs::write(
+        &config,
+        json!({"datasources": {"db": {
+            "dialect": "sqlite", "path": db, "write_policy": policy
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("a.flow.yaml"),
+        json!({
+            "schema_version": 2,
+            "datasources": {"db": {"dialect": "sqlite", "write_policy": policy}},
+            "flow": {"name": "write", "steps": [{
+                "kind": "sql", "id": "insert", "dialect": "sqlite", "datasource": "db",
+                "mode": "write", "sql": "INSERT INTO audit VALUES (1)"
+            }]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        directory.path().join("z.flow.yaml"),
+        json!({
+            "schema_version": 2, "flow": {"name": "invalid", "steps": [{
+                "kind": "http", "id": "send", "method": "POST", "url": "http://fixture.test",
+                "body": {"kind": "json_template", "value": {"literal": "{private-body-canary"}}
+            }]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for action in ["check", "run"] {
+        let output = command(action, directory.path())
+            .arg("--datasources")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let suite: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(suite["success"], false);
+        assert_eq!(suite["files"][1]["report"]["success"], false);
+        assert!(suite["files"][1]["report"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("literal JSON template"));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("private-body-canary"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private-body-canary"));
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM audit", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_report_preserves_session_secrets_after_filtering_inputs() {
+    use postman_http::{
+        request::{Request, RequestOptions},
+        HttpError, HttpResponse, HttpTransport,
+    };
+    struct Reply;
+    impl HttpTransport for Reply {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            Ok(HttpResponse::new(200, vec![], "{}".into()))
+        }
+    }
+    let document = postman_flow::parse_flow_yaml(
+        r#"
+schema_version: 1
+flow:
+  name: session-secret
+  inputs: [{name: payload}]
+  steps:
+    - id: get
+      request: {kind: http, method: GET, url: {literal: 'http://fixture.test'}}
+  outputs: [{name: result, value: {input: payload}}]
+"#,
+    )
+    .unwrap();
+    let plan =
+        postman_flow::compile_flow(&document.flow, &document.apis, &Default::default()).unwrap();
+    let mut inputs = postman_flow::FlowInputs::new();
+    inputs.insert_sensitive("payload", "session-private-canary");
+    inputs.insert_sensitive("other_file", "ignored-private-canary");
+    let report = postman_cli::run_flow_plan(Reply, plan, inputs, RequestOptions::default())
+        .await
+        .unwrap();
+    assert!(report.success);
+    assert_eq!(report.outputs["result"], "[REDACTED]");
+    assert_eq!(report.redacted_outputs, ["result"]);
+    assert!(!serde_json::to_string(&report)
+        .unwrap()
+        .contains("private-canary"));
+}
+
+#[test]
 fn cli_report_projection_preserves_all_reference_outcomes_without_sockets() {
     use postman_flow::multi::{CompileOptions, DatasourceConfig, MultiSession};
     fn run(lab: &Lab, file: &str) -> Value {

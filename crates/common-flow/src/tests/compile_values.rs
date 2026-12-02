@@ -2,6 +2,51 @@ use super::*;
 use crate::FlowValueKind::*;
 
 #[test]
+fn constant_evaluation_preserves_scope_and_excludes_all_runtime_dependencies() {
+    let scoped = |value| ValueReference::Scope {
+        bindings: [("piece".into(), value)].into(),
+        value: Box::new(ValueReference::String(TextTemplate::parts([
+            TemplatePart::Literal("prefix-".into()),
+            TemplatePart::input("piece"),
+        ]))),
+    };
+    let constant = scoped(ValueReference::literal(
+        FlowValue::from("private").sensitive(),
+    ))
+    .constant_value()
+    .unwrap();
+    assert_eq!(constant.to_json(), "prefix-private");
+    assert!(constant.is_sensitive());
+
+    for dynamic in [
+        ValueReference::input("supplied"),
+        ValueReference::input("$timestamp_ms"),
+        ValueReference::step_output("previous", "result"),
+        ValueReference::IterationFailures,
+        ValueReference::Calc(
+            calc::Expression::parse_decimal("$randomInt + 1", Default::default()).unwrap(),
+        ),
+        ValueReference::coalesce([
+            ValueReference::input("supplied"),
+            ValueReference::literal("fallback"),
+        ]),
+    ] {
+        assert!(dynamic.constant_value().is_none());
+        assert!(scoped(dynamic).constant_value().is_none());
+    }
+    let direct_failures = ValueReference::Scope {
+        bindings: BTreeMap::new(),
+        value: Box::new(ValueReference::IterationFailures),
+    };
+    assert!(direct_failures.constant_value().is_none());
+    assert!(ValueReference::Calc(
+        calc::Expression::parse_decimal("1 / 0", Default::default()).unwrap()
+    )
+    .constant_value()
+    .is_none());
+}
+
+#[test]
 fn rejects_undeclared_self_forward_missing_and_out_of_scope_references() {
     for invalid in [
         ValueReference::input("missing"),
