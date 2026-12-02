@@ -98,8 +98,9 @@ Named projections additionally support `row {index}`, `column {column}`, and
 column names fail: use SQL aliases. Results are bounded to 10,000 rows; use LIMIT
 or aggregates. `COUNT`, `MAX`, `MIN`, `SUM`, and `AVG` are supported.
 Assertions use those projections with `eq/ne/gt/gte/lt/lte` and a bound expected
-expression. Numeric Int/Decimal comparison is exact. Failure returns the stable
-`SqlAssertion` error code without embedding actual/expected values.
+expression. Numeric Int/Decimal comparison is exact. Timestamp assertions compare
+instants at nanosecond precision across offsets and optional timezone labels.
+Failure returns the stable `SqlAssertion` error code without embedding actual/expected values.
 
 ## Guardrails and write policy
 
@@ -179,10 +180,11 @@ An enlisted step arms its transaction before runtime validation or expression
 resolution. A failed guard, binding, query, projection or assertion leaves the
 transaction failed. Later enlisted steps reject it, even in a new
 `on_error: continue` iteration. Commit rolls it back with `SqlTransactionFailed`.
-An attempt at implicit enlistment also fails the active transaction. SQL steps
-and transaction boundaries mark all open scopes failed when the kernel reports
-earlier failures in the current iteration. Graceful finish, failure and
-`stream.cancel().await` clean up every unclosed transaction. Successful
+An attempt at implicit enlistment also fails the active transaction. A scope
+records the run's failure count at begin. Any kernel failure during its lifetime
+prevents commit, even across loop iterations. A scope opened after a handled
+failure can commit. Graceful finish, failure and `stream.cancel().await`
+clean up every unclosed transaction. Successful
 runs with unclosed scopes become `SqlUnclosedTransaction` failures after rollback.
 An explicit commit is immediate and cannot be undone by a later failure elsewhere
 in the flow. Do not place unrelated waits/HTTP work between begin and commit.
@@ -212,6 +214,7 @@ handles temporarily outside the bag during begin, query, or finish awaits.
   any open transaction, closes it, and records one discard. Direct stream drop
   performs this cleanup synchronously. SQLite busy waits are capped at one second.
 * MySQL uses a crate-owned idle pool of standalone `Conn::new` connections.
+  Checkout pings idle sessions and replaces closed connections before executing a step.
   Each operation guards its connection through the final response packet. A
   cancelled command or an early exit while reading rows poisons the lease.
   Rollback cleanup discards that connection immediately. The driver may finish

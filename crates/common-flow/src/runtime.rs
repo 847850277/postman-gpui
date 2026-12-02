@@ -886,6 +886,7 @@ impl Runner {
                         .map(|d| d.saturating_sub(self.context.clock.monotonic_ms())),
                     resources: &mut self.resources,
                     failures: &self.context.failures,
+                    run_failure_count: self.failures.len(),
                     logs: &mut logs,
                 });
                 let mut deadline_expired = false;
