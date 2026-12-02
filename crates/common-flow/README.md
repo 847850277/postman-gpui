@@ -116,12 +116,18 @@ also preserves sensitivity acquired from actual values. There is no declassifica
 API. This intentionally errs toward redaction when a step has mixed public and
 private dependencies.
 
+Output availability and sensitivity are tracked separately within each iteration.
+Skipped or failed sensitive steps still taint coalesce fallbacks and collections,
+including collections that omit every unavailable value and therefore remain empty.
+
 The host sanitizes buffered logs and errors and remembers sensitive output
 siblings before emitting any of them. Reports and events serialize safely; their
 FlowValue objects still support explicit raw access. Adapters must use `cx.log`
 and mark independently obtained secrets in `Writes`/FlowValue, rather than writing
 raw driver errors to a separate logger. Already-emitted data cannot be retroactively
 redacted when an adapter later discovers a new secret.
+An error marked sensitive protects all buffered logs from that step before emission;
+its value also becomes a redaction pattern for subsequent echoes in the same run.
 
 ## Arithmetic and v1 compatibility
 
@@ -205,6 +211,8 @@ are reported. Resources are destroyed before the final FlowFinished event.
 the stream until finish completes. A cloned `CancellationToken` can signal from
 elsewhere, but the caller must keep polling to await finish. Finish itself is not
 aborted by repeated cancellation. Dropping an unpolled stream starts nothing.
+Cancellation is checked before resuming execution and before invoking another step,
+including when a lifecycle hook signals cancellation during the current poll.
 
 **Direct stream drop cannot await anything.** It drops the in-flight future and
 its resource bag immediately, including while start/finish are suspended. Every

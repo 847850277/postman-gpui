@@ -11,7 +11,7 @@ use futures::{
     SinkExt, Stream, StreamExt,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -248,6 +248,7 @@ pub fn execute_flow(
         legacy: plan.legacy,
         inputs,
         outputs: BTreeMap::new(),
+        sensitive_steps: BTreeSet::new(),
         failures: vec![],
         control_sensitive: false,
         clock: environment.clock.clone(),
@@ -274,6 +275,10 @@ struct Bindings {
     legacy: bool,
     inputs: FlowInputs,
     outputs: BTreeMap<(String, String), FlowValue>,
+    // Availability and sensitivity are independent: skipped/failed outputs can
+    // still taint a coalesce fallback. Loops restore this with their outer scope
+    // before each iteration, independently of run-wide redaction patterns.
+    sensitive_steps: BTreeSet<String>,
     failures: Vec<IterationFailure>,
     control_sensitive: bool,
     clock: Arc<dyn Clock>,
@@ -349,13 +354,16 @@ impl Resolver for Bindings {
                     v.is_sensitive()
                 }
             }),
-            Reference::Output(s, n) => self.outputs.get(&(s.clone(), n.clone())).is_some_and(|v| {
-                if self.legacy {
-                    v.is_legacy_sensitive()
-                } else {
-                    v.is_sensitive()
-                }
-            }),
+            Reference::Output(s, n) => {
+                self.sensitive_steps.contains(s)
+                    || self.outputs.get(&(s.clone(), n.clone())).is_some_and(|v| {
+                        if self.legacy {
+                            v.is_legacy_sensitive()
+                        } else {
+                            v.is_sensitive()
+                        }
+                    })
+            }
         }
     }
     fn inspection_sensitive(&self, reference: &Reference) -> bool {
@@ -421,6 +429,11 @@ impl Bindings {
         };
         let _ = analysis.value(value, 0);
         analysis.references.iter().any(|r| self.sensitive(r))
+    }
+    fn value_sensitive(&self, value: &ValueReference) -> bool {
+        let mut a = Analysis::default();
+        let _ = a.value(value, 0);
+        a.sensitive || a.references.iter().any(|r| self.sensitive(r))
     }
     fn condition_sensitive(&self, condition: &ConditionExpr) -> bool {
         let mut a = Analysis::default();
@@ -497,6 +510,7 @@ impl Redactor {
 struct Runner {
     hooks: Arc<dyn RunHooks>,
     context: Bindings,
+    cancellation: CancellationToken,
     resources: ResourceBag,
     sender: mpsc::Sender<FlowEvent>,
     failures: Vec<IterationFailure>,
@@ -539,6 +553,7 @@ async fn drive(
     let mut runner = Runner {
         hooks: environment.hooks.clone(),
         context,
+        cancellation: cancel.clone(),
         resources: ResourceBag::default(),
         sender,
         failures: vec![],
@@ -566,9 +581,11 @@ async fn drive(
         if cancel.is_cancelled() {
             None
         } else {
-            match select(Box::pin(run), Box::pin(cancel.cancelled())).await {
-                Either::Left((result, _)) => Some(result),
-                Either::Right(_) => None,
+            // Poll cancellation first on every resume, including after an event
+            // send yielded to the consumer. Finish hooks remain outside this race.
+            match select(Box::pin(cancel.cancelled()), Box::pin(run)).await {
+                Either::Left(_) => None,
+                Either::Right((result, _)) => Some(result),
             }
         }
     };
@@ -646,6 +663,16 @@ async fn drive(
     report
 }
 impl Runner {
+    fn check_cancelled(&self) -> Result<(), ExecutionError> {
+        if self.cancellation.is_cancelled() {
+            Err(ExecutionError {
+                error: None,
+                reason: LoopFinishReason::Cancelled,
+            })
+        } else {
+            Ok(())
+        }
+    }
     async fn emit(&mut self, event: FlowEvent) {
         if matches!(
             event,
@@ -696,6 +723,9 @@ impl Runner {
     ) -> BoxFuture<'a, Result<(), ExecutionError>> {
         Box::pin(async move {
             for step in steps {
+                // A hook or executor can signal cancellation within the current
+                // poll, before the outer select gets another chance to observe it.
+                self.check_cancelled()?;
                 if let Err(error) = self.step(step, deadline).await {
                     if policy == LoopErrorPolicy::FailFast
                         || matches!(
@@ -715,6 +745,21 @@ impl Runner {
             !self.context.legacy && (step.sensitive || self.context.control_sensitive);
         if let Some(when) = &step.when {
             sensitive |= !self.context.legacy && self.context.condition_sensitive(when);
+        }
+        sensitive |= !self.context.legacy
+            && match &step.action {
+                ActionPlan::Domain { reads, .. } => reads
+                    .values()
+                    .any(|value| self.context.value_sensitive(value)),
+                ActionPlan::ForEach { items, .. } => self.context.value_sensitive(items),
+                ActionPlan::RepeatUntil { carry, .. } => carry
+                    .iter()
+                    .any(|c| self.context.value_sensitive(&c.initial)),
+            };
+        if sensitive {
+            self.context.sensitive_steps.insert(step.id.clone());
+        }
+        if let Some(when) = &step.when {
             match when.evaluate(&self.context) {
                 Ok(false) => {
                     self.emit(FlowEvent::StepSkipped {
@@ -758,6 +803,7 @@ impl Runner {
             step_id: step.id.clone(),
         })
         .await;
+        self.check_cancelled()?;
         let result = if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
             Err(ExecutionError::timeout())
         } else {
@@ -859,6 +905,10 @@ impl Runner {
                     future.await
                 };
                 let declared_sensitive = writes.values().any(|w| w.sensitive);
+                let error_sensitive = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| error.message.is_sensitive());
                 // Register every sensitive sibling before projecting any output/log.
                 if let Ok(outputs) = &result {
                     for (name, value) in outputs {
@@ -868,11 +918,17 @@ impl Runner {
                                 .taint(taint || writes.get(name).is_some_and(|w| w.sensitive)),
                         );
                     }
+                } else if let Err(error) = &result {
+                    self.redactor
+                        .remember(&error.message.clone().taint(taint || declared_sensitive));
+                    if !self.context.legacy && error_sensitive {
+                        self.context.sensitive_steps.insert(step.id.clone());
+                    }
                 }
                 for value in logs {
                     let value = self
                         .redactor
-                        .protect(value.taint(taint || declared_sensitive));
+                        .protect(value.taint(taint || declared_sensitive || error_sensitive));
                     self.emit(FlowEvent::Log {
                         step_id: step.id.clone(),
                         value,
@@ -972,6 +1028,7 @@ impl Runner {
                 let failure_start = self.failures.len();
                 let mut collected: BTreeMap<String, Vec<FlowValue>> =
                     collect.iter().map(|c| (c.name.clone(), vec![])).collect();
+                let mut collected_sensitive = BTreeSet::new();
                 let mut result = Ok(());
                 let mut executed = 0;
                 for (index, item) in values.iter().take(*max_iterations).enumerate() {
@@ -1021,6 +1078,13 @@ impl Runner {
                     for c in collect {
                         if self.context.legacy && result.is_err() {
                             break;
+                        }
+                        if !self.context.legacy
+                            && self
+                                .context
+                                .sensitive(&Reference::Output(c.step_id.clone(), c.output.clone()))
+                        {
+                            collected_sensitive.insert(c.name.clone());
                         }
                         if let Some(value) = self
                             .context
@@ -1081,8 +1145,12 @@ impl Runner {
                         let value = if self.context.legacy {
                             FlowValue::legacy(FlowValueKind::Array(values))
                         } else {
-                            FlowValue::new(FlowValueKind::Array(values))
-                                .taint(sensitivity[&name] || sensitive || items.is_sensitive())
+                            FlowValue::new(FlowValueKind::Array(values)).taint(
+                                sensitivity[&name]
+                                    || sensitive
+                                    || items.is_sensitive()
+                                    || collected_sensitive.contains(&name),
+                            )
                         };
                         self.context
                             .outputs

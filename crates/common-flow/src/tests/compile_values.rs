@@ -351,3 +351,174 @@ fn typed_decimal_round_trip_preserves_coefficient_and_negative_scale() {
         );
     }
 }
+
+#[tokio::test]
+async fn sensitive_errors_protect_buffered_logs_and_later_aliases() {
+    for message in ["new-private-value", "driver detail: new-private-value"] {
+        let flow = definition(vec![each(
+            vec![
+                mock("error", BTreeMap::new(), &[], move |mut cx| {
+                    Box::pin(async move {
+                        cx.log("remote detail: new-private-value");
+                        Err(StepError::new(
+                            "RemoteFailure",
+                            FlowValue::from(message).sensitive(),
+                        ))
+                    })
+                }),
+                echo("alias", ValueReference::literal(message)),
+                echo("public", ValueReference::literal("public progress")),
+            ],
+            LoopErrorPolicy::Continue,
+            2,
+        )]);
+        let (events, report) = run(&flow, environment()).await;
+        assert_eq!(report.outcome, RunOutcome::CompletedWithErrors);
+        assert_eq!(report.failures.len(), 2);
+        assert!(report.failures.iter().all(|f| f.message == "[REDACTED]"));
+        assert!(!serde_json::to_string(&events)
+            .unwrap()
+            .contains("new-private-value"));
+        assert!(!format!("{events:?}").contains("new-private-value"));
+        let public = events
+            .iter()
+            .filter_map(|event| match event {
+                FlowEvent::OutputExported { step_id, value, .. } if step_id == "public" => {
+                    Some(value)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(public.len(), 2);
+        assert!(public.iter().all(|value| !value.is_sensitive()));
+    }
+}
+
+#[tokio::test]
+async fn runtime_guard_sensitivity_survives_unavailable_outputs() {
+    for sensitive in [false, true] {
+        for flag in [false, true] {
+            for loop_guard in [false, true] {
+                let mut guarded = if loop_guard {
+                    let mut step = each(
+                        vec![echo("body", ValueReference::literal("executed"))],
+                        LoopErrorPolicy::FailFast,
+                        2,
+                    );
+                    if let StepAction::ForEach(l) = &mut step.action {
+                        l.collect.push(LoopCollection {
+                            name: "value".into(),
+                            step_id: "body".into(),
+                            output: "value".into(),
+                        });
+                    }
+                    step
+                } else {
+                    echo("guarded", ValueReference::literal("executed"))
+                };
+                let source = guarded.id.clone();
+                guarded.when = Some(ConditionExpr::Eq(
+                    ValueReference::input("flag"),
+                    ValueReference::literal(true),
+                ));
+                let fallback = ValueReference::coalesce([
+                    ValueReference::step_output(&source, "value"),
+                    ValueReference::literal("branch-was-skipped"),
+                ]);
+                let mut flow = definition(vec![guarded, echo("derived", fallback.clone())]);
+                flow.inputs.push(FlowInputSpec::required("flag"));
+                output(&mut flow, "direct", fallback);
+                output(
+                    &mut flow,
+                    "derived",
+                    ValueReference::step_output("derived", "value"),
+                );
+                let mut env = environment();
+                env.inputs
+                    .insert("flag".into(), FlowValue::from(flag).taint(sensitive));
+                let (events, report) = run(&flow, env).await;
+                assert_eq!(report.outcome, RunOutcome::Succeeded);
+                assert!(report
+                    .outputs
+                    .values()
+                    .all(|value| value.is_sensitive() == sensitive));
+                if !flag {
+                    assert_eq!(
+                        report.outputs["direct"].to_json(),
+                        json!("branch-was-skipped")
+                    );
+                    assert!(!events.iter().any(|event| matches!(event,
+                        FlowEvent::OutputExported { step_id, .. } if step_id == &source)));
+                    assert_eq!(
+                        serde_json::to_string(&events)
+                            .unwrap()
+                            .contains("branch-was-skipped"),
+                        !sensitive
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn skipped_output_taint_is_iteration_scoped_and_reaches_empty_collections() {
+    let source = mock(
+        "source",
+        BTreeMap::from([("index".into(), ValueReference::input("index"))]),
+        &[("value", false)],
+        |cx| {
+            Box::pin(async move {
+                let sensitive = cx.inputs["index"].to_json() == json!(0);
+                Ok(BTreeMap::from([(
+                    "value".into(),
+                    FlowValue::from(if sensitive { "private-no" } else { "public-no" })
+                        .taint(sensitive),
+                )]))
+            })
+        },
+    );
+    let guarded = echo("guarded", ValueReference::literal("unreached")).when(ConditionExpr::Eq(
+        ValueReference::step_output("source", "value"),
+        ValueReference::literal("yes"),
+    ));
+    let fallback = echo(
+        "fallback",
+        ValueReference::coalesce([
+            ValueReference::step_output("guarded", "value"),
+            ValueReference::input("item"),
+        ]),
+    );
+    let mut each_step = each(
+        vec![source, guarded, fallback],
+        LoopErrorPolicy::FailFast,
+        2,
+    );
+    if let StepAction::ForEach(l) = &mut each_step.action {
+        l.collect.push(LoopCollection {
+            name: "values".into(),
+            step_id: "guarded".into(),
+            output: "value".into(),
+        });
+    }
+    let mut flow = definition(vec![each_step]);
+    output(
+        &mut flow,
+        "values",
+        ValueReference::step_output("each", "values"),
+    );
+    let (events, report) = run(&flow, environment()).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    let sensitivity = events
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::OutputExported { step_id, value, .. } if step_id == "fallback" => {
+                Some(value.is_sensitive())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sensitivity, vec![true, false]);
+    assert_eq!(report.outputs["values"].to_json(), json!([]));
+    assert!(report.outputs["values"].is_sensitive());
+}

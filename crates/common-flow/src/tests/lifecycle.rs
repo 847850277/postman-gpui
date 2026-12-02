@@ -268,3 +268,73 @@ async fn cancellation_token_wakes_a_pending_stream_and_never_continues_iteration
     assert!(stream.report().unwrap().failures.is_empty());
     assert_eq!(state.lock().unwrap().finishes, vec![RunOutcome::Cancelled]);
 }
+
+#[tokio::test]
+async fn cancellation_at_event_boundaries_never_starts_more_domain_work() {
+    for explicit in [false, true] {
+        for event_count in 1..=4 {
+            let calls = Arc::new(AtomicU64::new(0));
+            let (mut flow, env, state) = setup(false);
+            flow.steps = (0..3)
+                .map(|index| {
+                    let calls = calls.clone();
+                    mock(&format!("write_{index}"), BTreeMap::new(), &[], move |_| {
+                        let calls = calls.clone();
+                        Box::pin(async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            Ok(BTreeMap::new())
+                        })
+                    })
+                })
+                .collect();
+            let mut stream = execute_flow(plan(&flow), env).unwrap();
+            for _ in 0..event_count {
+                assert!(stream.next().await.is_some());
+            }
+            let before = calls.load(Ordering::SeqCst);
+            let report = if explicit {
+                stream.cancel().await
+            } else {
+                stream.cancellation_token().cancel();
+                while stream.next().await.is_some() {}
+                stream.report().unwrap().clone()
+            };
+            assert_eq!(report.outcome, RunOutcome::Cancelled);
+            assert_eq!(calls.load(Ordering::SeqCst), before);
+            let state = state.lock().unwrap();
+            assert_eq!(state.finishes, vec![RunOutcome::Cancelled]);
+            assert_eq!(state.active, 0);
+            assert_eq!(state.clean_returns, state.starts);
+            assert_eq!(state.dirty_returns, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancellation_from_start_hook_prevents_domain_work_in_the_same_poll() {
+    struct CancelOnStart(Mutex<Option<CancellationToken>>);
+    impl RunHooks for CancelOnStart {
+        fn on_run_start<'a>(
+            &'a self,
+            _: &'a mut ResourceBag,
+        ) -> BoxFuture<'a, Result<(), StepError>> {
+            Box::pin(async move {
+                self.0.lock().unwrap().as_ref().unwrap().cancel();
+                Ok(())
+            })
+        }
+    }
+    let hooks = Arc::new(CancelOnStart(Mutex::new(None)));
+    let flow = definition(vec![mock("unreached", BTreeMap::new(), &[], |_| {
+        panic!("cancelled start must not invoke the domain executor")
+    })]);
+    let mut env = environment();
+    env.hooks = hooks.clone();
+    let mut stream = execute_flow(plan(&flow), env).unwrap();
+    *hooks.0.lock().unwrap() = Some(stream.cancellation_token());
+    while let Some(event) = stream.next().await {
+        assert!(!matches!(event, FlowEvent::StepStarted { .. }));
+    }
+    assert_eq!(stream.report().unwrap().outcome, RunOutcome::Cancelled);
+    assert!(stream.report().unwrap().failures.is_empty());
+}
