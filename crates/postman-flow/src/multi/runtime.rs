@@ -28,6 +28,10 @@ pub struct MultiSession {
     pub random: Arc<dyn core::RandomProvider>,
     #[cfg(feature = "http")]
     pub request_options: RequestOptions,
+    /// Opt-in for a local desktop inspector with explicit reveal. Remote/reporting
+    /// hosts must leave this false; originals are never included in Debug/JSON.
+    #[cfg(feature = "http")]
+    pub retain_local_http_originals: bool,
     #[cfg(feature = "sql")]
     pub sql: Option<sql_flow::SqlRuntime>,
 }
@@ -39,6 +43,8 @@ impl Default for MultiSession {
             random: Arc::new(core::SystemRandom),
             #[cfg(feature = "http")]
             request_options: Default::default(),
+            #[cfg(feature = "http")]
+            retain_local_http_originals: false,
             #[cfg(feature = "sql")]
             sql: None,
         }
@@ -199,6 +205,7 @@ pub(super) struct HttpSession {
     tx: mpsc::Sender<Operation>,
     pub options: RequestOptions,
     pub inspector: Arc<Mutex<http_flow::protocol::HttpInspector>>,
+    pub retain_local_originals: bool,
 }
 #[cfg(feature = "http")]
 impl core::RunResource for HttpSession {
@@ -263,6 +270,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
         } => {
             let (tx, rx) = mpsc::channel(0);
             let http = HttpSession {
+                retain_local_originals: session.retain_local_http_originals,
                 tx,
                 options: session.request_options,
                 inspector: Default::default(),

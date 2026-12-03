@@ -91,6 +91,7 @@ impl FlowsView {
                     self.inputs.remove(&flow);
                     self.input_subscriptions.remove(&flow);
                     self.previews.remove(&flow);
+                    self.generic_previews.retain(|(id, _), _| *id != flow);
                     self.inspectors.retain(|(id, _), _| *id != flow);
                     self.step_subscriptions.retain(|(id, _), _| *id != flow);
                     self.canvas_scroll.remove(&flow);

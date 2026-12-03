@@ -381,10 +381,18 @@ impl Budget {
 #[cfg(test)]
 mod tests;
 
-/// Run-local inspection for hosts that only expose sanitized previews.
-#[derive(Default, Debug)]
+/// Run-local inspection with sanitized defaults and explicit local-only originals.
+#[derive(Default, Debug, Clone)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
+    /// Bounded local inspection with sanitized defaults and an explicit original.
+    /// Original data is for desktop reveal only, never logs or remote reports.
+    pub fn inspect_value(&mut self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
+        self.observe(value, sensitive);
+        let mut preview = self.0.inspect(name, value, sensitive);
+        preview.original_json = self.0.inspect_http(name, value).original_json;
+        preview
+    }
     pub fn observe(&mut self, value: &Value, sensitive: bool) {
         if sensitive {
             self.0.remember(value);
@@ -411,17 +419,31 @@ impl HttpInspector {
         }
     }
     pub fn request(&mut self, request: &postman_http::request::Request) -> InspectionValue {
-        self.0.url(&request.url);
-        self.0.headers(&request.headers);
-        self.0.body(&request.body);
-        let mut preview = self.0.request(request);
+        let mut preview = self.request_for_local_inspection(request);
         preview.original_json = None;
         preview
     }
+    /// Desktop-only bounded snapshot. Never forward originals to logs or remote hosts.
+    pub fn request_for_local_inspection(
+        &mut self,
+        request: &postman_http::request::Request,
+    ) -> InspectionValue {
+        self.0.url(&request.url);
+        self.0.headers(&request.headers);
+        self.0.body(&request.body);
+        self.0.request(request)
+    }
     pub fn response(&mut self, response: &postman_http::HttpResponse) -> InspectionValue {
-        self.0.headers(&response.headers);
-        let mut preview = self.0.response(response);
+        let mut preview = self.response_for_local_inspection(response);
         preview.original_json = None;
         preview
+    }
+    /// Desktop-only bounded snapshot. Default copy and Debug remain sanitized.
+    pub fn response_for_local_inspection(
+        &mut self,
+        response: &postman_http::HttpResponse,
+    ) -> InspectionValue {
+        self.0.headers(&response.headers);
+        self.0.response(response)
     }
 }

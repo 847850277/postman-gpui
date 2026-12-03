@@ -2,6 +2,7 @@ use super::super::tests::{add, click, create, press, replace, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use postman_flow::FlowDocument;
 use std::{fs, path::Path};
 
 mod acceptance;
@@ -54,7 +55,7 @@ fn source(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Option<PathB
     })
 }
 fn document(path: &Path) -> FlowDocument {
-    storage::open(path).unwrap().document
+    storage::open(path).unwrap().document.http
 }
 
 #[gpui_kit::test]

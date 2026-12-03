@@ -88,23 +88,37 @@ fn request_body(body: &RequestBody) -> Value {
 }
 
 impl Redactor {
-    fn inspect_http(&self, name: &str, value: &Value) -> InspectionValue {
+    pub(super) fn inspect_http(&self, name: &str, value: &Value) -> InspectionValue {
         // Bound the original independently: redaction may reduce a large or
         // deep secret to one short marker. Never use that as the raw budget.
-        fn fits(value: &Value, depth: usize, nodes: &mut usize) -> bool {
+        fn fits(value: &Value, depth: usize, nodes: &mut usize, bytes: &mut usize) -> bool {
             if depth > 32 || *nodes == 0 {
                 return false;
             }
             *nodes -= 1;
             match value {
-                Value::Object(v) => v.values().all(|v| fits(v, depth + 1, nodes)),
-                Value::Array(v) => v.iter().all(|v| fits(v, depth + 1, nodes)),
+                Value::Object(v) => v.iter().all(|(k, v)| {
+                    let Some(left) = bytes.checked_sub(k.len()) else {
+                        return false;
+                    };
+                    *bytes = left;
+                    fits(v, depth + 1, nodes, bytes)
+                }),
+                Value::Array(v) => v.iter().all(|v| fits(v, depth + 1, nodes, bytes)),
+                Value::String(s) => match bytes.checked_sub(s.len()) {
+                    Some(left) => {
+                        *bytes = left;
+                        true
+                    }
+                    None => false,
+                },
                 _ => true,
             }
         }
         let mut inspected = self.inspect(name, value, false);
         let mut nodes = super::MAX_NODES;
-        if fits(value, 0, &mut nodes) {
+        let mut bytes = super::MAX_BYTES;
+        if fits(value, 0, &mut nodes, &mut bytes) {
             inspected.original_json = serde_json::to_string_pretty(value)
                 .ok()
                 .filter(|s| s.len() <= super::MAX_BYTES)

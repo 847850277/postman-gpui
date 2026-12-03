@@ -2,6 +2,21 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn generic_local_originals_respect_raw_limits_and_redact_secret_aliases() {
+    let mut inspector = HttpInspector::default();
+    inspector.protect("connection-SYNTH");
+    let value = json!({"alias":"connection-SYNTH", "ordinary":42});
+    let preview = inspector.inspect_value("rows", &value, false);
+    assert_eq!(preview.value().unwrap()["ordinary"], 42);
+    assert!(!preview.json().unwrap().contains("SYNTH"));
+    assert!(!format!("{preview:?}").contains("SYNTH"));
+    assert!(preview.original_json().unwrap().contains("SYNTH"));
+    let large = inspector.inspect_value("secret", &json!("x".repeat(MAX_BYTES * 4)), true);
+    assert!(large.original_json().is_none());
+    assert_eq!(large.kind(), "redacted");
+}
+
+#[test]
 fn typed_values_and_redaction_metadata_are_distinct() {
     let r = Redactor::default();
     for value in [

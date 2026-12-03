@@ -28,7 +28,7 @@ async fn projected(document: &FlowDocument, response: Result<HttpResponse, HttpE
     let worker = tokio::spawn(drive(
         plan(document),
         controlled(response, false),
-        FlowSessionEnvironment::default(),
+        MultiSession::default(),
         cancelled,
         sender,
     ));

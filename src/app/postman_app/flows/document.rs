@@ -1,0 +1,323 @@
+//! Authoring keeps source distinct from the HTTP form projection. Compilation and
+//! persistence always consume the complete source, never the editable subset.
+mod http;
+mod syntax;
+#[cfg(test)]
+mod tests;
+
+use super::model::{request_summary, StepEdit};
+use crate::models::HttpMethod;
+use postman_flow::{multi, FlowDefinition, FlowDocument, FlowInputSpec};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Snapshot {
+    pub http: FlowDocument,
+    raw: Option<RawDocument>,
+}
+#[derive(Clone, Debug, PartialEq)]
+struct RawDocument {
+    source: String,
+    root: syntax::Node,
+    version: u64,
+    rows: Vec<StepRow>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct StepRow {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub method: Option<HttpMethod>,
+    pub description: String,
+    pub conditional: bool,
+    pub checks: usize,
+    pub exports: Vec<String>,
+}
+impl From<FlowDocument> for Snapshot {
+    fn from(http: FlowDocument) -> Self {
+        Self { http, raw: None }
+    }
+}
+impl Snapshot {
+    pub fn parse(source: &str) -> Result<Self, String> {
+        let legacy_error = match postman_flow::parse_flow_yaml(source) {
+            Ok(document) => return Ok(document.into()),
+            Err(error) => error,
+        };
+        let root = syntax::parse(source).map_err(|error| format!("{error} · {legacy_error}"))?;
+        let version = root
+            .field("schema_version")
+            .parse::<u64>()
+            .map_err(|_| "Flow YAML needs schema_version 1 or 2.")?;
+        if !matches!(version, 1 | 2) {
+            return Err("Flow YAML needs schema_version 1 or 2.".into());
+        }
+        let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
+        let steps = flow.get("steps").ok_or("Flow YAML needs flow.steps.")?;
+        if !matches!(steps.kind, syntax::Kind::Seq(_)) {
+            return Err("flow.steps must be a sequence.".into());
+        }
+        if version == 1 && !steps.items().iter().any(unknown_legacy_step) {
+            return Err(legacy_error.to_string());
+        }
+        let decoded: Option<Value> = yaml_serde::from_str(source).ok();
+        let mut http = FlowDocument::new(FlowDefinition::new(flow.field("name")));
+        if let Some(inputs) = flow.get("inputs") {
+            for (index, input) in inputs.items().iter().enumerate() {
+                http.flow.inputs.push(FlowInputSpec {
+                    name: input.field("name").into(),
+                    default: decoded
+                        .as_ref()
+                        .and_then(|d| d.get("flow")?.get("inputs")?.get(index)?.get("default"))
+                        .cloned()
+                        .or_else(|| {
+                            input
+                                .get("default")
+                                .and_then(|n| yaml_serde::from_str(&excerpt(source, n)).ok())
+                        }),
+                    sensitive: input.field("sensitive") == "true",
+                });
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut rows = Vec::new();
+        for (ix, node) in steps.items().iter().enumerate() {
+            let source_id = node.field("id");
+            let id = if !source_id.is_empty() && ids.insert(source_id.to_owned()) {
+                source_id.to_owned()
+            } else {
+                format!("__studio_step_{ix}")
+            };
+            let kind = if version == 2 {
+                node.field("kind")
+            } else {
+                node.get("request").map_or("", |n| n.field("kind"))
+            };
+            let projected = (!node.has_anchor())
+                .then(|| http::project(&excerpt(source, node), version))
+                .flatten()
+                .filter(|s| s.id == id);
+            let (method, description) =
+                projected.as_ref().map(request_summary).unwrap_or_else(|| {
+                    (
+                        None,
+                        match kind {
+                            "sql" | "sql_transaction" => {
+                                format!("{} · Readonly YAML", kind.replace('_', " ").to_uppercase())
+                            }
+                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome" => {
+                                format!("{} · Readonly YAML", kind.replace('_', " "))
+                            }
+                            _ => format!("Unknown kind: {kind} · Check and Run blocked"),
+                        },
+                    )
+                });
+            rows.push(StepRow {
+                id,
+                name: node.field("name").into(),
+                kind: kind.into(),
+                method,
+                description,
+                conditional: node.get("when").is_some(),
+                checks: node
+                    .get("checks")
+                    .or_else(|| node.get("assertions"))
+                    .map_or(0, |n| n.items().len()),
+                exports: node
+                    .get("exports")
+                    .map_or_else(Vec::new, |n| match &n.kind {
+                        syntax::Kind::Map(v, _) => v
+                            .iter()
+                            .filter_map(|(k, _)| k.text().map(str::to_owned))
+                            .collect(),
+                        _ => n.items().iter().map(|n| n.field("name").into()).collect(),
+                    }),
+            });
+            if let Some(step) = projected {
+                http.flow.steps.push(step);
+            }
+        }
+        Ok(Self {
+            http,
+            raw: Some(RawDocument {
+                source: source.into(),
+                root,
+                version,
+                rows,
+            }),
+        })
+    }
+    pub fn is_raw(&self) -> bool {
+        self.raw.is_some()
+    }
+    pub fn version(&self) -> u64 {
+        self.raw.as_ref().map_or(1, |r| r.version)
+    }
+    pub fn yaml(&self) -> Result<String, String> {
+        self.raw.as_ref().map_or_else(
+            || postman_flow::write_flow_yaml(&self.http).map_err(|e| format!("{:?} · {e}", e.code)),
+            |r| Ok(r.source.clone()),
+        )
+    }
+    pub fn compile(
+        &self,
+        options: &multi::CompileOptions,
+    ) -> Result<multi::CompiledFlow, multi::FlowProblem> {
+        if let Some(raw) = &self.raw {
+            multi::parse_document(&raw.source)?.compile(options)
+        } else {
+            multi::Document::V1(self.http.clone()).compile(options)
+        }
+    }
+    pub fn summary(&self) -> Result<multi::FlowSummary, multi::FlowProblem> {
+        if let Some(raw) = &self.raw {
+            Ok(multi::parse_document(&raw.source)?.summary())
+        } else {
+            Ok(multi::Document::V1(self.http.clone()).summary())
+        }
+    }
+    pub fn rows(&self) -> Vec<StepRow> {
+        if let Some(raw) = &self.raw {
+            return raw.rows.clone();
+        }
+        self.http
+            .flow
+            .steps
+            .iter()
+            .map(|step| {
+                let (method, description) = request_summary(step);
+                StepRow {
+                    id: step.id.clone(),
+                    name: step.name.clone(),
+                    kind: "http".into(),
+                    method,
+                    description,
+                    conditional: step.when.is_some(),
+                    checks: step.checks.len(),
+                    exports: step.exports.iter().map(|e| e.name.clone()).collect(),
+                }
+            })
+            .collect()
+    }
+    pub fn output_count(&self) -> usize {
+        self.raw.as_ref().map_or(self.http.flow.outputs.len(), |r| {
+            r.root
+                .get("flow")
+                .and_then(|n| n.get("outputs"))
+                .map_or(0, |n| n.items().len())
+        })
+    }
+    pub fn variables(&self, step_id: &str) -> Vec<String> {
+        if !self.is_raw() {
+            return super::request_source::variables(&self.http.flow, step_id);
+        }
+        let mut names: Vec<_> = self
+            .http
+            .flow
+            .inputs
+            .iter()
+            .map(|i| format!("inputs.{}", i.name))
+            .collect();
+        for step in self.rows().iter().take_while(|s| s.id != step_id) {
+            names.extend(
+                step.exports
+                    .iter()
+                    .map(|name| format!("steps.{}.{name}", step.id)),
+            );
+        }
+        names
+    }
+    pub fn step_yaml(&self, id: &str) -> Option<String> {
+        let raw = self.raw.as_ref()?;
+        let ix = raw.rows.iter().position(|r| r.id == id)?;
+        let node = raw.root.get("flow")?.get("steps")?.items().get(ix)?;
+        // Keep indentation meaningful in the readonly excerpt.
+        Some(excerpt(&raw.source, node))
+    }
+    pub fn rename(&mut self, name: String) -> Result<(), String> {
+        if self.http.flow.name == name {
+            return Ok(());
+        }
+        let Some(raw) = &self.raw else {
+            self.http.flow.name = name;
+            return Ok(());
+        };
+        let source =
+            raw.root
+                .get("flow")
+                .unwrap()
+                .replace(&raw.source, "name", Some(&json!(name)))?;
+        *self = Self::parse(&source)?;
+        Ok(())
+    }
+    pub fn set_inputs(&mut self, inputs: &[FlowInputSpec]) -> Result<(), String> {
+        if self.http.flow.inputs == inputs {
+            return Ok(());
+        }
+        let Some(raw) = &self.raw else {
+            self.http.flow.inputs = inputs.to_vec();
+            return Ok(());
+        };
+        let values: Vec<_> = inputs
+            .iter()
+            .map(|i| {
+                let mut value = json!({"name":i.name,"sensitive":i.sensitive});
+                if let Some(default) = &i.default {
+                    value["default"] = default.clone();
+                }
+                value
+            })
+            .collect();
+        let source =
+            raw.root
+                .get("flow")
+                .unwrap()
+                .replace(&raw.source, "inputs", Some(&json!(values)))?;
+        *self = Self::parse(&source)?;
+        Ok(())
+    }
+    pub fn edit_raw(&mut self, id: &str, edit: &StepEdit) -> Result<(), String> {
+        let raw = self.raw.as_ref().ok_or("Not a source document.")?;
+        let ix = raw
+            .rows
+            .iter()
+            .position(|r| r.id == id)
+            .ok_or("Step no longer exists.")?;
+        let node = &raw.root.get("flow").unwrap().get("steps").unwrap().items()[ix];
+        let Some((field, value)) = http::edit(edit)? else {
+            return Ok(());
+        };
+        let owner = if raw.version == 1 && matches!(field, "method" | "url" | "headers" | "body") {
+            node.get("request").ok_or("Step has no HTTP request.")?
+        } else {
+            node
+        };
+        let source = owner.replace(&raw.source, field, value.as_ref())?;
+        *self = Self::parse(&source)?;
+        Ok(())
+    }
+}
+
+fn excerpt(source: &str, node: &syntax::Node) -> String {
+    let start = node.range.start;
+    let line = source[..start].rfind('\n').map_or(0, |i| i + 1);
+    let indent = source[line..start].chars().count();
+    let text = &source[node.range.clone()];
+    let mut lines = text.lines();
+    let mut result = lines.next().unwrap_or_default().to_owned();
+    for line in lines {
+        result.push('\n');
+        result.push_str(line.strip_prefix(&" ".repeat(indent)).unwrap_or(line));
+    }
+    result
+}
+
+fn unknown_legacy_step(node: &syntax::Node) -> bool {
+    let kind = node
+        .get("request")
+        .map_or_else(|| node.field("kind"), |n| n.field("kind"));
+    (!kind.is_empty() && !matches!(kind, "http" | "api" | "for_each" | "repeat_until"))
+        || node
+            .get("steps")
+            .is_some_and(|n| n.items().iter().any(unknown_legacy_step))
+}

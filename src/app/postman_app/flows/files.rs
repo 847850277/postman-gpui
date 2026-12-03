@@ -5,10 +5,10 @@ mod storage;
 mod tests;
 mod view;
 
+use super::document::Snapshot;
 use super::{FlowId, FlowsView};
 use gpui_kit::component::WindowExt;
 use gpui_kit::{App, Context, Window};
-use postman_flow::FlowDocument;
 use std::{collections::HashMap, path::PathBuf};
 
 fn file_picker_error(error: &str) -> String {
@@ -44,13 +44,13 @@ enum DialogKind {
 struct SaveSnapshot {
     flow: FlowId,
     kind: SaveKind,
-    document: FlowDocument,
+    document: Snapshot,
 }
 #[derive(Clone)]
 struct Write {
     flow: FlowId,
     kind: SaveKind,
-    document: FlowDocument,
+    document: Snapshot,
     path: PathBuf,
     bytes: Vec<u8>,
     expected: Option<Vec<u8>>,
@@ -157,7 +157,7 @@ impl FlowsView {
         let Some(draft) = self.library.get(flow) else {
             return;
         };
-        let document = draft.document().clone();
+        let document = draft.snapshot().clone();
         let source = draft.saved().map(|s| (s.path.clone(), s.bytes.clone()));
         self.files.busy = true;
         self.files.busy_flow = Some(flow);
@@ -190,7 +190,7 @@ impl FlowsView {
             .as_ref()
             .and_then(|(p, _)| p.file_name())
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| suggested_name(&document.flow.name));
+            .unwrap_or_else(|| suggested_name(&document.http.flow.name));
         let selection = cx.prompt_for_new_path(&directory, Some(&filename));
         cx.spawn_in(window, async move |this, cx| {
             let result = selection.await;
@@ -277,7 +277,7 @@ impl FlowsView {
                         storage::remember(
                             &mut this.files.recent,
                             write.path,
-                            write.document.flow.name,
+                            write.document.http.flow.name,
                         );
                     }
                     this.files.error = None;
@@ -423,7 +423,7 @@ impl FlowsView {
                         loaded.bytes,
                         document.clone(),
                     );
-                    storage::remember(&mut this.files.recent, loaded.path, document.flow.name);
+                    storage::remember(&mut this.files.recent, loaded.path, document.http.flow.name);
                     this.sync_fields(window, cx);
                     this.sync_picker(window, cx);
                     this.persist_recent(window, cx);

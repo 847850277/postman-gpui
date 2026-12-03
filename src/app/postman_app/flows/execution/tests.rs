@@ -2,7 +2,11 @@ use super::super::tests::{add, click, create, press, replace, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Entity, InputEvent, TestAppContext, VisualTestContext};
-use postman_flow::{compile_flow, parse_flow_yaml, CompileEnvironment, FlowDocument, FlowInputs};
+use postman_flow::{
+    multi::{CompiledFlow, Document, MultiSession},
+    parse_flow_yaml, FlowDocument,
+};
+use postman_http::HttpTransport;
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse,
@@ -11,6 +15,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
 };
+use std::time::Duration;
 
 fn document(url: &str) -> FlowDocument {
     parse_flow_yaml(&format!(
@@ -36,14 +41,21 @@ flow:
     ))
     .unwrap()
 }
-fn plan(document: &FlowDocument) -> FlowPlan {
-    compile_flow(
-        &document.flow,
-        &document.apis,
-        &CompileEnvironment::default(),
-    )
-    .unwrap()
+fn plan(document: &FlowDocument) -> CompiledFlow {
+    Document::V1(document.clone())
+        .compile(&Default::default())
+        .unwrap()
 }
+async fn drive<T: HttpTransport>(
+    plan: CompiledFlow,
+    transport: T,
+    session: MultiSession,
+    cancel: oneshot::Receiver<()>,
+    sender: mpsc::Sender<Message>,
+) {
+    super::multi::drive(plan, transport, session, Default::default(), cancel, sender).await;
+}
+
 struct Controlled {
     requests: Arc<AtomicUsize>,
     response: Result<HttpResponse, HttpError>,
@@ -88,6 +100,14 @@ async fn finish(receiver: &mut mpsc::Receiver<Message>, run: &mut Run) -> Vec<St
                 }
             }
             Message::Tick => {}
+            Message::Outputs(values, count) => {
+                run.output_count = count;
+                run.results.outputs(values, count);
+            }
+            Message::Diagnostic { code, value, .. } => {
+                run.results.diagnostic(&code, value);
+                text.push(code);
+            }
             Message::Finished(status) => {
                 run.finish(status);
                 break;
@@ -108,7 +128,7 @@ async fn cancellation_drops_the_active_request_before_ack_and_prevents_later_ste
     let worker = tokio::spawn(drive(
         plan(&document),
         transport,
-        FlowSessionEnvironment::new(FlowInputs::new()),
+        MultiSession::default(),
         cancelled,
         sender,
     ));
@@ -164,7 +184,7 @@ async fn outcomes_are_real_and_raw_failures_or_response_values_do_not_reach_feed
         let worker = tokio::spawn(drive(
             plan(&document),
             controlled(response, false),
-            FlowSessionEnvironment::new(FlowInputs::new()),
+            MultiSession::default(),
             cancelled,
             sender,
         ));
@@ -380,7 +400,7 @@ async fn cancel_polling_wait_and_report_iteration_limit_truthfully() {
         let worker = tokio::spawn(drive(
             plan(&document),
             transport,
-            FlowSessionEnvironment::new(FlowInputs::new()),
+            MultiSession::default(),
             cancelled,
             sender,
         ));
@@ -438,7 +458,7 @@ async fn cancellation_is_responsive_even_when_the_ui_mailbox_is_full() {
     let worker = tokio::spawn(drive(
         plan(&document),
         transport,
-        FlowSessionEnvironment::new(FlowInputs::new()),
+        MultiSession::default(),
         cancelled,
         sender,
     ));
@@ -472,7 +492,7 @@ async fn skipped_steps_and_sensitive_outputs_have_no_false_success_or_value_proj
     let worker = tokio::spawn(drive(
         plan(&document),
         controlled(Ok(HttpResponse::new(200, vec![], String::new())), false),
-        FlowSessionEnvironment::new(FlowInputs::new()),
+        MultiSession::default(),
         cancelled,
         sender,
     ));
@@ -916,4 +936,5 @@ fn invalid_runtime_json_is_not_a_stale_default_and_does_not_fail_document_check(
     request.assert();
 }
 
+mod multi;
 mod results;

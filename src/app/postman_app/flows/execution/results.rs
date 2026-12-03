@@ -1,8 +1,7 @@
 //! Session-only inspection. IDs are row indices within a run, never unscoped DSL IDs.
 use super::model::{failure_summary, loop_reason, Status};
-use postman_flow::{
-    FlowDocument, FlowEvent, HttpRequestSource, HttpStepDefinition, InspectionValue, StepOutcome,
-};
+use postman_flow::{FlowDocument, HttpRequestSource, HttpStepDefinition};
+use postman_flow::{FlowEvent, InspectionValue, StepOutcome};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -37,6 +36,7 @@ pub(in super::super) struct HttpTarget {
 
 #[derive(Clone)]
 struct Template {
+    generic: bool,
     id: String,
     name: String,
     children: Vec<Arc<Template>>,
@@ -46,8 +46,21 @@ struct Template {
     interval: Option<u64>,
 }
 impl Template {
+    fn from_summary(step: &postman_flow::multi::StepSummary) -> Arc<Self> {
+        Arc::new(Self {
+            generic: !matches!(step.request_kind.as_str(), "http" | "api"),
+            id: step.id.clone(),
+            name: step.name.chars().take(256).collect(),
+            children: step.steps.iter().map(Self::from_summary).collect(),
+            checks: step.checks,
+            exports: step.exports.len(),
+            limit: None,
+            interval: None,
+        })
+    }
     fn from_step(step: &HttpStepDefinition) -> Arc<Self> {
         Arc::new(Self {
+            generic: false,
             id: step.id.clone(),
             name: step.name.chars().take(256).collect(),
             children: match &step.request {
@@ -84,6 +97,7 @@ pub(in super::super) struct Check {
 }
 #[derive(Clone)]
 pub(in super::super) struct Node {
+    pub generic: bool,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     pub owner: String,
@@ -190,6 +204,59 @@ struct Frame {
     iteration: Option<usize>,
 }
 impl Results {
+    pub fn from_summary(summary: &postman_flow::multi::FlowSummary) -> Self {
+        let mut result = Self::default();
+        for step in &summary.steps {
+            let template = Template::from_summary(step);
+            result.templates.push(template.clone());
+            result.insert(None, template, None);
+        }
+        result
+    }
+    pub fn outputs(&mut self, values: Vec<NamedValue>, count: usize) {
+        self.output_count = count;
+        self.outputs = values;
+    }
+    pub fn active_owner(&self) -> Option<&str> {
+        self.active
+            .last()
+            .copied()
+            .flatten()
+            .map(|id| self.nodes[id].owner.as_str())
+    }
+    pub fn diagnostic(&mut self, code: &str, value: InspectionValue) {
+        let active = if self.active.is_empty() {
+            self.insert(
+                None,
+                Arc::new(Template {
+                    generic: true,
+                    id: "Run diagnostics".into(),
+                    name: "Run diagnostics".into(),
+                    children: Vec::new(),
+                    checks: 0,
+                    exports: 1,
+                    limit: None,
+                    interval: None,
+                }),
+                None,
+            )
+        } else {
+            self.active.last().copied().flatten()
+        };
+        let retain = self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
+        if let Some(n) = self.node(active) {
+            n.detail = code.into();
+            n.status = Status::Failed;
+            n.value_count += 1;
+            if retain && n.values.len() < MAX_VALUES {
+                n.values.push(NamedValue {
+                    name: "Error".into(),
+                    value: value.clone(),
+                });
+                self.value_bytes += value.retained_byte_len();
+            }
+        }
+    }
     pub fn new(document: &FlowDocument) -> Self {
         let mut result = Self::default();
         for step in &document.flow.steps {
@@ -212,6 +279,7 @@ impl Results {
         let id = self.nodes.len();
         let owner = parent.map_or_else(|| template.id.clone(), |p| self.nodes[p].owner.clone());
         self.nodes.push(Arc::new(Node {
+            generic: template.generic,
             parent,
             owner,
             path: format!(
@@ -338,7 +406,7 @@ impl Results {
                 let id = self.step(step_id);
                 if let Some(n) = self.node(id) {
                     n.status = Status::Skipped;
-                    n.detail = "Run condition was false; no request executed.".into();
+                    n.detail = "Run condition was false; step not executed.".into();
                 }
             }
             FlowEvent::RequestPrepared { inspection, .. } => {
@@ -371,7 +439,8 @@ impl Results {
                 }
             }
             FlowEvent::OutputExported { name, value, .. } => {
-                let retain = self.value_bytes.saturating_add(value.byte_len()) <= MAX_VALUE_BYTES;
+                let retain =
+                    self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
                 if let Some(n) = self.node(active) {
                     n.value_count += 1;
                     if retain && n.values.len() < MAX_VALUES {
@@ -379,7 +448,7 @@ impl Results {
                             name: name.clone(),
                             value: value.clone(),
                         });
-                        self.value_bytes += value.byte_len();
+                        self.value_bytes += value.retained_byte_len();
                     }
                 }
             }
@@ -507,8 +576,8 @@ impl Results {
         self.active.clear();
         self.active_templates.clear();
         self.loops.clear();
-        self.complete = status == Status::Succeeded;
-        if status != Status::Succeeded {
+        self.complete = status.completed();
+        if !status.completed() {
             self.complete = false;
             self.outputs.clear();
             self.output_count = 0;

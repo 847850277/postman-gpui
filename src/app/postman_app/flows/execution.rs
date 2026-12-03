@@ -1,6 +1,8 @@
 //! Run lifetimes and immutable engine commands. The bounded mailbox applies backpressure;
 //! only sanitized bounded projections reach rendering, and each batch is checked against its run ID.
+mod datasources;
 mod model;
+mod multi;
 pub(super) mod results;
 pub(super) use model::{Feedback, Run, Status};
 #[cfg(test)]
@@ -8,15 +10,10 @@ mod tests;
 
 use super::{FlowId, FlowsEvent, FlowsView};
 use crate::http::executor::RequestExecutor;
-use futures::StreamExt;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
-use postman_flow::{execute_flow, FlowEvent, FlowPlan, FlowSessionEnvironment};
-use postman_http::HttpTransport;
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use postman_flow::FlowEvent;
+use std::{collections::HashMap, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Execution {
@@ -24,6 +21,8 @@ pub(super) struct Execution {
     next_id: u64,
     pub(super) runs: HashMap<FlowId, Run>,
     tasks: HashMap<FlowId, RunningTask>,
+    pub(super) datasources: Option<datasources::Configuration>,
+    pub(super) loading_datasources: bool,
 }
 impl Execution {
     pub(super) fn new(executor: RequestExecutor) -> Self {
@@ -32,6 +31,8 @@ impl Execution {
             next_id: 0,
             runs: HashMap::new(),
             tasks: HashMap::new(),
+            datasources: None,
+            loading_datasources: false,
         }
     }
 }
@@ -48,46 +49,12 @@ enum Message {
     Event(FlowEvent, Instant),
     Tick,
     Finished(Status),
-}
-
-async fn drive<T: HttpTransport>(
-    plan: FlowPlan,
-    transport: T,
-    environment: FlowSessionEnvironment,
-    mut cancel: oneshot::Receiver<()>,
-    sender: mpsc::Sender<Message>,
-) {
-    let status = match execute_flow(plan, transport, environment) {
-        Err(_) => Status::Failed,
-        Ok(stream) => {
-            let mut stream = std::pin::pin!(stream);
-            let mut tick = tokio::time::interval(Duration::from_millis(250));
-            let mut outcome = Status::Failed;
-            loop {
-                let message = tokio::select! {
-                    biased;
-                    _ = &mut cancel => { outcome = Status::Cancelled; break; }
-                    event = stream.next() => match event {
-                        Some(Ok(event)) => {
-                            if let FlowEvent::FlowFinished { success, .. } = &event {
-                                outcome = if *success { Status::Succeeded } else { Status::Failed };
-                            }
-                            Message::Event(event, Instant::now())
-                        }
-                        Some(Err(_)) | None => break,
-                    },
-                    _ = tick.tick() => Message::Tick,
-                };
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel => { outcome = Status::Cancelled; break; }
-                    result = sender.send(message) => if result.is_err() { return; },
-                }
-            }
-            outcome
-        }
-    }; // Drop the execution stream (and any request/wait) before acknowledging completion.
-    let _ = sender.send(Message::Finished(status)).await;
+    Outputs(Vec<results::NamedValue>, usize),
+    Diagnostic {
+        step: Option<String>,
+        code: String,
+        value: postman_flow::InspectionValue,
+    },
 }
 
 impl FlowsView {
@@ -155,7 +122,7 @@ impl FlowsView {
                 self.console.update(cx, |v, cx| {
                     v.runtime_notice(
                         flow,
-                        "Run blocked. No requests sent; fix the Check diagnostics.",
+                        "Run blocked. No steps executed; fix the Check diagnostics.",
                         cx,
                     )
                 });
@@ -176,9 +143,73 @@ impl FlowsView {
                 return;
             }
         };
+        let mut session = postman_flow::multi::MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        };
+        if let Some(configuration) = &self.execution.datasources {
+            session.sql = Some(configuration.runtime.clone());
+        }
+        if session.sql.is_none()
+            && plan.steps().values().any(|step| {
+                matches!(
+                    step.kind,
+                    postman_flow::multi::StepKind::Sql
+                        | postman_flow::multi::StepKind::SqlTransaction
+                )
+            })
+        {
+            self.console.update(cx, |v, cx| v.reject_run_at(flow, revision,
+                vec!["DatasourceConfigurationRequired: load Datasources… before running SQL steps. No steps executed.".into()],
+                super::validation::Target::Datasources, window, cx));
+            return;
+        }
+        for spec in &draft.document().flow.inputs {
+            if let Some(value) = inputs.get(&spec.name) {
+                let value = if draft.snapshot().version() == 1 {
+                    Ok(postman_flow::kernel::FlowValue::from_legacy_json(
+                        value.clone(),
+                    ))
+                } else {
+                    postman_flow::multi::input_value(value.clone())
+                };
+                match value {
+                    Ok(value) => {
+                        session.inputs.insert(
+                            spec.name.clone(),
+                            if spec.sensitive {
+                                value.sensitive()
+                            } else {
+                                value
+                            },
+                        );
+                    }
+                    Err(_) => {
+                        self.console.update(cx, |v, cx| {
+                            v.reject_run(
+                                flow,
+                                revision,
+                                vec![format!("Invalid typed value for input {}.", spec.name)],
+                                window,
+                                cx,
+                            )
+                        });
+                        return;
+                    }
+                }
+            }
+        }
         self.execution.next_id += 1;
         let id = self.execution.next_id;
-        let run = Run::new(id, revision, draft.document());
+        let run = if draft.snapshot().is_raw() {
+            Run::from_summary(
+                id,
+                revision,
+                &draft.snapshot().summary().expect("compiled document"),
+            )
+        } else {
+            Run::new(id, revision, draft.document())
+        };
         self.execution.runs.insert(flow, run.clone());
         self.console
             .update(cx, |v, cx| v.begin_run(flow, run, window, cx));
@@ -187,12 +218,14 @@ impl FlowsView {
         let (cancel, cancelled) = oneshot::channel();
         // Flow-level options use product defaults; step overrides belong to the captured plan.
         // Never inherit the unrelated active HTTP tab's options.
-        let worker = runtime.spawn(drive(
-            plan,
-            transport,
-            FlowSessionEnvironment::new(inputs),
-            cancelled,
-            sender,
+        let inspector = self
+            .execution
+            .datasources
+            .as_ref()
+            .map(|c| c.inspector.clone())
+            .unwrap_or_default();
+        let worker = runtime.spawn(multi::drive(
+            plan, transport, session, inspector, cancelled, sender,
         ));
         self.execution.tasks.insert(
             flow,
@@ -258,6 +291,24 @@ impl FlowsView {
         for message in messages {
             match message {
                 Message::Tick => run.tick(),
+                Message::Outputs(values, count) => {
+                    run.output_count = count;
+                    run.results.outputs(values, count);
+                }
+                Message::Diagnostic { step, code, value } => {
+                    let owner = run
+                        .results
+                        .active_owner()
+                        .map(str::to_owned)
+                        .or_else(|| step.filter(|id| run.steps.iter().any(|s| &s.id == id)));
+                    run.results.diagnostic(&code, value);
+                    feedback.push(Feedback {
+                        status: Status::Failed,
+                        step: owner,
+                        http: None,
+                        message: format!("{code} · inspect Error in Steps for details."),
+                    });
+                }
                 Message::Event(event, observed) => {
                     if let Some(event) = run.event(event, observed) {
                         feedback.push(event);
@@ -342,7 +393,7 @@ pub(super) fn status_color(status: Status) -> crate::ui::theme::ColorToken {
         Status::Succeeded => OK,
         Status::Failed => ERROR,
         Status::Running | Status::Waiting => INFO,
-        Status::Cancelled | Status::Stopping => WARNING,
+        Status::Cancelled | Status::Stopping | Status::CompletedWithErrors => WARNING,
         _ => MUTED,
     }
 }

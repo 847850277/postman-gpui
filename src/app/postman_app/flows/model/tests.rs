@@ -1,4 +1,28 @@
 use super::*;
+
+#[test]
+fn failed_source_edits_remain_blocking_until_the_same_field_is_restored() {
+    let source = "schema_version: 2\nflow:\n  name: Mixed\n  inputs: [{name: n, default: &shared 1}]\n  steps: [{id: fetch, kind: http, method: GET, url: https://example.test}]\n";
+    let snapshot = Snapshot::parse(source).unwrap();
+    let original = snapshot.http.flow.inputs.clone();
+    let mut changed = original.clone();
+    changed[0].default = Some(serde_json::json!(2));
+    let mut library = FlowLibrary::default();
+    let id = library.insert(snapshot);
+    library.edit_inputs(id, &changed, false);
+    assert!(library.get(id).unwrap().source_error().is_some());
+    library.rename("Renamed".into());
+    assert!(library.get(id).unwrap().source_error().is_some());
+    assert!(library
+        .get(id)
+        .unwrap()
+        .snapshot()
+        .yaml()
+        .unwrap()
+        .contains("&shared 1"));
+    library.edit_inputs(id, &original, false);
+    assert!(library.get(id).unwrap().source_error().is_none());
+}
 use postman_flow::{
     parse_flow_yaml, write_flow_yaml, ConditionExpr, JsonTemplate, RequestOptionOverrides,
 };

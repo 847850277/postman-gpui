@@ -141,14 +141,15 @@ impl Inspector {
             None
         }
     }
-    fn showing_original(&self) -> bool {
+    fn showing_original(&self, results: &Results) -> bool {
         self.show_sensitive
-            && !self.showing_outputs
-            && self.values.get(&false).is_some_and(|v| v.http.is_some())
+            && self
+                .selected_value(results)
+                .is_some_and(|v| v.value.original_json().is_some())
     }
     fn sync_editor(&self, results: &Results, window: &mut Window, cx: &mut Context<FlowConsole>) {
         if let Some(value) = self.selected_value(results) {
-            let source = if self.showing_original() {
+            let source = if self.showing_original(results) {
                 value.value.original_json().map(str::to_owned)
             } else {
                 value.value.json()
@@ -172,9 +173,6 @@ impl FlowConsole {
         let (Some(i), Some(run)) = (&mut session.inspector, &session.run) else {
             return;
         };
-        if i.showing_outputs || !i.values.get(&false).is_some_and(|v| v.http.is_some()) {
-            return;
-        }
         if visible
             && i.selected_value(&run.results)
                 .and_then(|v| v.value.original_json())

@@ -342,7 +342,9 @@ opening an already-open file focuses its retained draft. Removing a recent entry
 its file. The app still starts on Home.
 
 Saving preserves the complete native document, including readonly API/loop/check fields and
-explicit defaults. YAML formatting is canonical; comments and original formatting are not retained.
+explicit defaults. HTTP v1 documents use canonical YAML formatting. Multi-domain v2 documents
+and documents containing unknown step kinds retain their original YAML; HTTP form edits patch
+only the edited field, preserving unrelated steps, comments and formatting.
 Serializable unfinished documents can be saved even when Check reports compiler diagnostics.
 Unapplied invalid edits in hidden steps or Inputs block file operations; use Check to locate them.
 The native codec rejects malformed, unsupported, or oversized files before they enter the editor.
@@ -379,6 +381,38 @@ Run `cargo test --locked -p postman-gpui --lib app::postman_app::flows` and
 The native acceptance tests use both design examples from `tests/fixtures/flows/` with a local
 HTTP server, verify actual JSON request bodies, inspect results, and reopen saved documents.
 Their `base_url` override is session-only. Public HTTPBingo availability is not required for these tests.
+
+### Multi-domain Flow files
+
+Open `schema_version: 2` files to run mixed HTTP, SQL and transaction steps through the shared
+Flow compiler and executor. Supported inline HTTP expressions retain their existing forms.
+SQL, transactions, loops, catalog calls, anchored HTTP definitions and expressions that cannot
+be represented in those forms use a focusable readonly YAML inspector. Edit their configuration
+and step order in the source file, then close and reopen it. Flow Studio does not provide a SQL
+query builder or schema browser.
+
+Use **Datasources…** below the Flow library to load a host configuration for this session:
+
+```yaml
+datasources:
+  accounts:
+    dialect: sqlite
+    path: accounts.db
+```
+
+The format matches the [CLI datasource configuration](../crates/postman-cli/README.md).
+SQLite paths are relative to the configuration file; MySQL supports `url` or `url_env`.
+Write permissions must cover the document's declared policy. Loading profiles opens no
+connections, leaves running snapshots unchanged, and never writes credentials into Flow files.
+Check validates the full document without I/O; Run requires matching profiles before any step executes.
+
+Steps and Outputs show generic structured values and errors, including nested iterations and
+SQL failures. Copies are sanitized by default. **Show sensitive values** permits bounded local
+originals and **Copy original** for this run; a new run resets the toggle. Completed-with-errors
+runs retain their declared outputs. Cancel releases active transactions before reporting completion.
+
+Unknown step kinds remain visible and can be saved/exported without dropping raw fields or tags.
+Check/Run reject the whole document with diagnostics before HTTP or SQL I/O.
 
 ### Check and readonly YAML
 

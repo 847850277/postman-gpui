@@ -19,6 +19,42 @@ impl HttpTransport for Reply {
     }
 }
 
+#[tokio::test]
+async fn http_originals_require_explicit_local_opt_in_and_debug_stays_sanitized() {
+    let doc = flow(request(
+        json!({"kind":"json", "value":{"literal":{"password":"local-SYNTH"}}}),
+    ));
+    for local in [false, true] {
+        let mut events = multi::execute_document(
+            compile(&doc).unwrap(),
+            Reply(json!({"token":"local-SYNTH"})),
+            MultiSession {
+                retain_local_http_originals: local,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut count = 0;
+        while let Some(event) = events.next().await {
+            let event = event.unwrap();
+            assert!(!format!("{event:?}").contains("SYNTH"));
+            if let MultiEvent::Http(
+                FlowEvent::RequestPrepared { inspection, .. }
+                | FlowEvent::ResponseReceived { inspection, .. },
+            ) = event
+            {
+                count += 1;
+                assert!(!inspection.json().unwrap().contains("SYNTH"));
+                assert_eq!(inspection.original_json().is_some(), local);
+                if local {
+                    assert!(inspection.original_json().unwrap().contains("SYNTH"));
+                }
+            }
+        }
+        assert_eq!(count, 2);
+    }
+}
+
 fn compile(doc: &Value) -> Result<CompiledFlow, multi::FlowProblem> {
     multi::parse_document(&doc.to_string())?.compile(&Default::default())
 }
