@@ -86,6 +86,23 @@ fn input_patches_keep_unmodified_anchors_and_reject_changes_to_shared_values() {
 }
 
 #[test]
+fn removing_inline_inputs_preserves_comments_between_entries() {
+    let inputs = "  inputs: [\n    {name: first, default: 1}, # first comment, including a comma\n    # second comment\n    {name: second, default: 2}\n  ]\n";
+    let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
+    for removed in [0, 1] {
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        let mut values = doc.http.flow.inputs.clone();
+        values.remove(removed);
+        doc.set_inputs(&values).unwrap();
+        let saved = doc.yaml().unwrap();
+        assert!(saved.contains("# first comment, including a comma"));
+        assert!(saved.contains("# second comment"));
+        assert_eq!(doc.http.flow.inputs, values);
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
 fn form_projection_preserves_block_scalar_chomping() {
     for chomp in ["|", "|-", "|+"] {
         let yaml = source(&format!(

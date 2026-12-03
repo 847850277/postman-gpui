@@ -23,6 +23,24 @@ fn owner(root: &syntax::Node) -> Result<&syntax::Node, String> {
     Ok(flow)
 }
 
+// Gaps between flow-style entries contain only separators, whitespace and
+// comments. Keep those comments when their adjacent input is removed.
+fn without_separator(gap: &str) -> String {
+    if !gap.contains('#') {
+        return String::new();
+    }
+    let mut comment = false;
+    for (at, ch) in gap.char_indices() {
+        match ch {
+            '\n' => comment = false,
+            '#' => comment = true,
+            ',' if !comment => return format!("{}{}", &gap[..at], &gap[at + 1..]),
+            _ => {}
+        }
+    }
+    gap.to_owned()
+}
+
 pub(super) fn patch(
     source: &str,
     old: &[FlowInputSpec],
@@ -86,12 +104,17 @@ pub(super) fn patch(
         let text = added.join(", ");
         if let Some(next) = items.get(end) {
             let start = items[prefix].range.start;
+            let gap = if prefix < end {
+                &source[items[end - 1].range.end..next.range.start]
+            } else {
+                ", "
+            };
             (
                 start..next.range.start,
                 if text.is_empty() {
-                    text
+                    without_separator(gap)
                 } else {
-                    format!("{text}, ")
+                    format!("{text}{gap}")
                 },
             )
         } else {
@@ -100,10 +123,17 @@ pub(super) fn patch(
             } else {
                 items[prefix - 1].range.end
             };
-            let text = if prefix > 0 && !text.is_empty() {
-                format!(", {text}")
+            let gap = if prefix > 0 && prefix < end {
+                &source[start..items[prefix].range.start]
+            } else if prefix > 0 {
+                ", "
             } else {
-                text
+                ""
+            };
+            let text = if text.is_empty() {
+                without_separator(gap)
+            } else {
+                format!("{gap}{text}")
             };
             (start..items.last().unwrap().range.end, text)
         }
