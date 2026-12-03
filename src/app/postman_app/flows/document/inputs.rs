@@ -102,6 +102,10 @@ pub(super) fn patch(
         .collect::<Vec<_>>();
     let (range, replacement) = if *inline {
         let text = added.join(", ");
+        let comments = items[prefix..end]
+            .windows(2)
+            .map(|pair| without_separator(&source[pair[0].range.end..pair[1].range.start]))
+            .collect::<String>();
         if let Some(next) = items.get(end) {
             let start = items[prefix].range.start;
             let gap = if prefix < end {
@@ -112,9 +116,9 @@ pub(super) fn patch(
             (
                 start..next.range.start,
                 if text.is_empty() {
-                    without_separator(gap)
+                    format!("{comments}{}", without_separator(gap))
                 } else {
-                    format!("{text}{gap}")
+                    format!("{text}{comments}{gap}")
                 },
             )
         } else {
@@ -131,21 +135,22 @@ pub(super) fn patch(
                 ""
             };
             let text = if text.is_empty() {
-                without_separator(gap)
+                format!("{}{comments}", without_separator(gap))
             } else {
-                format!("{gap}{text}")
+                format!("{gap}{comments}{text}")
             };
             (start..items.last().unwrap().range.end, text)
         }
     } else {
-        let first_line = syntax::line_start(&source, items[0].range.start);
+        let entry_start = |node: &syntax::Node| node.sequence_entry.unwrap_or(node.range.start);
+        let first_line = syntax::line_start(&source, entry_start(&items[0]));
         let indent: String = source[first_line..]
             .chars()
             .take_while(|c| *c == ' ')
             .collect();
         let start = items.get(prefix).map_or_else(
             || syntax::line_end(&source, items.last().unwrap().range.end),
-            |n| syntax::line_start(&source, n.range.start),
+            |n| syntax::line_start(&source, entry_start(n)),
         );
         let end = if end == prefix {
             start

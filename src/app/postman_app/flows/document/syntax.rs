@@ -7,6 +7,9 @@ use std::{collections::HashMap, mem::MaybeUninit, ops::Range, sync::Arc};
 pub(super) struct Node {
     pub range: Range<usize>,
     pub kind: Kind,
+    /// The owning block sequence entry starts at its dash, which may precede
+    /// the value on a separate line. Keep this distinct from the value range.
+    pub sequence_entry: Option<usize>,
     anchored: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +91,7 @@ impl Node {
         let (range, replacement) =
             if let Some(ix) = fields.iter().position(|(k, _)| k.text() == Some(key)) {
                 let (k, v) = &fields[ix];
-                if v.has_anchor() {
+                if v.has_anchor() || (value.is_none() && k.has_anchor()) {
                     return Err(
                     "Edit anchored values in the source YAML file to preserve shared references."
                         .into(),
@@ -175,6 +178,29 @@ fn entry_start(source: &str, at: usize) -> usize {
     }
 }
 
+fn block_sequence_entry(source: &str, start: usize, end: usize) -> Result<usize, String> {
+    let mut comment = false;
+    let mut entry = None;
+    // Between values the parser has consumed only whitespace, comments and a
+    // block-entry token. Ignore dashes in comments when locating that token.
+    for (offset, ch) in source[start..end].char_indices() {
+        match ch {
+            '\n' | '\r' => comment = false,
+            '#' => comment = true,
+            '-' if !comment
+                && source[start + offset + 1..end]
+                    .chars()
+                    .next()
+                    .is_none_or(char::is_whitespace) =>
+            {
+                entry = Some(start + offset);
+            }
+            _ => {}
+        }
+    }
+    entry.ok_or_else(|| "Cannot locate YAML sequence entry.".into())
+}
+
 enum Event {
     Anchor(String),
     Scalar(String, Range<usize>),
@@ -190,6 +216,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
     }
     let events = events(source)?;
     fn node(
+        source: &str,
         events: &mut std::slice::Iter<'_, Event>,
         depth: usize,
         anchors: &mut HashMap<String, (usize, Option<Arc<Node>>)>,
@@ -239,10 +266,19 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
                     events.next();
                     break;
                 }
-                let child = node(events, depth + 1, anchors)?;
+                let mut child = node(source, events, depth + 1, anchors)?;
                 match &mut kind {
-                    Kind::Map(fields, _) => fields.push((child, node(events, depth + 1, anchors)?)),
-                    Kind::Seq(items, _) => items.push(child),
+                    Kind::Map(fields, _) => {
+                        fields.push((child, node(source, events, depth + 1, anchors)?))
+                    }
+                    Kind::Seq(items, _) => {
+                        if block {
+                            let start = items.last().map_or(range.start, |n| n.range.end);
+                            child.sequence_entry =
+                                Some(block_sequence_entry(source, start, child.range.start)?);
+                        }
+                        items.push(child);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -250,6 +286,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
         let node = Node {
             range,
             kind,
+            sequence_entry: None,
             anchored: anchor.is_some(),
         };
         if let Some(anchor) = anchor {
@@ -264,7 +301,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
         Ok(node)
     }
     let mut iter = events.iter();
-    let root = node(&mut iter, 0, &mut HashMap::new())?;
+    let root = node(source, &mut iter, 0, &mut HashMap::new())?;
     if iter.next().is_some() {
         return Err("Open one YAML document at a time.".into());
     }

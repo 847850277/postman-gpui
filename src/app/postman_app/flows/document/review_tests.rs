@@ -50,6 +50,7 @@ fn input_edits_and_splices_preserve_untouched_declarations() {
 fn inserting_and_removing_inputs_preserves_other_source_bytes() {
     for inputs in [
         "  inputs:\n    - {name: first, default: 1} # first comment\n    # second comment\n    - {name: second, default: 2}\n",
+        "  inputs:\n    -\n      name: first\n      default: 1 # first comment\n    # second comment\n    -\n      name: second\n      default: 2\n",
         "  inputs: [{name: first, default: 1}, {name: second, default: 2}]\n",
     ] {
         for index in 0..=2 {
@@ -64,6 +65,36 @@ fn inserting_and_removing_inputs_preserves_other_source_bytes() {
             assert_eq!(doc.yaml().unwrap(), yaml);
         }
     }
+}
+
+#[test]
+fn removing_a_standalone_sequence_entry_removes_its_dash() {
+    let yaml = source(HTTP).replace("  steps:", "  inputs:\n    -\n      name: first\n      default: 1\n    # keep second\n    -\n      name: second\n      default: 2\n  steps:");
+    for index in [0, 1] {
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        let mut values = doc.http.flow.inputs.clone();
+        values.remove(index);
+        doc.set_inputs(&values).unwrap();
+        assert_eq!(doc.http.flow.inputs, values);
+        assert!(doc.yaml().unwrap().contains("# keep second"));
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn changing_an_anchored_key_value_preserves_aliases_but_removal_is_rejected() {
+    let yaml = source(HTTP).replace("  steps:", "  inputs:\n    - name: first\n      ? &field default\n      : 1\n    - name: second\n      ? *field\n      : 2\n  steps:");
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    doc.compile(&Default::default()).unwrap();
+    let mut values = doc.http.flow.inputs.clone();
+    values[0].default = Some(json!(3));
+    doc.set_inputs(&values).unwrap();
+    let saved = doc.yaml().unwrap();
+    assert_eq!(saved, yaml.replace(": 1\n", ": 3\n"));
+    doc.compile(&Default::default()).unwrap();
+    values[0].default = None;
+    assert!(doc.set_inputs(&values).is_err());
+    assert_eq!(doc.yaml().unwrap(), saved);
 }
 
 #[test]
@@ -97,6 +128,23 @@ fn removing_inline_inputs_preserves_comments_between_entries() {
         let saved = doc.yaml().unwrap();
         assert!(saved.contains("# first comment, including a comma"));
         assert!(saved.contains("# second comment"));
+        assert_eq!(doc.http.flow.inputs, values);
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn removing_adjacent_inline_inputs_preserves_every_intervening_comment() {
+    let inputs = "  inputs: [\n    {name: a, default: 1}, # comment A\n    {name: b, default: 2}, # comment B\n    {name: c, default: 3}\n  ]\n";
+    let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
+    for removed in [0..2, 1..3] {
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        let mut values = doc.http.flow.inputs.clone();
+        values.drain(removed);
+        doc.set_inputs(&values).unwrap();
+        let saved = doc.yaml().unwrap();
+        assert!(saved.contains("# comment A"));
+        assert!(saved.contains("# comment B"));
         assert_eq!(doc.http.flow.inputs, values);
         doc.compile(&Default::default()).unwrap();
     }
