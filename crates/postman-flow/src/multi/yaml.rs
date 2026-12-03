@@ -1,54 +1,104 @@
+use super::{
+    diagnostic::{diagnostic, safe_id},
+    FlowDiagnosticLocation as Location, FlowProblem,
+};
 use serde_json::Value;
 use yaml_serde::Value as Yaml;
 
 pub(super) const LIMIT: usize = 2 * 1024 * 1024;
 
-pub(super) fn read(source: &str) -> Result<Value, String> {
+pub(super) fn read(source: &str) -> Result<Value, FlowProblem> {
+    let at = Location::at("$");
     if source.len() > LIMIT {
-        return Err("document exceeds 2 MiB".into());
+        return Err(at
+            .error(
+                "DocumentTooLarge",
+                "Document exceeds 2 MiB",
+                "Reduce the document size.",
+            )
+            .into());
     }
-    if source.contains('!') {
-        tags::validate(source)?;
-    }
-    // Value's mapping visitor rejects duplicate keys before any map can overwrite them.
-    let root: Yaml = yaml_serde::from_str(source).map_err(|e| match e.location() {
-        Some(pos) => format!(
-            "invalid YAML at line {}, column {}",
-            pos.line(),
-            pos.column()
-        ),
-        None => "invalid YAML document".into(),
+    // Value's mapping visitor rejects duplicates before a map can overwrite them.
+    let root: Yaml = yaml_serde::from_str(source).map_err(|e| {
+        let mut at = at.clone();
+        if let Some(pos) = e.location() {
+            at.line = Some(pos.line());
+            at.column = Some(pos.column());
+        }
+        let reason = e.to_string();
+        if reason.contains("duplicate") && reason.contains("key") {
+            at.error(
+                "DuplicateKey",
+                "Duplicate YAML mapping key",
+                "Define each property only once.",
+            )
+        } else if reason.contains("recursion limit") {
+            too_deep(&at)
+        } else {
+            diagnostic("Syntax", &at)
+        }
     })?;
-    json(root, 0)
+    if source.contains('!') && tags::validate(source).is_err() {
+        return Err(tag_error(&at).into());
+    }
+    json(root, 0, &at)
 }
 
-fn json(node: Yaml, depth: usize) -> Result<Value, String> {
+fn too_deep(at: &Location) -> super::FlowDiagnostic {
+    at.error(
+        "NestingLimit",
+        "Document exceeds 96 levels of nesting",
+        "Reduce nested collections or expressions.",
+    )
+}
+fn tag_error(at: &Location) -> super::FlowDiagnostic {
+    at.error(
+        "YamlTag",
+        "Custom YAML tags are unsupported",
+        "Use ordinary YAML values and explicit expression objects.",
+    )
+}
+fn json(node: Yaml, depth: usize, at: &Location) -> Result<Value, FlowProblem> {
     if depth > 96 {
-        return Err("document exceeds 96 levels of nesting".into());
+        return Err(too_deep(at).into());
     }
     Ok(match node {
-        Yaml::Tagged(_) => return Err("custom YAML tags are unsupported".into()),
+        Yaml::Tagged(_) => return Err(tag_error(at).into()),
         Yaml::Sequence(items) => Value::Array(
             items
                 .into_iter()
-                .map(|x| json(x, depth + 1))
+                .enumerate()
+                .map(|(i, x)| json(x, depth + 1, &at.child(&format!("[{i}]"))))
                 .collect::<Result<_, _>>()?,
         ),
         Yaml::Mapping(fields) => Value::Object(
             fields
                 .into_iter()
-                .map(|(k, v)| {
-                    let Yaml::String(k) = k else {
-                        return Err("mapping keys must be strings".to_owned());
+                .map(|(key, v)| {
+                    let Yaml::String(k) = key else {
+                        return Err(at
+                            .error(
+                                "NonStringKey",
+                                "Mapping key is not a string",
+                                "Use quoted string keys.",
+                            )
+                            .into());
                     };
-                    Ok((k, json(v, depth + 1)?))
+                    let child = at.child(safe_id(&k).as_deref().unwrap_or("[key]"));
+                    Ok((k, json(v, depth + 1, &child)?))
                 })
-                .collect::<Result<_, _>>()?,
+                .collect::<Result<_, FlowProblem>>()?,
         ),
         Yaml::Number(n) if n.is_f64() && !n.as_f64().is_some_and(f64::is_finite) => {
-            return Err("non-finite number".into())
+            return Err(at
+                .error(
+                    "NonFiniteNumber",
+                    "Non-finite number",
+                    "Use a finite JSON number or quote text.",
+                )
+                .into())
         }
-        scalar => serde_json::to_value(scalar).map_err(|_| "invalid scalar")?,
+        scalar => serde_json::to_value(scalar).map_err(|_| diagnostic("Schema", at))?,
     })
 }
 

@@ -4,7 +4,7 @@ use postman_http::{
     request::{HttpMethod, Request, RequestBody},
     HttpError,
 };
-use reqwest::{Client, ClientBuilder, Response};
+use reqwest::{Client, Response};
 
 use crate::{cookie_store::ApplicationCookieJar, multipart::build_multipart};
 
@@ -26,8 +26,26 @@ impl RequestClient {
     /// a CLI, or an agent-facing host. Individual requests may still override it with an explicit
     /// `User-Agent` header.
     pub fn try_new(user_agent: &str) -> Result<Self, HttpError> {
+        Self::build(user_agent, true)
+    }
+
+    /// Direct, stateless exchanges for a host that checks each redirect itself.
+    /// A shared cookie jar could otherwise reattach credentials across origins.
+    pub fn try_new_stateless(user_agent: &str) -> Result<Self, HttpError> {
+        Self::build(user_agent, false)
+    }
+
+    fn build(user_agent: &str, session_cookies: bool) -> Result<Self, HttpError> {
         let cookie_jar = Arc::new(ApplicationCookieJar::default());
-        let client = base_client_builder(cookie_jar.clone(), user_agent)
+        let builder = || {
+            let base = Client::builder().user_agent(user_agent);
+            if session_cookies {
+                base.cookie_provider(cookie_jar.clone())
+            } else {
+                base.no_proxy()
+            }
+        };
+        let client = builder()
             // Keep response negotiation explicit. Reqwest adds one Accept-Encoding value only
             // when the user did not supply one, then transparently decodes the response and
             // removes the stale wire encoding/length headers.
@@ -43,7 +61,7 @@ impl RequestClient {
             })?;
         // Reqwest 0.12 currently adds Accept-Encoding even when Range is present. Keep a second
         // connection pool with the same cookie provider for that one negotiation-suppressed path.
-        let range_client = base_client_builder(cookie_jar.clone(), user_agent)
+        let range_client = builder()
             .no_gzip()
             .no_deflate()
             .no_brotli()
@@ -160,14 +178,6 @@ impl RequestClient {
             &self.client
         }
     }
-}
-
-fn base_client_builder(cookie_jar: Arc<ApplicationCookieJar>, user_agent: &str) -> ClientBuilder {
-    Client::builder()
-        .user_agent(user_agent)
-        // Both connection pools belong to one application session. The observable provider
-        // retains cookies from intermediate redirects and adds them to later requests.
-        .cookie_provider(cookie_jar)
 }
 
 pub(crate) fn map_reqwest_error(error: reqwest::Error) -> HttpError {

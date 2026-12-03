@@ -115,18 +115,25 @@ async fn jsonpath_compares_numbers_without_coercing_strings_or_losing_precision(
 
 #[test]
 fn constant_json_templates_are_checked_inline_and_in_catalogs() {
+    let invalid = |doc: &Value, field: &str| {
+        let diagnostics = compile(doc).err().unwrap().diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "InvalidRequest");
+        assert_eq!(diagnostics[0].location.field, field);
+        assert!(!diagnostics[0].hint.is_empty());
+    };
     for value in [
         json!({"literal": "{broken"}),
         json!({"concat": ["{", "broken"]}),
     ] {
         let doc = flow(request(json!({"kind": "json_template", "value": value})));
-        assert!(compile(&doc).is_err());
+        invalid(&doc, "flow.steps[0].body.value");
         let mut catalog = flow(request(json!({"kind": "none"})));
         catalog["apis"] = json!({"unused": {"request": {
             "method": "POST", "url": "http://fixture.test",
             "body": {"kind": "json_template", "value": value}
         }}});
-        assert!(compile(&catalog).is_err());
+        invalid(&catalog, "apis.unused.request.body.value");
     }
     let mut doc =
         flow(json!({"kind": "http", "id": "send", "api": "post", "bindings": {"body": "{broken"}}));
@@ -134,7 +141,7 @@ fn constant_json_templates_are_checked_inline_and_in_catalogs() {
         "method": "POST", "url": "http://fixture.test",
         "body": {"kind": "json_template", "value": {"input": "body"}}
     }}});
-    assert!(compile(&doc).is_err());
+    invalid(&doc, "flow.steps[0].bindings");
     doc["flow"]["steps"][0]["bindings"]["body"] = json!("{\"valid\":true}");
     compile(&doc).unwrap();
     doc["flow"]["inputs"] = json!([{"name": "runtime_body"}]);

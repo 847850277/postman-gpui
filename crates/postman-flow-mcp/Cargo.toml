@@ -12,16 +12,32 @@ repository.workspace = true
 name = "postman-flow-mcp"
 path = "src/main.rs"
 
+[features]
+default = ["http-client"]
+http-client = ["dep:postman-request"]
+
 [dependencies]
-postman-flow = { path = "../postman-flow" }
+futures = "0.3"
+futures-timer = "3"
+postman-http = { path = "../postman-http" }
+postman-request = { path = "../postman-request", optional = true }
+postman-flow = { path = "../postman-flow", features = ["schemars"] }
 rmcp = { version = "3.9.0", features = ["schemars", "server", "transport-io"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2"
 yaml_serde = "0.10.7"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(not(unix))'.dependencies]
+tempfile = "3"
 
 [dev-dependencies]
 tempfile = "3"
+rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }

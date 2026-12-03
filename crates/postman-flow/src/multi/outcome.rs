@@ -2,22 +2,23 @@ use common_flow::*;
 use futures::future::BoxFuture;
 use std::sync::Arc;
 
+pub(super) const OUTPUTS: [&str; 6] = [
+    "has_failure",
+    "failure_count",
+    "failed_step",
+    "failure_code",
+    "failure_message",
+    "failures",
+];
 pub(super) struct IterationOutcome;
 impl DomainStep for IterationOutcome {
     fn compile(&self, _: &DiagnosticLocation) -> Result<StepContract, Vec<Diagnostic>> {
         Ok(StepContract {
             reads: [("failures".into(), ValueReference::IterationFailures)].into(),
-            writes: [
-                "has_failure",
-                "failure_count",
-                "failed_step",
-                "failure_code",
-                "failure_message",
-                "failures",
-            ]
-            .into_iter()
-            .map(|n| (n.into(), OutputSpec::default()))
-            .collect(),
+            writes: OUTPUTS
+                .into_iter()
+                .map(|n| (n.into(), OutputSpec::default()))
+                .collect(),
             executor: Arc::new(Self),
         })
     }
