@@ -1,4 +1,5 @@
 //! Retained per-Flow readonly source view. No runtime values enter this projection.
+use super::document::Snapshot;
 use crate::ui::theme::{metrics as m, ACCENT, CODE_STRING, FONT_MONO, LINE, MUTED, PANEL, WARNING};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -9,7 +10,7 @@ use gpui_kit::{
     div, relative, AppContext, ClipboardItem, Context, Entity, HighlightStyle, InteractiveElement,
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
 };
-use postman_flow::{write_flow_yaml, FlowDocument};
+use gpui_kit::{App, FocusHandle, Focusable};
 
 pub(super) struct YamlPreview {
     pub(super) editor: Entity<EditorState>,
@@ -52,7 +53,17 @@ impl YamlPreview {
     }
     pub(super) fn refresh(
         &mut self,
-        document: &FlowDocument,
+        document: &Snapshot,
+        revision: u64,
+        pending: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refresh_text(document.yaml(), revision, pending, window, cx);
+    }
+    pub(super) fn refresh_text(
+        &mut self,
+        source: Result<String, String>,
         revision: u64,
         pending: bool,
         window: &mut Window,
@@ -68,7 +79,7 @@ impl YamlPreview {
                 "Last applied document · Stale — fix unapplied edits and check their locations in Logs. Copy is disabled."
             } else { "YAML unavailable — fix unapplied document edits. Use Check to locate them." }.into();
         } else {
-            match write_flow_yaml(document) {
+            match source {
                 Ok(source) => {
                     // Preserve selection, undo state and scroll when serialization is unchanged.
                     if self.source.as_ref() != Some(&source) {
@@ -83,10 +94,7 @@ impl YamlPreview {
                     self.status = "Readonly YAML · Current document".into();
                 }
                 Err(error) => {
-                    self.status = format!(
-                        "YAML unavailable · {:?} · {error}. Copy is disabled.",
-                        error.code
-                    );
+                    self.status = format!("YAML unavailable · {error}. Copy is disabled.");
                 }
             }
         }
@@ -204,5 +212,11 @@ impl Render for YamlPreview {
                             .aria_label("Readonly Flow YAML"),
                     ),
             )
+    }
+}
+
+impl Focusable for YamlPreview {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
     }
 }

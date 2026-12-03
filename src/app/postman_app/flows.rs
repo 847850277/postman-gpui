@@ -4,6 +4,7 @@ mod execution;
 mod files;
 pub(super) use files::SaveKind;
 mod controls;
+mod document;
 mod inputs;
 mod layout;
 mod model;
@@ -87,6 +88,7 @@ pub(super) struct FlowsView {
     inputs_open: bool,
     yaml_open: bool,
     previews: HashMap<FlowId, Entity<yaml::YamlPreview>>,
+    generic_previews: HashMap<(FlowId, String), Entity<yaml::YamlPreview>>,
     inspectors: HashMap<(FlowId, String), Entity<RequestInspector>>,
     step_subscriptions: HashMap<(FlowId, String), Subscription>,
     add_step_focus: FocusHandle,
@@ -149,8 +151,11 @@ impl FlowsView {
                 }
                 console::ConsoleEvent::LocateStep { flow, step, revision } => {
                     if this.library.active().is_some_and(|d| {
-                        d.id() == *flow && revision.is_none_or(|revision| revision == d.revision()) && d.document().flow.steps.iter().any(|s| s.id == *step)
+                        d.id() == *flow && revision.is_none_or(|revision| revision == d.revision()) && d.rows().iter().any(|s| s.id == *step)
                     }) {
+                        this.console.update(cx, |console, cx| {
+                            console.set_mode(console::ConsoleMode::Normal, cx)
+                        });
                         this.yaml_open = false;
                         this.select_step(step, window, cx);
                         this.details = true;
@@ -223,6 +228,7 @@ impl FlowsView {
             yaml_open: false,
             previews: HashMap::new(),
             inspectors: HashMap::new(),
+            generic_previews: HashMap::new(),
             step_subscriptions: HashMap::new(),
             add_step_focus: cx.focus_handle().tab_stop(true),
             canvas_add_step_focus: cx.focus_handle().tab_stop(true),
@@ -253,13 +259,7 @@ impl FlowsView {
             .iter()
             .rev()
             .take(3)
-            .map(|draft| {
-                (
-                    draft.id(),
-                    draft.title().into(),
-                    draft.document().flow.steps.len(),
-                )
-            })
+            .map(|draft| (draft.id(), draft.title().into(), draft.rows().len()))
             .collect()
     }
     pub(super) fn select_flow(&mut self, id: FlowId, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,8 +323,7 @@ impl FlowsView {
                             {
                                 for ((owner, step), inspector) in &this.inspectors {
                                     if *owner == flow {
-                                        let variables =
-                                            request_source::variables(&draft.document().flow, step);
+                                        let variables = draft.snapshot().variables(step);
                                         inspector
                                             .update(cx, |i, cx| i.set_variables(variables, cx));
                                     }
@@ -343,7 +342,7 @@ impl FlowsView {
         }
         self.canvas_scroll.entry(draft.id()).or_insert_with(|| {
             gpui_kit::ListState::new(
-                draft.document().flow.steps.len() + 3,
+                draft.rows().len() + 3,
                 gpui_kit::ListAlignment::Top,
                 window.rem_size() * 3.,
             )
@@ -354,12 +353,32 @@ impl FlowsView {
                 input.set_value(name.clone(), window, cx);
             }
         });
+        if draft.selected().is_none() {
+            if let Some(id) = draft.selected_id() {
+                if let Some(source) = draft.snapshot().step_yaml(id) {
+                    let preview = self
+                        .generic_previews
+                        .entry((draft.id(), id.into()))
+                        .or_insert_with(|| cx.new(|cx| yaml::YamlPreview::new(window, cx)));
+                    let label = draft
+                        .rows()
+                        .iter()
+                        .find(|r| r.id == id)
+                        .map(|r| r.description.clone())
+                        .unwrap_or_default();
+                    preview.update(cx, |v, cx| {
+                        v.refresh_text(Ok(source), draft.revision(), false, window, cx);
+                        v.status = label;
+                    });
+                }
+            }
+        }
         if let Some(step) = draft.selected() {
             let flow = draft.id();
             let id = step.id.clone();
             let key = (flow, id.clone());
             if !self.inspectors.contains_key(&key) {
-                let variables = request_source::variables(&draft.document().flow, &id);
+                let variables = draft.snapshot().variables(&id);
                 let inspector = cx.new(|cx| RequestInspector::new(step, variables, window, cx));
                 let subscription =
                     cx.subscribe_in(&inspector, window, move |this, _, edit, window, cx| {
@@ -371,8 +390,7 @@ impl FlowsView {
                             {
                                 for ((owner, step), inspector) in &this.inspectors {
                                     if *owner == flow && step != &id {
-                                        let variables =
-                                            request_source::variables(&draft.document().flow, step);
+                                        let variables = draft.snapshot().variables(step);
                                         inspector.update(cx, |inspector, cx| {
                                             inspector.set_variables(variables, cx)
                                         });
@@ -409,6 +427,11 @@ impl FlowsView {
     fn focus_inspector(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(inspector) = self.inspector() {
             inspector.focus_handle(cx).focus(window, cx);
+        } else if let Some(preview) = self.library.active().and_then(|d| {
+            self.generic_previews
+                .get(&(d.id(), d.selected_id()?.into()))
+        }) {
+            preview.focus_handle(cx).focus(window, cx);
         }
     }
 
@@ -419,8 +442,8 @@ impl FlowsView {
         if self
             .library
             .active()
-            .and_then(|d| d.selected())
-            .is_some_and(|s| s.id == id)
+            .and_then(|d| d.selected_id())
+            .is_some_and(|s| s == id)
         {
             return;
         }
@@ -438,7 +461,7 @@ impl FlowsView {
         self.inputs_open = false;
         if let Some(draft) = self.library.active() {
             if let Some(scroll) = self.canvas_scroll.get(&draft.id()) {
-                let index = draft.document().flow.steps.len();
+                let index = draft.rows().len();
                 scroll.splice(index..index, 1);
             }
         }
@@ -452,11 +475,9 @@ impl FlowsView {
     fn reveal_step(&self) {
         if let Some(draft) = self.library.active() {
             if let Some(index) = draft
-                .document()
-                .flow
-                .steps
+                .rows()
                 .iter()
-                .position(|s| Some(&s.id) == draft.selected().map(|s| &s.id))
+                .position(|s| Some(s.id.as_str()) == draft.selected_id())
             {
                 if let Some(scroll) = self.canvas_scroll.get(&draft.id()) {
                     // Unmeasured virtual rows have no height yet. Jump by identity instead of
@@ -477,13 +498,13 @@ impl FlowsView {
         let Some(draft) = self.library.active() else {
             return;
         };
-        let steps = &draft.document().flow.steps;
+        let steps = draft.rows();
         if steps.is_empty() {
             return;
         }
         let index = steps
             .iter()
-            .position(|s| Some(&s.id) == draft.selected().map(|s| &s.id))
+            .position(|s| Some(s.id.as_str()) == draft.selected_id())
             .unwrap_or(0);
         let next = index.saturating_add_signed(delta).min(steps.len() - 1);
         let id = steps[next].id.clone();

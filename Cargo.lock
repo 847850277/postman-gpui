@@ -5786,6 +5786,7 @@ dependencies = [
  "form_urlencoded",
  "futures",
  "gpui-kit",
+ "libyaml-rs",
  "mime_guess",
  "mockito",
  "postman-flow",
@@ -5801,6 +5802,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "uuid",
+ "yaml_serde",
 ]
 
 [[package]]

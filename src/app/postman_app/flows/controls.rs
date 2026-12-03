@@ -127,7 +127,12 @@ impl FlowsView {
         cx.notify();
     }
     pub(super) fn open_add_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.active().is_some() && !window.has_active_dialog(cx) {
+        if self
+            .library
+            .active()
+            .is_some_and(|d| !d.snapshot().is_raw())
+            && !window.has_active_dialog(cx)
+        {
             cx.emit(super::FlowsEvent::AddStep);
         }
     }

@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod http_tests;
 mod model;
+#[cfg(test)]
+mod multi_tests;
 mod results;
 mod runtime;
 #[cfg(test)]

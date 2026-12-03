@@ -2,6 +2,87 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn host_event_redaction_preserves_original_policy_and_existing_markers() {
+    let mut host = HttpInspector::default();
+    host.protect("host-SYNTH");
+    for local in [false, true] {
+        let mut protocol = HttpInspector::default();
+        let response = postman_http::HttpResponse::new(
+            200,
+            vec![],
+            json!({
+                "password":"protocol-SYNTH", "echo":"host-SYNTH", "ok":42
+            })
+            .to_string(),
+        );
+        let inspection = if local {
+            protocol.response_for_local_inspection(&response)
+        } else {
+            protocol.response(&response)
+        };
+        let original = inspection.original_json().map(str::to_owned);
+        let event = host.redact_event(crate::FlowEvent::ResponseReceived {
+            step_id: "fetch".into(),
+            status: 200,
+            elapsed_ms: 0,
+            inspection,
+        });
+        let crate::FlowEvent::ResponseReceived { inspection, .. } = &event else {
+            unreachable!()
+        };
+        assert!(!inspection.json().unwrap().contains("SYNTH"));
+        assert!(!format!("{event:?}").contains("SYNTH"));
+        assert_eq!(inspection.value().unwrap()["body"]["value"]["ok"], 42);
+        assert_eq!(inspection.original_json(), original.as_deref());
+        assert!(inspection
+            .redacted_paths()
+            .contains(&"/body/value/password".into()));
+        assert!(inspection
+            .redacted_paths()
+            .contains(&"/body/value/echo".into()));
+        assert_eq!(host.redact_event(event.clone()), event);
+    }
+}
+
+#[test]
+fn additional_redaction_never_leaks_keys_in_paths_or_restores_truncated_values() {
+    let mut protocol = HttpInspector::default();
+    let mut host = HttpInspector::default();
+    host.protect("private-key-SYNTH");
+    let value = protocol.inspect_value(
+        "rows",
+        &json!({"private-key-SYNTH":{"password":"secret"}}),
+        false,
+    );
+    let redacted = host.redact_inspection(&value);
+    assert_eq!(redacted.redacted_paths(), [""]);
+    assert!(!format!("{redacted:?}").contains("SYNTH"));
+    assert_eq!(redacted.original_json(), value.original_json());
+
+    let large = protocol.inspect_value("rows", &json!(vec![0; MAX_NODES + 1]), false);
+    assert!(large.is_truncated());
+    assert_eq!(host.redact_inspection(&large), large);
+
+    let explicit = protocol.inspect_value("rows", &json!("secret"), true);
+    assert_eq!(host.redact_inspection(&explicit).kind(), "redacted");
+}
+
+#[test]
+fn generic_local_originals_respect_raw_limits_and_redact_secret_aliases() {
+    let mut inspector = HttpInspector::default();
+    inspector.protect("connection-SYNTH");
+    let value = json!({"alias":"connection-SYNTH", "ordinary":42});
+    let preview = inspector.inspect_value("rows", &value, false);
+    assert_eq!(preview.value().unwrap()["ordinary"], 42);
+    assert!(!preview.json().unwrap().contains("SYNTH"));
+    assert!(!format!("{preview:?}").contains("SYNTH"));
+    assert!(preview.original_json().unwrap().contains("SYNTH"));
+    let large = inspector.inspect_value("secret", &json!("x".repeat(MAX_BYTES * 4)), true);
+    assert!(large.original_json().is_none());
+    assert_eq!(large.kind(), "redacted");
+}
+
+#[test]
 fn typed_values_and_redaction_metadata_are_distinct() {
     let r = Redactor::default();
     for value in [

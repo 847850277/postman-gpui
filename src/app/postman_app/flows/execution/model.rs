@@ -1,5 +1,6 @@
 //! Bounded projection of engine events. Only safe inspection values enter UI/copy state.
-use postman_flow::{FlowDocument, FlowEvent, LoopFinishReason, StepOutcome};
+use postman_flow::FlowDocument;
+use postman_flow::{FlowEvent, LoopFinishReason, StepOutcome};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,6 +10,7 @@ pub(in super::super) enum Status {
     Waiting,
     Stopping,
     Succeeded,
+    CompletedWithErrors,
     Failed,
     Skipped,
     Cancelled,
@@ -21,6 +23,7 @@ impl Status {
             Self::Waiting => "Waiting",
             Self::Stopping => "Stopping…",
             Self::Succeeded => "Succeeded",
+            Self::CompletedWithErrors => "Completed with errors",
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
@@ -28,6 +31,9 @@ impl Status {
     }
     pub(in super::super) fn active(self) -> bool {
         matches!(self, Self::Running | Self::Waiting | Self::Stopping)
+    }
+    pub(in super::super) fn completed(self) -> bool {
+        matches!(self, Self::Succeeded | Self::CompletedWithErrors)
     }
 }
 
@@ -55,6 +61,30 @@ pub(in super::super) struct Feedback {
     pub(in super::super) http: Option<super::results::HttpTarget>,
 }
 impl Run {
+    pub(super) fn from_summary(
+        id: u64,
+        revision: u64,
+        summary: &postman_flow::multi::FlowSummary,
+    ) -> Self {
+        Self {
+            id,
+            revision,
+            results: super::results::Results::from_summary(summary),
+            status: Status::Running,
+            elapsed: Duration::ZERO,
+            started: Instant::now(),
+            loops: Vec::new(),
+            output_count: 0,
+            steps: summary
+                .steps
+                .iter()
+                .map(|s| Step {
+                    id: s.id.clone(),
+                    status: Status::NotExecuted,
+                })
+                .collect(),
+        }
+    }
     pub(super) fn new(id: u64, revision: u64, document: &FlowDocument) -> Self {
         Self {
             id,
@@ -110,7 +140,7 @@ impl Run {
                 };
             }
         }
-        if self.status != Status::Succeeded {
+        if !self.status.completed() {
             self.output_count = 0;
         }
     }

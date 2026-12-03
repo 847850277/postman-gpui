@@ -1,6 +1,6 @@
 use super::{
     layout::SplitKind,
-    model::{self, request_summary},
+    model::{self},
     FirstStep, FlowsView, LastStep, NextFlow, NextStep, PreviousFlow, PreviousStep,
 };
 use crate::ui::{
@@ -133,7 +133,7 @@ impl FlowsView {
                             .small()
                             .label("Check")
                             .disabled(active.is_none())
-                            .tooltip("Validate the current document without sending requests")
+                            .tooltip("Validate the entire document without executing steps")
                             .on_click(cx.listener(|this, _, w, cx| this.check_flow(w, cx))),
                     )
                     .child(
@@ -189,7 +189,7 @@ impl FlowsView {
                             let draft = this.library.drafts().iter().find(|d|d.id()==id)?;
                             let selected=this.library.active().is_some_and(|d|d.id()==id);
                             let title=draft.title().to_owned();
-                            let subtitle=format!("{} steps{}",draft.document().flow.steps.len(),if this.is_dirty(id, cx) { " · Unsaved" } else { " · Saved" });
+                            let subtitle=format!("{} steps{}",draft.rows().len(),if this.is_dirty(id, cx) { " · Unsaved" } else { " · Saved" });
                             Some(div().h_16().px_2().py_1().child(Button::new(gpui_kit::SharedString::from(format!("flow-row-{}",id.0))).debug_selector(move||format!("flow-row-{}",id.0)).accessibility_label(format!("Open flow {title}")).ghost().selected(selected).w_full().h_full().min_w_0().px_2()
                                 .when(selected,|b|b.bg(ACCENT_SOFT.resolve(cx)))
                                 .on_click(cx.listener(move|this,_,w,c|{this.select_flow(id,w,c);this.library_focus.focus(w,c);} ))
@@ -201,6 +201,11 @@ impl FlowsView {
                         }).collect::<Vec<_>>()
                     })).track_scroll(&self.library_scroll).size_full())
                 }))
+            .child(Button::new("flow-datasources").debug_selector(|| "flow-datasources".into()).small().ghost()
+                .label(if self.execution.loading_datasources { "Loading datasources…" } else if self.execution.datasources.is_some() { "Datasources loaded…" } else { "Datasources…" })
+                .tooltip("Load SQL connection profiles for this session")
+                .disabled(self.execution.loading_datasources || self.file_operation_pending())
+                .on_click(cx.listener(|this, _, w, cx| this.load_datasources(w, cx))))
             .child(Button::new("flow-recent").debug_selector(|| "flow-recent".into()).small().ghost().label("Recent flows…").disabled(self.file_operation_pending()).on_click(cx.listener(|this, _, w, cx| this.open_recent(w, cx))))
             .into_any_element()
     }
@@ -269,7 +274,7 @@ impl FlowsView {
                         .text_color(MUTED.resolve(cx))
                         .child(format!(
                             "{} steps · {}",
-                            active.map_or(0, |d| d.document().flow.steps.len()),
+                            active.map_or(0, |d| d.rows().len()),
                             self.run_label()
                         )),
                 )
@@ -293,7 +298,8 @@ impl FlowsView {
                     .small()
                     .label("Add step…")
                     .icon(IconName::Plus)
-                    .disabled(active.is_none())
+                    .disabled(active.is_none_or(|d| d.snapshot().is_raw()))
+                    .tooltip("Add steps to multi-domain documents in the source YAML file")
                     .on_click(cx.listener(|this, _, w, c| {
                         this.add_step_focus.focus(w, c);
                         this.open_add_step(w, c)
@@ -412,7 +418,7 @@ impl FlowsView {
         let Some(draft) = self.library.active() else {
             return div().into_any_element();
         };
-        let steps = &draft.document().flow.steps;
+        let steps = draft.rows();
         let content = if index == 0 {
             div()
                 .pt_6()
@@ -427,7 +433,7 @@ impl FlowsView {
             let step = &steps[index - 1];
             let id = step.id.clone();
             let flow = draft.id();
-            let selected = draft.selected().is_some_and(|s| s.id == step.id);
+            let selected = draft.selected_id() == Some(step.id.as_str());
             let status = self
                 .execution
                 .runs
@@ -435,7 +441,7 @@ impl FlowsView {
                 .filter(|r| r.revision == draft.revision())
                 .and_then(|r| r.steps.iter().find(|s| s.id == step.id))
                 .map(|s| s.status);
-            let (method, url) = request_summary(step);
+            let (method, url) = (step.method, step.description.clone());
             let name = if step.name.trim().is_empty() {
                 "Untitled step"
             } else {
@@ -565,12 +571,8 @@ impl FlowsView {
                                             .bg(PANEL_ALT.resolve(cx))
                                             .child(format!(
                                                 "{} {}",
-                                                step.checks.len(),
-                                                if step.checks.len() == 1 {
-                                                    "check"
-                                                } else {
-                                                    "checks"
-                                                }
+                                                step.checks,
+                                                if step.checks == 1 { "check" } else { "checks" }
                                             )),
                                     )
                                     .children(step.exports.iter().take(2).map(|export| {
@@ -582,7 +584,7 @@ impl FlowsView {
                                             .bg(ACCENT_SOFT.resolve(cx))
                                             .text_color(INFO.resolve(cx))
                                             .truncate()
-                                            .child(format!("↗ {}", export.name))
+                                            .child(format!("↗ {export}"))
                                     }))
                                     .when(step.exports.len() > 2, |d| {
                                         d.child(
@@ -591,7 +593,7 @@ impl FlowsView {
                                                 .child(format!("+{}", step.exports.len() - 2)),
                                         )
                                     })
-                                    .when(step.when.is_some(), |d| {
+                                    .when(step.conditional, |d| {
                                         d.child(div().min_w_0().truncate().child("Conditional"))
                                     }),
                             ),
@@ -606,6 +608,8 @@ impl FlowsView {
                         .track_focus(&self.canvas_add_step_focus)
                         .ghost()
                         .label("Add a step…")
+                        .disabled(draft.snapshot().is_raw())
+                        .tooltip("Add steps to multi-domain documents in the source YAML file")
                         .icon(IconName::Plus)
                         .w_full()
                         .border_1()
@@ -621,7 +625,7 @@ impl FlowsView {
             div()
                 .child(chain_cap(
                     "Flow outputs",
-                    draft.document().flow.outputs.len(),
+                    draft.snapshot().output_count(),
                     cx,
                 ))
                 .pb_6()
@@ -649,6 +653,12 @@ impl FlowsView {
                 .child(div().flex_1().min_h_0().child(inspector.clone()))
                 .child(self.render_step_actions(cx))
                 .into_any_element();
+        }
+        if let Some(preview) = self.library.active().and_then(|d| {
+            self.generic_previews
+                .get(&(d.id(), d.selected_id()?.into()))
+        }) {
+            return preview.clone().into_any_element();
         }
         div()
             .id("flow-inspector")

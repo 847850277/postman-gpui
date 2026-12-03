@@ -28,12 +28,23 @@ impl FlowConsole {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reject_run_at(flow, revision, errors, Target::RuntimeInputs, window, cx);
+    }
+    pub(in super::super) fn reject_run_at(
+        &mut self,
+        flow: FlowId,
+        revision: u64,
+        errors: Vec<String>,
+        target: Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let session = self.sessions.entry(flow).or_default();
         session.view = View::Logs;
         session.filter = None;
         session.push(
             Level::Error,
-            "Run blocked. No requests sent; review Run inputs.",
+            "Run blocked. No steps executed; review runtime configuration.",
             None,
         );
         for error in errors {
@@ -41,7 +52,7 @@ impl FlowConsole {
             session.logs.back_mut().unwrap().diagnostic = Some(DiagnosticTarget {
                 flow,
                 revision,
-                target: Target::RuntimeInputs,
+                target: target.clone(),
             });
         }
         if self.mode == ConsoleMode::Collapsed {
@@ -88,7 +99,9 @@ impl FlowConsole {
             let level = match event.status {
                 Status::Failed => Level::Error,
                 Status::Succeeded => Level::Success,
-                Status::Stopping | Status::Cancelled => Level::Warning,
+                Status::Stopping | Status::Cancelled | Status::CompletedWithErrors => {
+                    Level::Warning
+                }
                 _ => Level::Info,
             };
             session.push(level, event.message, event.step);

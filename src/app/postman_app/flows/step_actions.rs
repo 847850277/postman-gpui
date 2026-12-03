@@ -17,6 +17,15 @@ impl FlowsView {
         let Some(draft) = self.library.active() else {
             return div().into_any_element();
         };
+        if draft.snapshot().is_raw() {
+            return div()
+                .px_4()
+                .py_2()
+                .text_size(m::CAPTION)
+                .text_color(MUTED.resolve(cx))
+                .child("Edit step order and structure in the source YAML file.")
+                .into_any_element();
+        }
         let Some(step) = draft.selected() else {
             return div().into_any_element();
         };
@@ -102,7 +111,7 @@ impl FlowsView {
         };
         for ((owner, step), inspector) in &self.inspectors {
             if *owner == flow {
-                let variables = super::request_source::variables(&draft.document().flow, step);
+                let variables = draft.snapshot().variables(step);
                 inspector.update(cx, |i, cx| i.set_variables(variables, cx));
             }
         }

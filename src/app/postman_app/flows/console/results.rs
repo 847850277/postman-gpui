@@ -3,6 +3,8 @@ use super::super::execution::results::{HttpPart, HttpTarget, NamedValue, Results
 use super::*;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::{ScrollStrategy, UniformListScrollHandle};
+#[cfg(test)]
+mod tests;
 mod view;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,8 +125,11 @@ impl Inspector {
         self.scrolls.entry(self.key()).or_default();
     }
     fn selected_value<'a>(&self, results: &'a Results) -> Option<&'a NamedValue> {
-        let v = *self.values.get(&self.showing_outputs)?;
-        if self.showing_outputs {
+        self.value_for_tab(results, self.showing_outputs)
+    }
+    fn value_for_tab<'a>(&self, results: &'a Results, outputs: bool) -> Option<&'a NamedValue> {
+        let v = *self.values.get(&outputs)?;
+        if outputs {
             if v.node.is_none() {
                 results.outputs.get(v.index)
             } else {
@@ -141,21 +146,35 @@ impl Inspector {
             None
         }
     }
-    fn showing_original(&self) -> bool {
+    fn showing_original(&self, results: &Results) -> bool {
         self.show_sensitive
-            && !self.showing_outputs
-            && self.values.get(&false).is_some_and(|v| v.http.is_some())
+            && self
+                .selected_value(results)
+                .is_some_and(|v| v.value.original_json().is_some())
     }
-    fn sync_editor(&self, results: &Results, window: &mut Window, cx: &mut Context<FlowConsole>) {
-        if let Some(value) = self.selected_value(results) {
-            let source = if self.showing_original() {
-                value.value.original_json().map(str::to_owned)
+    fn sync_editors(&self, results: &Results, window: &mut Window, cx: &mut Context<FlowConsole>) {
+        // Reveal is run-scoped. Refresh both retained tabs, including the hidden
+        // editor, so switching tabs cannot resurrect a previously revealed value.
+        for outputs in [false, true] {
+            let source = if let Some(value) = self.value_for_tab(results, outputs) {
+                if self.show_sensitive {
+                    value
+                        .value
+                        .original_json()
+                        .map(str::to_owned)
+                        .or_else(|| value.value.json())
+                } else {
+                    value.value.json()
+                }
+                .unwrap_or_else(|| "Value unavailable: inspection size limit exceeded.".into())
             } else {
-                value.value.json()
-            }
-            .unwrap_or_else(|| "Value unavailable: inspection size limit exceeded.".into());
-            self.editor()
-                .update(cx, |e, cx| e.set_value(source, window, cx));
+                String::new()
+            };
+            self.editors[usize::from(outputs)].update(cx, |e, cx| {
+                if e.value().as_ref() != source {
+                    e.set_value(source, window, cx);
+                }
+            });
         }
     }
 }
@@ -172,9 +191,6 @@ impl FlowConsole {
         let (Some(i), Some(run)) = (&mut session.inspector, &session.run) else {
             return;
         };
-        if i.showing_outputs || !i.values.get(&false).is_some_and(|v| v.http.is_some()) {
-            return;
-        }
         if visible
             && i.selected_value(&run.results)
                 .and_then(|v| v.value.original_json())
@@ -183,7 +199,7 @@ impl FlowConsole {
             return;
         }
         i.show_sensitive = visible;
-        i.sync_editor(&run.results, window, cx);
+        i.sync_editors(&run.results, window, cx);
         cx.notify();
     }
     pub(super) fn open_http(
@@ -279,7 +295,7 @@ impl FlowConsole {
                         http,
                     },
                 );
-                i.sync_editor(&run.results, window, cx);
+                i.sync_editors(&run.results, window, cx);
                 i.editor().focus_handle(cx).focus(window, cx);
             }
             Row::Check(_) => {

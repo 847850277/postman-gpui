@@ -381,10 +381,62 @@ impl Budget {
 #[cfg(test)]
 mod tests;
 
-/// Run-local inspection for hosts that only expose sanitized previews.
-#[derive(Default, Debug)]
+/// Run-local inspection with sanitized defaults and explicit local-only originals.
+#[derive(Default, Debug, Clone)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
+    /// Apply host-known secrets to event inspections without changing execution
+    /// values, restoring omitted data, or enabling original-value retention.
+    pub fn redact_event(&self, mut event: crate::FlowEvent) -> crate::FlowEvent {
+        use crate::FlowEvent;
+        match &mut event {
+            FlowEvent::RequestPrepared { inspection, .. }
+            | FlowEvent::ResponseReceived { inspection, .. }
+            | FlowEvent::OutputExported {
+                value: inspection, ..
+            } => {
+                *inspection = self.redact_inspection(inspection);
+            }
+            FlowEvent::FlowFinished { outputs, .. } => {
+                for output in outputs.values_mut() {
+                    output.inspection = self.redact_inspection(&output.inspection);
+                }
+            }
+            _ => {}
+        }
+        event
+    }
+
+    fn redact_inspection(&self, inspection: &InspectionValue) -> InspectionValue {
+        let Some(value) = inspection.value() else {
+            return inspection.clone();
+        };
+        let mut redacted = self.0.inspect("", value, false);
+        if let Some(value) = redacted.value() {
+            // Preserve previous redaction markers only while their paths still
+            // exist. Newly protected object keys can redact an entire ancestor;
+            // retaining its old descendant pointers would expose those keys.
+            let paths = inspection
+                .redacted_paths()
+                .iter()
+                .filter(|path| value.pointer(path).is_some())
+                .chain(redacted.redacted_paths().iter())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            redacted.redacted_paths = Arc::new(paths.into_iter().collect());
+        }
+        redacted.original_json = inspection.original_json.clone();
+        redacted
+    }
+
+    /// Bounded local inspection with sanitized defaults and an explicit original.
+    /// Original data is for desktop reveal only, never logs or remote reports.
+    pub fn inspect_value(&mut self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
+        self.observe(value, sensitive);
+        let mut preview = self.0.inspect(name, value, sensitive);
+        preview.original_json = self.0.inspect_http(name, value).original_json;
+        preview
+    }
     pub fn observe(&mut self, value: &Value, sensitive: bool) {
         if sensitive {
             self.0.remember(value);
@@ -411,17 +463,31 @@ impl HttpInspector {
         }
     }
     pub fn request(&mut self, request: &postman_http::request::Request) -> InspectionValue {
-        self.0.url(&request.url);
-        self.0.headers(&request.headers);
-        self.0.body(&request.body);
-        let mut preview = self.0.request(request);
+        let mut preview = self.request_for_local_inspection(request);
         preview.original_json = None;
         preview
     }
+    /// Desktop-only bounded snapshot. Never forward originals to logs or remote hosts.
+    pub fn request_for_local_inspection(
+        &mut self,
+        request: &postman_http::request::Request,
+    ) -> InspectionValue {
+        self.0.url(&request.url);
+        self.0.headers(&request.headers);
+        self.0.body(&request.body);
+        self.0.request(request)
+    }
     pub fn response(&mut self, response: &postman_http::HttpResponse) -> InspectionValue {
-        self.0.headers(&response.headers);
-        let mut preview = self.0.response(response);
+        let mut preview = self.response_for_local_inspection(response);
         preview.original_json = None;
         preview
+    }
+    /// Desktop-only bounded snapshot. Default copy and Debug remain sanitized.
+    pub fn response_for_local_inspection(
+        &mut self,
+        response: &postman_http::HttpResponse,
+    ) -> InspectionValue {
+        self.0.headers(&response.headers);
+        self.0.response(response)
     }
 }

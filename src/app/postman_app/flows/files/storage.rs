@@ -1,5 +1,5 @@
 //! Bounded native document I/O. Call only from the background executor.
-use postman_flow::{parse_flow_yaml, write_flow_yaml, FlowDocument};
+use super::super::document::Snapshot;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -25,7 +25,7 @@ struct Index {
 pub(super) struct Loaded {
     pub(super) path: PathBuf,
     pub(super) bytes: Vec<u8>,
-    pub(super) document: FlowDocument,
+    pub(super) document: Snapshot,
 }
 #[derive(Debug)]
 pub(super) enum WriteError {
@@ -77,7 +77,7 @@ pub(super) fn open(path: &Path) -> Result<Loaded, String> {
     let bytes = read_bounded(&path, MAX_DOCUMENT)?
         .ok_or("This file no longer exists. Choose it again or remove its recent entry.")?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "Flow files must be UTF-8 YAML.")?;
-    let document = parse_flow_yaml(text).map_err(|e| {
+    let document = Snapshot::parse(text).map_err(|e| {
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")) {
             format!("Open a Flow YAML document (.http.yml, .yml or .yaml). This selection appears to be Rust source; choose the matching YAML in crates/postman-flow/examples/flows/.\n{e}")
         } else {
@@ -90,8 +90,11 @@ pub(super) fn open(path: &Path) -> Result<Loaded, String> {
         document,
     })
 }
-pub(super) fn encode(document: &FlowDocument) -> Result<Vec<u8>, String> {
-    write_flow_yaml(document)
+pub(super) fn encode<D: Clone + Into<Snapshot>>(document: &D) -> Result<Vec<u8>, String> {
+    document
+        .clone()
+        .into()
+        .yaml()
         .map(String::into_bytes)
         .map_err(|e| e.to_string())
 }

@@ -1,5 +1,5 @@
 use super::*;
-use postman_flow::{compile_flow, CompileEnvironment};
+use postman_flow::{compile_flow, parse_flow_yaml, CompileEnvironment};
 
 #[cfg(unix)]
 #[test]
@@ -45,7 +45,7 @@ fn native_round_trips_preserve_catalog_loops_and_json_values() {
         let bytes = encode(&document).unwrap();
         write(&path, &bytes, None).unwrap();
         let loaded = open(&path).unwrap();
-        assert_eq!(loaded.document, document);
+        assert_eq!(loaded.document.http, document);
         assert_eq!(loaded.bytes, bytes);
         assert!(compile_flow(
             &document.flow,
@@ -152,7 +152,7 @@ fn moving_yaml_preserves_file_expressions_without_reading_body_files() {
         target.join("moved.http.yml"),
     ] {
         write(&path, &bytes, None).unwrap();
-        assert_eq!(open(&path).unwrap().document, doc);
+        assert_eq!(open(&path).unwrap().document.http, doc);
     }
     assert!(!dir.path().join("body-that-does-not-exist.bin").exists());
 }
@@ -200,7 +200,7 @@ fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
     ] {
         let path = dir.path().join(name);
         fs::write(&path, text).unwrap();
-        assert_eq!(open(&path).unwrap().document, expected);
+        assert_eq!(open(&path).unwrap().document.http, expected);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }

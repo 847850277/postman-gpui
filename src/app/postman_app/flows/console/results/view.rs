@@ -24,7 +24,7 @@ impl FlowConsole {
         let results = &run.results;
         let outputs = session.view == View::Outputs;
         let value = i.selected_value(results);
-        let original = i.showing_original();
+        let original = i.showing_original(results);
         let http = i
             .values
             .get(&false)
@@ -97,39 +97,48 @@ impl FlowConsole {
                 }
             )
         } else if let Some(n) = scope {
-            format!(
-                "{} · Checks {}/{} · Extractions {}/{}{}",
-                format_args!(
-                    "{}{}",
+            if n.generic {
+                format!(
+                    "{} · {} output value(s) · {} retained",
                     n.summary(),
-                    match i.rows.get(i.selected) {
-                        Some(Row::Check(index)) => format!(
-                            " · Check {} · {} · {}",
-                            index + 1,
-                            if n.checks[*index].success {
-                                "Passed"
-                            } else {
-                                "Failed"
-                            },
-                            n.checks[*index].detail
-                        ),
-                        _ => String::new(),
+                    n.value_count,
+                    n.values.len()
+                )
+            } else {
+                format!(
+                    "{} · Checks {}/{} · Extractions {}/{}{}",
+                    format_args!(
+                        "{}{}",
+                        n.summary(),
+                        match i.rows.get(i.selected) {
+                            Some(Row::Check(index)) => format!(
+                                " · Check {} · {} · {}",
+                                index + 1,
+                                if n.checks[*index].success {
+                                    "Passed"
+                                } else {
+                                    "Failed"
+                                },
+                                n.checks[*index].detail
+                            ),
+                            _ => String::new(),
+                        }
+                    ),
+                    n.check_count,
+                    n.expected_checks,
+                    n.value_count,
+                    n.expected_values,
+                    if n.http_omitted
+                        || n.check_count > n.checks.len()
+                        || n.value_count > n.values.len()
+                        || results.total_rows > results.nodes.len()
+                    {
+                        " · Some details omitted (retention limit)"
+                    } else {
+                        ""
                     }
-                ),
-                n.check_count,
-                n.expected_checks,
-                n.value_count,
-                n.expected_values,
-                if n.http_omitted
-                    || n.check_count > n.checks.len()
-                    || n.value_count > n.values.len()
-                    || results.total_rows > results.nodes.len()
-                {
-                    " · Some details omitted (retention limit)"
-                } else {
-                    ""
-                }
-            )
+                )
+            }
         } else if outputs {
             if run.status.active() {
                 "Run in progress; final outputs are not available yet.".into()
@@ -250,7 +259,7 @@ impl FlowConsole {
                                 )
                             }),
                     )
-                    .when(http.is_some() && value.is_some(), |d| {
+                    .when(value.is_some(), |d| {
                         d.child(
                             div()
                                 .flex()
@@ -266,7 +275,7 @@ impl FlowConsole {
                                         .checked(i.show_sensitive)
                                         .disabled(!original_available && !i.show_sensitive)
                                         .tooltip(if original_available {
-                                            "Applies to HTTP details in this run; resets on the next run"
+                                            "Applies to values in this run; resets on the next run"
                                         } else {
                                             "Original unavailable: inspection size limit exceeded"
                                         })
@@ -284,7 +293,7 @@ impl FlowConsole {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(copy) = &original_copy {
                                                     cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                                    this.hint = "Original HTTP details copied, including sensitive values.".into();
+                                                    this.hint = "Original value copied, including sensitive values.".into();
                                                     cx.notify();
                                                 }
                                             })),
@@ -306,7 +315,7 @@ impl FlowConsole {
                         div().flex_1().min_h_0().min_w_0().child(
                             Editor::new(i.editor())
                                 .readonly(true)
-                                .aria_label(if original { "Original HTTP JSON" } else { "Sanitized result JSON" })
+                                .aria_label(if original { "Original result JSON" } else { "Sanitized result JSON" })
                                 .size_full(),
                         ),
                     )

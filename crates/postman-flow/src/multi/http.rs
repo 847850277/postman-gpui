@@ -704,7 +704,11 @@ impl core::StepExecutor for Executable {
                         inspector.observe(&Value::from(value), true);
                     }
                 }
-                inspector.request(&request)
+                if session.retain_local_originals {
+                    inspector.request_for_local_inspection(&request)
+                } else {
+                    inspector.request(&request)
+                }
             };
             session
                 .emit(FlowEvent::RequestPrepared {
@@ -746,7 +750,11 @@ impl core::StepExecutor for Executable {
                         }
                     }
                 }
-                let inspection = inspector.response(&response);
+                let inspection = if session.retain_local_originals {
+                    inspector.response_for_local_inspection(&response)
+                } else {
+                    inspector.response(&response)
+                };
                 let outputs = self
                     .exports
                     .iter()
