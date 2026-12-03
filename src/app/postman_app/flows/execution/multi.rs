@@ -54,7 +54,17 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                                 None => continue,
                             }
                         }
-                        Some(Err(_)) | None => break,
+                        Some(Err(error)) => {
+                            status = Status::Failed;
+                            Message::Diagnostic {
+                                step: None,
+                                code: "RunFailed".into(),
+                                value: inspector.inspect_value("error", &serde_json::json!({
+                                    "code": "RunFailed", "message": error
+                                }), false),
+                            }
+                        }
+                        None => break,
                     },
                     _ = tick.tick() => Message::Tick,
                 };

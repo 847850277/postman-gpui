@@ -1,0 +1,187 @@
+use super::*;
+
+const HTTP: &str =
+    "    - id: fetch\n      kind: http\n      method: GET\n      url: https://example.test\n";
+
+fn source(steps: &str) -> String {
+    format!("schema_version: 2\nflow:\n  name: Review\n  steps:\n{steps}")
+}
+
+#[test]
+fn synthetic_ids_cannot_redirect_edits_to_unknown_steps() {
+    let unknown = "    - {kind: future}\n";
+    let yaml = source(&format!(
+        "{unknown}{}",
+        HTTP.replace("fetch", "__studio_step_0")
+    ));
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    assert_ne!(doc.rows()[0].id, doc.rows()[1].id);
+    doc.edit_raw("__studio_step_0", &StepEdit::Method(HttpMethod::POST))
+        .unwrap();
+    assert!(doc.yaml().unwrap().contains(unknown));
+    assert_eq!(doc.http.flow.steps.len(), 1);
+    assert_eq!(doc.rows()[1].method, Some(HttpMethod::POST));
+}
+
+#[test]
+fn input_edits_and_splices_preserve_untouched_declarations() {
+    for inputs in [
+        "  inputs:\n    - name: first\n      default: 1 # retain this comment\n    # second input\n    - {name: second, default: 2}\n",
+        "  inputs: [{name: first, default: 1}, {name: second, default: 2}] # retain this comment\n",
+    ] {
+        let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        let mut values = doc.http.flow.inputs.clone();
+        values[1].default = Some(json!(3));
+        doc.set_inputs(&values).unwrap();
+        assert_eq!(doc.yaml().unwrap(), yaml.replace("default: 2", "default: 3"));
+        values.push(FlowInputSpec {name:"third".into(), default:Some(json!(4)), sensitive:false});
+        doc.set_inputs(&values).unwrap();
+        assert!(doc.yaml().unwrap().contains("# retain this comment"));
+        values.remove(1);
+        doc.set_inputs(&values).unwrap();
+        assert!(doc.yaml().unwrap().contains("# retain this comment"));
+        assert_eq!(doc.http.flow.inputs, values);
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn inserting_and_removing_inputs_preserves_other_source_bytes() {
+    for inputs in [
+        "  inputs:\n    - {name: first, default: 1} # first comment\n    # second comment\n    - {name: second, default: 2}\n",
+        "  inputs: [{name: first, default: 1}, {name: second, default: 2}]\n",
+    ] {
+        for index in 0..=2 {
+            let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
+            let mut doc = Snapshot::parse(&yaml).unwrap();
+            let original = doc.http.flow.inputs.clone();
+            let mut values = original.clone();
+            values.insert(index, FlowInputSpec { name: "inserted".into(), default: None, sensitive: false });
+            doc.set_inputs(&values).unwrap();
+            assert_eq!(doc.http.flow.inputs, values);
+            doc.set_inputs(&original).unwrap();
+            assert_eq!(doc.yaml().unwrap(), yaml);
+        }
+    }
+}
+
+#[test]
+fn input_patches_keep_unmodified_anchors_and_reject_changes_to_shared_values() {
+    let yaml = source(HTTP).replace("  steps:", "  inputs:\n    - {name: first, default: &shared 1}\n    - {name: second, default: *shared}\n    - {name: third, default: 3}\n  steps:");
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    let mut values = doc.http.flow.inputs.clone();
+    values[2].default = Some(json!(4));
+    doc.set_inputs(&values).unwrap();
+    assert_eq!(
+        doc.yaml().unwrap(),
+        yaml.replace("default: 3", "default: 4")
+    );
+    values[0].default = Some(json!(2));
+    assert!(doc.set_inputs(&values).is_err());
+    assert_eq!(
+        doc.yaml().unwrap(),
+        yaml.replace("default: 3", "default: 4")
+    );
+}
+
+#[test]
+fn form_projection_preserves_block_scalar_chomping() {
+    for chomp in ["|", "|-", "|+"] {
+        let yaml = source(&format!(
+            "{HTTP}      body:\n        kind: raw\n        value: {chomp}\n          hello\n\n"
+        ));
+        let doc = Snapshot::parse(&yaml).unwrap();
+        let decoded: Value = yaml_serde::from_str(&yaml).unwrap();
+        let projected: Value = yaml_serde::from_str(&doc.step_yaml("fetch").unwrap()).unwrap();
+        assert_eq!(
+            projected["body"]["value"],
+            decoded["flow"]["steps"][0]["body"]["value"]
+        );
+        assert_eq!(doc.http.flow.steps.len(), 1);
+    }
+}
+
+#[test]
+fn form_accepts_lowercase_method_without_rewriting_source() {
+    let yaml = source(&HTTP.replace("GET", "gEt"));
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    doc.compile(&Default::default()).unwrap();
+    assert_eq!(doc.rows()[0].method, Some(HttpMethod::GET));
+    doc.edit_raw("fetch", &StepEdit::Name("Edited".into()))
+        .unwrap();
+    assert!(doc.yaml().unwrap().contains("method: gEt"));
+}
+
+#[test]
+fn clearing_block_condition_preserves_following_comment_and_indentation() {
+    let condition = "      when:\n        eq: [{literal: 1}, {literal: 1}]\n";
+    let comment = "      # keep method explanation\n";
+    let yaml = source(&HTTP.replace(
+        "      method:",
+        &format!("{condition}{comment}      method:"),
+    ));
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    doc.edit_raw("fetch", &StepEdit::Condition(None)).unwrap();
+    assert_eq!(doc.yaml().unwrap(), yaml.replace(condition, ""));
+    doc.compile(&Default::default()).unwrap();
+}
+
+#[test]
+fn yaml_numeric_schema_version_matches_shared_parser() {
+    for version in ["0x2", "0o2", "+2"] {
+        let yaml = source(HTTP).replace("schema_version: 2", &format!("schema_version: {version}"));
+        multi::parse_document(&yaml).unwrap();
+        let doc = Snapshot::parse(&yaml).unwrap();
+        assert_eq!(doc.version(), 2);
+        assert_eq!(doc.yaml().unwrap(), yaml);
+    }
+}
+
+#[test]
+fn repeat_carry_outputs_are_available_in_later_http_hints() {
+    let yaml = source(&format!("    - id: poll\n      kind: repeat_until\n      interval_ms: 1\n      timeout_ms: 1000\n      max_iterations: 1\n      until: {{eq: [{{input: cursor}}, {{literal: 1}}]}}\n      carry: [{{name: cursor, initial: {{literal: 0}}, from: {{step: child, name: value}}}}]\n      steps: [{{id: child, kind: http, method: GET, url: https://example.test, exports: [{{name: value, path: '$.value'}}]}}]\n{HTTP}"));
+    let doc = Snapshot::parse(&yaml).unwrap();
+    assert_eq!(doc.summary().unwrap().steps[0].exports, ["cursor"]);
+    doc.compile(&Default::default()).unwrap();
+    assert!(doc.variables("fetch").contains(&"steps.poll.cursor".into()));
+}
+
+#[test]
+fn legacy_fallback_bounds_shared_subtree_traversal() {
+    let mut yaml = "schema_version: 1\nflow:\n  name: Alias graph\n  inputs:\n    - {name: n0, default: &n0 {kind: http}}\n".to_owned();
+    // Exponential expansion would visit > 4 billion nodes, from a tiny file.
+    for n in 1..=32 {
+        yaml.push_str(&format!(
+            "    - {{name: n{n}, default: &n{n} {{kind: for_each, steps: [*n{}, *n{}]}}}}\n",
+            n - 1,
+            n - 1
+        ));
+    }
+    yaml.push_str("  steps: [*n32]\n");
+    assert!(Snapshot::parse(&yaml).is_err());
+}
+
+#[test]
+fn adding_field_before_explicit_yaml_key_preserves_the_entry() {
+    let yaml = source(&HTTP.replace("- id: fetch", "- ? id\n      : fetch"));
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    doc.edit_raw("fetch", &StepEdit::Name("Named".into()))
+        .unwrap();
+    doc.compile(&Default::default()).unwrap();
+    assert!(doc.yaml().unwrap().contains("? id\n      : fetch"));
+    assert_eq!(doc.http.flow.steps[0].name, "Named");
+}
+
+#[test]
+fn nested_anchor_redefinition_keeps_the_latest_declaration() {
+    let yaml = "schema_version: 2\nflow:\n  name: Anchors\n  inputs: [{name: data, default: &shared {items: &shared [{id: fetch, kind: http, method: GET, url: 'https://example.test'}]}}]\n  steps: *shared\n";
+    multi::parse_document(yaml)
+        .unwrap()
+        .compile(&Default::default())
+        .unwrap();
+    let doc = Snapshot::parse(yaml).unwrap();
+    assert_eq!(doc.rows()[0].id, "fetch");
+    assert_eq!(doc.yaml().unwrap(), yaml);
+    assert!(doc.http.flow.steps.is_empty());
+}

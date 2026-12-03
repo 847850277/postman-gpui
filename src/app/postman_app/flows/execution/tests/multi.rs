@@ -22,6 +22,62 @@ fn source(steps: serde_json::Value) -> m::Document {
 }
 
 #[tokio::test]
+async fn legacy_output_failures_keep_redacted_diagnostic_details() {
+    let source = r#"schema_version: 1
+flow:
+  name: Output failure
+  steps:
+    - id: skipped
+      when: {eq: [{literal: 1}, {literal: 2}]}
+      request: {kind: http, method: GET, url: {literal: 'https://example.test'}}
+      exports: [{name: value, path: '$.value'}]
+  outputs: [{name: output-SYNTH, value: {output: {step: skipped, name: value}}}]
+"#;
+    let doc = m::parse_document(source).unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let mut inspector = postman_flow::protocol::HttpInspector::default();
+    inspector.protect("output-SYNTH");
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(super::super::multi::drive(
+        doc.compile(&Default::default()).unwrap(),
+        controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
+        MultiSession::default(),
+        inspector,
+        cancelled,
+        sender,
+    ));
+    let mut diagnostic = None;
+    let mut finished = None;
+    while let Some(message) = receiver.recv().await {
+        match message {
+            Message::Diagnostic { code, value, .. } => {
+                assert_eq!(code, "RunFailed");
+                let raw = value.value().unwrap();
+                assert!(raw["message"].as_str().is_some_and(|s| !s.is_empty()));
+                assert!(!value.json().unwrap().contains("SYNTH"));
+                assert!(value.redacted_paths().contains(&"/message".into()));
+                diagnostic = Some(value);
+            }
+            Message::Finished(status) => {
+                finished = Some(status);
+                break;
+            }
+            Message::Event(event, observed) => {
+                run.event(event, observed);
+            }
+            _ => {}
+        }
+    }
+    worker.await.unwrap();
+    assert!(
+        diagnostic.is_some(),
+        "Flow output failure must explain why the run failed"
+    );
+    assert_eq!(finished, Some(Status::Failed));
+}
+
+#[tokio::test]
 async fn sql_failures_in_continue_loops_keep_scoped_structured_evidence() {
     let (_dir, _, runtime) = database();
     let doc = source(json!([{

@@ -239,6 +239,11 @@ fn locate_sql_result_selects_sql_step(cx: &mut TestAppContext) {
     click(cx, "result-locate");
     settle(cx);
     assert_eq!(
+        console.read_with(cx, |v, _| v.mode()),
+        super::ConsoleMode::Normal
+    );
+    assert!(cx.debug_bounds("flow-yaml-editor").is_some());
+    assert_eq!(
         flows.read_with(cx, |v, _| v
             .library
             .active()

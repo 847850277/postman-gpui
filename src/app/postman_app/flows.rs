@@ -153,6 +153,9 @@ impl FlowsView {
                     if this.library.active().is_some_and(|d| {
                         d.id() == *flow && revision.is_none_or(|revision| revision == d.revision()) && d.rows().iter().any(|s| s.id == *step)
                     }) {
+                        this.console.update(cx, |console, cx| {
+                            console.set_mode(console::ConsoleMode::Normal, cx)
+                        });
                         this.yaml_open = false;
                         this.select_step(step, window, cx);
                         this.details = true;

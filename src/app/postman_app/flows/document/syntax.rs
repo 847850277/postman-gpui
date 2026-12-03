@@ -13,7 +13,7 @@ pub(super) struct Node {
 pub(super) enum Kind {
     Scalar(String),
     Map(Vec<(Node, Node)>, bool),
-    Seq(Vec<Node>),
+    Seq(Vec<Node>, bool),
     Alias(Option<Arc<Node>>),
 }
 impl Node {
@@ -32,13 +32,13 @@ impl Node {
         self.anchored || matches!(self.kind, Kind::Alias(_))
     }
     pub fn is_sequence(&self) -> bool {
-        matches!(self.resolved().kind, Kind::Seq(_))
+        matches!(self.resolved().kind, Kind::Seq(..))
     }
     pub fn has_anchor(&self) -> bool {
         self.is_shared()
             || match &self.kind {
                 Kind::Map(v, _) => v.iter().any(|(k, v)| k.has_anchor() || v.has_anchor()),
-                Kind::Seq(v) => v.iter().any(Self::has_anchor),
+                Kind::Seq(v, _) => v.iter().any(Self::has_anchor),
                 _ => false,
             }
     }
@@ -59,7 +59,7 @@ impl Node {
     }
     pub fn items(&self) -> &[Node] {
         match &self.resolved().kind {
-            Kind::Seq(items) => items,
+            Kind::Seq(items, _) => items,
             _ => &[],
         }
     }
@@ -111,10 +111,16 @@ impl Node {
                         (start..v.range.end, String::new())
                     }
                 } else {
-                    let end = fields
-                        .get(ix + 1)
-                        .map_or(v.range.end, |(next, _)| next.range.start);
-                    (k.range.start..end, String::new())
+                    let start = entry_start(source, k.range.start);
+                    let line = line_start(source, start);
+                    let end = line_end(source, v.range.end);
+                    if source[line..start].trim().is_empty() {
+                        (line..end, String::new())
+                    } else {
+                        // A compact sequence mapping still needs its dash and
+                        // a line break before the remaining entries/comments.
+                        (start..end, "\n".into())
+                    }
                 }
             } else if let Some(encoded) = encoded {
                 if *flow {
@@ -128,9 +134,9 @@ impl Node {
                         ),
                     )
                 } else {
-                    let at = fields
-                        .first()
-                        .map_or(self.range.start, |(k, _)| k.range.start);
+                    let at = fields.first().map_or(self.range.start, |(k, _)| {
+                        entry_start(source, k.range.start)
+                    });
                     let line = source[..at].rfind('\n').map_or(0, |i| i + 1);
                     let indent = " ".repeat(source[line..at].chars().count());
                     (at..at, format!("{key}: {encoded}\n{indent}"))
@@ -144,6 +150,28 @@ impl Node {
             return Err("Flow YAML exceeds 2 MiB.".into());
         }
         Ok(output)
+    }
+}
+
+pub(super) fn line_start(source: &str, at: usize) -> usize {
+    source[..at].rfind('\n').map_or(0, |i| i + 1)
+}
+
+pub(super) fn line_end(source: &str, at: usize) -> usize {
+    if at > 0 && source[..at].ends_with('\n') {
+        at
+    } else {
+        source[at..].find('\n').map_or(source.len(), |i| at + i + 1)
+    }
+}
+
+fn entry_start(source: &str, at: usize) -> usize {
+    let line = line_start(source, at);
+    let prefix = source[line..at].trim_end();
+    if prefix.ends_with('?') {
+        line + prefix.len() - 1
+    } else {
+        at
     }
 }
 
@@ -164,7 +192,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
     fn node(
         events: &mut std::slice::Iter<'_, Event>,
         depth: usize,
-        anchors: &mut HashMap<String, Arc<Node>>,
+        anchors: &mut HashMap<String, (usize, Option<Arc<Node>>)>,
     ) -> Result<Node, String> {
         if depth > 96 {
             return Err("Flow YAML exceeds 96 nesting levels.".into());
@@ -177,23 +205,24 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
         };
         // An anchor being redefined cannot resolve a recursive alias through
         // its previous definition. Recursive/unresolved aliases stay opaque.
+        let declaration = events.len();
         if let Some(name) = &anchor {
-            anchors.remove(name);
+            anchors.insert(name.clone(), (declaration, None));
         }
         let (mut range, kind, block) = match events.next().ok_or("Incomplete YAML document.")? {
             Event::Scalar(s, range) => (range.clone(), Kind::Scalar(s.clone()), false),
             Event::Alias(name, range) => (
                 range.clone(),
-                Kind::Alias(anchors.get(name).cloned()),
+                Kind::Alias(anchors.get(name).and_then(|(_, target)| target.clone())),
                 false,
             ),
             Event::Map(range, flow) => (range.clone(), Kind::Map(Vec::new(), *flow), !flow),
-            Event::Seq(range, flow) => (range.clone(), Kind::Seq(Vec::new()), !flow),
+            Event::Seq(range, flow) => (range.clone(), Kind::Seq(Vec::new(), *flow), !flow),
             Event::End(_) => return Err("Unexpected YAML collection end.".into()),
             Event::Anchor(_) => return Err("Unexpected YAML anchor.".into()),
         };
         let mut kind = kind;
-        if matches!(kind, Kind::Map(..) | Kind::Seq(_)) {
+        if matches!(kind, Kind::Map(..) | Kind::Seq(..)) {
             loop {
                 if let Some(Event::End(end)) = events.as_slice().first() {
                     // A block-end mark points after intervening comments/indentation.
@@ -201,7 +230,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
                     range.end = if block {
                         match &kind {
                             Kind::Map(v, _) => v.last().map_or(*end, |(_, v)| v.range.end),
-                            Kind::Seq(v) => v.last().map_or(*end, |v| v.range.end),
+                            Kind::Seq(v, _) => v.last().map_or(*end, |v| v.range.end),
                             _ => *end,
                         }
                     } else {
@@ -213,7 +242,7 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
                 let child = node(events, depth + 1, anchors)?;
                 match &mut kind {
                     Kind::Map(fields, _) => fields.push((child, node(events, depth + 1, anchors)?)),
-                    Kind::Seq(items) => items.push(child),
+                    Kind::Seq(items, _) => items.push(child),
                     _ => unreachable!(),
                 }
             }
@@ -224,7 +253,13 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
             anchored: anchor.is_some(),
         };
         if let Some(anchor) = anchor {
-            anchors.insert(anchor, Arc::new(node.clone()));
+            if let Some((current, target)) = anchors.get_mut(&anchor) {
+                // A nested declaration with the same name wins even when its
+                // enclosing collection completes later.
+                if *current == declaration {
+                    *target = Some(Arc::new(node.clone()));
+                }
+            }
         }
         Ok(node)
     }

@@ -50,6 +50,12 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
             return None;
         }
         let mut request = step.as_object_mut()?.clone();
+        let method = request
+            .get("method")?
+            .as_str()?
+            .parse::<HttpMethod>()
+            .ok()?;
+        request.insert("method".into(), json!(method.to_string()));
         for key in ["id", "name", "when", "checks", "exports"] {
             request.remove(key);
         }

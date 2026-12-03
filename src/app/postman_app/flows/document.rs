@@ -1,6 +1,9 @@
 //! Authoring keeps source distinct from the HTTP form projection. Compilation and
 //! persistence always consume the complete source, never the editable subset.
 mod http;
+mod inputs;
+#[cfg(test)]
+mod review_tests;
 mod syntax;
 #[cfg(test)]
 mod tests;
@@ -46,9 +49,9 @@ impl Snapshot {
         };
         let root = syntax::parse(source).map_err(|error| format!("{error} · {legacy_error}"))?;
         let version = root
-            .field("schema_version")
-            .parse::<u64>()
-            .map_err(|_| "Flow YAML needs schema_version 1 or 2.")?;
+            .get("schema_version")
+            .and_then(|n| yaml_serde::from_str::<u64>(&excerpt(source, n.resolved())).ok())
+            .ok_or("Flow YAML needs schema_version 1 or 2.")?;
         if !matches!(version, 1 | 2) {
             return Err("Flow YAML needs schema_version 1 or 2.".into());
         }
@@ -57,7 +60,7 @@ impl Snapshot {
         if !steps.is_sequence() {
             return Err("flow.steps must be a sequence.".into());
         }
-        if version == 1 && !steps.items().iter().any(unknown_legacy_step) {
+        if version == 1 && !unknown_legacy_step(steps) {
             return Err(legacy_error.to_string());
         }
         let decoded: Option<Value> = yaml_serde::from_str(source).ok();
@@ -98,6 +101,13 @@ impl Snapshot {
                 });
             }
         }
+        // Reserve source IDs before allocating row identities for incomplete or
+        // duplicate steps, so a synthetic row can never redirect an HTTP edit.
+        let mut reserved: std::collections::HashSet<_> = steps
+            .items()
+            .iter()
+            .map(|n| n.field("id").to_owned())
+            .collect();
         let mut ids = std::collections::HashSet::new();
         let mut rows = Vec::new();
         for (ix, node) in steps.items().iter().enumerate() {
@@ -105,7 +115,11 @@ impl Snapshot {
             let id = if !source_id.is_empty() && ids.insert(source_id.to_owned()) {
                 source_id.to_owned()
             } else {
-                format!("__studio_step_{ix}")
+                let mut candidate = format!("__studio_step_{ix}");
+                while !reserved.insert(candidate.clone()) {
+                    candidate.push('_');
+                }
+                candidate
             };
             let kind = if version == 2 {
                 node.field("kind")
@@ -146,7 +160,11 @@ impl Snapshot {
                     .or_else(|| node.get("assertions"))
                     .map_or(0, |n| n.items().len()),
                 exports: node
-                    .get("exports")
+                    .get(if version == 2 && kind == "repeat_until" {
+                        "carry"
+                    } else {
+                        "exports"
+                    })
                     .map_or_else(Vec::new, |n| match &n.resolved().kind {
                         syntax::Kind::Map(v, _) => v
                             .iter()
@@ -280,21 +298,7 @@ impl Snapshot {
             self.http.flow.inputs = inputs.to_vec();
             return Ok(());
         };
-        let values: Vec<_> = inputs
-            .iter()
-            .map(|i| {
-                let mut value = json!({"name":i.name,"sensitive":i.sensitive});
-                if let Some(default) = &i.default {
-                    value["default"] = default.clone();
-                }
-                value
-            })
-            .collect();
-        let source =
-            raw.root
-                .get("flow")
-                .unwrap()
-                .replace(&raw.source, "inputs", Some(&json!(values)))?;
+        let source = inputs::patch(&raw.source, &self.http.flow.inputs, inputs)?;
         *self = Self::parse(&source)?;
         Ok(())
     }
@@ -328,21 +332,31 @@ fn excerpt(source: &str, node: &syntax::Node) -> String {
     let line = source[..start].rfind('\n').map_or(0, |i| i + 1);
     let indent = source[line..start].chars().count();
     let text = &source[node.range.clone()];
-    let mut lines = text.lines();
+    let mut lines = text.split_inclusive('\n');
     let mut result = lines.next().unwrap_or_default().to_owned();
     for line in lines {
-        result.push('\n');
         result.push_str(line.strip_prefix(&" ".repeat(indent)).unwrap_or(line));
     }
     result
 }
 
-fn unknown_legacy_step(node: &syntax::Node) -> bool {
-    let kind = node
-        .get("request")
-        .map_or_else(|| node.field("kind"), |n| n.field("kind"));
-    (!kind.is_empty() && !matches!(kind, "http" | "api" | "for_each" | "repeat_until"))
-        || node
-            .get("steps")
-            .is_some_and(|n| n.items().iter().any(unknown_legacy_step))
+fn unknown_legacy_step(steps: &syntax::Node) -> bool {
+    let mut pending: Vec<_> = steps.items().iter().collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        let node = node.resolved();
+        if !visited.insert((node.range.start, node.range.end)) {
+            continue;
+        }
+        let kind = node
+            .get("request")
+            .map_or_else(|| node.field("kind"), |n| n.field("kind"));
+        if !kind.is_empty() && !matches!(kind, "http" | "api" | "for_each" | "repeat_until") {
+            return true;
+        }
+        if let Some(steps) = node.get("steps") {
+            pending.extend(steps.items());
+        }
+    }
+    false
 }
