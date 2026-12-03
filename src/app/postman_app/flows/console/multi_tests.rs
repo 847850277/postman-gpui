@@ -199,3 +199,52 @@ fn native_mixed_flow_saves_runs_inspects_and_rejects_unknown_kinds(cx: &mut Test
     assert_eq!(std::fs::read_to_string(exported).unwrap(), unknown);
     request.assert();
 }
+
+#[gpui_kit::test]
+fn locate_sql_result_selects_sql_step(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.sqlite");
+    rusqlite::Connection::open(&db).unwrap();
+    let config = dir.path().join("datasources.yaml");
+    std::fs::write(
+        &config,
+        "datasources: {db: {dialect: sqlite, path: db.sqlite}}\n",
+    )
+    .unwrap();
+    let path = dir.path().join("locate.yaml");
+    std::fs::write(&path, "schema_version: 2\ndatasources: {db: {dialect: sqlite}}\nflow:\n  name: Locate\n  steps:\n    - {id: first, kind: sql, datasource: db, dialect: sqlite, sql: 'SELECT 1'}\n    - {id: second, kind: sql, datasource: db, dialect: sqlite, sql: 'SELECT 2'}\n").unwrap();
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |v, _| v.flows.clone());
+    click(cx, "nav-flows");
+    choose(cx, "flow-open", &path);
+    choose(cx, "flow-datasources", &config);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    settle(cx);
+    click(cx, "flow-run");
+    settle(cx);
+    let console = flows.read_with(cx, |v, _| v.console.clone());
+    console.read_with(cx, |v, _| {
+        let s = v.current().unwrap();
+        assert_eq!(
+            s.run.as_ref().map(|r| r.status),
+            Some(Status::Succeeded),
+            "{}",
+            s.copy_text()
+        );
+    });
+    click(cx, "console-maximize");
+    click(cx, "console-tab-steps");
+    click(cx, "result-row-1");
+    click(cx, "result-locate");
+    settle(cx);
+    assert_eq!(
+        flows.read_with(cx, |v, _| v
+            .library
+            .active()
+            .unwrap()
+            .selected_id()
+            .map(str::to_owned)),
+        Some("second".into())
+    );
+}

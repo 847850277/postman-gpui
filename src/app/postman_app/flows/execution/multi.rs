@@ -46,7 +46,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                             if let H::FlowFinished { success, .. } = &event {
                                 status = if *success { Status::Succeeded } else { Status::Failed };
                             }
-                            Message::Event(event, Instant::now())
+                            Message::Event(inspector.redact_event(event), Instant::now())
                         }
                         Some(Ok(m::MultiEvent::Kernel(event))) => {
                             match project(event, count, &stream, &mut inspector, &mut status) {

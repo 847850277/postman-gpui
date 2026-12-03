@@ -54,7 +54,7 @@ impl Snapshot {
         }
         let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
         let steps = flow.get("steps").ok_or("Flow YAML needs flow.steps.")?;
-        if !matches!(steps.kind, syntax::Kind::Seq(_)) {
+        if !steps.is_sequence() {
             return Err("flow.steps must be a sequence.".into());
         }
         if version == 1 && !steps.items().iter().any(unknown_legacy_step) {
@@ -64,18 +64,37 @@ impl Snapshot {
         let mut http = FlowDocument::new(FlowDefinition::new(flow.field("name")));
         if let Some(inputs) = flow.get("inputs") {
             for (index, input) in inputs.items().iter().enumerate() {
+                let value = decoded
+                    .as_ref()
+                    .and_then(|d| d.get("flow")?.get("inputs")?.get(index));
+                let name = input.field("name").to_owned();
+                let default = value.and_then(|v| v.get("default")).cloned().or_else(|| {
+                    input
+                        .get("default")
+                        .and_then(|n| yaml_serde::from_str(&excerpt(source, n.resolved())).ok())
+                });
+                let declared_sensitive = value
+                    .and_then(|v| v.get("sensitive"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| {
+                        input.get("sensitive").and_then(|n| {
+                            yaml_serde::from_str::<bool>(&excerpt(source, n.resolved())).ok()
+                        })
+                    })
+                    .unwrap_or(false);
+                // Match v2's effective sensitivity even for files whose unknown
+                // steps prevent obtaining a complete compiler summary.
+                let sensitive = declared_sensitive
+                    || (version == 2
+                        && (postman_flow::kernel::sensitive_name(&name)
+                            || default
+                                .as_ref()
+                                .and_then(|v| multi::input_value(v.clone()).ok())
+                                .is_some_and(|v| v.is_sensitive())));
                 http.flow.inputs.push(FlowInputSpec {
-                    name: input.field("name").into(),
-                    default: decoded
-                        .as_ref()
-                        .and_then(|d| d.get("flow")?.get("inputs")?.get(index)?.get("default"))
-                        .cloned()
-                        .or_else(|| {
-                            input
-                                .get("default")
-                                .and_then(|n| yaml_serde::from_str(&excerpt(source, n)).ok())
-                        }),
-                    sensitive: input.field("sensitive") == "true",
+                    name,
+                    default,
+                    sensitive,
                 });
             }
         }
@@ -93,10 +112,13 @@ impl Snapshot {
             } else {
                 node.get("request").map_or("", |n| n.field("kind"))
             };
-            let projected = (!node.has_anchor())
-                .then(|| http::project(&excerpt(source, node), version))
-                .flatten()
-                .filter(|s| s.id == id);
+            let projected = (!root.is_shared()
+                && !flow.is_shared()
+                && !steps.is_shared()
+                && !node.has_anchor())
+            .then(|| http::project(&excerpt(source, node), version))
+            .flatten()
+            .filter(|s| s.id == id);
             let (method, description) =
                 projected.as_ref().map(request_summary).unwrap_or_else(|| {
                     (
@@ -125,7 +147,7 @@ impl Snapshot {
                     .map_or(0, |n| n.items().len()),
                 exports: node
                     .get("exports")
-                    .map_or_else(Vec::new, |n| match &n.kind {
+                    .map_or_else(Vec::new, |n| match &n.resolved().kind {
                         syntax::Kind::Map(v, _) => v
                             .iter()
                             .filter_map(|(k, _)| k.text().map(str::to_owned))
@@ -232,7 +254,7 @@ impl Snapshot {
         let ix = raw.rows.iter().position(|r| r.id == id)?;
         let node = raw.root.get("flow")?.get("steps")?.items().get(ix)?;
         // Keep indentation meaningful in the readonly excerpt.
-        Some(excerpt(&raw.source, node))
+        Some(excerpt(&raw.source, node.resolved()))
     }
     pub fn rename(&mut self, name: String) -> Result<(), String> {
         if self.http.flow.name == name {
@@ -278,6 +300,9 @@ impl Snapshot {
     }
     pub fn edit_raw(&mut self, id: &str, edit: &StepEdit) -> Result<(), String> {
         let raw = self.raw.as_ref().ok_or("Not a source document.")?;
+        if !self.http.flow.steps.iter().any(|step| step.id == id) {
+            return Err("Edit this readonly step in the source YAML file.".into());
+        }
         let ix = raw
             .rows
             .iter()

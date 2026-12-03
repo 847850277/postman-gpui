@@ -385,6 +385,50 @@ mod tests;
 #[derive(Default, Debug, Clone)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
+    /// Apply host-known secrets to event inspections without changing execution
+    /// values, restoring omitted data, or enabling original-value retention.
+    pub fn redact_event(&self, mut event: crate::FlowEvent) -> crate::FlowEvent {
+        use crate::FlowEvent;
+        match &mut event {
+            FlowEvent::RequestPrepared { inspection, .. }
+            | FlowEvent::ResponseReceived { inspection, .. }
+            | FlowEvent::OutputExported {
+                value: inspection, ..
+            } => {
+                *inspection = self.redact_inspection(inspection);
+            }
+            FlowEvent::FlowFinished { outputs, .. } => {
+                for output in outputs.values_mut() {
+                    output.inspection = self.redact_inspection(&output.inspection);
+                }
+            }
+            _ => {}
+        }
+        event
+    }
+
+    fn redact_inspection(&self, inspection: &InspectionValue) -> InspectionValue {
+        let Some(value) = inspection.value() else {
+            return inspection.clone();
+        };
+        let mut redacted = self.0.inspect("", value, false);
+        if let Some(value) = redacted.value() {
+            // Preserve previous redaction markers only while their paths still
+            // exist. Newly protected object keys can redact an entire ancestor;
+            // retaining its old descendant pointers would expose those keys.
+            let paths = inspection
+                .redacted_paths()
+                .iter()
+                .filter(|path| value.pointer(path).is_some())
+                .chain(redacted.redacted_paths().iter())
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            redacted.redacted_paths = Arc::new(paths.into_iter().collect());
+        }
+        redacted.original_json = inspection.original_json.clone();
+        redacted
+    }
+
     /// Bounded local inspection with sanitized defaults and an explicit original.
     /// Original data is for desktop reveal only, never logs or remote reports.
     pub fn inspect_value(&mut self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {

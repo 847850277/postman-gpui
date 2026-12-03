@@ -1,24 +1,41 @@
 //! Source ranges, not a second DSL parser. Untouched YAML (including unknown tags,
 //! comments, anchors and formatting) remains byte-for-byte identical.
 use libyaml_rs as sys;
-use std::{mem::MaybeUninit, ops::Range};
+use std::{collections::HashMap, mem::MaybeUninit, ops::Range, sync::Arc};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Node {
     pub range: Range<usize>,
     pub kind: Kind,
     anchored: bool,
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Scalar(String),
     Map(Vec<(Node, Node)>, bool),
     Seq(Vec<Node>),
-    Alias,
+    Alias(Option<Arc<Node>>),
 }
 impl Node {
+    /// Resolve for reading only; the alias node keeps its own source range.
+    pub fn resolved(&self) -> &Node {
+        let mut node = self;
+        for _ in 0..96 {
+            match &node.kind {
+                Kind::Alias(Some(target)) => node = target,
+                _ => break,
+            }
+        }
+        node
+    }
+    pub fn is_shared(&self) -> bool {
+        self.anchored || matches!(self.kind, Kind::Alias(_))
+    }
+    pub fn is_sequence(&self) -> bool {
+        matches!(self.resolved().kind, Kind::Seq(_))
+    }
     pub fn has_anchor(&self) -> bool {
-        self.anchored
+        self.is_shared()
             || match &self.kind {
                 Kind::Map(v, _) => v.iter().any(|(k, v)| k.has_anchor() || v.has_anchor()),
                 Kind::Seq(v) => v.iter().any(Self::has_anchor),
@@ -26,13 +43,13 @@ impl Node {
             }
     }
     pub fn text(&self) -> Option<&str> {
-        match &self.kind {
+        match &self.resolved().kind {
             Kind::Scalar(s) => Some(s),
             _ => None,
         }
     }
     pub fn get(&self, key: &str) -> Option<&Node> {
-        match &self.kind {
+        match &self.resolved().kind {
             Kind::Map(fields, _) => fields
                 .iter()
                 .find(|(k, _)| k.text() == Some(key))
@@ -41,7 +58,7 @@ impl Node {
         }
     }
     pub fn items(&self) -> &[Node] {
-        match &self.kind {
+        match &self.resolved().kind {
             Kind::Seq(items) => items,
             _ => &[],
         }
@@ -55,6 +72,12 @@ impl Node {
         key: &str,
         value: Option<&serde_json::Value>,
     ) -> Result<String, String> {
+        if self.is_shared() {
+            return Err(
+                "Edit anchored values in the source YAML file to preserve shared references."
+                    .into(),
+            );
+        }
         let Kind::Map(fields, flow) = &self.kind else {
             return Err("Expected a YAML mapping.".into());
         };
@@ -125,12 +148,12 @@ impl Node {
 }
 
 enum Event {
-    Anchor,
+    Anchor(String),
     Scalar(String, Range<usize>),
     Map(Range<usize>, bool),
     Seq(Range<usize>, bool),
     End(usize),
-    Alias(Range<usize>),
+    Alias(String, Range<usize>),
 }
 
 pub(super) fn parse(source: &str) -> Result<Node, String> {
@@ -138,21 +161,36 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
         return Err("Flow YAML exceeds 2 MiB.".into());
     }
     let events = events(source)?;
-    fn node(events: &mut std::slice::Iter<'_, Event>, depth: usize) -> Result<Node, String> {
+    fn node(
+        events: &mut std::slice::Iter<'_, Event>,
+        depth: usize,
+        anchors: &mut HashMap<String, Arc<Node>>,
+    ) -> Result<Node, String> {
         if depth > 96 {
             return Err("Flow YAML exceeds 96 nesting levels.".into());
         }
-        let anchored = matches!(events.as_slice().first(), Some(Event::Anchor));
-        if anchored {
+        let anchor = if let Some(Event::Anchor(name)) = events.as_slice().first() {
             events.next();
+            Some(name.clone())
+        } else {
+            None
+        };
+        // An anchor being redefined cannot resolve a recursive alias through
+        // its previous definition. Recursive/unresolved aliases stay opaque.
+        if let Some(name) = &anchor {
+            anchors.remove(name);
         }
         let (mut range, kind, block) = match events.next().ok_or("Incomplete YAML document.")? {
             Event::Scalar(s, range) => (range.clone(), Kind::Scalar(s.clone()), false),
-            Event::Alias(range) => (range.clone(), Kind::Alias, false),
+            Event::Alias(name, range) => (
+                range.clone(),
+                Kind::Alias(anchors.get(name).cloned()),
+                false,
+            ),
             Event::Map(range, flow) => (range.clone(), Kind::Map(Vec::new(), *flow), !flow),
             Event::Seq(range, flow) => (range.clone(), Kind::Seq(Vec::new()), !flow),
             Event::End(_) => return Err("Unexpected YAML collection end.".into()),
-            Event::Anchor => return Err("Unexpected YAML anchor.".into()),
+            Event::Anchor(_) => return Err("Unexpected YAML anchor.".into()),
         };
         let mut kind = kind;
         if matches!(kind, Kind::Map(..) | Kind::Seq(_)) {
@@ -172,22 +210,26 @@ pub(super) fn parse(source: &str) -> Result<Node, String> {
                     events.next();
                     break;
                 }
-                let child = node(events, depth + 1)?;
+                let child = node(events, depth + 1, anchors)?;
                 match &mut kind {
-                    Kind::Map(fields, _) => fields.push((child, node(events, depth + 1)?)),
+                    Kind::Map(fields, _) => fields.push((child, node(events, depth + 1, anchors)?)),
                     Kind::Seq(items) => items.push(child),
                     _ => unreachable!(),
                 }
             }
         }
-        Ok(Node {
+        let node = Node {
             range,
             kind,
-            anchored,
-        })
+            anchored: anchor.is_some(),
+        };
+        if let Some(anchor) = anchor {
+            anchors.insert(anchor, Arc::new(node.clone()));
+        }
+        Ok(node)
     }
     let mut iter = events.iter();
-    let root = node(&mut iter, 0)?;
+    let root = node(&mut iter, 0, &mut HashMap::new())?;
     if iter.next().is_some() {
         return Err("Open one YAML document at a time.".into());
     }
@@ -230,7 +272,11 @@ fn events(source: &str) -> Result<Vec<Event>, String> {
                 _ => std::ptr::null_mut(),
             };
             if !anchor.is_null() {
-                output.push(Event::Anchor);
+                output.push(Event::Anchor(
+                    std::ffi::CStr::from_ptr(anchor.cast())
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
             }
             let event = match e.type_ {
                 sys::YAML_SCALAR_EVENT => Some(Event::Scalar(
@@ -252,7 +298,12 @@ fn events(source: &str) -> Result<Vec<Event>, String> {
                 sys::YAML_MAPPING_END_EVENT | sys::YAML_SEQUENCE_END_EVENT => {
                     Some(Event::End(range.end))
                 }
-                sys::YAML_ALIAS_EVENT => Some(Event::Alias(range)),
+                sys::YAML_ALIAS_EVENT => Some(Event::Alias(
+                    std::ffi::CStr::from_ptr(e.data.alias.anchor.cast())
+                        .to_string_lossy()
+                        .into_owned(),
+                    range,
+                )),
                 _ => None,
             };
             sys::yaml_event_delete(e);

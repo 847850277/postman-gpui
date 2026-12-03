@@ -124,3 +124,103 @@ async fn cancelling_mixed_run_rolls_back_sql_before_acknowledging_completion() {
         0
     );
 }
+
+#[tokio::test]
+async fn datasource_password_is_redacted_from_http_details_and_outputs() {
+    // Resolve a real host configuration; no database connection is needed.
+    #[derive(serde::Deserialize)]
+    struct Config {
+        datasources: m::DatasourceProfiles,
+    }
+    let config: Config = yaml_serde::from_str(
+        "datasources: {db: {dialect: mysql, url: 'mysql://user:datasource-SYNTH@localhost/db'}}\n",
+    )
+    .unwrap();
+    let mut inspector = postman_flow::protocol::HttpInspector::default();
+    let config = config
+        .datasources
+        .resolve(std::path::Path::new("."), |s| inspector.protect(s))
+        .unwrap();
+    assert!(inspector.is_sensitive("echo", &json!("datasource-SYNTH")));
+
+    for source in [
+        r#"schema_version: 1
+flow:
+  name: Datasource secret echo
+  steps:
+    - id: fetch
+      request:
+        kind: http
+        method: GET
+        url: {literal: 'https://example.test'}
+        headers: [{name: {literal: X-Echo}, value: {literal: datasource-SYNTH}}]
+      exports: [{name: echo, path: '$.echo'}]
+  outputs: [{name: echo, value: {output: {step: fetch, name: echo}}}]
+"#,
+        r#"schema_version: 2
+flow:
+  name: Datasource secret echo
+  steps:
+    - id: fetch
+      kind: http
+      method: GET
+      url: https://example.test
+      headers: [{name: X-Echo, value: datasource-SYNTH}]
+      exports: [{name: echo, path: '$.echo'}]
+  outputs: [{name: echo, value: {output: {step: fetch, name: echo}}}]
+"#,
+    ] {
+        let doc = m::parse_document(source).unwrap();
+        let mut run = Run::from_summary(1, 0, &doc.summary());
+        let plan = doc.compile(&Default::default()).unwrap();
+        let transport = controlled(
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                r#"{"echo":"datasource-SYNTH","ok":42}"#.into(),
+            )),
+            false,
+        );
+        let (sender, mut receiver) = mpsc::channel(64);
+        let (_cancel, cancelled) = oneshot::channel();
+        let worker = tokio::spawn(super::super::multi::drive(
+            plan,
+            transport,
+            MultiSession {
+                sql: Some(config.runtime()),
+                retain_local_http_originals: true,
+                ..Default::default()
+            },
+            inspector.clone(),
+            cancelled,
+            sender,
+        ));
+        let logs = finish(&mut receiver, &mut run).await;
+        worker.await.unwrap();
+        assert_eq!(run.status, Status::Succeeded);
+        assert!(!logs.join("\n").contains("SYNTH"));
+        for part in &run.results.nodes[0].http {
+            let value = &part.as_ref().unwrap().value;
+            assert!(!value.json().unwrap().contains("SYNTH"));
+            assert!(!format!("{value:?}").contains("SYNTH"));
+            assert!(value.original_json().unwrap().contains("SYNTH"));
+        }
+        assert_eq!(
+            run.results.nodes[0].http[1]
+                .as_ref()
+                .unwrap()
+                .value
+                .value()
+                .unwrap()["body"]["value"]["ok"],
+            42
+        );
+        assert_eq!(run.results.nodes[0].values.len(), 1);
+        assert!(!run.results.nodes[0].values[0]
+            .value
+            .json()
+            .unwrap()
+            .contains("SYNTH"));
+        assert_eq!(run.results.outputs.len(), 1);
+        assert!(!run.results.outputs_json().unwrap().contains("SYNTH"));
+    }
+}

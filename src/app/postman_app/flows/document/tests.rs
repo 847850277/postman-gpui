@@ -110,3 +110,83 @@ fn shared_examples_keep_all_steps_after_http_edits() {
         doc.compile(&Default::default()).unwrap();
     }
 }
+
+#[test]
+fn aliased_sensitive_input_keeps_masking() {
+    let source = "schema_version: 2\nflow:\n  name: Aliases\n  inputs:\n    - {name: first, default: first-secret, sensitive: &secret true}\n    - {name: second, default: second-secret, sensitive: *secret}\n  steps: [{id: fetch, kind: http, method: GET, url: https://example.test}]\n";
+    let snapshot = Snapshot::parse(source).unwrap();
+    snapshot.compile(&Default::default()).unwrap();
+    assert!(snapshot.summary().unwrap().inputs[1].sensitive);
+    assert!(
+        snapshot.http.flow.inputs[1].sensitive,
+        "Desktop input loses engine sensitivity"
+    );
+}
+
+#[test]
+fn aliased_step_sequence_opens() {
+    let source = "schema_version: 2\nflow:\n  name: Aliases\n  inputs: [{name: fixture, default: &steps [{id: fetch, kind: http, method: GET, url: 'https://example.test'}]}]\n  steps: *steps\n";
+    postman_flow::multi::parse_document(source)
+        .unwrap()
+        .compile(&Default::default())
+        .unwrap();
+    let mut snapshot = Snapshot::parse(source).expect("valid compiler document must open");
+    assert_eq!(snapshot.rows().len(), 1);
+    assert_eq!(snapshot.rows()[0].id, "fetch");
+    assert_eq!(snapshot.yaml().unwrap(), source);
+    assert!(snapshot.http.flow.steps.is_empty());
+    assert!(snapshot
+        .step_yaml("fetch")
+        .unwrap()
+        .contains("https://example.test"));
+    assert!(snapshot
+        .edit_raw("fetch", &StepEdit::Name("Changed".into()))
+        .is_err());
+    assert_eq!(snapshot.yaml().unwrap(), source);
+    snapshot.rename("Renamed".into()).unwrap();
+    assert!(snapshot.yaml().unwrap().contains("steps: *steps"));
+    snapshot.compile(&Default::default()).unwrap();
+}
+
+#[test]
+fn shared_steps_remain_readonly_while_unrelated_http_edits_preserve_aliases() {
+    let source = "schema_version: 2\nflow:\n  name: Aliases\n  inputs: [{name: fixture, default: &shared {id: fetch, kind: http, method: GET, url: 'https://example.test'}}]\n  steps:\n    - *shared\n    - {id: other, kind: http, method: GET, url: 'https://other.test'}\n";
+    let mut snapshot = Snapshot::parse(source).unwrap();
+    assert_eq!(snapshot.rows()[0].id, "fetch");
+    assert_eq!(snapshot.http.flow.steps.len(), 1);
+    assert_eq!(snapshot.http.flow.steps[0].id, "other");
+    assert!(snapshot.step_yaml("fetch").unwrap().contains("kind: http"));
+    snapshot
+        .edit_raw(
+            "other",
+            &StepEdit::Url(postman_flow::TextTemplate::literal("https://changed.test")),
+        )
+        .unwrap();
+    assert!(snapshot.yaml().unwrap().contains("    - *shared\n"));
+    assert!(snapshot.yaml().unwrap().contains(
+        "default: &shared {id: fetch, kind: http, method: GET, url: 'https://example.test'}"
+    ));
+    snapshot.compile(&Default::default()).unwrap();
+
+    let source = "schema_version: 2\nflow:\n  name: Anchored steps\n  steps: &shared [{id: fetch, kind: http, method: GET, url: https://example.test}]\n";
+    let mut snapshot = Snapshot::parse(source).unwrap();
+    assert!(snapshot.http.flow.steps.is_empty());
+    assert!(snapshot
+        .edit_raw("fetch", &StepEdit::Name("Changed".into()))
+        .is_err());
+    assert_eq!(snapshot.yaml().unwrap(), source);
+}
+
+#[test]
+fn typed_sensitive_default_keeps_masking() {
+    let value =
+        postman_flow::kernel::FlowValue::from_json(json!("typed-review-secret")).sensitive();
+    let source = json!({"schema_version": 2, "flow": {"name":"Typed input", "inputs":[{"name":"value", "default":{"typed":value.to_typed_json()}}], "steps":[{"id":"fetch", "kind":"http", "method":"GET", "url":"https://example.test"}]}}).to_string();
+    let snapshot = Snapshot::parse(&source).unwrap();
+    snapshot.compile(&Default::default()).unwrap();
+    assert!(snapshot.summary().unwrap().inputs[0].sensitive);
+    assert!(
+        snapshot.http.flow.inputs[0].sensitive,
+        "Typed sensitive default appears unmasked in Inputs"
+    );
+}

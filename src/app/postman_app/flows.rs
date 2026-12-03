@@ -151,7 +151,7 @@ impl FlowsView {
                 }
                 console::ConsoleEvent::LocateStep { flow, step, revision } => {
                     if this.library.active().is_some_and(|d| {
-                        d.id() == *flow && revision.is_none_or(|revision| revision == d.revision()) && d.document().flow.steps.iter().any(|s| s.id == *step)
+                        d.id() == *flow && revision.is_none_or(|revision| revision == d.revision()) && d.rows().iter().any(|s| s.id == *step)
                     }) {
                         this.yaml_open = false;
                         this.select_step(step, window, cx);
