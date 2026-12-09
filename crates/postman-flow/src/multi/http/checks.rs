@@ -1,7 +1,9 @@
 use super::*;
 use http_flow::protocol::BoundedJsonPath;
+use serde_json::value::RawValue;
+mod exact;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Source {
     path: String,
@@ -58,8 +60,7 @@ impl Source {
         ))
     }
 }
-fn compare(actual: &Value, expected: &FlowValue) -> Result<std::cmp::Ordering, &'static str> {
-    let actual = FlowValue::from_json(actual.clone());
+fn compare(actual: &FlowValue, expected: &FlowValue) -> Result<std::cmp::Ordering, &'static str> {
     match (actual.value(), expected.value()) {
         (FlowValueKind::Int(a), FlowValueKind::Int(b)) => Ok(a.cmp(b)),
         (FlowValueKind::Decimal(a), FlowValueKind::Decimal(b)) => Ok(a.cmp(b)),
@@ -72,25 +73,28 @@ fn compare(actual: &Value, expected: &FlowValue) -> Result<std::cmp::Ordering, &
 impl JsonCheck {
     pub(super) fn evaluate(
         &self,
-        body: &Value,
+        body: &RawValue,
         expected: Option<&FlowValue>,
     ) -> Result<bool, &'static str> {
-        let actual = self
-            .path
-            .select(body)
-            .map_err(|_| "JSONPath evaluation budget exhausted")?;
+        let actual = exact::select(&self.path, body)?;
         let exists = actual.as_ref().is_some_and(|v| {
-            !self.path.is_multiple() || v.as_array().is_some_and(|v| !v.is_empty())
+            !self.path.is_multiple()
+                || matches!(v.value(), FlowValueKind::Array(v) if !v.is_empty())
         });
         if matches!(self.predicate, Predicate::Exists) {
             return Ok(exists);
         }
         if matches!(self.predicate, Predicate::NotNull) {
-            return Ok(exists && actual.as_ref().is_some_and(|v| !v.is_null()));
+            return Ok(exists
+                && actual
+                    .as_ref()
+                    .is_some_and(|v| !matches!(v.value(), FlowValueKind::Null)));
         }
         let actual = actual.ok_or("JSONPath value is unavailable")?;
         if let Some(regex) = &self.regex {
-            let text = actual.as_str().ok_or("matches requires a string")?;
+            let FlowValueKind::String(text) = actual.value() else {
+                return Err("matches requires a string");
+            };
             if text.len() > 1_048_576 {
                 return Err("regex input exceeds byte budget");
             }
@@ -98,25 +102,23 @@ impl JsonCheck {
         }
         let expected = expected.ok_or("check expected value is unavailable")?;
         Ok(match self.predicate {
-            Predicate::Eq => json_matches(&actual, expected),
-            Predicate::Ne => !json_matches(&actual, expected),
+            Predicate::Eq => exact::matches(&actual, expected),
+            Predicate::Ne => !exact::matches(&actual, expected),
             Predicate::Gt => compare(&actual, expected)?.is_gt(),
             Predicate::Gte => !compare(&actual, expected)?.is_lt(),
             Predicate::Lt => compare(&actual, expected)?.is_lt(),
             Predicate::Lte => !compare(&actual, expected)?.is_gt(),
             Predicate::In => match expected.value() {
                 FlowValueKind::Array(items) if items.len() <= 100_000 => {
-                    items.iter().any(|v| json_matches(&actual, v))
+                    items.iter().any(|v| exact::matches(&actual, v))
                 }
                 _ => return Err("in requires a bounded expected array"),
             },
             Predicate::Len => {
-                let value = ValueReference::Len(Box::new(ValueReference::literal(
-                    FlowValue::from_json(actual),
-                )))
-                .constant_value()
-                .ok_or("len operand is invalid or exceeds budget")?;
-                compare(&value.to_json(), expected)?.is_eq()
+                let value = ValueReference::Len(Box::new(ValueReference::literal(actual)))
+                    .constant_value()
+                    .ok_or("len operand is invalid or exceeds budget")?;
+                compare(&value, expected)?.is_eq()
             }
             Predicate::Exists | Predicate::NotNull | Predicate::Matches => {
                 unreachable!("handled before expected operand")
@@ -169,24 +171,18 @@ impl Plan {
                         "JSON response exceeds check byte budget",
                     ));
                 }
-                let json = serde_json::from_str::<Value>(&r.body).map_err(|_| {
+                let json = serde_json::from_str::<&RawValue>(&r.body).map_err(|_| {
                     StepError::new("HttpCheckEvaluation", "response is not valid JSON")
                 })?;
                 match self {
                     Self::Json(c) => c
-                        .evaluate(&json, expected)
+                        .evaluate(json, expected)
                         .map_err(|e| StepError::new("HttpCheckEvaluation", e))?,
-                    Self::Equality(path) => path
-                        .select(&json)
-                        .map_err(|_| {
-                            StepError::new(
-                                "HttpCheckEvaluation",
-                                "JSONPath evaluation budget exhausted",
-                            )
-                        })?
+                    Self::Equality(path) => exact::select(path, json)
+                        .map_err(|e| StepError::new("HttpCheckEvaluation", e))?
                         .as_ref()
                         .zip(expected)
-                        .is_some_and(|(a, b)| json_matches(a, b)),
+                        .is_some_and(|(a, b)| exact::matches(a, b)),
                     Self::Legacy(_) => unreachable!(),
                 }
             }

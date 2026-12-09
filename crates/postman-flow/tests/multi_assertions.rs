@@ -108,6 +108,69 @@ mod http {
         }
         panic!("missing report")
     }
+    struct RawReply(&'static str);
+    impl HttpTransport for RawReply {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            Ok(HttpResponse::new(200, vec![], self.0.into()))
+        }
+    }
+    async fn raw_check(check: Value, body: &'static str) -> k::RunReport {
+        let plan = multi::parse_document(&doc(json!([check])).to_string())
+            .unwrap()
+            .compile(&Default::default())
+            .unwrap();
+        let mut stream =
+            multi::execute_document(plan, RawReply(body), MultiSession::default()).unwrap();
+        while let Some(event) = stream.next().await {
+            if let MultiEvent::Kernel(k::FlowEvent::FlowFinished { report }) = event.unwrap() {
+                return report;
+            }
+        }
+        panic!("missing report")
+    }
+    #[tokio::test]
+    async fn numeric_checks_preserve_original_json_decimal_tokens() {
+        let raw = r#"{"value":0.10000000000000000001,"items":[0.10000000000000000001],"large":18446744073709551617,"escaped\u002ekey":0.1}"#;
+        for (predicate, success) in [
+            ("eq", false),
+            ("ne", true),
+            ("gt", true),
+            ("gte", true),
+            ("lt", false),
+            ("lte", false),
+        ] {
+            let report=raw_check(json!({"kind":"json","path":"$.value","predicate":predicate,"expected":{"to_decimal":"0.1"}}),raw).await;
+            assert_eq!(
+                report.outcome,
+                if success {
+                    k::RunOutcome::Succeeded
+                } else {
+                    k::RunOutcome::Failed
+                },
+                "{predicate}"
+            );
+        }
+        for check in [
+            json!({"kind":"json","path":"$.value","predicate":"in","expected":{"array":[{"to_decimal":"0.10000000000000000001"}]}}),
+            json!({"kind":"json","path":"$.items[*]","predicate":"eq","expected":{"array":[{"to_decimal":"0.10000000000000000001"}]}}),
+            json!({"kind":"jsonpath","path":"$.large","equals":{"to_int":"18446744073709551617"}}),
+            json!({"kind":"json","path":"$['escaped.key']","predicate":"eq","expected":{"to_decimal":"0.1"}}),
+        ] {
+            assert_eq!(
+                raw_check(check, raw).await.outcome,
+                k::RunOutcome::Succeeded
+            );
+        }
+        let report=raw_check(json!({"kind":"json","path":"$.value","predicate":"in","expected":{"array":[{"to_decimal":"0.1"}]}}),raw).await;
+        assert_eq!(report.outcome, k::RunOutcome::Failed);
+        let report = raw_check(
+            json!({"kind":"json","path":"$","predicate":"eq","expected":{"to_decimal":"0.1"}}),
+            "1e999999999",
+        )
+        .await;
+        assert_eq!(report.failures[0].code, "HttpCheckEvaluation");
+    }
+
     #[tokio::test]
     async fn all_json_predicates_keep_numeric_string_and_missing_distinctions() {
         let body =

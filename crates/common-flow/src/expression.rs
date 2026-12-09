@@ -76,6 +76,15 @@ impl ValueReference {
         Self::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
     }
 
+    /// Sensitive literal seeds for authorized inspection adapters. This traverses
+    /// the bounded syntax only; it never evaluates inputs or performs I/O. Hosts
+    /// must use these raw values solely to redact projections, never publish them.
+    pub fn sensitive_literals(&self) -> Result<Vec<FlowValue>, String> {
+        let mut analysis = Analysis::default();
+        analysis.value(self, 0)?;
+        Ok(analysis.sensitive_literals)
+    }
+
     /// Resolve a valid expression only if it is independent of session inputs,
     /// outputs, built-ins and iteration failures. Defaults are never assumed.
     /// Dynamic or invalid expressions return `None` and retain runtime evaluation.

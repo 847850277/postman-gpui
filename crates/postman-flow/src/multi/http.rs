@@ -33,7 +33,7 @@ pub(super) struct Api {
     parameters: Vec<String>,
     request: Template,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Http {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checks: Vec<Check>,
@@ -42,13 +42,13 @@ pub(super) struct Http {
     #[serde(flatten)]
     source: Source,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Source {
     Inline(Box<Template>),
     Api(Call),
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
     api: String,
@@ -183,7 +183,7 @@ enum Redirect {
     Follow,
     DoNotFollow,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Check {
     Json(checks::Source),
@@ -195,7 +195,7 @@ enum Check {
     BodyContains { equals: Expr },
     Jsonpath { path: String, equals: Expr },
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
     name: String,
@@ -210,6 +210,7 @@ struct Domain {
 }
 struct Executable {
     id: String,
+    sensitive_literals: Vec<FlowValue>,
     method: HttpMethod,
     body: BodyKind,
     headers: usize,
@@ -256,7 +257,10 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
     for (prefix, field) in [("query_", "query"), ("form_", "body.fields")] {
         if let Some((i, part)) = read.strip_prefix(prefix).and_then(|s| s.split_once('_')) {
-            return Some(format!("{field}[{i}].{part}"));
+            return Some(format!(
+                "{field}[{i}].{}",
+                part.strip_suffix("_raw").unwrap_or(part)
+            ));
         }
     }
     match read {
@@ -447,6 +451,13 @@ impl Http {
                 .into());
         }
         for (i, entry) in template.query.into_iter().enumerate() {
+            // Retain the evaluated plaintext alongside its encoded representation.
+            // Form previews decode fields and responses can echo either spelling.
+            bind(format!("query_{i}_name_raw"), entry.name.clone().into_ref());
+            bind(
+                format!("query_{i}_value_raw"),
+                entry.value.clone().into_ref(),
+            );
             bind(
                 format!("query_{i}_name"),
                 parameter(entry.name, core::UrlEncoding::Component),
@@ -497,6 +508,11 @@ impl Http {
                         .into());
                 }
                 for (i, entry) in fields.into_iter().enumerate() {
+                    bind(format!("form_{i}_name_raw"), entry.name.clone().into_ref());
+                    bind(
+                        format!("form_{i}_value_raw"),
+                        entry.value.clone().into_ref(),
+                    );
                     bind(
                         format!("form_{i}_name"),
                         parameter(entry.name, core::UrlEncoding::Form),
@@ -610,10 +626,18 @@ impl Http {
                 return Err(diagnostic("DuplicateName", &at.child("name")).into());
             }
         }
+        // The kernel validates every read before execution. Seed inspection with
+        // its original sensitive constants as well as evaluated/encoded values;
+        // a transformed expression can be echoed as only its original operand.
+        let sensitive_literals = reads
+            .values()
+            .flat_map(|value| value.sensitive_literals().unwrap_or_default())
+            .collect();
         Ok(Arc::new(Domain {
             reads,
             executor: Arc::new(Executable {
                 id: id.into(),
+                sensitive_literals,
                 method,
                 headers,
                 query,
@@ -683,38 +707,6 @@ fn pairs(inputs: &core::FlowInputs, prefix: &str, count: usize) -> Result<String
     Ok(result)
 }
 
-// Request encoding turns Decimal into strings; JSON assertions must retain the
-// number/string distinction and compare numbers without an f64 round-trip.
-fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
-    match expected.value() {
-        FlowValueKind::Int(_) | FlowValueKind::Decimal(_) => {
-            if !actual.is_number() {
-                return false;
-            }
-            let actual = FlowValue::from_json(actual.clone());
-            match (actual.value(), expected.value()) {
-                (FlowValueKind::Int(a), FlowValueKind::Int(b)) => a == b,
-                (FlowValueKind::Decimal(a), FlowValueKind::Decimal(b)) => a == b,
-                (FlowValueKind::Int(a), FlowValueKind::Decimal(b)) => b.cmp(&(*a).into()).is_eq(),
-                (FlowValueKind::Decimal(a), FlowValueKind::Int(b)) => a.cmp(&(*b).into()).is_eq(),
-                _ => false,
-            }
-        }
-        FlowValueKind::Array(expected) => actual.as_array().is_some_and(|actual| {
-            actual.len() == expected.len()
-                && actual.iter().zip(expected).all(|(a, b)| json_matches(a, b))
-        }),
-        FlowValueKind::Object(expected) => actual.as_object().is_some_and(|actual| {
-            actual.len() == expected.len()
-                && expected.iter().all(|(name, value)| {
-                    actual
-                        .get(name)
-                        .is_some_and(|actual| json_matches(actual, value))
-                })
-        }),
-        _ => actual == &wire_value(expected),
-    }
-}
 impl Executable {
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
         let text = |name: &str| text_value(&inputs[name]);
@@ -846,6 +838,9 @@ impl core::StepExecutor for Executable {
             let request = self.prepare(cx.inputs)?;
             let inspection = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
+                for value in &self.sensitive_literals {
+                    inspector.observe(&wire_value(value), true);
+                }
                 for (name, v) in cx.inputs {
                     inspector.observe(&wire_value(v), v.is_sensitive() || name == "hmac_key");
                 }
@@ -900,10 +895,13 @@ impl core::StepExecutor for Executable {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
                 if let Some(v) = &json {
                     inspector.observe(v, false);
-                    for (name, (path, sensitive)) in &self.exports {
-                        if let Ok(Some(value)) = path.select(v) {
-                            inspector.observe(&value, *sensitive || core::sensitive_name(name));
-                        }
+                }
+                for (name, (path, sensitive)) in &self.exports {
+                    let sensitive = *sensitive || core::sensitive_name(name);
+                    match json.as_ref().map(|v| path.select(v)) {
+                        Some(Ok(Some(value))) => inspector.observe(&value, sensitive),
+                        _ if sensitive => inspector.suppress_unclassified_response(),
+                        _ => (),
                     }
                 }
                 let inspection = if session.retain_local_originals {

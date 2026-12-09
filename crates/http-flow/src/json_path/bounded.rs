@@ -105,6 +105,89 @@ impl BoundedJsonPath {
     /// Wildcards return an array (including zero/one matches); ordinary paths
     /// return a single value or None. Object wildcard keys use lexical order.
     pub fn select(&self, root: &Value) -> Result<Option<Value>, String> {
+        let current = self.select_nodes(
+            root,
+            |value, segment, next| {
+                match segment {
+                    Segment::Key(k) => next.extend(value.get(k)),
+                    Segment::Index(i) => next.extend(value.get(*i)),
+                    Segment::Wildcard => match value {
+                        Value::Array(v) => {
+                            selection_limit(next.len(), v.len())?;
+                            next.extend(v);
+                        }
+                        Value::Object(v) => {
+                            selection_limit(next.len(), v.len())?;
+                            let mut fields = v.iter().collect::<Vec<_>>();
+                            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
+                            next.extend(fields.into_iter().map(|(_, v)| v));
+                        }
+                        _ => (),
+                    },
+                }
+                Ok(())
+            },
+            |value| {
+                let mut budget = Budget(0);
+                serde_json::to_writer(&mut budget, value)
+                    .map_err(|_| "JSONPath selection byte budget exhausted".to_owned())?;
+                Ok(budget.0)
+            },
+        )?;
+        Ok(if self.multiple {
+            Some(Value::Array(current.into_iter().cloned().collect()))
+        } else {
+            current.first().map(|v| (*v).clone())
+        })
+    }
+
+    /// Select original JSON fragments, without converting number tokens to f64.
+    /// The same traversal, cardinality and result byte budgets apply. Callers
+    /// bound the source document and choose how to decode the selected values.
+    pub fn select_raw<'a>(
+        &self,
+        root: &'a serde_json::value::RawValue,
+    ) -> Result<Vec<&'a serde_json::value::RawValue>, String> {
+        use serde_json::value::RawValue;
+        self.select_nodes(
+            root,
+            |value, segment, next| {
+                let source = value.get();
+                if source.starts_with('{') {
+                    let fields: std::collections::BTreeMap<String, &RawValue> =
+                        serde_json::from_str(source).map_err(|_| "JSON object selection failed")?;
+                    match segment {
+                        Segment::Key(k) => next.extend(fields.get(k.as_str()).copied()),
+                        Segment::Wildcard => {
+                            selection_limit(next.len(), fields.len())?;
+                            next.extend(fields.into_values());
+                        }
+                        _ => (),
+                    }
+                } else if source.starts_with('[') {
+                    let values: Vec<&RawValue> =
+                        serde_json::from_str(source).map_err(|_| "JSON array selection failed")?;
+                    match segment {
+                        Segment::Index(i) => next.extend(values.get(*i).copied()),
+                        Segment::Wildcard => {
+                            selection_limit(next.len(), values.len())?;
+                            next.extend(values);
+                        }
+                        _ => (),
+                    }
+                }
+                Ok(())
+            },
+            |value| Ok(value.get().len()),
+        )
+    }
+
+    fn select_nodes<'a, T: ?Sized>(
+        &self,
+        root: &'a T,
+        mut children: impl FnMut(&'a T, &Segment, &mut Vec<&'a T>) -> Result<(), String>,
+        mut bytes: impl FnMut(&T) -> Result<usize, String>,
+    ) -> Result<Vec<&'a T>, String> {
         let mut current = vec![root];
         let mut visited = 0usize;
         for segment in &self.segments {
@@ -114,65 +197,40 @@ impl BoundedJsonPath {
                 if visited > 100_000 {
                     return Err("JSONPath traversal budget exhausted".into());
                 }
-                match segment {
-                    Segment::Key(k) => {
-                        if let Some(v) = value.get(k) {
-                            next.push(v)
-                        }
-                    }
-                    Segment::Index(i) => {
-                        if let Some(v) = value.get(*i) {
-                            next.push(v)
-                        }
-                    }
-                    Segment::Wildcard => match value {
-                        Value::Array(v) => {
-                            if v.len() + next.len() > 10_000 {
-                                return Err("JSONPath selection budget exhausted".into());
-                            }
-                            next.extend(v);
-                        }
-                        Value::Object(v) => {
-                            if v.len() + next.len() > 10_000 {
-                                return Err("JSONPath selection budget exhausted".into());
-                            }
-                            let mut fields = v.iter().collect::<Vec<_>>();
-                            fields.sort_unstable_by(|a, b| a.0.cmp(b.0));
-                            next.extend(fields.into_iter().map(|(_, v)| v));
-                        }
-                        _ => (),
-                    },
-                }
-                if next.len() > 10_000 {
-                    return Err("JSONPath selection budget exhausted".into());
-                }
+                children(value, segment, &mut next)?;
+                selection_limit(0, next.len())?;
             }
             current = next;
         }
-        struct Budget(usize);
-        impl std::io::Write for Budget {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0 = self.0.saturating_add(bytes.len());
-                if self.0 > 2 * 1024 * 1024 {
-                    Err(std::io::Error::other("selection byte budget"))
-                } else {
-                    Ok(bytes.len())
-                }
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut budget = Budget(0);
+        let mut total = 0usize;
         for value in &current {
-            serde_json::to_writer(&mut budget, value)
-                .map_err(|_| "JSONPath selection byte budget exhausted")?;
+            total = total.saturating_add(bytes(value)?);
+            if total > 2 * 1024 * 1024 {
+                return Err("JSONPath selection byte budget exhausted".into());
+            }
         }
-        Ok(if self.multiple {
-            Some(Value::Array(current.into_iter().cloned().collect()))
+        Ok(current)
+    }
+}
+fn selection_limit(current: usize, additional: usize) -> Result<(), String> {
+    if current.saturating_add(additional) > 10_000 {
+        Err("JSONPath selection budget exhausted".into())
+    } else {
+        Ok(())
+    }
+}
+struct Budget(usize);
+impl std::io::Write for Budget {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        if self.0 > 2 * 1024 * 1024 {
+            Err(std::io::Error::other("selection byte budget"))
         } else {
-            current.first().map(|v| (*v).clone())
-        })
+            Ok(bytes.len())
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
