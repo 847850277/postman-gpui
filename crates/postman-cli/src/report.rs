@@ -28,6 +28,94 @@ pub struct RunReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cleanup: Vec<CleanupReport>,
 }
+impl RunReport {
+    /// Revisit every report projection after the run has discovered all secrets.
+    /// The same reason, label or error can appear in several independent views.
+    pub(crate) fn redact(&mut self, sensitive: impl Fn(&str, &serde_json::Value) -> bool) {
+        let text = |s: &mut String| {
+            if sensitive("", &serde_json::Value::String(s.clone())) {
+                *s = "[REDACTED]".into();
+            }
+        };
+        let path = |p: &mut Vec<LoopIteration>| {
+            for location in p {
+                text(&mut location.step_id);
+            }
+        };
+        if let Some(outcomes) = &mut self.outcomes {
+            for c in &mut outcomes.steps {
+                c.redact_labels(text);
+            }
+        }
+        for step in &mut self.steps {
+            text(&mut step.step_id);
+            path(&mut step.loop_path);
+            step.group_path.iter_mut().for_each(text);
+            if let Some(c) = &mut step.classification {
+                c.redact_labels(text);
+            }
+            if let Some(source) = &mut step.source {
+                source.redact_labels(text);
+            }
+        }
+        for failure in &mut self.failures {
+            text(&mut failure.failed_step);
+            text(&mut failure.code);
+            text(&mut failure.message);
+            for location in &mut failure.iteration {
+                text(&mut location.step_id);
+            }
+        }
+        for request in &mut self.requests {
+            text(&mut request.name);
+            path(&mut request.loop_path);
+            request.captures.iter_mut().for_each(text);
+            if let Some(error) = &mut request.error {
+                text(error);
+            }
+            for assertion in &mut request.assertions {
+                text(&mut assertion.expression);
+                if let Some(message) = &mut assertion.message {
+                    text(message);
+                }
+            }
+        }
+        for loop_report in &mut self.loops {
+            text(&mut loop_report.step_id);
+            text(&mut loop_report.name);
+            path(&mut loop_report.loop_path);
+            loop_report.captures.iter_mut().for_each(text);
+            if let Some(error) = &mut loop_report.error {
+                text(error);
+            }
+            for iteration in &mut loop_report.iterations {
+                if let Some(error) = &mut iteration.error {
+                    text(error);
+                }
+            }
+        }
+        for cleanup in &mut self.cleanup {
+            text(&mut cleanup.step_id);
+            cleanup.group_path.iter_mut().for_each(text);
+        }
+        self.redacted_outputs.iter_mut().for_each(text);
+        self.outputs = std::mem::take(&mut self.outputs)
+            .into_iter()
+            .map(|(mut name, mut value)| {
+                if sensitive(&name, &value) {
+                    value = serde_json::Value::String("[REDACTED]".into());
+                    if !self.redacted_outputs.contains(&name) {
+                        self.redacted_outputs.push(name.clone());
+                    }
+                }
+                text(&mut name);
+                (name, value)
+            })
+            .collect();
+        self.redacted_outputs.iter_mut().for_each(text);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CleanupReport {
     pub step_id: String,

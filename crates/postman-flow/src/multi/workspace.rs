@@ -33,7 +33,7 @@ pub struct ModuleWorkspace {
     #[cfg(not(unix))]
     root: PathBuf,
 }
-pub(super) fn validate_path(name: &str) -> Result<(), String> {
+pub(super) fn validate_relative_path(name: &str) -> Result<(), String> {
     let path = Path::new(name);
     if name.is_empty()
         || name.len() > 512
@@ -45,21 +45,27 @@ pub(super) fn validate_path(name: &str) -> Result<(), String> {
         || path
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
-        || ![
-            ".flow.yml",
-            ".flow.yaml",
-            ".http.yml",
-            ".http.yaml",
-            ".apis.yml",
-            ".apis.yaml",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s))
     {
         return Err(
-            "expected a relative Flow YAML path without dot components, prefixes or backslashes"
-                .into(),
+            "expected a relative path without dot components, prefixes or backslashes".into(),
         );
+    }
+    Ok(())
+}
+pub(super) fn validate_path(name: &str) -> Result<(), String> {
+    validate_relative_path(name)?;
+    if ![
+        ".flow.yml",
+        ".flow.yaml",
+        ".http.yml",
+        ".http.yaml",
+        ".apis.yml",
+        ".apis.yaml",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+    {
+        return Err("expected a relative Flow YAML path".into());
     }
     Ok(())
 }
@@ -84,6 +90,14 @@ impl ModuleWorkspace {
 impl ModuleResolver for ModuleWorkspace {
     fn read_module(&self, name: &str) -> Result<String, String> {
         validate_path(name)?;
+        self.read_entry(name)
+    }
+}
+impl ModuleWorkspace {
+    /// Read an entry through the same pinned workspace descriptor as imports.
+    /// Hosts select their supported entry formats; path and size rules are shared.
+    pub fn read_entry(&self, name: &str) -> Result<String, String> {
+        validate_relative_path(name)?;
         #[cfg(unix)]
         let file = {
             use rustix::fs::{openat, Mode, OFlags};

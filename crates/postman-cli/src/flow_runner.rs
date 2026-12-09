@@ -70,12 +70,22 @@ pub fn prepare_flow(
     prepare_flow_in_workspace(source, path, None, options)
 }
 
+/// An explicit root makes the filesystem entry authoritative: caller-provided
+/// source text cannot bypass the shared descriptor-relative entry reader.
 pub fn prepare_flow_in_workspace(
     source: &str,
     path: &Path,
     root: Option<&Path>,
     options: &CompileOptions,
 ) -> Result<CompiledFlow, String> {
+    if let Some(root) = root {
+        let (workspace, name) = workspace_entry(path, root)?;
+        let source = workspace.read_entry(&name)?;
+        let doc = multi::parse_document(&source).map_err(|e| format!("{}: {e}", path.display()))?;
+        return doc
+            .compile_with_resolver(options, &workspace, Some(&name), Default::default())
+            .map_err(|e| e.to_string());
+    }
     let doc = multi::parse_document(source).map_err(|e| format!("{}: {e}", path.display()))?;
     if !doc.requires_modules() {
         return doc
@@ -83,16 +93,29 @@ pub fn prepare_flow_in_workspace(
             .map_err(|e| format!("{}: {e}", path.display()));
     }
     let entry = std::path::absolute(path).map_err(|_| "cannot resolve entry path")?;
-    let root = std::path::absolute(root.unwrap_or_else(|| entry.parent().expect("entry parent")))
-        .map_err(|_| "cannot resolve workspace root")?;
+    let (workspace, name) =
+        workspace_entry(&entry, entry.parent().ok_or("entry parent unavailable")?)?;
+    doc.compile_with_resolver(options, &workspace, Some(&name), Default::default())
+        .map_err(|e| e.to_string())
+}
+
+fn workspace_entry(path: &Path, root: &Path) -> Result<(multi::ModuleWorkspace, String), String> {
+    let entry = std::path::absolute(path).map_err(|_| "cannot resolve entry path")?;
+    let root = std::path::absolute(root).map_err(|_| "cannot resolve workspace root")?;
     let name = entry
         .strip_prefix(&root)
         .ok()
         .and_then(|p| p.to_str())
-        .ok_or("entry must be beneath the workspace root")?;
-    let workspace = multi::ModuleWorkspace::new(&root)?;
-    doc.compile_with_resolver(options, &workspace, Some(name), Default::default())
-        .map_err(|e| e.to_string())
+        .ok_or("entry must be beneath the workspace root")?
+        .to_owned();
+    Ok((multi::ModuleWorkspace::new(&root)?, name))
+}
+
+/// Bounded entry reading for hosts with an explicit workspace root, including
+/// legacy .http files. It never canonicalizes or follows the entry path.
+pub fn read_source_in_workspace(path: &Path, root: &Path) -> Result<String, String> {
+    let (workspace, name) = workspace_entry(path, root)?;
+    workspace.read_entry(&name)
 }
 
 pub async fn run_compiled_flow<T: HttpTransport>(
@@ -123,28 +146,7 @@ pub async fn run_compiled_flow<T: HttpTransport>(
         }
     }
     let mut report = report.finish();
-    let redact = |s: &mut String| {
-        if events.is_sensitive_output("", &Value::String(s.clone())) {
-            *s = "[REDACTED]".into();
-        }
-    };
-    if let Some(outcomes) = &mut report.outcomes {
-        for c in &mut outcomes.steps {
-            c.redact_labels(redact);
-        }
-    }
-    for step in &mut report.steps {
-        if let Some(c) = &mut step.classification {
-            c.redact_labels(redact);
-        }
-        if let Some(source) = &mut step.source {
-            source.redact_labels(|s| {
-                if events.is_sensitive_output("", &Value::String(s.clone())) {
-                    *s = "[REDACTED]".into();
-                }
-            });
-        }
-    }
+    report.redact(|name, value| events.is_sensitive_output(name, value));
     Ok(report)
 }
 

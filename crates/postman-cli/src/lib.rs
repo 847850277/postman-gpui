@@ -9,8 +9,8 @@ mod report;
 mod runner;
 
 pub use flow_runner::{
-    check_flow, prepare_flow, prepare_flow_in_workspace, run_compiled_flow, run_flow,
-    run_flow_plan, run_flow_with_progress, FlowCheckReport,
+    check_flow, prepare_flow, prepare_flow_in_workspace, read_source_in_workspace,
+    run_compiled_flow, run_flow, run_flow_plan, run_flow_with_progress, FlowCheckReport,
 };
 pub use http_file::{
     parse_http_file, Assertion, Capture, ExpectedError, HttpFile, HttpFileRequest, ParseError,

@@ -63,3 +63,65 @@ fn cli_checks_entire_graph_and_reports_call_identity_with_redacted_outputs() {
         .unwrap()
         .contains("ModuleRead"));
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_root_rejects_entry_and_ancestor_symlinks_for_all_entry_formats() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let pure = serde_json::json!({"schema_version":2,"flow":{"name":"Entry","steps":[{"id":"ok","kind":"assert","condition":{"eq":[{"literal":1},{"literal":1}]}}]}});
+    fs::write(root.path().join("module.flow.yml"), pure.to_string()).unwrap();
+    let modules = serde_json::json!({"schema_version":2,"imports":{"shared":{"kind":"subflow","path":"module.flow.yml"}},"flow":{"name":"Entry","steps":[{"id":"call","kind":"subflow","module":"shared"}]}});
+    let legacy = serde_json::json!({"schema_version":1,"flow":{"name":"Legacy entry","steps":[{"id":"get","method":"GET","url":"https://example.test/"}]}});
+    for (name, source) in [
+        ("pure.flow.yml", pure.to_string()),
+        ("modules.flow.yml", modules.to_string()),
+        ("legacy.flow.yml", legacy.to_string()),
+        ("request.http", "GET https://example.test/\n".into()),
+    ] {
+        fs::write(outside.path().join(name), &source).unwrap();
+        fs::write(root.path().join(name), &source).unwrap();
+        symlink(
+            outside.path().join(name),
+            root.path().join(format!("link-{name}")),
+        )
+        .unwrap();
+        for path in [
+            root.path().join(format!("link-{name}")),
+            outside.path().join(name),
+        ] {
+            let out = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+                .arg("check")
+                .arg(&path)
+                .arg("--root")
+                .arg(root.path())
+                .arg("--json")
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(postman_cli::read_source_in_workspace(&path, root.path()).is_err());
+        }
+        // A valid local entry is accepted through the same bounded reader.
+        assert_eq!(
+            postman_cli::read_source_in_workspace(&root.path().join(name), root.path()).unwrap(),
+            source
+        );
+    }
+    symlink(outside.path(), root.path().join("linked-directory")).unwrap();
+    let ancestor = root.path().join("linked-directory/pure.flow.yml");
+    assert!(postman_cli::prepare_flow_in_workspace(
+        &pure.to_string(),
+        &ancestor,
+        Some(root.path()),
+        &Default::default()
+    )
+    .is_err());
+    let traversal = root.path().join("../pure.flow.yml");
+    assert!(postman_cli::read_source_in_workspace(&traversal, root.path()).is_err());
+}

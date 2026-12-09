@@ -103,3 +103,48 @@ fn sensitive_classification_metadata_is_redacted_in_json_and_text() {
         assert!(text.contains("[REDACTED]"));
     }
 }
+
+#[tokio::test]
+async fn late_discovered_credentials_are_removed_from_every_classification_copy() {
+    use postman_http::{
+        request::{Request, RequestOptions},
+        HttpError, HttpResponse, HttpTransport,
+    };
+    struct CredentialReply;
+    impl HttpTransport for CredentialReply {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                json!({"token":"sample-late-credential"}).to_string(),
+            ))
+        }
+    }
+    let secret = "sample-late-credential";
+    let source = json!({"schema_version":2,"flow":{"name":"Late discovery","steps":[
+        {"id":"blocked","kind":"http","method":"GET","url":"https://example.test/unavailable",
+         "precondition":{"condition":{"eq":[{"literal":0},{"literal":1}]},"reason":secret}},
+        {"id":"discover","kind":"http","method":"GET","url":"https://example.test/credential"}
+    ]}});
+    let plan = postman_cli::prepare_flow(
+        &source.to_string(),
+        std::path::Path::new("entry.flow.yml"),
+        &Default::default(),
+    )
+    .unwrap();
+    let report = postman_cli::run_compiled_flow(
+        CredentialReply,
+        plan,
+        &Default::default(),
+        Default::default(),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let value = serde_json::to_value(&report).unwrap();
+    assert_eq!(value["requests"][0]["error"], "[REDACTED]");
+    assert_eq!(value["outcomes"]["steps"][0]["reason"], "[REDACTED]");
+    assert_eq!(value["steps"][0]["classification"]["reason"], "[REDACTED]");
+    assert!(!value.to_string().contains(secret));
+    assert!(!format!("{report:?}").contains(secret));
+}

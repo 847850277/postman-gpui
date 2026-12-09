@@ -6,8 +6,8 @@ use std::{
 };
 
 use postman_cli::{
-    parse_http_file, prepare_flow_in_workspace, prepare_http_file, run_compiled_flow,
-    run_flow_plan, RunReport, StepStatus,
+    parse_http_file, prepare_flow_in_workspace, prepare_http_file, read_source_in_workspace,
+    run_compiled_flow, run_flow_plan, RunReport, StepStatus,
 };
 use postman_flow::{
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
@@ -257,8 +257,13 @@ fn prepare(
     arguments: &RunArguments,
     options: &CompileOptions,
 ) -> Result<Prepared, String> {
-    let source = fs::read_to_string(&file.path)
-        .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?;
+    let source = match (&arguments.root, file.kind) {
+        // The compiler reads the authoritative entry through its pinned workspace.
+        (Some(_), FileKind::Flow) => String::new(),
+        (Some(root), FileKind::Http) => read_source_in_workspace(&file.path, root)?,
+        (None, _) => fs::read_to_string(&file.path)
+            .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?,
+    };
     match file.kind {
         FileKind::Flow => {
             prepare_flow_in_workspace(&source, &file.path, arguments.root.as_deref(), options)
