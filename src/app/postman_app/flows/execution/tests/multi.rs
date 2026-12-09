@@ -2,6 +2,7 @@ use super::*;
 use postman_flow::{multi as m, sql};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 fn database() -> (tempfile::TempDir, sql::DatasourceProfile, sql::SqlRuntime) {
     let dir = tempfile::tempdir().unwrap();
@@ -188,6 +189,7 @@ flow:
                 assert!(value.redacted_paths().contains(&"/message".into()));
                 diagnostic = Some(value);
             }
+            Message::Cancelling => run.cancelling(),
             Message::Finished(status) => {
                 finished = Some(status);
                 break;

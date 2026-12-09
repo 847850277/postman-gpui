@@ -1,11 +1,16 @@
 //! Authoring keeps source distinct from the HTTP form projection. Compilation and
 //! persistence always consume the complete source, never the editable subset.
+#[path = "document/http.rs"]
 mod http;
+#[path = "document/inputs.rs"]
 mod inputs;
 #[cfg(test)]
+#[path = "document/review_tests.rs"]
 mod review_tests;
+#[path = "document/syntax.rs"]
 mod syntax;
 #[cfg(test)]
+#[path = "document/tests.rs"]
 mod tests;
 
 use super::model::{request_summary, StepEdit};

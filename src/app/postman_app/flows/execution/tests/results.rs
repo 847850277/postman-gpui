@@ -1,6 +1,7 @@
 use super::*;
 use postman_flow::{FlowEvent, HttpRequestSource, LoopFinishReason};
 use serde_json::json;
+use std::time::Instant;
 
 fn inspected_document(url: &str) -> FlowDocument {
     parse_flow_yaml(&format!(

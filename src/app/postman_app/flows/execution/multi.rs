@@ -11,7 +11,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
     transport: T,
     session: m::MultiSession,
     mut inspector: HttpInspector,
-    mut cancel: oneshot::Receiver<()>,
+    cancel: oneshot::Receiver<()>,
     sender: mpsc::Sender<Message>,
 ) {
     let count = plan.step_count();
@@ -27,31 +27,31 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
         );
     }
     let mut status = Status::Failed;
+    let mut mailbox = Mailbox::new(sender, cancel);
     match m::execute_document(plan, transport, session) {
         Err(_) => {
-            let _ = sender.send(Message::Diagnostic {
+            let _ = mailbox.send(Message::Diagnostic {
                 step: None, code: "RunStartFailed".into(),
                 value: inspector.inspect_value("error", &serde_json::json!({
                     "code":"RunStartFailed", "message":"Check runtime inputs and datasource configuration."
                 }), false),
-            }).await;
+            }, None).await;
         }
         Ok(mut stream) => {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
-            let mut cancelling = false;
             loop {
                 let message = tokio::select! {
                     biased;
-                    _ = &mut cancel, if !cancelling => {
-                        if let Some(token) = stream.cancellation_token() { token.cancel(); }
-                        status = Status::Cancelled;
-                        cancelling = true;
+                    _ = &mut mailbox.cancel, if !mailbox.cancelled => {
+                        mailbox.begin_cancel(stream.cancellation_token());
                         continue;
                     }
                     event = stream.next() => match event {
                         Some(Ok(m::MultiEvent::Http(event))) => {
                             if let H::FlowFinished { success, .. } = &event {
-                                status = if *success { Status::Succeeded } else { Status::Failed };
+                                if !mailbox.cancelled {
+                                    status = if *success { Status::Succeeded } else { Status::Failed };
+                                }
                             }
                             Message::Event(inspector.redact_event(event), Instant::now())
                         }
@@ -98,18 +98,112 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                     }
                     _ => None,
                 };
-                if sender.send(message).await.is_err() {
+                if !mailbox.send(message, stream.cancellation_token()).await {
                     return;
                 }
                 if let Some(source) = source {
-                    if sender.send(source).await.is_err() {
+                    if !mailbox.send(source, stream.cancellation_token()).await {
                         return;
                     }
                 }
             }
         }
     } // Drop the stream, including SQL resources, before acknowledging completion.
-    let _ = sender.send(Message::Finished(status)).await;
+    mailbox.finish(status).await;
+}
+
+/// Backpressure is cancellable. After cancellation, keep draining the engine
+/// independently of the UI and retain at most 64 additional projection messages.
+/// Cancelled runs already expose partial evidence; resource release and bounded
+/// cleanup must never depend on the consumer making room for that evidence.
+struct Mailbox {
+    sender: mpsc::Sender<Message>,
+    cancel: oneshot::Receiver<()>,
+    cancelled: bool,
+    truncated: bool,
+    pending: std::collections::VecDeque<Message>,
+}
+impl Mailbox {
+    fn new(sender: mpsc::Sender<Message>, cancel: oneshot::Receiver<()>) -> Self {
+        Self {
+            sender,
+            cancel,
+            cancelled: false,
+            truncated: false,
+            pending: Default::default(),
+        }
+    }
+    fn queue(&mut self, message: Message) {
+        if matches!(message, Message::Tick) || self.truncated {
+            return;
+        }
+        if self.pending.len() == 64 {
+            // Keep an ordered prefix. Resuming projection after dropping a start
+            // event could attach a later finish/value to the wrong result node.
+            self.truncated = true;
+        } else {
+            self.pending.push_back(message);
+        }
+    }
+    fn begin_cancel(&mut self, token: Option<k::CancellationToken>) {
+        if let Some(token) = token {
+            token.cancel();
+        }
+        self.cancelled = true;
+        self.queue(Message::Cancelling);
+    }
+    fn flush(&mut self) -> bool {
+        while let Some(message) = self.pending.pop_front() {
+            match self.sender.try_send(message) {
+                Ok(()) => (),
+                Err(mpsc::error::TrySendError::Full(message)) => {
+                    self.pending.push_front(message);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+        }
+        true
+    }
+    async fn send(&mut self, message: Message, token: Option<k::CancellationToken>) -> bool {
+        if self.cancelled {
+            self.queue(message);
+            return self.flush();
+        }
+        // Reserve before moving the message, so cancellation can retain it in
+        // order before the cancellation marker without waiting for UI capacity.
+        let permit = tokio::select! {
+            biased;
+            _=&mut self.cancel => None,
+            permit=self.sender.clone().reserve_owned()=>Some(permit),
+        };
+        match permit {
+            Some(Ok(permit)) => {
+                permit.send(message);
+                true
+            }
+            Some(Err(_)) => false,
+            None => {
+                self.queue(message);
+                self.begin_cancel(token);
+                self.flush()
+            }
+        }
+    }
+    async fn finish(mut self, status: Status) {
+        // Called only after the execution stream and its transport/resources drop.
+        while let Some(message) = self.pending.pop_front() {
+            if self.sender.send(message).await.is_err() {
+                return;
+            }
+        }
+        let status = if self.cancelled {
+            Status::Cancelled
+        } else {
+            status
+        };
+        let _ = self.sender.send(Message::Finished(status)).await;
+    }
 }
 
 fn outcome(success: bool) -> StepOutcome {

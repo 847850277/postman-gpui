@@ -176,7 +176,9 @@ impl Node {
     }
     fn finish(&mut self, status: Status, observed: Instant) {
         self.settle_wait(observed);
-        self.status = status;
+        if self.status != Status::Cancelled {
+            self.status = status;
+        }
         self.elapsed = self.started.take().map(|t| {
             observed
                 .saturating_duration_since(t)
@@ -666,6 +668,15 @@ impl Results {
                 };
             }
             FlowEvent::FlowStarted { .. } => {}
+        }
+    }
+    pub(super) fn cancel_active(&mut self) {
+        for node in &mut self.nodes {
+            if node.status.active() {
+                let node = Arc::make_mut(node);
+                node.finish(Status::Cancelled, Instant::now());
+                node.detail = "Cancelled; partial evidence retained.".into();
+            }
         }
     }
     pub fn finish(&mut self, status: Status) {

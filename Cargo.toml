@@ -2,6 +2,7 @@
 members = [
     ".",
     "crates/common-flow",
+    "crates/flow-studio-tests",
     "crates/http-flow",
     "crates/postman-cli",
     "crates/postman-flow",

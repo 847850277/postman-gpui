@@ -172,6 +172,15 @@ impl Run {
             self.elapsed = self.started.elapsed();
         }
     }
+    pub(super) fn cancelling(&mut self) {
+        self.status = Status::Stopping;
+        for step in &mut self.steps {
+            if step.status.active() {
+                step.status = Status::Cancelled;
+            }
+        }
+        self.results.cancel_active();
+    }
     pub(super) fn finish(&mut self, status: Status) {
         self.tick();
         self.status = if self.status == Status::Stopping {
@@ -367,8 +376,9 @@ impl Run {
         };
         let owner = self.loops.first().cloned().unwrap_or_else(|| id.clone());
         if let Some(step) = self.steps.iter_mut().find(|s| s.id == owner) {
-            if terminal_step && self.loops.is_empty()
-                || matches!(status, Status::Running | Status::Waiting)
+            if step.status != Status::Cancelled
+                && (terminal_step && self.loops.is_empty()
+                    || matches!(status, Status::Running | Status::Waiting))
             {
                 step.status = status;
             }
