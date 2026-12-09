@@ -162,6 +162,16 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("concat", array(expr.clone())),
         variant("string", expr.clone()),
         variant("len", expr.clone()),
+        variant("to_string", expr.clone()),
+        variant("to_int", expr.clone()),
+        variant("to_decimal", expr.clone()),
+        variant(
+            "url_encode",
+            record(
+                &["value"],
+                json!({"value":expr,"mode":{"enum":["component","form"]}}),
+            ),
+        ),
         variant(
             "get",
             record(

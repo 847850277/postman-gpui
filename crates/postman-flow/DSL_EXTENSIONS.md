@@ -112,3 +112,48 @@ selected database dialect. `json_length` (MySQL) and `json_array_length`
 (SQLite) are intentionally deferred and remain rejected, along with arbitrary
 or stateful functions and table functions. Pure JSON response validation belongs
 in the DSL expressions/checks above and requires no database round trip.
+
+## Encoding and explicit conversions
+
+`{to_string: EXPR}`, `{to_int: EXPR}`, and `{to_decimal: EXPR}` preserve sensitive
+flags and have no locale or floating-point intermediate. `to_string` accepts
+String (spelling unchanged), Int, Decimal, and Bool (lowercase). Unlike the
+existing general `{string: ...}` formatter it rejects null, collections, bytes,
+and timestamps. `to_int` accepts Int, integral Decimal, or string matching
+`[+-]?[0-9]+`; it checks the complete i128 range and never truncates fractions.
+Text `1.0` or `1e2` must first go through `to_decimal` before `to_int`.
+`to_decimal` accepts Int exactly, Decimal unchanged, or decimal text matching
+`[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?`.
+Whitespace, non-finite text and unsupported types are errors. Limits: 4096 input
+bytes, 4096 coefficient digits, absolute exponent/scale 4096, 8194 rendered
+result bytes. Invalid operands remain categorical evaluation failures and never
+appear in diagnostics. No automatic JSON equality coercion is added. Existing
+`string`, `concat`, legacy calc, and SQL `column_types` remain compatible.
+
+`{url_encode: {value: EXPR, mode: component}}` requires String and defaults to
+`component`. It encodes UTF-8 bytes with uppercase `%HH`, preserving RFC 3986
+unreserved characters (`A-Z a-z 0-9 - . _ ~`) and using `%20` for space. Mode
+`form` preserves alphanumeric characters and `* - . _`, uses `+` for space,
+`%2B` for a literal plus, and `%7E` for tilde. A literal percent is data and
+becomes `%25`; already encoded strings are not detected or decoded. Empty strings
+are valid, null is rejected, and input is bounded to 1 MiB (result at most 3 MiB).
+
+HTTP templates support ordered `query: [{name: EXPR, value: EXPR}]` and
+`body: {kind: url_encoded, fields: [{name: EXPR, value: EXPR}]}`. Duplicates and
+empty keys/values are retained in source order. Entries accept the bounded scalar
+formatter used by `to_string`; null and collections fail before transport I/O.
+Each list has at most 1000 entries and each joined encoded list at most 4 MiB.
+Query uses component mode; fields use form mode. Query entries append to existing
+encoded query text before the fragment, adding only the necessary `?` or `&`.
+Existing text is never decoded, reordered, or encoded again. The fragment stays
+in an unsigned request URL and is never sent by the transport; signing strips
+it using the existing signing contract.
+
+Structured form bodies generate `Content-Type: application/x-www-form-urlencoded`
+only when no Content-Type is present. Explicit headers are respected without
+adding a duplicate. Encoding finishes before HMAC signs the query and body.
+The existing `body: {kind: url_encoded, value: EXPR}` remains pre-encoded text
+with its existing header behavior. `value` and `fields` are mutually exclusive.
+All new forms share compile/reference checks, Schema/YAML, CLI/MCP reports, and
+GPUI lossless read-only projection. Raw and transformed sensitive values are
+protected in every report and inspection view.

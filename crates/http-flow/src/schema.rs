@@ -26,6 +26,7 @@ pub fn http_step_schema_json() -> Value {
         "properties":{
             "method":{"enum":["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS"]},
             "url":text_field(&name), "headers":{"type":"array","items":{"$ref":"#/$defs/httpHeader"}},
+            "query":{"type":"array","maxItems":1000,"items":{"$ref":"#/$defs/httpParameter"}},
             "body":{"$ref":"#/$defs/httpBody"}, "auth":{"$ref":"#/$defs/httpAuth"},
             "options":{"$ref":"#/$defs/httpOptions"}
         }
@@ -60,11 +61,13 @@ pub fn http_step_schema_json() -> Value {
                 "request":{"$ref":"#/$defs/httpRequest"}
             }},
             "httpHeader":{"type":"object","additionalProperties":false,"required":["name","value"],"properties":{"name":text_field(&header_name),"value":expr}},
+            "httpParameter":{"type":"object","additionalProperties":false,"required":["name","value"],"properties":{"name":expr,"value":expr}},
             "httpBody":{"oneOf":[
                 check("none", &[]),
                 {"type":"object","additionalProperties":false,"required":["kind","value"],"properties":{
                     "kind":{"enum":["raw","json","json_template","file","url_encoded"]},"value":expr
-                }}
+                }},
+                check("url_encoded",&[("fields",json!({"type":"array","maxItems":1000,"items":{"$ref":"#/$defs/httpParameter"}}))])
             ]},
             "httpAuth":{"type":"object","additionalProperties":false,"required":["type","secret"],"properties":{
                 "type":{"const":"hmac_sha256"},"secret":expr,"param":{"type":"string","pattern":"^[A-Za-z0-9._~-]+$"}

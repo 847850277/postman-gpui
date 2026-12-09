@@ -13,6 +13,7 @@ mod arithmetic;
 mod assertions;
 mod cleanup;
 mod compile_values;
+mod conversions;
 mod execution;
 mod lifecycle;
 

@@ -22,6 +22,32 @@ fn source(steps: serde_json::Value) -> m::Document {
 }
 
 #[tokio::test]
+async fn transformed_secret_outputs_stay_redacted_in_desktop_projection() {
+    let doc = m::parse_document(include_str!(
+        "../../../../../../crates/postman-flow/tests/fixtures/encoding.flow.yml"
+    ))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        doc.compile(&Default::default()).unwrap(),
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Succeeded);
+    let output = run.results.outputs_json().unwrap();
+    for s in ["synthetic value", "synthetic%20value", "synthetic+value"] {
+        assert!(!output.contains(s));
+    }
+    assert!(output.contains("9007199254740993"));
+}
+
+#[tokio::test]
 async fn pure_assertion_projects_checks_without_http_work() {
     let doc = m::parse_document(include_str!(
         "../../../../../../crates/postman-flow/tests/fixtures/assert.flow.yml"

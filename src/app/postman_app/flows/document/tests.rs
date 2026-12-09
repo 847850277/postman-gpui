@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn structured_parameters_and_conversion_expressions_preserve_read_only_yaml() {
+    let source="schema_version: 2\nflow: {name: Encoding, steps: [{kind: http, id: send, method: POST, url: 'https://example.test', query: [{name: id, value: {to_string: {literal: 7}}}], body: {kind: url_encoded, fields: [{name: value, value: 'a +&'}]}}]}\n";
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    doc.compile(&Default::default()).unwrap();
+}
+
+#[test]
 fn pure_assertions_preserve_yaml_and_read_only_metadata() {
     let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/assert.flow.yml");
     let doc = Snapshot::parse(source).unwrap();

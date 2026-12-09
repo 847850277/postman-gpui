@@ -56,6 +56,39 @@ fn query(text: &str) -> Value {
 }
 
 #[test]
+fn encoding_and_conversion_schemas_match_authoring_and_safe_reference_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/encoding.flow.yml"
+    ))
+    .unwrap();
+    for domains in [
+        DomainSet::NONE,
+        DomainSet::HTTP,
+        DomainSet::SQL,
+        DomainSet::ALL,
+    ] {
+        assert!(
+            server(dir.path(), domains)
+                .validate_flow(source(&draft))
+                .unwrap()
+                .0
+                .valid
+        );
+    }
+    let host = server(dir.path(), DomainSet::HTTP);
+    let invalid = document(
+        json!([{"kind":"http","id":"send","method":"GET","url":"https://example.test","query":[{"name":"q","value":{"to_int":{"input":"missing"}}}]}]),
+    );
+    let result = host.validate_flow(source(&invalid)).unwrap().0;
+    assert!(!result.valid);
+    assert!(result
+        .diagnostics
+        .iter()
+        .any(|d| d.location.field.ends_with("query[0].value")));
+}
+
+#[test]
 fn pure_assertions_and_json_checks_are_validated_in_their_selected_domains() {
     let dir = tempfile::tempdir().unwrap();
     let draft: Value = yaml_serde::from_str(include_str!(

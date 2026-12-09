@@ -35,6 +35,10 @@ enum Tagged {
     Concat(Vec<Expr>),
     String(Box<Expr>),
     Len(Box<Expr>),
+    ToString(Box<Expr>),
+    ToInt(Box<Expr>),
+    ToDecimal(Box<Expr>),
+    UrlEncode(Encoding),
     Get(Access),
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
@@ -51,6 +55,20 @@ struct Access {
 enum Key {
     Field(String),
     Index(usize),
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Encoding {
+    value: Box<Expr>,
+    #[serde(default)]
+    mode: EncodingMode,
+}
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EncodingMode {
+    #[default]
+    Component,
+    Form,
 }
 
 #[derive(Clone)]
@@ -103,6 +121,25 @@ impl<'de> Deserialize<'de> for Expr {
 impl Expr {
     pub(super) fn into_ref(self) -> ValueReference {
         match self.0 {
+            Tagged::ToString(v) => ValueReference::Convert {
+                value: Box::new(v.into_ref()),
+                kind: common_flow::ValueConversion::String,
+            },
+            Tagged::ToInt(v) => ValueReference::Convert {
+                value: Box::new(v.into_ref()),
+                kind: common_flow::ValueConversion::Int,
+            },
+            Tagged::ToDecimal(v) => ValueReference::Convert {
+                value: Box::new(v.into_ref()),
+                kind: common_flow::ValueConversion::Decimal,
+            },
+            Tagged::UrlEncode(v) => ValueReference::UrlEncode {
+                value: Box::new(v.value.into_ref()),
+                mode: match v.mode {
+                    EncodingMode::Component => common_flow::UrlEncoding::Component,
+                    EncodingMode::Form => common_flow::UrlEncoding::Form,
+                },
+            },
             Tagged::Len(v) => ValueReference::Len(Box::new(v.into_ref())),
             Tagged::Get(v) => ValueReference::Get {
                 value: Box::new(v.value.into_ref()),

@@ -1,0 +1,19 @@
+schema_version: 2
+flow:
+  name: Explicit conversions
+  inputs:
+    - name: id
+      default: {typed: {sensitive: false, value: {type: int, value: '9007199254740993'}}}
+    - {name: credential, default: 'synthetic value+%&=/é', sensitive: true}
+  steps:
+    - id: exact
+      kind: assert
+      condition:
+        eq:
+          - {to_int: {input: id}}
+          - {to_int: '9007199254740993'}
+  outputs:
+    - {name: id, value: {to_string: {input: id}}}
+    - {name: decimal, value: {to_decimal: {input: id}}}
+    - {name: component, value: {url_encode: {value: {input: credential}, mode: component}}}
+    - {name: form, value: {url_encode: {value: {input: credential}, mode: form}}}

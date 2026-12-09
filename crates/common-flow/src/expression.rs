@@ -3,6 +3,8 @@ use crate::{
     FlowValue, FlowValueKind,
 };
 use bigdecimal::BigDecimal;
+mod functions;
+pub use functions::{UrlEncoding, ValueConversion};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Shared typed expression AST. `JsonTemplate` is the migration-friendly alias.
@@ -17,6 +19,14 @@ pub enum ValueReference {
     Literal(FlowValue),
     /// Unicode scalar count for strings; element/member count for arrays/objects.
     Len(Box<ValueReference>),
+    Convert {
+        value: Box<ValueReference>,
+        kind: ValueConversion,
+    },
+    UrlEncode {
+        value: Box<ValueReference>,
+        mode: UrlEncoding,
+    },
     /// Strict typed access. Missing fields/indices are unavailable, explicit null is a value.
     Get {
         value: Box<ValueReference>,
@@ -184,7 +194,9 @@ impl Analysis {
             return Err("expression exceeds 10000 nodes".into());
         }
         match value {
-            ValueReference::Len(value) => self.value(value, depth + 1)?,
+            ValueReference::Len(value)
+            | ValueReference::Convert { value, .. }
+            | ValueReference::UrlEncode { value, .. } => self.value(value, depth + 1)?,
             ValueReference::Get { value, path } => {
                 if path.is_empty()
                     || path.len() > 64
@@ -327,6 +339,8 @@ impl ValueReference {
             analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r))
         };
         let value = match self {
+            Self::Convert { value, kind } => functions::convert(value.evaluate(context)?, *kind)?,
+            Self::UrlEncode { value, mode } => functions::encode(value.evaluate(context)?, *mode)?,
             Self::Len(value) => {
                 let value = value.evaluate(context)?;
                 let len = match value.value() {

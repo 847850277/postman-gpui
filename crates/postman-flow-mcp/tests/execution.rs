@@ -64,6 +64,39 @@ fn draft(steps: Value) -> Value {
 }
 
 #[tokio::test]
+async fn converted_and_encoded_outputs_never_expose_sensitive_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = configured(dir.path(), &json!({}));
+    let doc: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/encoding.flow.yml"
+    ))
+    .unwrap();
+    let result = host
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["id"], "9007199254740993");
+    assert_eq!(result.outputs["component"], "[REDACTED]");
+    assert_eq!(result.outputs["form"], "[REDACTED]");
+    let json = serde_json::to_string(&result).unwrap();
+    for s in ["synthetic value", "synthetic%20value", "synthetic+value"] {
+        assert!(!json.contains(s));
+    }
+    let result = host
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"id":"synthetic-invalid-value"}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "failed");
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("synthetic-invalid-value"));
+}
+
+#[tokio::test]
 async fn pure_assertions_run_without_transport_and_have_distinct_failure_codes() {
     let dir = tempfile::tempdir().unwrap();
     let server = configured(dir.path(), &json!({}));

@@ -62,6 +62,8 @@ struct Template {
     method: String,
     url: Expr,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    query: Vec<Header>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
     body: Body,
@@ -87,11 +89,32 @@ struct Header {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Body {
     None {},
-    Json { value: Expr },
-    JsonTemplate { value: Expr },
-    Raw { value: Expr },
-    File { value: Expr },
-    UrlEncoded { value: Expr },
+    Json {
+        value: Expr,
+    },
+    JsonTemplate {
+        value: Expr,
+    },
+    Raw {
+        value: Expr,
+    },
+    File {
+        value: Expr,
+    },
+    UrlEncoded {
+        #[serde(
+            default,
+            deserialize_with = "super::document::present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        value: Option<Expr>,
+        #[serde(
+            default,
+            deserialize_with = "super::document::present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        fields: Option<Vec<Header>>,
+    },
 }
 impl Body {
     fn is_none(&self) -> bool {
@@ -111,6 +134,7 @@ enum BodyKind {
     Raw,
     File,
     UrlEncoded,
+    Form(usize),
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -189,6 +213,7 @@ struct Executable {
     method: HttpMethod,
     body: BodyKind,
     headers: usize,
+    query: usize,
     signature_param: Option<String>,
     options: Options,
     checks: Vec<checks::Plan>,
@@ -228,6 +253,11 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
     if let Some((i, part)) = read.strip_prefix("header_").and_then(|s| s.split_once('_')) {
         return Some(format!("headers[{i}].{part}"));
+    }
+    for (prefix, field) in [("query_", "query"), ("form_", "body.fields")] {
+        if let Some((i, part)) = read.strip_prefix(prefix).and_then(|s| s.split_once('_')) {
+            return Some(format!("{field}[{i}].{part}"));
+        }
     }
     match read {
         "url" => Some("url".into()),
@@ -405,6 +435,27 @@ impl Http {
             }
         }
         bind("url".into(), url);
+        let query = template.query.len();
+        if query > 1000 {
+            return Err(at
+                .child("query")
+                .error(
+                    "InvalidRequest",
+                    "Too many query parameters",
+                    "Use at most 1000 ordered parameters.",
+                )
+                .into());
+        }
+        for (i, entry) in template.query.into_iter().enumerate() {
+            bind(
+                format!("query_{i}_name"),
+                parameter(entry.name, core::UrlEncoding::Component),
+            );
+            bind(
+                format!("query_{i}_value"),
+                parameter(entry.value, core::UrlEncoding::Component),
+            );
+        }
         let headers = template.headers.len();
         for (i, h) in template.headers.into_iter().enumerate() {
             let name = h.name.into_ref();
@@ -426,7 +477,47 @@ impl Http {
             Body::JsonTemplate { value } => (BodyKind::JsonTemplate, Some(value)),
             Body::Raw { value } => (BodyKind::Raw, Some(value)),
             Body::File { value } => (BodyKind::File, Some(value)),
-            Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
+            Body::UrlEncoded {
+                value: Some(value),
+                fields: None,
+            } => (BodyKind::UrlEncoded, Some(value)),
+            Body::UrlEncoded {
+                value: None,
+                fields: Some(fields),
+            } => {
+                let count = fields.len();
+                if count > 1000 {
+                    return Err(at
+                        .child("body.fields")
+                        .error(
+                            "InvalidRequest",
+                            "Too many form fields",
+                            "Use at most 1000 ordered fields.",
+                        )
+                        .into());
+                }
+                for (i, entry) in fields.into_iter().enumerate() {
+                    bind(
+                        format!("form_{i}_name"),
+                        parameter(entry.name, core::UrlEncoding::Form),
+                    );
+                    bind(
+                        format!("form_{i}_value"),
+                        parameter(entry.value, core::UrlEncoding::Form),
+                    );
+                }
+                (BodyKind::Form(count), None)
+            }
+            Body::UrlEncoded { .. } => {
+                return Err(at
+                    .child("body")
+                    .error(
+                        "InvalidRequest",
+                        "Ambiguous or missing url_encoded body",
+                        "Provide exactly one of value or fields.",
+                    )
+                    .into())
+            }
         };
         if let Some(value) = body_expr {
             bind("body".into(), value.into_ref());
@@ -439,7 +530,10 @@ impl Http {
                     "Use a nonempty URL-unreserved parameter name.",
                 )
             })?;
-            if !matches!(body, BodyKind::None | BodyKind::UrlEncoded) {
+            if !matches!(
+                body,
+                BodyKind::None | BodyKind::UrlEncoded | BodyKind::Form(_)
+            ) {
                 return Err(at
                     .child("body")
                     .error(
@@ -522,6 +616,7 @@ impl Http {
                 id: id.into(),
                 method,
                 headers,
+                query,
                 body,
                 signature_param,
                 options: template.options,
@@ -560,6 +655,33 @@ fn text_value(v: &FlowValue) -> String {
         v => v.to_string(),
     }
 }
+fn parameter(expr: Expr, mode: core::UrlEncoding) -> ValueReference {
+    ValueReference::UrlEncode {
+        value: Box::new(ValueReference::Convert {
+            value: Box::new(expr.into_ref()),
+            kind: core::ValueConversion::String,
+        }),
+        mode,
+    }
+}
+fn pairs(inputs: &core::FlowInputs, prefix: &str, count: usize) -> Result<String, StepError> {
+    let mut result = String::new();
+    for i in 0..count {
+        if i > 0 {
+            result.push('&');
+        }
+        result.push_str(&text_value(&inputs[&format!("{prefix}_{i}_name")]));
+        result.push('=');
+        result.push_str(&text_value(&inputs[&format!("{prefix}_{i}_value")]));
+        if result.len() > 4 * 1024 * 1024 {
+            return Err(StepError::new(
+                "HttpEncodingBudget",
+                "encoded parameters exceed 4 MiB",
+            ));
+        }
+    }
+    Ok(result)
+}
 
 // Request encoding turns Decimal into strings; JSON assertions must retain the
 // number/string distinction and compare numbers without an f64 round-trip.
@@ -596,9 +718,28 @@ fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
 impl Executable {
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
         let text = |name: &str| text_value(&inputs[name]);
-        let url = text("url");
+        let mut url = text("url");
         if url.trim().is_empty() {
             return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
+        }
+        if self.query > 0 {
+            let parameters = pairs(inputs, "query", self.query)?;
+            let (base, fragment) = url
+                .split_once('#')
+                .map_or((url.as_str(), None), |(b, f)| (b, Some(f)));
+            let separator = if base.contains('?') {
+                if base.ends_with(['?', '&']) {
+                    ""
+                } else {
+                    "&"
+                }
+            } else {
+                "?"
+            };
+            url = format!(
+                "{base}{separator}{parameters}{}",
+                fragment.map_or(String::new(), |f| format!("#{f}"))
+            );
         }
         let mut r = Request::new(self.method, url);
         for i in 0..self.headers {
@@ -619,7 +760,16 @@ impl Executable {
             BodyKind::File => RequestBody::File(text("body").into()),
             BodyKind::Raw => RequestBody::Raw(text("body")),
             BodyKind::UrlEncoded => RequestBody::UrlEncoded(text("body")),
+            BodyKind::Form(count) => RequestBody::UrlEncoded(pairs(inputs, "form", count)?),
         };
+        if matches!(self.body, BodyKind::Form(_))
+            && !r
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            r.add_header("Content-Type", "application/x-www-form-urlencoded");
+        }
         if let Some(param) = &self.signature_param {
             protocol::sign_request(&mut r, &text("hmac_key"), param)
                 .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
