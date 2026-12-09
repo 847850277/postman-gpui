@@ -172,6 +172,8 @@ impl Compiler {
         };
         let mut child = Compiler {
             prefix: format!("{id}::"),
+            #[cfg(feature = "sql")]
+            transaction_scope: self.transaction_scope.child(id),
             origin: doc.origin.map(|v| *v),
             base: at.field.clone(),
             sources: BTreeMap::new(),
@@ -260,9 +262,6 @@ impl Compiler {
         at: &Location,
     ) -> Result<sql_flow::SqlStepDefinition, FlowProblem> {
         query.datasource = self.resource(&query.datasource, at)?;
-        if let Some(transaction) = &mut query.transaction {
-            *transaction = format!("{}{transaction}", self.prefix);
-        }
         Ok(query)
     }
     #[cfg(feature = "sql")]
@@ -272,7 +271,6 @@ impl Compiler {
         at: &Location,
     ) -> Result<sql_flow::TransactionStepDefinition, FlowProblem> {
         query.datasource = self.resource(&query.datasource, at)?;
-        query.transaction = format!("{}{}", self.prefix, query.transaction);
         Ok(query)
     }
     #[cfg(feature = "sql")]

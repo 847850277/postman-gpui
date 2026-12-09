@@ -118,6 +118,8 @@ impl ReadLocations {
 
 struct Compiler {
     prefix: String,
+    #[cfg(feature = "sql")]
+    transaction_scope: sql_flow::TransactionScope,
     origin: Option<SourceLocation>,
     base: String,
     sources: BTreeMap<String, SourceLocation>,
@@ -178,6 +180,8 @@ impl MultiDocument {
         }
         let mut compiler = Compiler {
             prefix: String::new(),
+            #[cfg(feature = "sql")]
+            transaction_scope: Default::default(),
             origin: self.origin.map(|v| *v),
             base: "flow".into(),
             sources: BTreeMap::new(),
@@ -351,10 +355,13 @@ impl Compiler {
                 (
                     StepKind::Sql,
                     None,
-                    self.domain(Arc::new(sql_flow::SqlStep::new(
-                        self.sql_query(s.definition(), at)?,
-                        self.catalog.clone(),
-                    ))),
+                    self.domain(Arc::new(
+                        sql_flow::SqlStep::new(
+                            self.sql_query(s.definition(), at)?,
+                            self.catalog.clone(),
+                        )
+                        .in_scope(self.transaction_scope.clone()),
+                    )),
                 )
             }
             #[cfg(feature = "sql")]
@@ -365,10 +372,13 @@ impl Compiler {
                 (
                     StepKind::SqlTransaction,
                     None,
-                    self.domain(Arc::new(sql_flow::TransactionStep::new(
-                        self.sql_transaction(s, at)?,
-                        self.catalog.clone(),
-                    ))),
+                    self.domain(Arc::new(
+                        sql_flow::TransactionStep::new(
+                            self.sql_transaction(s, at)?,
+                            self.catalog.clone(),
+                        )
+                        .in_scope(self.transaction_scope.clone()),
+                    )),
                 )
             }
             Action::IterationOutcome {} => (

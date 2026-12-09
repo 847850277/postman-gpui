@@ -636,3 +636,109 @@ async fn subflow_preconditions_and_known_assertions_keep_local_scope_and_qualifi
     assert_eq!(report.outcomes.unwrap().counts.xfail, 2);
     assert_eq!(report.outputs["second"].to_json(), json!(9));
 }
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn delimiter_names_cannot_access_or_close_a_callers_transaction() {
+    use postman_flow::sql;
+    for action in ["query", "begin", "commit", "rollback"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE items (id INTEGER)").unwrap();
+        let policy = json!({"insert":true,"table_allowlist":["items"]});
+        let mut body = module();
+        body["datasources"] = json!({"store":{"dialect":"sqlite","write_policy":policy}});
+        let operation = if action == "query" {
+            json!({"id":"operation","kind":"sql","datasource":"store","dialect":"sqlite","transaction":"owned","mode":"write","sql":"INSERT INTO items VALUES (2)"})
+        } else {
+            json!({"id":"operation","kind":"sql_transaction","datasource":"store","dialect":"sqlite","transaction":"owned","mode":if action == "begin" { "write" } else { "read_only" },"action":action})
+        };
+        body["flow"]["steps"] = json!([operation]);
+        body["flow"]["outputs"] = json!([]);
+        let source = json!({"schema_version":2,
+        "imports":{"shared":{"kind":"subflow","path":"modules/shared.flow.yml"}},
+        "datasources":{"db":{"dialect":"sqlite","write_policy":policy}},
+        "flow":{"name":"Transaction ownership","steps":[
+            {"id":"begin","kind":"sql_transaction","datasource":"db","dialect":"sqlite","transaction":"call::owned","mode":"write","action":"begin"},
+            {"id":"pending","kind":"sql","datasource":"db","dialect":"sqlite","transaction":"call::owned","mode":"write","sql":"INSERT INTO items VALUES (1)"},
+            {"id":"call","kind":"subflow","module":"shared","bindings":{"value":{"literal":1}},"resources":{"store":"db"}}
+        ],"finally":{"steps":[
+            {"id":"rollback","kind":"sql_transaction","datasource":"db","dialect":"sqlite","transaction":"call::owned","action":"rollback"}
+        ]}}});
+        let runtime = sql::SqlRuntime::new(BTreeMap::from([(
+            "db".into(),
+            sql::DatasourceProfile::sqlite(&path, sql::WritePolicy::insert_only(["items"])),
+        )]));
+        let (report, events) = run(
+            compile(&source, &memory(body)).unwrap(),
+            m::MultiSession {
+                sql: Some(runtime),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(report.outcome, k::RunOutcome::Failed, "{action}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|f| f.failed_step == "call::operation" && f.code == "SqlTransaction"),
+            "{action}"
+        );
+        assert!(events.iter().any(|e| matches!(e, k::FlowEvent::CleanupFinished {step_id, success:true, ..} if step_id == "$flow")), "{action}");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "{action}"
+        );
+    }
+}
+
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn colliding_display_names_allow_independent_transactions_on_distinct_resources() {
+    use postman_flow::sql;
+    let dir = tempfile::tempdir().unwrap();
+    let mut profiles = BTreeMap::new();
+    let mut databases = Vec::new();
+    for name in ["caller", "callee"] {
+        let path = dir.path().join(format!("{name}.sqlite"));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE items (id INTEGER)").unwrap();
+        profiles.insert(
+            name.into(),
+            sql::DatasourceProfile::sqlite(&path, sql::WritePolicy::insert_only(["items"])),
+        );
+        databases.push(db);
+    }
+    let catalog =
+        json!({"dialect":"sqlite","write_policy":{"insert":true,"table_allowlist":["items"]}});
+    let body = json!({"schema_version":2,"datasources":{"store":catalog},"flow":{"name":"Independent transaction","steps":[
+        {"id":"begin","kind":"sql_transaction","datasource":"store","dialect":"sqlite","transaction":"owned","mode":"write","action":"begin"},
+        {"id":"insert","kind":"sql","datasource":"store","dialect":"sqlite","transaction":"owned","mode":"write","sql":"INSERT INTO items VALUES (2)"},
+        {"id":"commit","kind":"sql_transaction","datasource":"store","dialect":"sqlite","transaction":"owned","action":"commit"}
+    ]}});
+    let source = json!({"schema_version":2,"imports":{"shared":{"kind":"subflow","path":"modules/shared.flow.yml"}},"datasources":{"caller":catalog,"callee":catalog},"flow":{"name":"Separate ownership","steps":[
+        {"id":"begin","kind":"sql_transaction","datasource":"caller","dialect":"sqlite","transaction":"call::owned","mode":"write","action":"begin"},
+        {"id":"insert","kind":"sql","datasource":"caller","dialect":"sqlite","transaction":"call::owned","mode":"write","sql":"INSERT INTO items VALUES (1)"},
+        {"id":"call","kind":"subflow","module":"shared","resources":{"store":"callee"}}
+    ],"finally":{"steps":[{"id":"rollback","kind":"sql_transaction","datasource":"caller","dialect":"sqlite","transaction":"call::owned","action":"rollback"}]}}});
+    let (report, _) = run(
+        compile(&source, &memory(body)).unwrap(),
+        m::MultiSession {
+            sql: Some(sql::SqlRuntime::new(profiles)),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(report.outcome, k::RunOutcome::Succeeded);
+    for (db, expected) in databases.iter().zip([0, 1]) {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM items", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            expected
+        );
+    }
+}
