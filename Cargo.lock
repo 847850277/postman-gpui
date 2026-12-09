@@ -5717,6 +5717,7 @@ dependencies = [
  "percent-encoding",
  "postman-http",
  "postman-request",
+ "regex",
  "rusqlite",
  "schemars",
  "serde",

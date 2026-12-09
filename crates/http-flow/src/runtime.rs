@@ -437,6 +437,7 @@ impl<T> Pump<T> {
             | core::FlowEvent::CleanupStarted { .. }
             | core::FlowEvent::CleanupFinished { .. }
             | core::FlowEvent::GroupStarted { .. }
+            | core::FlowEvent::AssertionEvaluated { .. }
             | core::FlowEvent::GroupFinished { .. } => return None,
         }))
     }

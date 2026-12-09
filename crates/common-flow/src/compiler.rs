@@ -398,6 +398,10 @@ impl Compiler {
             }
             let mut cleanup_scope = None;
             let action = match &step.action {
+                StepAction::Assert(condition) => {
+                    taint |= self.condition(condition, scope, &at.child("condition"));
+                    ActionPlan::Assert(condition.clone())
+                }
                 StepAction::Group(group) => {
                     let mut child = scope.clone();
                     let steps =
@@ -625,6 +629,11 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
         }
         let mut cleanup_scope = None;
         match &mut step.action {
+            ActionPlan::Assert(condition) => {
+                let mut analysis = Analysis::default();
+                let _ = analysis.condition(condition, 0);
+                taint |= analyzed_sensitive(analysis, scope);
+            }
             ActionPlan::Group { steps, outputs } => {
                 let mut child = scope.clone();
                 refresh_steps(steps, &mut child, taint);

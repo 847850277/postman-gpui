@@ -34,9 +34,23 @@ enum Tagged {
     Coalesce(Vec<Expr>),
     Concat(Vec<Expr>),
     String(Box<Expr>),
+    Len(Box<Expr>),
+    Get(Access),
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
     IterationFailures(bool),
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    value: Box<Expr>,
+    path: Vec<Key>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Key {
+    Field(String),
+    Index(usize),
 }
 
 #[derive(Clone)]
@@ -89,6 +103,18 @@ impl<'de> Deserialize<'de> for Expr {
 impl Expr {
     pub(super) fn into_ref(self) -> ValueReference {
         match self.0 {
+            Tagged::Len(v) => ValueReference::Len(Box::new(v.into_ref())),
+            Tagged::Get(v) => ValueReference::Get {
+                value: Box::new(v.value.into_ref()),
+                path: v
+                    .path
+                    .into_iter()
+                    .map(|k| match k {
+                        Key::Field(s) => common_flow::AccessKey::Field(s),
+                        Key::Index(i) => common_flow::AccessKey::Index(i),
+                    })
+                    .collect(),
+            },
             Tagged::Literal(v) => ValueReference::literal(FlowValue::from_json(v)),
             Tagged::Typed(v) => ValueReference::literal(v),
             Tagged::Input(v) => ValueReference::input(v),

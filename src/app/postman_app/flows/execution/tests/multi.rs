@@ -22,6 +22,35 @@ fn source(steps: serde_json::Value) -> m::Document {
 }
 
 #[tokio::test]
+async fn pure_assertion_projects_checks_without_http_work() {
+    let doc = m::parse_document(include_str!(
+        "../../../../../../crates/postman-flow/tests/fixtures/assert.flow.yml"
+    ))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let transport = controlled(Ok(HttpResponse::new(200, vec![], "".into())), false);
+    let requests = transport.requests.clone();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        doc.compile(&Default::default()).unwrap(),
+        transport,
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Succeeded);
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert!(run
+        .results
+        .nodes
+        .iter()
+        .any(|n| n.step == "invariant" && n.check_count == 1 && n.checks[0].success));
+}
+
+#[tokio::test]
 async fn group_and_flow_cleanup_results_keep_their_scope_paths() {
     let doc = m::parse_document(include_str!(
         "../../../../../../crates/postman-flow/tests/fixtures/cleanup.flow.yml"

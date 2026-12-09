@@ -24,7 +24,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const DSL_REFERENCE: &str = include_str!("../../postman-flow/README.md");
+const DSL_REFERENCE: &str = concat!(
+    include_str!("../../postman-flow/README.md"),
+    "\n",
+    include_str!("../../postman-flow/DSL_EXTENSIONS.md")
+);
 
 #[derive(Clone)]
 pub struct FlowMcpServer {
@@ -32,7 +36,7 @@ pub struct FlowMcpServer {
     options: CompileOptions,
     policy: Option<Arc<HostSecurityPolicy>>,
     #[cfg(feature = "http-client")]
-    client: Option<postman_request::RequestClient>,
+    client: Option<postman_request::LazyRequestClient>,
 }
 fn details(problem: &FlowProblem) -> String {
     serde_json::to_string(&problem.diagnostics()).expect("serializable flow diagnostics")
@@ -78,9 +82,7 @@ impl FlowMcpServer {
         #[cfg(feature = "http-client")]
         let client = policy
             .as_ref()
-            .map(|_| postman_request::RequestClient::try_new_stateless("postman-flow-mcp"))
-            .transpose()
-            .map_err(|_| "cannot initialize HTTP client")?;
+            .map(|_| postman_request::LazyRequestClient::stateless("postman-flow-mcp"));
         Ok(Self {
             #[cfg(feature = "http-client")]
             client,

@@ -109,6 +109,13 @@ fn project(
 ) -> Option<Message> {
     use k::FlowEvent as K;
     let event = match event {
+        K::AssertionEvaluated { step_id, success } => H::CheckFinished {
+            step_id,
+            check: "Expression assertion".into(),
+            inspection: "Pure expression assertion (operands hidden)".into(),
+            success,
+            message: None,
+        },
         K::GroupStarted { .. } | K::GroupFinished { .. } | K::CleanupStarted { .. } => return None,
         K::CleanupFinished {
             step_id,

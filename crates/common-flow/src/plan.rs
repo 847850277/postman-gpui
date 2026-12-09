@@ -52,6 +52,7 @@ pub(crate) struct CleanupPlan {
 }
 #[derive(Clone)]
 pub(crate) enum ActionPlan {
+    Assert(ConditionExpr),
     Group {
         steps: Vec<Arc<StepPlan>>,
         outputs: Vec<(FlowOutputSpec, bool)>,

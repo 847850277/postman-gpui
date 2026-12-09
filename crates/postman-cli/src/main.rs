@@ -14,7 +14,7 @@ use postman_flow::{
     FlowInputs, FlowPlan,
 };
 use postman_http::request::{RedirectPolicy, RequestOptions};
-use postman_request::RequestClient;
+use postman_request::LazyRequestClient;
 use serde::Serialize;
 
 const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
@@ -160,8 +160,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         return Ok(true);
     }
 
-    let client = RequestClient::try_new(concat!("postman-g/", env!("CARGO_PKG_VERSION")))
-        .map_err(|error| format!("cannot initialize HTTP transport: {error}"))?;
+    let client = LazyRequestClient::new(concat!("postman-g/", env!("CARGO_PKG_VERSION")));
     let options = RequestOptions {
         timeout_ms: arguments.timeout_ms,
         redirect_policy: if arguments.follow_redirects {
@@ -494,6 +493,7 @@ fn print_human_report(report: &SuiteReport) {
                     StepStatus::Failed => "FAIL",
                 };
                 let kind = match step.kind {
+                    StepKind::Assert => "assert",
                     StepKind::Group => "group",
                     StepKind::Http => "http",
                     StepKind::Sql => "sql",

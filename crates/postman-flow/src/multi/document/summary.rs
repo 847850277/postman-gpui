@@ -95,6 +95,7 @@ impl Document {
 fn step(s: &Step) -> StepSummary {
     let mut nested = vec![];
     let (kind, checks, exports) = match &s.action {
+        Action::Assert { .. } => ("assert", 1, vec![]),
         Action::Group { steps, exports } => {
             nested = steps.iter().map(step).collect();
             ("group", 0, exports.iter().map(|e| e.name.clone()).collect())

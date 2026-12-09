@@ -4,6 +4,68 @@ use sql_flow::*;
 use std::collections::BTreeMap;
 use support::*;
 
+#[test]
+fn json_helper_allowlist_remains_narrow_in_both_dialects() {
+    for dialect in [SqlDialect::Sqlite, SqlDialect::MySql] {
+        let catalog = std::sync::Arc::new(SqlCompileCatalog {
+            profiles: BTreeMap::from([(
+                "main".into(),
+                DatasourceProfileSpec {
+                    dialect,
+                    write_policy: WritePolicy::default(),
+                    sensitive: false,
+                },
+            )]),
+        });
+        for text in [
+            "SELECT json_extract('{\"n\":7}', '$.n')",
+            "SELECT json_type('[]')",
+            "SELECT json_valid('[]')",
+            "SELECT length('abc')",
+            "SELECT char_length('abc')",
+        ] {
+            assert!(
+                SqlStep::new(query(text, dialect), catalog.clone())
+                    .compile(&DiagnosticLocation::root("test"))
+                    .is_ok(),
+                "{text}"
+            );
+        }
+        for text in [
+            "SELECT json_length('[]')",
+            "SELECT json_array_length('[]')",
+            "SELECT load_extension('example')",
+            "SELECT get_lock('example',1)",
+            "SELECT * FROM json_each('[]')",
+        ] {
+            assert!(
+                SqlStep::new(query(text, dialect), catalog.clone())
+                    .compile(&DiagnosticLocation::root("test"))
+                    .is_err(),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_existing_json_helpers_execute_without_expanding_permissions() {
+    let fixture = Fixture::new();
+    let (_, report) = run(
+        &flow(vec![sql(
+            "json",
+            query(
+                "SELECT json_extract('{\"n\":7}', '$.n'), json_type('[]'), json_valid('[]')",
+                SqlDialect::Sqlite,
+            ),
+            &fixture.runtime,
+        )]),
+        &fixture.runtime,
+    )
+    .await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     runtime: SqlRuntime,

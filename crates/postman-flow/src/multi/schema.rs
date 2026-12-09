@@ -161,6 +161,14 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         ),
         variant("concat", array(expr.clone())),
         variant("string", expr.clone()),
+        variant("len", expr.clone()),
+        variant(
+            "get",
+            record(
+                &["value", "path"],
+                json!({"value":expr,"path":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":[{"type":"string","maxLength":4096},{"type":"integer","minimum":0}]}}}),
+            ),
+        ),
         variant("object", map(expr.clone())),
         variant("array", array(expr.clone())),
     ];
@@ -191,6 +199,10 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         ),
     );
     let kinds = vec![
+        step(
+            "assert",
+            record(&["condition"], json!({"condition":reference("condition")})),
+        ),
         step(
             "group",
             record(

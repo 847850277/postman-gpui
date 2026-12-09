@@ -313,6 +313,7 @@ impl ReportBuilder {
             )
         };
         let projected = match event {
+            E::AssertionEvaluated { .. } => return,
             E::GroupStarted { step_id } => {
                 self.groups.push(step_id);
                 return;

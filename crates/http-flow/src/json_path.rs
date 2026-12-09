@@ -1,4 +1,6 @@
 use serde_json::Value;
+mod bounded;
+pub use bounded::BoundedJsonPath;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JsonPath {

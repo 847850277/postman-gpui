@@ -253,6 +253,9 @@ struct Step {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
+    Assert {
+        condition: Condition,
+    },
     Group {
         steps: Vec<Step>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -390,6 +393,15 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         mut fields,
     } = decode(value, at)?;
     let action = match kind.as_str() {
+        "assert" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                condition: Condition,
+            }
+            let Fields { condition } = decode(Value::Object(fields), at)?;
+            Action::Assert { condition }
+        }
         #[cfg(feature = "http")]
         "http" => Action::Http(Box::new(http::Http::parse(fields, at)?)),
         #[cfg(not(feature = "http"))]

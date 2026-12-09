@@ -143,7 +143,7 @@ impl Snapshot {
                                 format!("{} · Readonly YAML", kind.replace('_', " ").to_uppercase())
                             }
                             "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome"
-                            | "group" => {
+                            | "group" | "assert" => {
                                 format!("{} · Readonly YAML", kind.replace('_', " "))
                             }
                             _ => format!("Unknown kind: {kind} · Check and Run blocked"),

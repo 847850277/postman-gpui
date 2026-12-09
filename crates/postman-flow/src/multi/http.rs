@@ -1,3 +1,4 @@
+mod checks;
 use super::{
     diagnostic::{decode, diagnostic, from_core, safe_id},
     expr::Expr,
@@ -11,7 +12,7 @@ use core::{
 };
 use futures::future::BoxFuture;
 use http_flow::{
-    protocol::{self, CompiledCheck, JsonPath},
+    protocol::{self, BoundedJsonPath, CompiledCheck},
     ExpectedError, FlowEvent,
 };
 use postman_http::{
@@ -161,6 +162,7 @@ enum Redirect {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Check {
+    Json(checks::Source),
     Status { equals: u16 },
     Redirects { equals: usize },
     Error { equals: ExpectedError },
@@ -189,8 +191,8 @@ struct Executable {
     headers: usize,
     signature_param: Option<String>,
     options: Options,
-    checks: Vec<CompiledCheck<(), ()>>,
-    exports: BTreeMap<String, (JsonPath, bool)>,
+    checks: Vec<checks::Plan>,
+    exports: BTreeMap<String, (BoundedJsonPath, bool)>,
 }
 impl DomainStep for Domain {
     fn compile(&self, _: &core::DiagnosticLocation) -> Result<StepContract, Vec<core::Diagnostic>> {
@@ -215,6 +217,9 @@ impl DomainStep for Domain {
 }
 
 pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
+    if let Some(i) = read.strip_prefix("json_check_") {
+        return Some(format!("checks[{i}].expected"));
+    }
     if let Some(i) = read.strip_prefix("check_") {
         return Some(format!("checks[{i}].equals"));
     }
@@ -452,7 +457,12 @@ impl Http {
         let mut checks = Vec::new();
         for (i, c) in self.checks.into_iter().enumerate() {
             let at = at.child(&format!("checks[{i}]"));
+            use checks::Plan::{Equality, Json, Legacy};
             let (check, expected) = match c {
+                Check::Json(source) => {
+                    let (check, expected) = source.compile(&at)?;
+                    (Json(check), expected)
+                }
                 Check::Status { equals } => {
                     http_flow::validate_response_status(equals).map_err(|_| {
                         at.child("equals").error(
@@ -461,46 +471,46 @@ impl Http {
                             "Choose a status between 100 and 599.",
                         )
                     })?;
-                    (CompiledCheck::Status(equals), None)
+                    (Legacy(CompiledCheck::Status(equals)), None)
                 }
-                Check::Redirects { equals } => (CompiledCheck::Redirects(equals), None),
-                Check::Error { equals } => (CompiledCheck::Error(equals), None),
+                Check::Redirects { equals } => (Legacy(CompiledCheck::Redirects(equals)), None),
+                Check::Error { equals } => (Legacy(CompiledCheck::Error(equals)), None),
                 Check::HeaderExists { name } => {
                     if !header_name(&name) {
                         return Err(diagnostic("InvalidHeader", &at.child("name")).into());
                     }
-                    (CompiledCheck::HeaderExists { name }, None)
+                    (Legacy(CompiledCheck::HeaderExists { name }), None)
                 }
                 Check::HeaderContains { name, equals } => {
                     if !header_name(&name) {
                         return Err(diagnostic("InvalidHeader", &at.child("name")).into());
                     }
                     (
-                        CompiledCheck::HeaderContains { name, expected: () },
+                        Legacy(CompiledCheck::HeaderContains { name, expected: () }),
                         Some(equals),
                     )
                 }
-                Check::BodyContains { equals } => {
-                    (CompiledCheck::BodyContains { expected: () }, Some(equals))
-                }
+                Check::BodyContains { equals } => (
+                    Legacy(CompiledCheck::BodyContains { expected: () }),
+                    Some(equals),
+                ),
                 Check::Jsonpath { path, equals } => (
-                    CompiledCheck::JsonValue {
-                        path: JsonPath::compile(&path)
+                    Equality(
+                        BoundedJsonPath::compile(&path)
                             .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?,
-                        expected: (),
-                    },
+                    ),
                     Some(equals),
                 ),
             };
             if let Some(value) = expected {
-                reads.insert(format!("check_{i}"), value.into_ref());
+                reads.insert(check.read_name(i), value.into_ref());
             }
             checks.push(check);
         }
         let mut exports = BTreeMap::new();
         for (i, e) in self.exports.into_iter().enumerate() {
             let at = at.child(&format!("exports[{i}]"));
-            let path = JsonPath::compile(&e.path)
+            let path = BoundedJsonPath::compile(&e.path)
                 .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?;
             if exports.insert(e.name, (path, e.sensitive)).is_some() {
                 return Err(diagnostic("DuplicateName", &at.child("name")).into());
@@ -646,24 +656,13 @@ impl Executable {
     ) -> Result<bool, StepError> {
         let mut passed = true;
         for (i, check) in self.checks.iter().enumerate() {
-            let result = match (response, check) {
-                (Ok(r), CompiledCheck::JsonValue { path, .. }) => {
-                    protocol::evaluate_json_check(path, r, || {
-                        let expected = &cx.inputs[&format!("check_{i}")];
-                        Ok(move |actual: &Value| json_matches(actual, expected))
-                    })
-                }
-                (Ok(r), _) => protocol::evaluate_check(check, r, || {
-                    Ok(wire_value(&cx.inputs[&format!("check_{i}")]))
-                }),
-                (Err(e), _) => protocol::evaluate_error_check(check, e),
-            };
+            let result = check.evaluate(response, cx.inputs.get(&check.read_name(i)))?;
             passed &= result.success;
             session
                 .emit(FlowEvent::CheckFinished {
                     step_id: self.id.clone(),
                     check: cx.redact(&result.description),
-                    inspection: protocol::inspect_check(check, response.ok()),
+                    inspection: check.inspect(response.ok()),
                     success: result.success,
                     message: result.message.map(|message| cx.redact(&message)),
                 })
@@ -720,11 +719,7 @@ impl core::StepExecutor for Executable {
             let response = match session.request(request, options).await {
                 Ok(r) => r,
                 Err(e) => {
-                    if self
-                        .checks
-                        .iter()
-                        .any(|c| matches!(c, CompiledCheck::Error(_)))
-                    {
+                    if self.checks.iter().any(checks::Plan::expected_error) {
                         let matched = self.checks(&mut session, Err(&e), &mut cx).await?;
                         if matched && self.exports.is_empty() {
                             return Ok(FlowOutputs::new());
@@ -745,8 +740,8 @@ impl core::StepExecutor for Executable {
                 if let Some(v) = &json {
                     inspector.observe(v, false);
                     for (name, (path, sensitive)) in &self.exports {
-                        if let Ok(value) = path.resolve(v) {
-                            inspector.observe(value, *sensitive || core::sensitive_name(name));
+                        if let Ok(Some(value)) = path.select(v) {
+                            inspector.observe(&value, *sensitive || core::sensitive_name(name));
                         }
                     }
                 }
@@ -761,12 +756,12 @@ impl core::StepExecutor for Executable {
                     .map(|(name, (path, sensitive))| {
                         let v = json
                             .as_ref()
-                            .and_then(|r| path.resolve(r).ok())
+                            .and_then(|r| path.select(r).ok().flatten())
                             .ok_or_else(|| {
                                 StepError::new("HttpExport", "declared HTTP export is unavailable")
                             })?;
-                        let sensitive = *sensitive || inspector.is_sensitive(name, v);
-                        let value = FlowValue::from_json(v.clone());
+                        let sensitive = *sensitive || inspector.is_sensitive(name, &v);
+                        let value = FlowValue::from_json(v);
                         let value = if sensitive { value.sensitive() } else { value };
                         Ok((name.clone(), value))
                     })

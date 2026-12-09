@@ -8,7 +8,7 @@ pub fn http_step_schema_json() -> Value {
     let expr = json!({"$ref":"#/$defs/httpValueRef"});
     let name = json!({"type":"string","pattern":r"\S"});
     let header_name = json!({"type":"string","pattern":r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"});
-    let jsonpath = json!({"type":"string","pattern":r"^\$(?:\.[^.\[\]*?]+|\[[0-9]+\])*$"});
+    let jsonpath = json!({"type":"string","maxLength":4096,"pattern":r#"^\$(?:\.[^.\[\]*?]+|\[(?:[0-9]+|\*|'(?:[^'\\\r\n]|\\['\\])*'|"(?:[^"\\\r\n]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")\])*$"#});
     // Dynamic references are checked at execution. Literal URL/header values
     // (including the typed encoding) can be checked during authoring.
     let text_field = |literal: &Value| {
@@ -81,6 +81,9 @@ pub fn http_step_schema_json() -> Value {
                 check("header_exists",&[("name",header_name.clone())]),
                 check("header_contains",&[("name",header_name.clone()),("equals",expr.clone())]),
                 check("body_contains",&[("equals",expr.clone())]),
+                check("json",&[("path",jsonpath.clone()),("predicate",json!({"enum":["eq","ne","gt","gte","lt","lte","in","len"]})),("expected",expr.clone())]),
+                check("json",&[("path",jsonpath.clone()),("predicate",json!({"enum":["exists","not_null"]}))]),
+                check("json",&[("path",jsonpath.clone()),("predicate",json!({"const":"matches"})),("pattern",json!({"type":"string","maxLength":4096}))]),
                 check("jsonpath",&[("path",jsonpath.clone()),("equals",expr.clone())])
             ]},
             "httpExport":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{

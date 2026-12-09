@@ -10,12 +10,13 @@ repository.workspace = true
 
 [features]
 default = ["http", "sql"]
-http = ["dep:http-flow", "dep:postman-http"]
+http = ["dep:http-flow", "dep:postman-http", "dep:regex"]
 sql = ["dep:sql-flow"]
 
 [dependencies]
 schemars = { version = "1", optional = true }
 common-flow = { path = "../common-flow" }
+regex = { version = "1", optional = true }
 http-flow = { path = "../http-flow", optional = true }
 postman-http = { path = "../postman-http", optional = true }
 sql-flow = { path = "../sql-flow", optional = true }

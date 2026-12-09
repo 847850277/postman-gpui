@@ -1,6 +1,16 @@
 use super::*;
 
 #[test]
+fn pure_assertions_preserve_yaml_and_read_only_metadata() {
+    let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/assert.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.summary().unwrap().steps[1].request_kind, "assert");
+    doc.compile(&Default::default()).unwrap();
+}
+
+#[test]
 fn group_and_cleanup_have_lossless_read_only_projection() {
     let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/cleanup.flow.yml");
     let snapshot = Snapshot::parse(source).unwrap();

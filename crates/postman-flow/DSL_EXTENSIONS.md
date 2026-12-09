@@ -42,3 +42,73 @@ uncommitted explicit transactions: DSL cleanup does not imply a transaction or
 automatically undo committed SQL writes or HTTP effects. Run finish hooks run
 after DSL cleanup and retain their existing rollback/discard contract. v1 is
 unchanged and rejects v2-only syntax.
+
+## Pure assertions and collection expressions
+
+`{kind: assert, id: invariant, condition: {eq: [{input: expected}, {literal: 7}]}}`
+uses the shared `ConditionExpr`. True succeeds, false fails with
+`AssertionFailed`, and evaluation/type/availability errors fail with
+`AssertionEvaluation`. Short-circuiting and static reference checks are the same
+as `when`; a false assertion is a real failure and participates in loop failure
+capture. CLI and MCP use lazy HTTP clients, so pure flows initialize no client
+and acquire no SQL connection. No scripting or external process is involved.
+
+`{len: EXPR}` counts Unicode scalar values in a string (not grapheme clusters or
+bytes), elements in an array, or keys in an object. Null, booleans, numbers,
+bytes, and timestamps are type errors. A length operand is limited to 1 MiB of
+UTF-8 text or 100000 collection members. `{get: {value: EXPR, path: [items, 0,
+id]}}` traverses object string keys and non-negative array indices. Paths have
+1–64 segments and keys at most 4096 bytes. Missing keys and out-of-range indices
+are unavailable; wrong container types are errors; explicit null stays a value.
+Existing `coalesce` still selects the first successfully resolved candidate,
+including null, and conservatively retains taint from unavailable candidates.
+Expressions are limited to 64 nested levels and 10000 AST nodes. These limits
+do not change legacy calc behavior or its parsing/coercion rules.
+
+## Typed HTTP JSON checks
+
+The seven existing check kinds remain supported. v2 additionally accepts:
+
+```yaml
+checks:
+  - {kind: json, path: '$.items[*].id', predicate: len, expected: {literal: 2}}
+  - {kind: json, path: '$.count', predicate: gte, expected: {literal: 1}}
+  - {kind: json, path: '$.optional', predicate: exists}
+  - {kind: json, path: '$.name', predicate: matches, pattern: '^[a-z]+$'}
+```
+
+`eq/ne/gt/gte/lt/lte/in/len` require `expected`, evaluated in the caller's usual
+input/earlier-output scope. `exists/not_null` take neither operand field.
+`matches` requires a literal `pattern`. No response fields become implicit
+flow inputs. Comparisons preserve numeric/string distinctions, Int/Decimal
+precision, and lexical string ordering. `in` requires an array of at most
+100000 expected values; `len` compares the selected value's length to the
+expected number. `exists` is true for explicit null; `not_null` is false for
+null or a missing path. For wildcards, existence requires at least one match.
+Other missing-path or type errors produce `HttpCheckEvaluation`. False checks
+produce `HttpCheck`. Reports never include raw operands or regex patterns.
+
+Regex uses Rust's bounded automata implementation, with no backreferences,
+lookaround, or unbounded backtracking. Limits: 4096 pattern bytes, 64 pattern
+nesting levels, 1 MiB compiled size, 2 MiB DFA cache, 1 MiB input. Patterns are
+compiled before I/O; regex matches are unanchored unless explicitly anchored.
+
+v2 JSONPath checks and exports accept `$`, dotted keys, non-negative indices,
+bracket-quoted keys (`$['a.b']` or `$["a.b"]`) and `[*]`. Double-quoted keys use
+JSON escapes; single-quoted keys support escaped quote and backslash. Filters,
+recursive descent, slices, unions, and negative indices are rejected. Ordinary
+paths select one value or are missing; any wildcard returns an array, including
+zero/one matches. Missing branches are omitted; object wildcard keys are
+visited lexically. Limits: 4096 path bytes, 64 segments, 100000 visited nodes,
+10000 selected values, 2 MiB selected serialized values, and 8 MiB response text
+for typed checks. Selected values and all derived results retain sensitivity.
+v1 keeps its original JSONPath parser and seven check families unchanged.
+
+## SQL JSON helper boundary
+
+`json_extract`, `json_type`, `json_valid`, `length`, and `char_length` remain in
+the conservative SQL function allowlist; runtime availability depends on the
+selected database dialect. `json_length` (MySQL) and `json_array_length`
+(SQLite) are intentionally deferred and remain rejected, along with arbitrary
+or stateful functions and table functions. Pure JSON response validation belongs
+in the DSL expressions/checks above and requires no database round trip.

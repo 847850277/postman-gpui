@@ -77,6 +77,7 @@ pub struct CompileOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
+    Assert,
     Group,
     Http,
     Sql,

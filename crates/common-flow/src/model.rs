@@ -191,6 +191,7 @@ impl StepDefinition {
 }
 #[derive(Clone)]
 pub enum StepAction {
+    Assert(ConditionExpr),
     Domain(Arc<dyn DomainStep>),
     Group(GroupDefinition),
     ForEach(ForEachDefinition),
@@ -321,6 +322,10 @@ pub struct RunReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlowEvent {
+    AssertionEvaluated {
+        step_id: String,
+        success: bool,
+    },
     GroupStarted {
         step_id: String,
     },

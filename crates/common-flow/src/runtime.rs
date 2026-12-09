@@ -787,6 +787,7 @@ impl Runner {
         }
         sensitive |= !self.context.legacy
             && match &step.action {
+                ActionPlan::Assert(condition) => self.context.condition_sensitive(condition),
                 ActionPlan::Group { .. } => false,
                 ActionPlan::Domain { reads, .. } => reads
                     .values()
@@ -900,6 +901,29 @@ impl Runner {
         deadline: Option<u64>,
     ) -> Result<(), ExecutionError> {
         match &step.action {
+            ActionPlan::Assert(condition) => {
+                let success = condition.evaluate(&self.context).map_err(|_| {
+                    ExecutionError::new(
+                        "AssertionEvaluation",
+                        "assertion expression could not be evaluated",
+                        LoopFinishReason::StepFailed,
+                    )
+                })?;
+                self.emit(FlowEvent::AssertionEvaluated {
+                    step_id: step.id.clone(),
+                    success,
+                })
+                .await;
+                if success {
+                    Ok(())
+                } else {
+                    Err(ExecutionError::new(
+                        "AssertionFailed",
+                        "assertion was false",
+                        LoopFinishReason::StepFailed,
+                    ))
+                }
+            }
             ActionPlan::Group { steps, outputs } => {
                 self.group(step, steps, outputs, sensitive, deadline).await
             }

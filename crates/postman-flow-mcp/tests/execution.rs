@@ -62,6 +62,39 @@ fn args(value: Value) -> RunFlowArguments {
 fn draft(steps: Value) -> Value {
     json!({"schema_version":2,"flow":{"name":"controlled","steps":steps}})
 }
+
+#[tokio::test]
+async fn pure_assertions_run_without_transport_and_have_distinct_failure_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(dir.path(), &json!({}));
+    for (condition, expected) in [
+        (json!({"eq":[{"literal":1},{"literal":1}]}), None),
+        (
+            json!({"eq":[{"literal":1},{"literal":2}]}),
+            Some("AssertionFailed"),
+        ),
+        (
+            json!({"eq":[{"len":{"literal":null}},{"literal":0}]}),
+            Some("AssertionEvaluation"),
+        ),
+    ] {
+        let mock = Script::default();
+        let result=server.run_with_transport(args(json!({"document":draft(json!([{"id":"check","kind":"assert","condition":condition}]))})),mock.clone()).await.unwrap();
+        assert_eq!(mock.calls(), 0);
+        assert_eq!(
+            result.outcome,
+            if expected.is_some() {
+                "failed"
+            } else {
+                "succeeded"
+            }
+        );
+        assert_eq!(
+            result.diagnostics.first().map(|d| d.code.as_str()),
+            expected
+        );
+    }
+}
 fn http(url: &str) -> Value {
     json!({"kind":"http","id":"fetch","method":"GET","url":url})
 }

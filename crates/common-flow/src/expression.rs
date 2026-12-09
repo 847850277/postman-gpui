@@ -15,6 +15,13 @@ pub enum ValueReference {
         name: String,
     },
     Literal(FlowValue),
+    /// Unicode scalar count for strings; element/member count for arrays/objects.
+    Len(Box<ValueReference>),
+    /// Strict typed access. Missing fields/indices are unavailable, explicit null is a value.
+    Get {
+        value: Box<ValueReference>,
+        path: Vec<AccessKey>,
+    },
     Coalesce(Vec<ValueReference>),
     String(TextTemplate),
     Array(Vec<ValueReference>),
@@ -30,6 +37,11 @@ pub enum ValueReference {
     },
 }
 pub type JsonTemplate = ValueReference;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessKey {
+    Field(String),
+    Index(usize),
+}
 impl ValueReference {
     pub fn input(name: impl Into<String>) -> Self {
         Self::Input(name.into())
@@ -127,6 +139,7 @@ pub(crate) struct Analysis {
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
     pub(crate) iteration_failures: bool,
+    pub(crate) nodes: usize,
 }
 impl Analysis {
     fn calc(&mut self, expr: &Expression) {
@@ -166,7 +179,23 @@ impl Analysis {
     }
     pub(crate) fn value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        self.nodes += 1;
+        if !self.legacy && self.nodes > 10_000 {
+            return Err("expression exceeds 10000 nodes".into());
+        }
         match value {
+            ValueReference::Len(value) => self.value(value, depth + 1)?,
+            ValueReference::Get { value, path } => {
+                if path.is_empty()
+                    || path.len() > 64
+                    || path
+                        .iter()
+                        .any(|p| matches!(p,AccessKey::Field(s) if s.len()>4096))
+                {
+                    return Err("access requires 1..=64 bounded path segments".into());
+                }
+                self.value(value, depth + 1)?;
+            }
             ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
             ValueReference::Input(name) => {
                 self.references.insert(Reference::Input(name.clone()));
@@ -187,6 +216,10 @@ impl Analysis {
                     ..Default::default()
                 };
                 inner.value(value, depth)?;
+                self.nodes += inner.nodes;
+                if !self.legacy && self.nodes > 10_000 {
+                    return Err("expression exceeds 10000 nodes".into());
+                }
                 self.scope_depth -= 1;
                 self.sensitive |= inner.sensitive;
                 self.iteration_failures |= inner.iteration_failures;
@@ -232,6 +265,10 @@ impl Analysis {
     }
     pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        self.nodes += 1;
+        if !self.legacy && self.nodes > 10_000 {
+            return Err("expression exceeds 10000 nodes".into());
+        }
         match expr {
             ConditionExpr::Eq(a, b)
             | ConditionExpr::Ne(a, b)
@@ -290,6 +327,37 @@ impl ValueReference {
             analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r))
         };
         let value = match self {
+            Self::Len(value) => {
+                let value = value.evaluate(context)?;
+                let len = match value.value() {
+                    FlowValueKind::String(s) if s.len() <= 1_048_576 => s.chars().count(),
+                    FlowValueKind::Array(v) if v.len() <= 100_000 => v.len(),
+                    FlowValueKind::Object(v) if v.len() <= 100_000 => v.len(),
+                    FlowValueKind::String(_)
+                    | FlowValueKind::Array(_)
+                    | FlowValueKind::Object(_) => {
+                        return Err("length operand exceeds collection budget".into())
+                    }
+                    _ => return Err("len requires a string, array, or object".into()),
+                };
+                FlowValue::from(len as i128).taint(value.is_sensitive())
+            }
+            Self::Get { value, path } => {
+                let root = value.evaluate(context)?;
+                let mut current = &root;
+                for key in path {
+                    current = match (key, current.value()) {
+                        (AccessKey::Field(k), FlowValueKind::Object(v)) => {
+                            v.get(k).ok_or("object field is unavailable")?
+                        }
+                        (AccessKey::Index(i), FlowValueKind::Array(v)) => {
+                            v.get(*i).ok_or("array index is unavailable")?
+                        }
+                        _ => return Err("access path does not match the value type".into()),
+                    };
+                }
+                current.clone().taint(root.is_sensitive())
+            }
             Self::Literal(v) => v.clone(),
             Self::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
             Self::StepOutput { step_id, name } => {

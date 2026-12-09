@@ -54,6 +54,39 @@ fn document(steps: Value) -> Value {
 fn query(text: &str) -> Value {
     json!({"kind":"sql","id":"read","sql":text,"datasource":"db","dialect":"sqlite"})
 }
+
+#[test]
+fn pure_assertions_and_json_checks_are_validated_in_their_selected_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/assert.flow.yml"
+    ))
+    .unwrap();
+    for domains in [
+        DomainSet::NONE,
+        DomainSet::HTTP,
+        DomainSet::SQL,
+        DomainSet::ALL,
+    ] {
+        let host = server(dir.path(), domains);
+        let result = host.validate_flow(source(&draft)).unwrap().0;
+        assert!(result.valid);
+        assert_eq!(result.summary.unwrap().steps[1].request_kind, "assert");
+        let mut invalid = draft.clone();
+        invalid["flow"]["steps"][1]["condition"] =
+            json!({"eq":[{"input":"undeclared"},{"literal":"synthetic-input"}]});
+        let invalid = host.validate_flow(source(&invalid)).unwrap().0;
+        assert!(!invalid.valid);
+        assert!(invalid.diagnostics.iter().any(|d| d.code == "UnknownInput"));
+        let http = document(
+            json!([{"kind":"http","id":"check","method":"GET","url":"https://example.test/","checks":[{"kind":"json","path":"$['items'][*]","predicate":"len","expected":{"literal":2}}]}]),
+        );
+        assert_eq!(
+            host.validate_flow(source(&http)).unwrap().0.valid,
+            domains.http
+        );
+    }
+}
 fn args(path: &str, draft: &Value) -> Parameters<CreateFlowArguments> {
     Parameters(CreateFlowArguments {
         path: path.into(),

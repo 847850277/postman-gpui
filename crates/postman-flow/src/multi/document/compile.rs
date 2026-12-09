@@ -235,6 +235,9 @@ impl Compiler {
     fn step(&mut self, step: Step, at: &Location) -> Result<StepDefinition, FlowProblem> {
         let id = step.id;
         let (kind, limit, action) = match step.action {
+            Action::Assert { condition } => {
+                (StepKind::Assert, None, StepAction::Assert(condition.into()))
+            }
             Action::Group { steps, exports } => (
                 StepKind::Group,
                 None,
