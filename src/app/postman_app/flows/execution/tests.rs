@@ -99,6 +99,9 @@ async fn finish(receiver: &mut mpsc::Receiver<Message>, run: &mut Run) -> Vec<St
                     text.push(event.message);
                 }
             }
+            Message::Classification { id, kind, value } => {
+                text.push(run.classify(&id, kind, value).message);
+            }
             Message::Tick => {}
             Message::Outputs(values, count) => {
                 run.output_count = count;

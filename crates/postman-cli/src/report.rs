@@ -11,6 +11,8 @@ use serde::{Serialize, Serializer};
 pub struct RunReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outcome: Option<kernel::RunOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<kernel::OutcomeReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<StepSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -40,6 +42,8 @@ pub struct StepSummary {
     pub kind: StepKind,
     pub status: StepStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<kernel::StepClassification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<postman_flow::multi::SourceLocation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loop_path: Vec<LoopIteration>,
@@ -50,12 +54,18 @@ pub struct StepSummary {
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Succeeded,
+    Blocked,
+    Xfail,
+    Xpass,
+    Cancelled,
     Failed,
     Skipped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RequestReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<kernel::StepClassificationKind>,
     pub name: String,
     pub success: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -92,6 +102,8 @@ pub struct LoopIteration {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationReport {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub blocked: bool,
     pub iteration: usize,
     pub success: bool,
     /// Body execution time, excluding the following polling wait.
@@ -106,6 +118,8 @@ pub struct IterationReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoopReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<kernel::StepClassificationKind>,
     pub step_id: String,
     pub name: String,
     #[serde(serialize_with = "serialize_loop_kind")]
@@ -129,7 +143,15 @@ impl LoopReport {
     }
 
     pub fn summary(&self) -> String {
-        let marker = if self.skipped {
+        let marker = if self.classification.is_some_and(|c| {
+            matches!(
+                c,
+                kernel::StepClassificationKind::Blocked
+                    | kernel::StepClassificationKind::SkippedPrecondition
+            )
+        }) {
+            "BLOCKED"
+        } else if self.skipped {
             "SKIPPED"
         } else if self.success {
             "PASS"
@@ -235,6 +257,7 @@ fn serialize_loop_kind<S: Serializer>(kind: &LoopKind, serializer: S) -> Result<
 fn loop_reason_name(reason: LoopFinishReason) -> &'static str {
     match reason {
         LoopFinishReason::Completed => "completed",
+        LoopFinishReason::Blocked => "blocked",
         LoopFinishReason::ConditionMet => "condition_met",
         LoopFinishReason::FailureCondition => "failure_condition",
         LoopFinishReason::MaxIterations => "max_iterations",
@@ -297,6 +320,7 @@ impl ReportBuilder {
             step_id: id.to_owned(),
             kind: self.steps[id].kind,
             status,
+            classification: None,
             source: self.steps[id].source.clone(),
             loop_path: path,
             group_path: self.groups.clone(),
@@ -316,6 +340,71 @@ impl ReportBuilder {
             )
         };
         let projected = match event {
+            E::StepClassified { classification } => {
+                use kernel::StepClassificationKind as C;
+                let kind = classification.outcome;
+                if let Some(step) = self
+                    .report
+                    .steps
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.step_id == classification.step_id)
+                {
+                    step.status = match kind {
+                        C::Passed => StepStatus::Succeeded,
+                        C::Failed => StepStatus::Failed,
+                        C::Skipped => StepStatus::Skipped,
+                        C::Blocked | C::SkippedPrecondition => StepStatus::Blocked,
+                        C::Xfail => StepStatus::Xfail,
+                        C::Xpass => StepStatus::Xpass,
+                        C::Cancelled => StepStatus::Cancelled,
+                    };
+                    step.classification = Some(classification.as_ref().clone());
+                }
+                let accepted = matches!(kind, C::Passed | C::Xfail | C::Xpass | C::Skipped);
+                let name = step_name(
+                    &classification.step_id,
+                    &self.steps[&classification.step_id].name,
+                );
+                if let Some(request) = self
+                    .report
+                    .requests
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.name == name)
+                {
+                    request.classification = Some(kind);
+                    request.success = accepted;
+                    if matches!(kind, C::Blocked | C::SkippedPrecondition) {
+                        request.error = classification.reason.clone();
+                    }
+                }
+                if let Some(report) = self
+                    .report
+                    .loops
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.step_id == classification.step_id)
+                {
+                    report.classification = Some(kind);
+                    report.success = accepted;
+                }
+                if matches!(kind, C::Blocked | C::SkippedPrecondition) {
+                    for location in &classification.iteration {
+                        if let Some(index) = self.active_loop(&location.step_id) {
+                            if let Some(iteration) = self.report.loops
+                                [self.active_loops[index].report_index]
+                                .iterations
+                                .last_mut()
+                            {
+                                iteration.blocked = true;
+                                iteration.success = false;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             E::AssertionEvaluated { .. } => return,
             E::GroupStarted { step_id } => {
                 self.groups.push(step_id);
@@ -433,6 +522,7 @@ impl ReportBuilder {
             } => {
                 let reason = match reason {
                     kernel::LoopFinishReason::Completed => LoopFinishReason::Completed,
+                    kernel::LoopFinishReason::Blocked => LoopFinishReason::Blocked,
                     kernel::LoopFinishReason::ConditionMet => LoopFinishReason::ConditionMet,
                     kernel::LoopFinishReason::FailureCondition => {
                         LoopFinishReason::FailureCondition
@@ -460,6 +550,7 @@ impl ReportBuilder {
                 self.report.success = report.outcome == kernel::RunOutcome::Succeeded;
                 self.report.outcome = Some(report.outcome);
                 self.report.failures = report.failures;
+                self.report.outcomes = report.outcomes;
                 for (name, value) in report.outputs {
                     if value.is_sensitive() {
                         self.report.redacted_outputs.push(name.clone());
@@ -514,6 +605,7 @@ impl ReportBuilder {
 
     fn new_loop(&mut self, id: String, name: String, kind: LoopKind, limit: usize) -> usize {
         let report = LoopReport {
+            classification: None,
             name: step_name(&id, &name),
             step_id: id,
             kind,
@@ -535,6 +627,7 @@ impl ReportBuilder {
 
     fn new_request(&self, id: &str, name: &str) -> RequestReport {
         RequestReport {
+            classification: None,
             name: step_name(id, name),
             success: false,
             skipped: false,
@@ -652,6 +745,7 @@ impl ReportBuilder {
                     active.iteration_started_at = Some(Instant::now());
                     let report = &mut self.report.loops[active.report_index];
                     report.iterations.push(IterationReport {
+                        blocked: false,
                         iteration: index + 1,
                         success: false,
                         elapsed_ms: 0,
@@ -684,7 +778,7 @@ impl ReportBuilder {
                     {
                         iteration.elapsed_ms = elapsed;
                         match outcome {
-                            StepOutcome::Succeeded => iteration.success = true,
+                            StepOutcome::Succeeded => iteration.success = !iteration.blocked,
                             StepOutcome::Failed { message } => iteration.error = Some(message),
                         }
                     }

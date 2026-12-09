@@ -711,3 +711,53 @@ async fn module_execution_returns_source_identity_and_only_protected_values() {
     let text = serde_json::to_string(&result).unwrap();
     assert!(!text.contains("synthetic module") && !text.contains("synthetic%20module"));
 }
+
+#[tokio::test]
+async fn classifications_retain_counts_reasons_and_original_failures_without_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = configured(dir.path(), &json!({}));
+    let doc: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/outcomes.flow.yml"
+    ))
+    .unwrap();
+    for (ready, actual, kind) in [
+        (false, 1, "blocked"),
+        (true, 1, "xfail"),
+        (true, 2, "xpass"),
+    ] {
+        let mock = Script::default();
+        let result = host
+            .run_with_transport(
+                args(json!({"document":doc,"inputs":{"ready":ready,"actual":actual}})),
+                mock.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mock.calls(), 0);
+        let v = serde_json::to_value(&result).unwrap();
+        assert_eq!(v["outcomes"]["counts"][kind], 1);
+        if ready {
+            assert_eq!(v["steps"][0]["outcome"], kind);
+            assert_eq!(
+                v["steps"][0]["classification"]["known_issue"]["reference"],
+                "#123"
+            );
+            assert_eq!(v["cleanup"][0]["success"], true);
+        } else {
+            assert_eq!(result.outcome, "blocked");
+            assert!(result.outputs.is_empty() && result.cleanup.is_empty());
+            assert_eq!(
+                v["steps"][0]["classification"]["reason"],
+                "Required sample is available"
+            );
+        }
+    }
+    let secret = "synthetic-outcome-secret";
+    let doc = json!({"schema_version":2,"flow":{"name":"Redaction","inputs":[{"name":"credential","default":secret,"sensitive":true}],"steps":[{"id":"check","kind":"assert","condition":{"eq":[{"input":"credential"},{"literal":"different"}]},"known_issue":{"reference":secret,"reason":secret,"expected":{"code":"AssertionFailed","assertions":["condition"]}}}]}});
+    let result = host
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&result).unwrap().contains(secret));
+    assert!(!format!("{result:?}").contains(secret));
+}

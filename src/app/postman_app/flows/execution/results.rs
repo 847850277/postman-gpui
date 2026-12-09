@@ -186,6 +186,7 @@ impl Node {
 }
 #[derive(Clone, Default)]
 pub(in super::super) struct Results {
+    classified_target: Option<(String, Option<usize>)>,
     pub nodes: Vec<Arc<Node>>,
     pub roots: Vec<usize>,
     pub total_rows: usize,
@@ -229,6 +230,31 @@ impl Results {
             .copied()
             .flatten()
             .map(|id| self.nodes[id].owner.as_str())
+    }
+    pub fn classify(&mut self, id: &str, status: Status, value: InspectionValue) {
+        let target = self
+            .classified_target
+            .take()
+            .filter(|(step, _)| step == id)
+            .and_then(|(_, node)| node);
+        let retain = self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
+        if let Some(n) = self.node(target) {
+            n.status = status;
+            n.detail = status.label().into();
+            n.value_count += 1;
+            if retain && n.values.len() < MAX_VALUES {
+                n.values.push(NamedValue {
+                    name: "Classification".into(),
+                    value: value.clone(),
+                });
+                self.value_bytes += value.retained_byte_len();
+            }
+        }
+        if status == Status::Blocked {
+            for node in self.loops.iter().filter_map(|frame| frame.iteration) {
+                Arc::make_mut(&mut self.nodes[node]).status = Status::Blocked;
+            }
+        }
     }
     pub fn diagnostic(&mut self, code: &str, value: InspectionValue) {
         let active = if self.active.is_empty() {
@@ -441,6 +467,7 @@ impl Results {
             }
             FlowEvent::StepSkipped { step_id, .. } => {
                 let id = self.ensure_step(step_id);
+                self.classified_target = Some((step_id.clone(), id));
                 if let Some(n) = self.node(id) {
                     n.status = Status::Skipped;
                     n.detail = "Run condition was false; step not executed.".into();
@@ -520,9 +547,18 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::StepFinished { outcome, .. } => {
+            FlowEvent::StepFinished { step_id, outcome } => {
+                self.classified_target = Some((step_id.clone(), active));
                 if let Some(n) = self.node(active) {
-                    n.finish(outcome_status(outcome), observed);
+                    n.finish(
+                        if n.status == Status::Blocked && matches!(outcome, StepOutcome::Succeeded)
+                        {
+                            Status::Blocked
+                        } else {
+                            outcome_status(outcome)
+                        },
+                        observed,
+                    );
                     if let StepOutcome::Failed { message } = outcome {
                         if n.detail.is_empty() {
                             n.detail = failure_summary(message).into();
@@ -576,7 +612,15 @@ impl Results {
             FlowEvent::IterationFinished { outcome, .. } => {
                 let id = self.loops.last().and_then(|f| f.iteration);
                 if let Some(n) = self.node(id) {
-                    n.finish(outcome_status(outcome), observed);
+                    n.finish(
+                        if n.status == Status::Blocked && matches!(outcome, StepOutcome::Succeeded)
+                        {
+                            Status::Blocked
+                        } else {
+                            outcome_status(outcome)
+                        },
+                        observed,
+                    );
                 }
                 if let Some(frame) = self.loops.last_mut() {
                     frame.iteration = None;

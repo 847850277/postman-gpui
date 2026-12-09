@@ -63,7 +63,7 @@ impl Runner {
                 self.failure(
                     FailureOrigin::Cleanup,
                     id,
-                    error.clone(),
+                    error.as_ref().clone(),
                     self.context.control_sensitive,
                 );
             }
@@ -108,6 +108,7 @@ impl Runner {
         };
         let outer = self.context.clone();
         let failure_start = self.failures.len();
+        let blocked_start = self.blocked;
         let mut boundary = Ok(());
         if let Some(inputs) = inputs {
             let mut values = BTreeMap::new();
@@ -138,6 +139,7 @@ impl Runner {
             self.context.inputs = values;
             self.context.outputs.clear();
             self.context.sensitive_steps.clear();
+            self.context.blocked_steps.clear();
             self.context.failures.clear();
         }
         self.context.control_sensitive |= sensitive;
@@ -152,7 +154,7 @@ impl Runner {
             boundary
         };
         let mut exports = BTreeMap::new();
-        if result.is_ok() {
+        if result.is_ok() && self.blocked == blocked_start {
             for (output, taint) in outputs {
                 match output.value.evaluate(&self.context) {
                     Ok(value)
@@ -219,7 +221,7 @@ impl Runner {
                 .failures
                 .extend_from_slice(&self.failures[failure_start..]);
         }
-        if result.is_ok() {
+        if result.is_ok() && self.blocked == blocked_start {
             for (name, value) in exports {
                 self.redactor.remember(&value);
                 self.context

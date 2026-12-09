@@ -319,6 +319,15 @@ impl CompiledQuery {
     }
 }
 impl StepExecutor for CompiledQuery {
+    fn assertion_contracts(&self) -> BTreeMap<String, String> {
+        self.definition
+            .assertions
+            .iter()
+            .enumerate()
+            .map(|(index, _)| (format!("assertions[{index}]"), "SqlAssertion".into()))
+            .collect()
+    }
+
     fn lazy_reads(&self) -> bool {
         true
     }

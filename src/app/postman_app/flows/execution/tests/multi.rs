@@ -465,3 +465,92 @@ async fn expanded_calls_project_readonly_children_and_safe_source_metadata() {
         .unwrap_or_default()
         .contains("synthetic"));
 }
+
+#[tokio::test]
+async fn classifications_project_blocking_expected_failures_counts_and_redacted_metadata() {
+    for (ready, actual, expected) in [
+        (false, 1, Status::Blocked),
+        (true, 1, Status::Xfail),
+        (true, 2, Status::Xpass),
+    ] {
+        let doc = m::parse_document(include_str!(
+            "../../../../../../crates/postman-flow/tests/fixtures/outcomes.flow.yml"
+        ))
+        .unwrap();
+        let mut run = Run::from_summary(1, 0, &doc.summary());
+        let transport = controlled(Ok(HttpResponse::new(200, vec![], "".into())), false);
+        let requests = transport.requests.clone();
+        let (sender, mut receiver) = mpsc::channel(64);
+        let (_cancel, cancelled) = oneshot::channel();
+        let session = MultiSession {
+            inputs: BTreeMap::from([
+                ("ready".into(), postman_flow::kernel::FlowValue::from(ready)),
+                (
+                    "actual".into(),
+                    postman_flow::kernel::FlowValue::from(actual as i128),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let worker = tokio::spawn(drive(
+            doc.compile(&Default::default()).unwrap(),
+            transport,
+            session,
+            cancelled,
+            sender,
+        ));
+        finish(&mut receiver, &mut run).await;
+        worker.await.unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            run.status,
+            if ready {
+                Status::Succeeded
+            } else {
+                Status::Blocked
+            }
+        );
+        assert!(
+            run.results
+                .nodes
+                .iter()
+                .any(|n| n.step == if ready { "contract" } else { "scenario" }
+                    && n.status == expected)
+        );
+        let counts = run.outcome_counts.as_ref().unwrap();
+        assert_eq!(counts.blocked, usize::from(!ready));
+        assert_eq!(counts.xfail, usize::from(ready && actual == 1));
+        assert_eq!(counts.xpass, usize::from(ready && actual == 2));
+        assert!(run.label(0).contains("blocked="));
+    }
+    let secret = "synthetic-desktop-outcome-secret";
+    let doc=m::parse_document(&json!({"schema_version":2,"flow":{"name":"Redacted","inputs":[{"name":"credential","sensitive":true,"default":secret}],"steps":[{"id":"check","kind":"assert","condition":{"eq":[{"input":"credential"},{"literal":"other"}]},"known_issue":{"reference":secret,"reason":secret,"expected":{"code":"AssertionFailed","assertions":["condition"]}}}]}}).to_string()).unwrap();
+    let mut run = Run::from_summary(2, 0, &doc.summary());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        doc.compile(&Default::default()).unwrap(),
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    let logs = finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert!(!logs.join("\n").contains(secret));
+    let node = run
+        .results
+        .nodes
+        .iter()
+        .find(|n| n.step == "check")
+        .unwrap();
+    assert_eq!(node.status, Status::Xfail);
+    let value = node
+        .values
+        .iter()
+        .find(|v| v.name == "Classification")
+        .unwrap();
+    assert!(!serde_json::to_string(&value.value.value())
+        .unwrap()
+        .contains(secret));
+}

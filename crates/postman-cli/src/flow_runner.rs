@@ -123,7 +123,20 @@ pub async fn run_compiled_flow<T: HttpTransport>(
         }
     }
     let mut report = report.finish();
+    let redact = |s: &mut String| {
+        if events.is_sensitive_output("", &Value::String(s.clone())) {
+            *s = "[REDACTED]".into();
+        }
+    };
+    if let Some(outcomes) = &mut report.outcomes {
+        for c in &mut outcomes.steps {
+            c.redact_labels(redact);
+        }
+    }
     for step in &mut report.steps {
+        if let Some(c) = &mut step.classification {
+            c.redact_labels(redact);
+        }
         if let Some(source) = &mut step.source {
             source.redact_labels(|s| {
                 if events.is_sensitive_output("", &Value::String(s.clone())) {

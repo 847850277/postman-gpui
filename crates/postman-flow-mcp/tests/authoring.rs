@@ -448,3 +448,40 @@ fn module_validation_uses_host_root_and_keeps_declarations_lossless() {
         assert_eq!(result.diagnostics[0].code, "ModuleRead");
     }
 }
+
+#[test]
+fn outcome_annotations_share_domain_closed_schema_validation_and_safe_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/outcomes.flow.yml"
+    ))
+    .unwrap();
+    for domains in [
+        DomainSet::NONE,
+        DomainSet::HTTP,
+        DomainSet::SQL,
+        DomainSet::ALL,
+    ] {
+        let host = server(dir.path(), domains);
+        let valid = host.validate_flow(source(&draft)).unwrap().0;
+        assert!(valid.valid, "{:?}", valid.diagnostics);
+        assert!(valid.summary.unwrap().steps[0].conditional);
+        let schema = host
+            .get_dsl_schema(Parameters(SchemaArguments {
+                schema_version: Some(2),
+                domains: None,
+            }))
+            .unwrap()
+            .0
+            .schema;
+        assert_eq!(schema, multi::multi_flow_schema_json(domains));
+        let mut bad = draft.clone();
+        bad["flow"]["steps"][0]["steps"][0]["known_issue"]["expected"]["assertions"] =
+            json!(["synthetic-invalid-reference"]);
+        let result = host.validate_flow(source(&bad)).unwrap().0;
+        assert!(!result.valid);
+        let text = serde_json::to_string(&result).unwrap();
+        assert!(text.contains("InvalidClassification"));
+        assert!(!text.contains("synthetic-invalid-reference"));
+    }
+}

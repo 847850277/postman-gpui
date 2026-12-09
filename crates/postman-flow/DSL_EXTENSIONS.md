@@ -244,3 +244,89 @@ inline drafts and saved paths. Flow Studio uses the saved entry's parent, retain
 module YAML losslessly, and projects calls/expanded children as read-only results.
 A dependency edit or removal cannot alter an already compiled plan. Single-file
 v1 and v2 documents retain their existing semantics.
+
+## Preconditions and known assertion failures (v2)
+
+Use `when` for optional branching, `precondition` for a required scenario that
+cannot run, a plain `assert` for an invariant, and `known_issue` for a narrowly
+identified assertion defect. The original assertion remains unchanged.
+
+```yaml
+precondition:
+  condition: {eq: [{input: ready}, {literal: true}]}
+  reason: Required sample is available
+known_issue:
+  reference: '#123'
+  reason: Tracked contract mismatch
+  expected: {code: AssertionFailed, assertions: [condition]}
+```
+
+Preconditions are supported on every v2 step, including loops, groups and subflow
+calls. Wrap the scenario in an outer group for a flow-wide prerequisite. `when`
+is evaluated before the precondition. A false precondition produces
+`skipped_precondition`, counted as `blocked`. It performs no protected action,
+publishes no outputs, and does not enter that step's cleanup scope. Cleanup of
+already entered enclosing scopes still runs. An invalid expression is a
+`PreconditionEvaluation` failure, not a skip. Reasons are nonempty, at most 1,024
+bytes and contain no control characters.
+
+Any reference to a blocked output blocks a dependent step, including references
+inside `coalesce` fallbacks. Independent steps can continue. A group/subflow with
+blocked descendants suppresses all its exports; a for-each loop continues its
+bounded iterations but suppresses its collections. A repeat-until loop stops
+without evaluating conditions/carry that may depend on blocked work. Containers
+are classified `blocked`; a run with blocked work and no real failures has outcome
+`blocked` and no final outputs. Real errors and cancellation take precedence over
+blocking. A blocked cleanup step additionally records `CleanupBlocked`, so cleanup
+cannot be reported as successful when required cleanup work did not run.
+
+`known_issue` is the sole canonical annotation (`xfail` is an outcome, not a DSL
+alias). It is supported on leaf `assert`, HTTP response-check and SQL assertion
+steps, not containers, transaction steps or cleanup. A nonempty reference (up to
+512 bytes) and reason are required. The expected signature is one exact failure
+code and 1–32 unique assertion IDs on that leaf:
+
+| Step | Code | Assertion IDs |
+| --- | --- | --- |
+| Pure assert | `AssertionFailed` | `condition` |
+| HTTP response checks | `HttpCheck` | `checks[0]`, `checks[1]`, … |
+| SQL result assertions | `SqlAssertion` | `assertions[0]`, `assertions[1]`, … |
+
+All failing assertion IDs must match the declared set; extra/different failures
+remain real failures. IDs are zero-based definition positions. Expected transport
+error checks are not eligible assertion signatures and retain their old behavior.
+There is no message/regex/catch-all matching. Unknown IDs, wrong codes, duplicate
+IDs and ambiguous aliases fail before execution with safe diagnostics.
+
+A matching assertion failure becomes `xfail`, retaining its redacted original
+failure identity. A passing annotated assertion becomes `xpass`: remove the
+annotation once the upstream defect is fixed. Expression, export, transport,
+configuration, timeout and cancellation errors cannot match an assertion
+signature. Blocked or cancelled steps have neither XFAIL nor XPASS. Cleanup always
+runs; an independent cleanup failure keeps the step failed even if its nested
+`known_issue.outcome` records a matched body failure. No outputs escape a failed
+or XFAIL leaf. Required references to unavailable XFAIL outputs follow ordinary
+unavailable-output error rules. SQL transaction guards count original failures,
+including XFAIL, and will not commit a failed transaction.
+
+Kernel `StepClassified` events and the optional `outcomes` report carry the primary
+classification, iteration path, reason, defect metadata and original failure.
+Counts cover every classified step occurrence, including containers and cleanup;
+they are not counts of scenarios. The categories are pass, fail, blocked, ordinary
+skip, xfail, xpass and cancelled. A mixed `on_error: continue` loop retains real
+failures and finishes `completed_with_errors`; its container classification is
+`failed` when any unexpected descendant failure remains. Matched failures are removed from
+ordinary unhandled/iteration failures and retained in structured classifications.
+Unexecuted fail-fast tail steps are not counted. Unannotated documents omit these
+new fields/events and retain their existing report and exit behavior.
+
+CLI text and JSON expose classifications and counts. The default policy returns
+nonzero for blocked, cancelled or unexpected failures, accepts XFAIL, and reports
+XPASS without failing. `postman-g run … --strict` also returns nonzero for XPASS.
+Strictness affects the suite/exit policy, not the underlying execution outcome.
+MCP authoring uses the same schema/compiler and its run projection retains the
+same structured results. Flow Studio retains annotated YAML losslessly and shows
+read-only statuses, counts and bounded classification details. Sensitive predicate
+operands, reasons, defect references, matching details and original messages are
+masked; no raw comparison operands are attached to reports. There is no defect
+tracker synchronization or automatic annotation removal.

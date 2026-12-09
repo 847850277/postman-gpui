@@ -460,6 +460,11 @@ impl Compiler {
             id,
             name,
             when: step.when.map(|c| self.condition(c)),
+            precondition: step.precondition.map(|p| core::Precondition {
+                condition: self.condition(p.condition),
+                reason: p.reason,
+            }),
+            known_issue: step.known_issue,
             action,
         })
     }

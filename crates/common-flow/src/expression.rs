@@ -149,6 +149,7 @@ pub(crate) struct Analysis {
     pub(crate) scope_depth: usize,
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
+    pub sensitive_literals: Vec<FlowValue>,
     pub(crate) iteration_failures: bool,
     pub(crate) nodes: usize,
 }
@@ -209,7 +210,12 @@ impl Analysis {
                 }
                 self.value(value, depth + 1)?;
             }
-            ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
+            ValueReference::Literal(value) => {
+                self.sensitive |= value.is_sensitive();
+                if value.is_sensitive() {
+                    self.sensitive_literals.push(value.clone());
+                }
+            }
             ValueReference::Input(name) => {
                 self.references.insert(Reference::Input(name.clone()));
             }
@@ -235,6 +241,7 @@ impl Analysis {
                 }
                 self.scope_depth -= 1;
                 self.sensitive |= inner.sensitive;
+                self.sensitive_literals.extend(inner.sensitive_literals);
                 self.iteration_failures |= inner.iteration_failures;
                 for reference in inner.references {
                     match &reference {

@@ -608,3 +608,31 @@ fn unused_imported_definitions_are_checked_before_execution() {
         "imports.shared"
     );
 }
+
+#[tokio::test]
+async fn subflow_preconditions_and_known_assertions_keep_local_scope_and_qualified_results() {
+    let mut body = module();
+    body["flow"]["steps"][0]["precondition"] = json!({"condition":{"gte":[{"input":"value"},{"literal":8}]},"reason":"Required local sample"});
+    let (report, _) = run(
+        compile(&entry(), &memory(body)).unwrap(),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(report.outcome, k::RunOutcome::Blocked);
+    assert!(report.outputs.is_empty() && report.failures.is_empty());
+    let outcomes = report.outcomes.unwrap();
+    assert_eq!(outcomes.counts.blocked, 2);
+    assert!(outcomes.steps.iter().any(|s| s.step_id == "first::check"
+        && s.outcome == k::StepClassificationKind::SkippedPrecondition));
+    let mut body = module();
+    body["flow"]["steps"][0]["condition"] = json!({"lt":[{"input":"value"},{"literal":0}]});
+    body["flow"]["steps"][0]["known_issue"] = json!({"reference":"#123","reason":"Tracked local contract","expected":{"code":"AssertionFailed","assertions":["condition"]}});
+    let (report, _) = run(
+        compile(&entry(), &memory(body)).unwrap(),
+        Default::default(),
+    )
+    .await;
+    assert_eq!(report.outcome, k::RunOutcome::Succeeded);
+    assert_eq!(report.outcomes.unwrap().counts.xfail, 2);
+    assert_eq!(report.outputs["second"].to_json(), json!(9));
+}

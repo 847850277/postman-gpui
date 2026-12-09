@@ -1,3 +1,4 @@
+mod outcomes;
 use crate::{
     expression::{Analysis, Reference},
     inspection::sensitive_name,
@@ -68,6 +69,8 @@ struct Scope {
 #[derive(Default)]
 struct Compiler {
     legacy: bool,
+    classifications: bool,
+    cleanup_depth: usize,
     errors: Vec<Diagnostic>,
     ids: BTreeSet<String>,
     count: usize,
@@ -153,6 +156,7 @@ fn compile(
     if c.errors.is_empty() {
         Ok(FlowPlan {
             legacy,
+            classifications: c.classifications,
             name: source.name.clone(),
             inputs: source.inputs.clone(),
             steps,
@@ -185,7 +189,9 @@ impl Compiler {
                 );
             }
             let mut scope = scope.clone();
+            self.cleanup_depth += 1;
             let mut steps = self.steps(&source.steps, &mut scope, &at.child("steps"), depth, taint);
+            self.cleanup_depth -= 1;
             if self.errors.is_empty() {
                 refresh_steps(&mut steps, &mut scope, taint);
             }
@@ -411,6 +417,13 @@ impl Compiler {
                 self.duplicate(&at.child("id"));
             }
             let mut taint = parent_taint;
+            if let Some(precondition) = &step.precondition {
+                taint |= self.condition(
+                    &precondition.condition,
+                    scope,
+                    &at.child("precondition.condition"),
+                );
+            }
             if let Some(when) = &step.when {
                 taint |= self.condition(when, scope, &at.child("when"));
             }
@@ -653,6 +666,7 @@ impl Compiler {
                     }
                 }
             };
+            self.classifications(step, &action, &at);
             let finally = self.cleanup(
                 step.finally.as_ref(),
                 cleanup_scope.as_ref().unwrap_or(scope),
@@ -661,6 +675,8 @@ impl Compiler {
                 taint,
             );
             plans.push(Arc::new(StepPlan {
+                precondition: step.precondition.clone(),
+                known_issue: step.known_issue.clone(),
                 id: step.id.clone(),
                 when: step.when.clone(),
                 sensitive: taint,
@@ -704,6 +720,11 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
     for step in steps {
         let step = Arc::make_mut(step);
         let mut taint = parent || step.sensitive;
+        if let Some(precondition) = &step.precondition {
+            let mut analysis = Analysis::default();
+            let _ = analysis.condition(&precondition.condition, 0);
+            taint |= analyzed_sensitive(analysis, scope);
+        }
         if let Some(condition) = &step.when {
             let mut analysis = Analysis::default();
             let _ = analysis.condition(condition, 0);

@@ -29,6 +29,11 @@ pub struct StepContract {
     pub executor: Arc<dyn StepExecutor>,
 }
 pub trait StepExecutor: Send + Sync {
+    /// Stable assertion ID -> failure code. Only declared assertion failures can
+    /// satisfy an expected-failure annotation; operational errors remain failures.
+    fn assertion_contracts(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
     /// Defer declared expression resolution until `StepContext::resolve` is called.
     /// Useful for checks and protocol parameters whose evaluation is conditional.
     fn lazy_reads(&self) -> bool {
@@ -72,6 +77,7 @@ impl StepContext<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepErrorKind {
     Failure,
+    Assertion,
     /// A domain timeout. It ends the loop only if its deadline has elapsed.
     Timeout,
     Cancelled,
@@ -79,6 +85,7 @@ pub enum StepErrorKind {
 #[derive(Clone)]
 pub struct StepError {
     pub kind: StepErrorKind,
+    pub assertions: Box<[String]>,
     pub code: String,
     pub message: FlowValue,
 }
@@ -86,16 +93,30 @@ impl StepError {
     pub fn new(code: impl Into<String>, message: impl Into<FlowValue>) -> Self {
         Self {
             kind: StepErrorKind::Failure,
+            assertions: Box::default(),
             code: code.into(),
             message: message.into(),
         }
     }
 }
 impl StepError {
+    pub fn assertion(
+        code: impl Into<String>,
+        assertions: Vec<String>,
+        message: impl Into<FlowValue>,
+    ) -> Self {
+        Self {
+            kind: StepErrorKind::Assertion,
+            assertions: assertions.into_boxed_slice(),
+            code: code.into(),
+            message: message.into(),
+        }
+    }
     /// Domain-requested cancellation unwinds all loops, including Continue bodies.
     pub fn cancelled() -> Self {
         Self {
             kind: StepErrorKind::Cancelled,
+            assertions: Box::default(),
             code: "Cancelled".into(),
             message: "step cancelled".into(),
         }
@@ -167,6 +188,8 @@ impl FlowDefinition {
 }
 #[derive(Clone)]
 pub struct StepDefinition {
+    pub precondition: Option<crate::Precondition>,
+    pub known_issue: Option<crate::KnownIssue>,
     pub id: String,
     pub name: String,
     pub when: Option<ConditionExpr>,
@@ -177,6 +200,8 @@ impl StepDefinition {
     pub fn new(id: impl Into<String>, action: StepAction) -> Self {
         let id = id.into();
         Self {
+            precondition: None,
+            known_issue: None,
             name: id.clone(),
             id,
             when: None,
@@ -262,6 +287,7 @@ pub struct RepeatUntilDefinition {
 #[serde(rename_all = "snake_case")]
 pub enum RunOutcome {
     Succeeded,
+    Blocked,
     CompletedWithErrors,
     Failed,
     Cancelled,
@@ -276,6 +302,7 @@ pub enum LoopKind {
 #[serde(rename_all = "snake_case")]
 pub enum LoopFinishReason {
     Completed,
+    Blocked,
     ConditionMet,
     FailureCondition,
     MaxIterations,
@@ -314,6 +341,8 @@ pub struct IterationFailure {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcomes: Option<crate::OutcomeReport>,
     pub outcome: RunOutcome,
     pub outputs: FlowOutputs,
     /// Includes all failures, including ones handled by on_error: continue.
@@ -323,6 +352,9 @@ pub struct RunReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlowEvent {
+    StepClassified {
+        classification: Box<crate::StepClassification>,
+    },
     AssertionEvaluated {
         step_id: String,
         success: bool,

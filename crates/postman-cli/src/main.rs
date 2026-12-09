@@ -17,7 +17,7 @@ use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::LazyRequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [--strict] [-v|--verbose]";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
@@ -30,6 +30,7 @@ struct RunArguments {
     json: bool,
     check: bool,
     verbose: bool,
+    strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -209,7 +210,15 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     }
     let report = SuiteReport {
         schema_version: 1,
-        success: reports.iter().all(|file| file.report.success),
+        success: reports.iter().all(|file| {
+            file.report.success
+                && (!arguments.strict
+                    || file
+                        .report
+                        .outcomes
+                        .as_ref()
+                        .is_none_or(|o| o.counts.xpass == 0))
+        }),
         files: reports,
     };
 
@@ -290,10 +299,12 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut configs = Vec::new();
     let mut profiles = Vec::new();
     let mut verbose = false;
+    let mut strict = false;
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "-v" | "--verbose" => verbose = true,
+            "--strict" => strict = true,
             "--var" | "--input" => {
                 let assignment = arguments
                     .next()
@@ -362,6 +373,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         json,
         check,
         verbose,
+        strict,
     })
 }
 
@@ -439,7 +451,19 @@ fn print_human_report(report: &SuiteReport) {
     for file in &report.files {
         println!("\n==> {}", file.path);
         for request in &file.report.requests {
-            let marker = if request.skipped {
+            let marker = if let Some(c) = request.classification {
+                match c {
+                    postman_flow::kernel::StepClassificationKind::Blocked
+                    | postman_flow::kernel::StepClassificationKind::SkippedPrecondition => {
+                        "BLOCKED"
+                    }
+                    postman_flow::kernel::StepClassificationKind::Xfail => "XFAIL",
+                    postman_flow::kernel::StepClassificationKind::Xpass => "XPASS",
+                    _ if request.skipped => "SKIPPED",
+                    _ if request.success => "PASS",
+                    _ => "FAIL",
+                }
+            } else if request.skipped {
                 "SKIPPED"
             } else if request.success {
                 "PASS"
@@ -472,7 +496,13 @@ fn print_human_report(report: &SuiteReport) {
         for loop_report in &file.report.loops {
             println!("{}", loop_report.summary());
             for iteration in &loop_report.iterations {
-                let marker = if iteration.success { "PASS" } else { "FAIL" };
+                let marker = if iteration.blocked {
+                    "BLOCKED"
+                } else if iteration.success {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
                 println!(
                     "  {marker} iteration {} ({} ms)",
                     iteration.iteration, iteration.elapsed_ms
@@ -504,6 +534,10 @@ fn print_human_report(report: &SuiteReport) {
                     StepStatus::Succeeded => "PASS",
                     StepStatus::Skipped => "SKIPPED",
                     StepStatus::Failed => "FAIL",
+                    StepStatus::Blocked => "BLOCKED",
+                    StepStatus::Xfail => "XFAIL",
+                    StepStatus::Xpass => "XPASS",
+                    StepStatus::Cancelled => "CANCELLED",
                 };
                 let kind = match step.kind {
                     StepKind::Assert => "assert",
@@ -517,6 +551,30 @@ fn print_human_report(report: &SuiteReport) {
                     StepKind::IterationOutcome => "iteration_outcome",
                 };
                 println!("  {marker} {} ({kind})", step.step_id);
+                if let Some(classification) = &step.classification {
+                    if let Some(reason) = &classification.reason {
+                        println!("    {reason}");
+                    }
+                    if let Some(issue) = &classification.known_issue {
+                        println!(
+                            "    {}: {} [{}: {}]",
+                            issue.reference,
+                            issue.reason,
+                            issue.expected_code,
+                            issue.expected_assertions.join(", ")
+                        );
+                        if let Some(failure) = &issue.original_failure {
+                            println!("    Original [{}] {}", failure.code, failure.message);
+                        }
+                    }
+                }
+            }
+            if let Some(outcomes) = &file.report.outcomes {
+                let c = &outcomes.counts;
+                println!(
+                    "  COUNTS pass={} fail={} blocked={} skipped={} xfail={} xpass={} cancelled={}",
+                    c.passed, c.failed, c.blocked, c.skipped, c.xfail, c.xpass, c.cancelled
+                );
             }
             for failure in &file.report.failures {
                 println!(

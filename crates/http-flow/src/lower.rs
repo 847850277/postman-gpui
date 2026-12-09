@@ -55,6 +55,8 @@ pub(crate) fn compile(
 }
 fn step(s: &HttpStepPlan) -> core::StepDefinition {
     core::StepDefinition {
+        precondition: None,
+        known_issue: None,
         finally: None,
         id: s.id.clone(),
         name: s.name.clone(),

@@ -264,6 +264,13 @@ struct Output {
     value: Expr,
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Precondition {
+    condition: Condition,
+    reason: String,
+}
+
 #[derive(Serialize)]
 struct Step {
     id: String,
@@ -271,6 +278,10 @@ struct Step {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    precondition: Option<Precondition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known_issue: Option<core::KnownIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     finally: Option<Cleanup<Step>>,
     #[serde(flatten)]
@@ -414,6 +425,10 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         #[serde(default, deserialize_with = "present")]
         when: Option<Condition>,
         #[serde(default, deserialize_with = "present")]
+        precondition: Option<Precondition>,
+        #[serde(default, deserialize_with = "present")]
+        known_issue: Option<core::KnownIssue>,
+        #[serde(default, deserialize_with = "present")]
         finally: Option<Cleanup<Value>>,
         kind: String,
         #[serde(flatten)]
@@ -423,6 +438,8 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
+        precondition,
+        known_issue,
         finally,
         kind,
         mut fields,
@@ -511,6 +528,8 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
+        precondition,
+        known_issue,
         finally: finally
             .map(|c| parse_cleanup(c, &at.child("finally")))
             .transpose()?,

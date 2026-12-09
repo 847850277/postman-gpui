@@ -49,6 +49,8 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
         if step["kind"] != "http"
             || step.get("api").is_some()
             || step.get("query").is_some()
+            || step.get("precondition").is_some()
+            || step.get("known_issue").is_some()
             || step["body"].get("fields").is_some()
         {
             return None;

@@ -22,6 +22,8 @@ fn step(kind: &str, mut body: Value) -> Value {
     props.insert("kind".into(), json!({"const":kind}));
     props.insert("name".into(), reference("name"));
     props.insert("when".into(), reference("condition"));
+    props.insert("precondition".into(), reference("precondition"));
+    props.insert("known_issue".into(), reference("knownIssue"));
     props.insert("finally".into(), reference("cleanup"));
     body["required"]
         .as_array_mut()
@@ -198,6 +200,24 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("not", reference("condition")),
     ]);
     defs.insert("condition".into(), json!({"oneOf":conditions}));
+    let reason =
+        json!({"type":"string","minLength":1,"maxLength":1024,"pattern":r"^[^\x00-\x1f\x7f]+$"});
+    defs.insert(
+        "precondition".into(),
+        record(
+            &["condition", "reason"],
+            json!({"condition":reference("condition"),"reason":reason}),
+        ),
+    );
+    defs.insert("knownIssue".into(), record(&["reference", "reason", "expected"], json!({
+        "reference":{"type":"string","minLength":1,"maxLength":512,"pattern":r"^[^\x00-\x1f\x7f]+$"},
+        "reason":reason,
+        "expected":record(&["code", "assertions"], json!({
+            "code":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
+            "assertions":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}
+        }))
+    })));
+
     defs.insert(
         "cleanup".into(),
         record(

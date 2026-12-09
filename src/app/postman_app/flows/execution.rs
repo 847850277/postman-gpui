@@ -46,6 +46,11 @@ impl Drop for RunningTask {
     }
 }
 enum Message {
+    Classification {
+        id: String,
+        kind: postman_flow::kernel::StepClassificationKind,
+        value: postman_flow::InspectionValue,
+    },
     Event(FlowEvent, Instant),
     Tick,
     Finished(Status),
@@ -290,6 +295,9 @@ impl FlowsView {
         }
         for message in messages {
             match message {
+                Message::Classification { id, kind, value } => {
+                    feedback.push(run.classify(&id, kind, value))
+                }
                 Message::Tick => run.tick(),
                 Message::Outputs(values, count) => {
                     run.output_count = count;
@@ -390,10 +398,14 @@ impl FlowsView {
 pub(super) fn status_color(status: Status) -> crate::ui::theme::ColorToken {
     use crate::ui::theme::{ERROR, INFO, MUTED, OK, WARNING};
     match status {
-        Status::Succeeded => OK,
+        Status::Succeeded | Status::Xfail => OK,
         Status::Failed => ERROR,
         Status::Running | Status::Waiting => INFO,
-        Status::Cancelled | Status::Stopping | Status::CompletedWithErrors => WARNING,
+        Status::Blocked
+        | Status::Xpass
+        | Status::Cancelled
+        | Status::Stopping
+        | Status::CompletedWithErrors => WARNING,
         _ => MUTED,
     }
 }

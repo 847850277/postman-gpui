@@ -246,3 +246,17 @@ fn module_calls_remain_readonly_and_compile_relative_to_saved_flow() {
         .unwrap();
     assert!(plan.steps().contains_key("encode::validate"));
 }
+
+#[test]
+fn classifications_preserve_lossless_yaml_and_http_steps_are_read_only() {
+    let source =
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/outcomes.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    doc.compile(&Default::default()).unwrap();
+    let source="schema_version: 2\nflow: {name: Conditional request, steps: [{id: call, kind: http, method: GET, url: 'https://example.test/', precondition: {condition: {eq: [{literal: false}, {literal: true}]}, reason: Required sample}}]}";
+    let doc = Snapshot::parse(source).unwrap();
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.yaml().unwrap(), source);
+}

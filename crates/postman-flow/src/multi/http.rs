@@ -803,11 +803,13 @@ impl Executable {
         session: &mut HttpSession,
         response: Result<&HttpResponse, &HttpError>,
         cx: &mut core::StepContext<'_>,
-    ) -> Result<bool, StepError> {
-        let mut passed = true;
+    ) -> Result<Vec<String>, StepError> {
+        let mut failed = Vec::new();
         for (i, check) in self.checks.iter().enumerate() {
             let result = check.evaluate(response, cx.inputs.get(&check.read_name(i)))?;
-            passed &= result.success;
+            if !result.success {
+                failed.push(format!("checks[{i}]"));
+            }
             session
                 .emit(FlowEvent::CheckFinished {
                     step_id: self.id.clone(),
@@ -818,10 +820,19 @@ impl Executable {
                 })
                 .await?;
         }
-        Ok(passed)
+        Ok(failed)
     }
 }
 impl core::StepExecutor for Executable {
+    fn assertion_contracts(&self) -> BTreeMap<String, String> {
+        self.checks
+            .iter()
+            .enumerate()
+            .filter(|(_, check)| !check.expected_error())
+            .map(|(index, _)| (format!("checks[{index}]"), "HttpCheck".into()))
+            .collect()
+    }
+
     fn execute<'a>(
         &'a self,
         mut cx: core::StepContext<'a>,
@@ -871,7 +882,7 @@ impl core::StepExecutor for Executable {
                 Err(e) => {
                     if self.checks.iter().any(checks::Plan::expected_error) {
                         let matched = self.checks(&mut session, Err(&e), &mut cx).await?;
-                        if matched && self.exports.is_empty() {
+                        if matched.is_empty() && self.exports.is_empty() {
                             return Ok(FlowOutputs::new());
                         }
                     }
@@ -926,8 +937,18 @@ impl core::StepExecutor for Executable {
                     inspection,
                 })
                 .await?;
-            if !self.checks(&mut session, Ok(&response), &mut cx).await? {
-                return Err(StepError::new("HttpCheck", "HTTP response check failed"));
+            let failed = self.checks(&mut session, Ok(&response), &mut cx).await?;
+            if !failed.is_empty() {
+                // Preserve response-check error precedence, but independent export
+                // errors make this an operational failure that cannot become XFAIL.
+                if outputs.is_err() {
+                    return Err(StepError::new("HttpCheck", "HTTP response check failed"));
+                }
+                return Err(StepError::assertion(
+                    "HttpCheck",
+                    failed,
+                    "HTTP response check failed",
+                ));
             }
             outputs
         })

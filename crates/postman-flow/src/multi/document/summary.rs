@@ -165,7 +165,7 @@ fn step(s: &Step) -> StepSummary {
         id: s.id.clone(),
         name: s.name.as_ref().unwrap_or(&s.id).clone(),
         request_kind: kind.into(),
-        conditional: s.when.is_some(),
+        conditional: s.when.is_some() || s.precondition.is_some(),
         checks,
         exports,
         steps: nested,

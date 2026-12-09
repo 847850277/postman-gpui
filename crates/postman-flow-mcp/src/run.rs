@@ -8,6 +8,9 @@ use tokio::time::{timeout, Instant};
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunFlowOutput {
     pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub outcomes: Option<kernel::OutcomeReport>,
     pub schema_version: u64,
     pub flow_name: String,
     pub steps: Vec<RunStep>,
@@ -24,6 +27,9 @@ pub struct RunFlowOutput {
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub classification: Option<kernel::StepClassification>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<multi::SourceLocation>,
     pub id: String,
@@ -78,6 +84,7 @@ impl FlowMcpServer {
         let transport = PolicyHttpTransport::new(inner, policy.clone());
         let mut out = RunFlowOutput {
             schema_version,
+            outcomes: None,
             flow_name: compiled.name().into(),
             outcome: "failed".into(),
             steps: vec![],
@@ -180,12 +187,22 @@ impl RunFlowOutput {
         };
         redact(&mut self.flow_name);
         for step in &mut self.steps {
+            if let Some(c) = &mut step.classification {
+                c.redact_labels(redact);
+            }
             if let Some(source) = &mut step.source {
                 source.redact_labels(redact);
             }
             redact(&mut step.id);
             step.group_path.iter_mut().for_each(&redact);
         }
+        if let Some(outcomes) = &mut self.outcomes {
+            for c in &mut outcomes.steps {
+                c.redact_labels(redact);
+            }
+        }
+        self.sources.clear();
+        self.groups.clear();
         for cleanup in &mut self.cleanup {
             redact(&mut cleanup.step_id);
             cleanup.group_path.iter_mut().for_each(&redact);
@@ -225,6 +242,7 @@ impl RunFlowOutput {
     }
     fn step(&mut self, id: String, outcome: &str) {
         self.steps.push(RunStep {
+            classification: None,
             source: self.sources.get(&id).cloned(),
             id,
             outcome: outcome.into(),
@@ -248,6 +266,17 @@ impl RunFlowOutput {
         use kernel::FlowEvent as K;
         use multi::MultiEvent::{Http, Kernel};
         match event {
+            Kernel(K::StepClassified { classification }) => {
+                if let Some(step) = self
+                    .steps
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.id == classification.step_id)
+                {
+                    step.outcome = classification.outcome.as_str().into();
+                    step.classification = Some(*classification);
+                }
+            }
             Kernel(K::GroupStarted { step_id }) => self.groups.push(step_id),
             Kernel(K::GroupFinished { .. }) => {
                 self.groups.pop();
@@ -284,11 +313,13 @@ impl RunFlowOutput {
             Kernel(K::FlowFinished { report }) => {
                 self.outcome = match report.outcome {
                     kernel::RunOutcome::Succeeded => "succeeded",
+                    kernel::RunOutcome::Blocked => "blocked",
                     kernel::RunOutcome::Failed => "failed",
                     kernel::RunOutcome::CompletedWithErrors => "completed_with_errors",
                     kernel::RunOutcome::Cancelled => "cancelled",
                 }
                 .into();
+                self.outcomes = report.outcomes;
                 for f in report.failures {
                     self.failure(
                         &f.code,

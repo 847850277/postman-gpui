@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct FlowPlan {
     pub(crate) legacy: bool,
+    pub(crate) classifications: bool,
     pub(crate) name: String,
     pub(crate) inputs: Vec<FlowInputSpec>,
     pub(crate) steps: Vec<Arc<StepPlan>>,
@@ -38,6 +39,8 @@ impl FlowPlan {
 }
 #[derive(Clone)]
 pub(crate) struct StepPlan {
+    pub precondition: Option<Precondition>,
+    pub known_issue: Option<KnownIssue>,
     pub id: String,
     pub when: Option<ConditionExpr>,
     pub sensitive: bool,

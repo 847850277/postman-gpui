@@ -140,6 +140,18 @@ fn project(
 ) -> Option<Message> {
     use k::FlowEvent as K;
     let event = match event {
+        K::StepClassified { classification } => {
+            let raw = serde_json::to_value(&classification).expect("classification JSON");
+            return Some(Message::Classification {
+                id: classification.step_id,
+                kind: classification.outcome,
+                value: i.inspect_value(
+                    "classification",
+                    &raw,
+                    stream.is_sensitive_output("", &raw),
+                ),
+            });
+        }
         K::AssertionEvaluated { step_id, success } => H::CheckFinished {
             step_id,
             check: "Expression assertion".into(),
@@ -251,6 +263,7 @@ fn project(
             );
             let reason = match reason {
                 k::LoopFinishReason::Completed => postman_flow::LoopFinishReason::Completed,
+                k::LoopFinishReason::Blocked => postman_flow::LoopFinishReason::Blocked,
                 k::LoopFinishReason::ConditionMet => postman_flow::LoopFinishReason::ConditionMet,
                 k::LoopFinishReason::FailureCondition => {
                     postman_flow::LoopFinishReason::FailureCondition
@@ -278,6 +291,7 @@ fn project(
             }
             *status = match report.outcome {
                 k::RunOutcome::Succeeded => Status::Succeeded,
+                k::RunOutcome::Blocked => Status::Blocked,
                 k::RunOutcome::CompletedWithErrors => Status::CompletedWithErrors,
                 k::RunOutcome::Failed => Status::Failed,
                 k::RunOutcome::Cancelled => Status::Cancelled,
