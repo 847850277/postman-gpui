@@ -320,3 +320,43 @@ async fn unannotated_reports_and_events_remain_unchanged() {
     while stream.next().await.is_some() {}
     assert!(stream.next().now_or_never().unwrap().is_none());
 }
+
+#[tokio::test]
+async fn group_exports_cannot_bridge_blocked_dependencies_with_fallbacks() {
+    for fallback in [false, true] {
+        let source = prerequisite(echo("required", ValueReference::literal(7_i64)), false);
+        let reference = ValueReference::step_output("required", "value");
+        let group = StepDefinition::new(
+            "bridge",
+            StepAction::Group(GroupDefinition {
+                steps: vec![assertion("body", true)],
+                outputs: vec![FlowOutputSpec {
+                    name: "value".into(),
+                    value: if fallback {
+                        ValueReference::Coalesce(vec![reference, ValueReference::literal(99_i64)])
+                    } else {
+                        reference
+                    },
+                }],
+            }),
+        );
+        let dependent = mock(
+            "effect",
+            BTreeMap::from([(
+                "value".into(),
+                ValueReference::step_output("bridge", "value"),
+            )]),
+            &[],
+            |_| panic!("a blocked dependency cannot perform a domain side effect"),
+        );
+        let (events, report) =
+            run(&definition(vec![source, group, dependent]), environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Blocked);
+        assert!(report.failures.is_empty());
+        assert_eq!(classifications(&report).counts.blocked, 3);
+        assert!(!events.iter().any(|e| matches!(e, FlowEvent::StepStarted { step_id } if step_id == "body" || step_id == "effect")));
+        assert!(!events.iter().any(
+            |e| matches!(e, FlowEvent::OutputExported { step_id, .. } if step_id == "bridge")
+        ));
+    }
+}

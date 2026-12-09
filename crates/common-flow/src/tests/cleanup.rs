@@ -299,3 +299,49 @@ async fn failed_group_exports_taint_fallbacks_without_publishing_partial_values(
         .unwrap()
         .contains("synthetic-group-value"));
 }
+
+#[tokio::test]
+async fn rejected_inner_cleanup_attempt_preserves_outer_budget() {
+    for expires in [false, true] {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(TestClock::default());
+        let observed = order.clone();
+        let advance = clock.clone();
+        let first = mock("first", BTreeMap::new(), &[], move |_| {
+            observed.lock().unwrap().push("first".into());
+            if expires {
+                advance.now.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { Ok(BTreeMap::new()) })
+        });
+        let mut inner = group("nested", vec![record("body", &order)]);
+        let mut cleanup = CleanupDefinition::new(vec![first, record("rejected", &order)]);
+        cleanup.max_steps = if expires { 2 } else { 1 };
+        cleanup.timeout_ms = if expires { 1 } else { 5000 };
+        inner.finally = Some(cleanup);
+        let mut flow = definition(vec![record("main", &order)]);
+        let mut cleanup = CleanupDefinition::new(vec![inner, record("tail", &order)]);
+        cleanup.max_steps = 4;
+        flow.finally = Some(cleanup);
+        let (_, report) = run(
+            &flow,
+            FlowSessionEnvironment {
+                clock,
+                ..environment()
+            },
+        )
+        .await;
+        assert_eq!(*order.lock().unwrap(), ["main", "body", "first", "tail"]);
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].failed_step, "nested");
+        assert_eq!(
+            report.failures[0].code,
+            if expires {
+                "CleanupTimeout"
+            } else {
+                "CleanupStepLimit"
+            }
+        );
+    }
+}

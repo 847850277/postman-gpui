@@ -104,3 +104,102 @@ async fn cancellation_unwinds_both_call_scopes_without_exposing_ambient_inputs()
         .iter()
         .any(|d| d.code == DiagnosticCode::UnknownInput));
 }
+
+#[tokio::test]
+async fn call_cleanup_reads_only_validated_successful_exports_before_publication() {
+    for scenario in [
+        "success",
+        "body_failure",
+        "blocked",
+        "type_failure",
+        "callee_cleanup_failure",
+        "caller_cleanup_failure",
+    ] {
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let values = observed.clone();
+        let mut body = echo(
+            "child",
+            ValueReference::literal(FlowValue::from(7_i64).sensitive()),
+        );
+        if scenario == "body_failure" {
+            body = fail("child");
+        }
+        if scenario == "blocked" {
+            body.precondition = Some(Precondition {
+                condition: ConditionExpr::Eq(
+                    ValueReference::literal(false),
+                    ValueReference::literal(true),
+                ),
+                reason: "Required sample".into(),
+            });
+        }
+        let value = if scenario == "body_failure" {
+            ValueReference::literal(7_i64)
+        } else {
+            ValueReference::step_output("child", "value")
+        };
+        let mut call = StepDefinition::new(
+            "call",
+            StepAction::Subflow(SubflowDefinition {
+                inputs: vec![],
+                body: GroupDefinition {
+                    steps: vec![body],
+                    outputs: vec![FlowOutputSpec {
+                        name: "result".into(),
+                        value,
+                    }],
+                },
+                output_types: BTreeMap::from([(
+                    "result".into(),
+                    if scenario == "type_failure" {
+                        ValueType::String
+                    } else {
+                        ValueType::Int
+                    },
+                )]),
+                finally: (scenario == "callee_cleanup_failure")
+                    .then(|| CleanupDefinition::new(vec![fail("callee_cleanup")])),
+            }),
+        );
+        let mut cleanup = vec![mock(
+            "observe",
+            BTreeMap::from([(
+                "value".into(),
+                ValueReference::Coalesce(vec![
+                    ValueReference::step_output("call", "result"),
+                    ValueReference::literal(0_i64),
+                ]),
+            )]),
+            &[],
+            move |cx| {
+                values.lock().unwrap().push(cx.inputs["value"].clone());
+                Box::pin(async { Ok(BTreeMap::new()) })
+            },
+        )];
+        if scenario == "caller_cleanup_failure" {
+            cleanup.push(fail("caller_cleanup"));
+        }
+        call.finally = Some(CleanupDefinition::new(cleanup));
+        let (events, report) = run(&definition(vec![call]), environment()).await;
+        let available = matches!(scenario, "success" | "caller_cleanup_failure");
+        let observed = observed.lock().unwrap();
+        assert_eq!(observed.len(), 1, "{scenario}");
+        assert_eq!(
+            observed[0].to_json(),
+            json!(if available { 7 } else { 0 }),
+            "{scenario}"
+        );
+        if available {
+            assert!(observed[0].is_sensitive());
+        }
+        let published = events.iter().position(
+            |e| matches!(e, FlowEvent::OutputExported { step_id, .. } if step_id == "call"),
+        );
+        assert_eq!(published.is_some(), scenario == "success", "{scenario}");
+        if let Some(published) = published {
+            let cleaned = events.iter().rposition(|e| matches!(e, FlowEvent::CleanupFinished { step_id, success: true, .. } if step_id == "call")).unwrap();
+            assert!(published > cleaned);
+            assert_eq!(report.outcome, RunOutcome::Succeeded);
+        }
+    }
+}

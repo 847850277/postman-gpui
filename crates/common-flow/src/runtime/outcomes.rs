@@ -120,7 +120,12 @@ impl Runner {
                     let _ = analysis.value(&carry.initial, 0);
                 }
             }
-            ActionPlan::Group { .. } => (),
+            ActionPlan::Group { outputs, .. } => {
+                for (output, _) in outputs {
+                    analysis.nodes = 0;
+                    let _ = analysis.value(&output.value, 0);
+                }
+            }
         }
         analysis.references.iter().any(|reference| match reference {
             Reference::Output(id, _) => self.context.blocked_steps.contains(id),

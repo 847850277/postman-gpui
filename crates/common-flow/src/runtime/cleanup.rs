@@ -9,7 +9,7 @@ pub(super) struct Budget {
 impl Runner {
     pub(super) fn cleanup_budget(&mut self) -> Result<(), ExecutionError> {
         let now = self.context.clock.monotonic_ms();
-        for budget in &mut self.cleanup_budgets {
+        for budget in &self.cleanup_budgets {
             if now >= budget.deadline {
                 return Err(ExecutionError::new(
                     "CleanupTimeout",
@@ -24,6 +24,9 @@ impl Runner {
                     LoopFinishReason::Timeout,
                 ));
             }
+        }
+        // An attempt rejected by any inner scope must consume no outer slot.
+        for budget in &mut self.cleanup_budgets {
             budget.remaining -= 1;
         }
         Ok(())
@@ -207,14 +210,26 @@ impl Runner {
                 .iter()
                 .any(|(output, taint)| *taint || self.context.value_sensitive(&output.value));
         self.context = outer;
+        if acquired_taint {
+            self.context.sensitive_steps.insert(step.id.clone());
+        }
         if inputs.is_some() {
+            // Call-site cleanup sees validated exports in the caller's lexical
+            // scope, but they are not public until both cleanup scopes succeed.
+            let caller_outputs = self.context.outputs.clone();
+            if result.is_ok() && self.blocked == blocked_start {
+                for (name, value) in &exports {
+                    self.redactor.remember(value);
+                    self.context
+                        .outputs
+                        .insert((step.id.clone(), name.clone()), value.clone());
+                }
+            }
             let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+            self.context.outputs = caller_outputs;
             if result.is_ok() && cleanup.is_err() {
                 result = cleanup;
             }
-        }
-        if acquired_taint {
-            self.context.sensitive_steps.insert(step.id.clone());
         }
         if !self.path.is_empty() {
             self.context
