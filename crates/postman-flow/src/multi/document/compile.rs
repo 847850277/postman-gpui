@@ -158,6 +158,11 @@ impl MultiDocument {
         #[cfg(feature = "http")]
         http::validate_apis(&compiler.apis)?;
         let definition = FlowDefinition {
+            finally: source
+                .flow
+                .finally
+                .map(|c| compiler.cleanup(c, &Location::at("flow.finally")))
+                .transpose()?,
             name: source.flow.name,
             inputs: source
                 .flow
@@ -201,6 +206,17 @@ impl MultiDocument {
     }
 }
 impl Compiler {
+    fn cleanup(
+        &mut self,
+        cleanup: Cleanup<Step>,
+        at: &Location,
+    ) -> Result<core::CleanupDefinition, FlowProblem> {
+        Ok(core::CleanupDefinition {
+            steps: self.steps(cleanup.steps, &at.child("steps"))?,
+            timeout_ms: cleanup.timeout_ms,
+            max_steps: cleanup.max_steps,
+        })
+    }
     fn steps(
         &mut self,
         steps: Vec<Step>,
@@ -219,6 +235,20 @@ impl Compiler {
     fn step(&mut self, step: Step, at: &Location) -> Result<StepDefinition, FlowProblem> {
         let id = step.id;
         let (kind, limit, action) = match step.action {
+            Action::Group { steps, exports } => (
+                StepKind::Group,
+                None,
+                StepAction::Group(core::GroupDefinition {
+                    steps: self.steps(steps, &at.child("steps"))?,
+                    outputs: exports
+                        .into_iter()
+                        .map(|v| FlowOutputSpec {
+                            name: v.name,
+                            value: v.value.into_ref(),
+                        })
+                        .collect(),
+                }),
+            ),
             #[cfg(feature = "http")]
             Action::Http(h) => {
                 if h.is_call() {
@@ -345,6 +375,10 @@ impl Compiler {
             },
         );
         Ok(StepDefinition {
+            finally: step
+                .finally
+                .map(|c| self.cleanup(c, &at.child("finally")))
+                .transpose()?,
             id,
             name,
             when: step.when.map(Into::into),

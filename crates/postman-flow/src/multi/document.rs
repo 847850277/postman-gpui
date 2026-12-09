@@ -151,7 +151,7 @@ pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     T::deserialize(d).map(Some)
 }
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, bound(deserialize = "S: Deserialize<'de>"))]
 struct Flow<S> {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -159,6 +159,27 @@ struct Flow<S> {
     steps: Vec<S>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outputs: Vec<Output>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    finally: Option<Cleanup<S>>,
+}
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Cleanup<S> {
+    steps: Vec<S>,
+    #[serde(default = "cleanup_timeout")]
+    timeout_ms: u64,
+    #[serde(default = "cleanup_steps")]
+    max_steps: usize,
+}
+fn cleanup_timeout() -> u64 {
+    5_000
+}
+fn cleanup_steps() -> usize {
+    1_000
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -224,12 +245,19 @@ struct Step {
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<Condition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finally: Option<Cleanup<Step>>,
     #[serde(flatten)]
     action: Action,
 }
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
+    Group {
+        steps: Vec<Step>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        exports: Vec<Output>,
+    },
     #[cfg(feature = "http")]
     Http(Box<http::Http>),
     #[cfg(feature = "sql")]
@@ -331,6 +359,13 @@ fn parse_steps(steps: Vec<Value>, at: &Location) -> Result<Vec<Step>, FlowProble
         })
         .collect()
 }
+fn parse_cleanup(source: Cleanup<Value>, at: &Location) -> Result<Cleanup<Step>, FlowProblem> {
+    Ok(Cleanup {
+        steps: parse_steps(source.steps, &at.child("steps"))?,
+        timeout_ms: source.timeout_ms,
+        max_steps: source.max_steps,
+    })
+}
 
 fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
     #[derive(Deserialize)]
@@ -340,6 +375,8 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         name: Option<String>,
         #[serde(default, deserialize_with = "present")]
         when: Option<Condition>,
+        #[serde(default, deserialize_with = "present")]
+        finally: Option<Cleanup<Value>>,
         kind: String,
         #[serde(flatten)]
         fields: serde_json::Map<String, Value>,
@@ -348,6 +385,7 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
+        finally,
         kind,
         mut fields,
     } = decode(value, at)?;
@@ -362,12 +400,21 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         "sql_transaction" => Action::SqlTransaction(decode(Value::Object(fields), at)?),
         #[cfg(not(feature = "sql"))]
         "sql" | "sql_transaction" => return Err(disabled("SQL domain", &at.child("kind"))),
-        "for_each" | "repeat_until" => {
+        "group" | "for_each" | "repeat_until" => {
             let children = fields
                 .remove("steps")
                 .ok_or_else(|| diagnostic("MissingField", &at.child("steps")))?;
             let steps = parse_steps(decode(children, &at.child("steps"))?, &at.child("steps"))?;
-            if kind == "for_each" {
+            if kind == "group" {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    #[serde(default)]
+                    exports: Vec<Output>,
+                }
+                let Fields { exports } = decode(Value::Object(fields), at)?;
+                Action::Group { steps, exports }
+            } else if kind == "for_each" {
                 Action::ForEach {
                     fields: decode(Value::Object(fields), at)?,
                     steps,
@@ -395,6 +442,9 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
+        finally: finally
+            .map(|c| parse_cleanup(c, &at.child("finally")))
+            .transpose()?,
         action,
     })
 }
@@ -424,6 +474,7 @@ impl MultiDocument {
             inputs,
             outputs,
             steps,
+            finally,
         } = raw.flow;
         let steps = parse_steps(steps, &Location::at("flow.steps"))?;
         Ok(Self {
@@ -439,6 +490,9 @@ impl MultiDocument {
                     inputs,
                     outputs,
                     steps,
+                    finally: finally
+                        .map(|c| parse_cleanup(c, &Location::at("flow.finally")))
+                        .transpose()?,
                 },
             },
         })

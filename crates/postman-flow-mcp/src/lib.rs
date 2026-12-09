@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::multi::{self, CompileOptions, Document, DomainSet, FlowDiagnostic, FlowProblem};
 pub use postman_flow::multi::{FlowSummary, InputSummary, StepSummary};
-pub use run::{RunFlowOutput, RunStep};
+pub use run::{RunCleanup, RunFlowOutput, RunStep};
 pub use transport::PolicyHttpTransport;
 pub use types::*;
 

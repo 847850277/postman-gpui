@@ -474,6 +474,44 @@ async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
 
 #[derive(Default, Clone)]
 struct Stall(Arc<std::sync::atomic::AtomicBool>);
+
+#[tokio::test]
+async fn host_timeout_drains_cleanup_and_reports_its_separate_budget() {
+    for stalled_cleanup in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = configured(
+            dir.path(),
+            &json!({"http_allowlist":[{"schemes":["https"],"host":"example.test"}],"budgets":{"run_timeout_ms":20,"cleanup_timeout_ms":20}}),
+        );
+        let mut request = http("https://example.test/pending");
+        let mut cleanup = if stalled_cleanup {
+            http("https://example.test/release")
+        } else {
+            json!({"kind":"iteration_outcome"})
+        };
+        cleanup["id"] = json!("release");
+        request["finally"] = json!({"steps":[cleanup]});
+        let result = server
+            .run_with_transport(
+                args(json!({"document":draft(json!([request]))})),
+                Stall::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "timed_out");
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "HostCleanupTimeout"),
+            stalled_cleanup
+        );
+        if !stalled_cleanup {
+            assert_eq!(result.cleanup.len(), 1);
+            assert!(result.cleanup[0].success);
+        }
+    }
+}
 impl HttpTransport for Stall {
     async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
         struct Dropped<'a>(&'a std::sync::atomic::AtomicBool);

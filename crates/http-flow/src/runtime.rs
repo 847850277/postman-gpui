@@ -433,7 +433,11 @@ impl<T> Pump<T> {
                 };
                 FlowEvent::FlowFinished { success, outputs }
             }
-            core::FlowEvent::Log { .. } => return None,
+            core::FlowEvent::Log { .. }
+            | core::FlowEvent::CleanupStarted { .. }
+            | core::FlowEvent::CleanupFinished { .. }
+            | core::FlowEvent::GroupStarted { .. }
+            | core::FlowEvent::GroupFinished { .. } => return None,
         }))
     }
 }

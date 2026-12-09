@@ -33,13 +33,15 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
         }
         Ok(mut stream) => {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
+            let mut cancelling = false;
             loop {
                 let message = tokio::select! {
                     biased;
-                    _ = &mut cancel => {
+                    _ = &mut cancel, if !cancelling => {
                         if let Some(token) = stream.cancellation_token() { token.cancel(); }
                         status = Status::Cancelled;
-                        break;
+                        cancelling = true;
+                        continue;
                     }
                     event = stream.next() => match event {
                         Some(Ok(m::MultiEvent::Http(event))) => {
@@ -68,14 +70,10 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                     },
                     _ = tick.tick() => Message::Tick,
                 };
-                tokio::select! {
-                    biased;
-                    _ = &mut cancel => {
-                        if let Some(token) = stream.cancellation_token() { token.cancel(); }
-                        status = Status::Cancelled;
-                        break;
-                    }
-                    result = sender.send(message) => if result.is_err() { return; },
+                // Keep consuming cleanup and finish events after cooperative cancellation.
+                // A closed UI mailbox is a hard drop and uses synchronous resource guards.
+                if sender.send(message).await.is_err() {
+                    return;
                 }
             }
         }
@@ -111,6 +109,20 @@ fn project(
 ) -> Option<Message> {
     use k::FlowEvent as K;
     let event = match event {
+        K::GroupStarted { .. } | K::GroupFinished { .. } | K::CleanupStarted { .. } => return None,
+        K::CleanupFinished {
+            step_id,
+            success,
+            failure_count,
+        } => H::OutputExported {
+            step_id,
+            name: "Cleanup".into(),
+            value: i.inspect_value(
+                "cleanup",
+                &serde_json::json!({"success":success,"failure_count":failure_count}),
+                false,
+            ),
+        },
         K::FlowStarted { name } => H::FlowStarted {
             name,
             total_steps: count,
@@ -148,7 +160,11 @@ fn project(
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .take(80)
                 .collect();
-            let step = (failure.origin == k::FailureOrigin::Step).then_some(failure.failed_step);
+            let step = matches!(
+                failure.origin,
+                k::FailureOrigin::Step | k::FailureOrigin::Cleanup
+            )
+            .then_some(failure.failed_step);
             return Some(Message::Diagnostic { step, code, value });
         }
         K::StepFinished { step_id, success } => H::StepFinished {

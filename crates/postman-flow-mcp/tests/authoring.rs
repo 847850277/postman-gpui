@@ -18,6 +18,36 @@ fn source(v: &Value) -> Parameters<FlowSource> {
         ..Default::default()
     })
 }
+
+#[test]
+fn cleanup_and_group_validation_preserves_nested_projection() {
+    let dir = tempfile::tempdir().unwrap();
+    let draft: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/cleanup.flow.yml"
+    ))
+    .unwrap();
+    for domains in [
+        DomainSet::NONE,
+        DomainSet::HTTP,
+        DomainSet::SQL,
+        DomainSet::ALL,
+    ] {
+        let host = server(dir.path(), domains);
+        let result = host.validate_flow(source(&draft)).unwrap().0;
+        assert!(result.valid, "{:?}", result.diagnostics);
+        let summary = result.summary.unwrap();
+        assert_eq!(summary.cleanup.len(), 1);
+        assert_eq!(summary.steps[0].request_kind, "group");
+        let mut bad = draft.clone();
+        bad["flow"]["finally"]["timeout_ms"] = json!(0);
+        let invalid = host.validate_flow(source(&bad)).unwrap().0;
+        assert!(!invalid.valid);
+        assert!(invalid
+            .diagnostics
+            .iter()
+            .any(|d| d.location.field.contains("finally")));
+    }
+}
 fn document(steps: Value) -> Value {
     json!({"schema_version":2,"flow":{"name":"agent draft","steps":steps}})
 }

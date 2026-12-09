@@ -22,6 +22,7 @@ fn step(kind: &str, mut body: Value) -> Value {
     props.insert("kind".into(), json!({"const":kind}));
     props.insert("name".into(), reference("name"));
     props.insert("when".into(), reference("condition"));
+    props.insert("finally".into(), reference("cleanup"));
     body["required"]
         .as_array_mut()
         .unwrap()
@@ -179,7 +180,24 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("not", reference("condition")),
     ]);
     defs.insert("condition".into(), json!({"oneOf":conditions}));
+    defs.insert(
+        "cleanup".into(),
+        record(
+            &["steps"],
+            json!({
+                "steps":steps,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},
+                "max_steps":{"type":"integer","minimum":1,"maximum":10000}
+            }),
+        ),
+    );
     let kinds = vec![
+        step(
+            "group",
+            record(
+                &["steps"],
+                json!({"steps":steps,"exports":array(record(&["name","value"],json!({"name":name,"value":expr})))}),
+            ),
+        ),
         step("iteration_outcome", record(&[], json!({}))),
         step(
             "for_each",
@@ -213,7 +231,7 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         "schema_version":{"const":2},
         "editor":record(&[],json!({"nodes":map(record(&["x","y"],json!({"x":{"type":"number"},"y":{"type":"number"}})))})),
         "flow":record(&["name","steps"],json!({
-            "name":name,"steps":steps,
+            "name":name,"steps":steps,"finally":reference("cleanup"),
             "inputs":array(record(&["name"],json!({"name":name,"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
             "outputs":array(record(&["name","value"],json!({"name":name,"value":expr})))
         }))

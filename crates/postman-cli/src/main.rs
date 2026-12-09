@@ -494,6 +494,7 @@ fn print_human_report(report: &SuiteReport) {
                     StepStatus::Failed => "FAIL",
                 };
                 let kind = match step.kind {
+                    StepKind::Group => "group",
                     StepKind::Http => "http",
                     StepKind::Sql => "sql",
                     StepKind::SqlTransaction => "sql_transaction",
@@ -507,6 +508,14 @@ fn print_human_report(report: &SuiteReport) {
                 println!(
                     "  {} [{}] {}",
                     failure.failed_step, failure.code, failure.message
+                );
+            }
+            for cleanup in &file.report.cleanup {
+                println!(
+                    "  CLEANUP {} {} ({} failures)",
+                    cleanup.step_id,
+                    if cleanup.success { "PASS" } else { "FAIL" },
+                    cleanup.failure_count
                 );
             }
         }

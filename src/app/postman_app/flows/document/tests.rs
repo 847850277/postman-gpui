@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn group_and_cleanup_have_lossless_read_only_projection() {
+    let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/cleanup.flow.yml");
+    let snapshot = Snapshot::parse(source).unwrap();
+    assert_eq!(snapshot.yaml().unwrap(), source);
+    assert!(snapshot.http.flow.steps.is_empty());
+    assert_eq!(snapshot.rows().len(), 1);
+    let summary = snapshot.summary().unwrap();
+    assert_eq!(summary.steps[0].request_kind, "group");
+    assert_eq!(summary.cleanup.len(), 1);
+    snapshot.compile(&Default::default()).unwrap();
+}
+
 const MIXED: &str = "# keep this comment\nschema_version: 2\ndatasources: {db: {dialect: sqlite}}\nflow:\n  name: 混合流程\n  steps:\n    - id: fetch\n      kind: http\n      method: GET\n      url: https://example.test\n    # SQL formatting must survive HTTP edits\n    - id: read\n      kind: sql\n      datasource: db\n      dialect: sqlite\n      sql: |\n        SELECT 1 AS n\n      exports: {n: {projection: {kind: scalar}}}\n";
 
 #[test]

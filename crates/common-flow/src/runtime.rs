@@ -507,6 +507,8 @@ impl Redactor {
         result
     }
 }
+mod cleanup;
+
 struct Runner {
     hooks: Arc<dyn RunHooks>,
     context: Bindings,
@@ -516,6 +518,7 @@ struct Runner {
     failures: Vec<IterationFailure>,
     path: Vec<IterationLocation>,
     redactor: Redactor,
+    cleanup_budgets: Vec<cleanup::Budget>,
 }
 struct ExecutionError {
     error: Option<StepError>,
@@ -559,18 +562,34 @@ async fn drive(
         failures: vec![],
         path: vec![],
         redactor: Redactor::default(),
+        cleanup_budgets: Vec::new(),
     };
     for value in runner.context.inputs.values() {
         runner.redactor.remember(value);
     }
-    let result = {
+    let scope_started = !cancel.is_cancelled();
+    let mut result = {
         let run = async {
             runner
                 .emit(FlowEvent::FlowStarted {
                     name: plan.name.clone(),
                 })
                 .await;
-            if let Err(error) = environment.hooks.on_run_start(&mut runner.resources).await {
+            let start = environment.hooks.on_run_start(&mut runner.resources);
+            let start = if plan.legacy {
+                start.await
+            } else {
+                match select(Box::pin(cancel.cancelled()), start).await {
+                    Either::Left(_) => {
+                        return Err(ExecutionError {
+                            error: None,
+                            reason: LoopFinishReason::Cancelled,
+                        })
+                    }
+                    Either::Right((result, _)) => result,
+                }
+            };
+            if let Err(error) = start {
                 runner.failure(FailureOrigin::RunStart, "$run_start", error, true);
                 return Err(ExecutionError::failed());
             }
@@ -578,8 +597,10 @@ async fn drive(
                 .sequence(&plan.steps, LoopErrorPolicy::FailFast, None)
                 .await
         };
-        if cancel.is_cancelled() {
+        if !scope_started {
             None
+        } else if !plan.legacy {
+            Some(run.await)
         } else {
             // Poll cancellation first on every resume, including after an event
             // send yielded to the consumer. Finish hooks remain outside this race.
@@ -589,7 +610,17 @@ async fn drive(
             }
         }
     };
+    if scope_started
+        && runner
+            .cleanup("$flow", plan.finally.as_ref())
+            .await
+            .is_err()
+        && result.as_ref().is_some_and(Result::is_ok)
+    {
+        result = Some(Err(ExecutionError::failed()));
+    }
     let mut outcome = match result {
+        _ if cancel.is_cancelled() => RunOutcome::Cancelled,
         None => RunOutcome::Cancelled,
         Some(Err(error)) if error.reason == LoopFinishReason::Cancelled => RunOutcome::Cancelled,
         Some(Err(_)) => RunOutcome::Failed,
@@ -665,7 +696,7 @@ async fn drive(
 }
 impl Runner {
     fn check_cancelled(&self) -> Result<(), ExecutionError> {
-        if self.cancellation.is_cancelled() {
+        if self.cleanup_budgets.is_empty() && self.cancellation.is_cancelled() {
             Err(ExecutionError {
                 error: None,
                 reason: LoopFinishReason::Cancelled,
@@ -688,6 +719,11 @@ impl Runner {
             .on_inspection_context(&self.context.inputs, &self.context.outputs);
     }
     fn failure(&mut self, origin: FailureOrigin, step: &str, error: StepError, sensitive: bool) {
+        let origin = if self.cleanup_budgets.is_empty() {
+            origin
+        } else {
+            FailureOrigin::Cleanup
+        };
         let code = if error.code.len() <= 128
             && error
                 .code
@@ -743,6 +779,7 @@ impl Runner {
         })
     }
     async fn step(&mut self, step: &StepPlan, deadline: Option<u64>) -> Result<(), ExecutionError> {
+        self.cleanup_budget()?;
         let mut sensitive =
             !self.context.legacy && (step.sensitive || self.context.control_sensitive);
         if let Some(when) = &step.when {
@@ -750,6 +787,7 @@ impl Runner {
         }
         sensitive |= !self.context.legacy
             && match &step.action {
+                ActionPlan::Group { .. } => false,
                 ActionPlan::Domain { reads, .. } => reads
                     .values()
                     .any(|value| self.context.value_sensitive(value)),
@@ -806,16 +844,36 @@ impl Runner {
             step_id: step.id.clone(),
         })
         .await;
-        self.check_cancelled()?;
-        let result = if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
-            Err(ExecutionError::timeout())
+        let mut action_started = false;
+        let mut result = if let Err(error) = self.check_cancelled() {
+            Err(error)
+        } else if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
+            Err(if self.cleanup_budgets.is_empty() {
+                ExecutionError::timeout()
+            } else {
+                ExecutionError::new(
+                    "CleanupTimeout",
+                    "cleanup time budget exhausted",
+                    LoopFinishReason::Timeout,
+                )
+            })
         } else {
+            action_started = true;
             self.action(step, sensitive, deadline).await
         };
         if let Err(error) = &result {
             if let Some(error) = &error.error {
                 self.failure(FailureOrigin::Step, &step.id, error.clone(), sensitive);
             }
+        }
+        if !action_started || !matches!(step.action, ActionPlan::Group { .. }) {
+            let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+            if result.is_ok() && cleanup.is_err() {
+                result = cleanup;
+            }
+        }
+        if result.is_err() && !self.context.legacy {
+            self.context.outputs.retain(|(id, _), _| id != &step.id);
         }
         if result.is_err() {
             if let Some(failure) = self
@@ -842,6 +900,9 @@ impl Runner {
         deadline: Option<u64>,
     ) -> Result<(), ExecutionError> {
         match &step.action {
+            ActionPlan::Group { steps, outputs } => {
+                self.group(step, steps, outputs, sensitive, deadline).await
+            }
             ActionPlan::Domain {
                 reads,
                 writes,
@@ -889,6 +950,22 @@ impl Runner {
                     run_failure_count: self.failures.len(),
                     logs: &mut logs,
                 });
+                let cancellation = self.cancellation.clone();
+                let mut externally_cancelled = false;
+                let future: BoxFuture<'_, _> =
+                    if self.context.legacy || !self.cleanup_budgets.is_empty() {
+                        future
+                    } else {
+                        Box::pin(async {
+                            match select(Box::pin(cancellation.cancelled()), future).await {
+                                Either::Left(_) => {
+                                    externally_cancelled = true;
+                                    Err(StepError::cancelled())
+                                }
+                                Either::Right((result, _)) => result,
+                            }
+                        })
+                    };
                 let mut deadline_expired = false;
                 let result = if let Some(deadline) = deadline {
                     let sleep = self
@@ -906,8 +983,16 @@ impl Runner {
                         Either::Right(_) => {
                             deadline_expired = true;
                             Err(StepError::new(
-                                "Timeout",
-                                "step exceeded the repeat_until deadline",
+                                if self.cleanup_budgets.is_empty() {
+                                    "Timeout"
+                                } else {
+                                    "CleanupTimeout"
+                                },
+                                if self.cleanup_budgets.is_empty() {
+                                    "step exceeded the repeat_until deadline"
+                                } else {
+                                    "cleanup time budget exhausted"
+                                },
                             ))
                         }
                     }
@@ -949,6 +1034,12 @@ impl Runner {
                     Ok(outputs) => outputs,
                     Err(error) => {
                         let cancelled = error.kind == StepErrorKind::Cancelled;
+                        if externally_cancelled {
+                            return Err(ExecutionError {
+                                error: None,
+                                reason: LoopFinishReason::Cancelled,
+                            });
+                        }
                         self.failure(
                             FailureOrigin::Step,
                             &step.id,
@@ -1397,10 +1488,22 @@ impl Runner {
                     })
                     .await;
                     let remaining = deadline.saturating_sub(self.context.clock.monotonic_ms());
-                    self.context
-                        .clock
-                        .sleep((*interval_ms).min(remaining))
-                        .await;
+                    let sleep = self.context.clock.sleep((*interval_ms).min(remaining));
+                    if self.context.legacy || !self.cleanup_budgets.is_empty() {
+                        sleep.await;
+                    } else {
+                        let cancel = self.cancellation.clone();
+                        if matches!(
+                            select(Box::pin(cancel.cancelled()), sleep).await,
+                            Either::Left(_)
+                        ) {
+                            result = Err(ExecutionError {
+                                error: None,
+                                reason: LoopFinishReason::Cancelled,
+                            });
+                            break;
+                        }
+                    }
                 }
                 self.context = outer;
                 if !self.path.is_empty() {

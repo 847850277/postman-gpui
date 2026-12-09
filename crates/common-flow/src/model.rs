@@ -152,6 +152,7 @@ pub struct FlowDefinition {
     pub inputs: Vec<FlowInputSpec>,
     pub steps: Vec<StepDefinition>,
     pub outputs: Vec<FlowOutputSpec>,
+    pub finally: Option<CleanupDefinition>,
 }
 impl FlowDefinition {
     pub fn new(name: impl Into<String>) -> Self {
@@ -160,6 +161,7 @@ impl FlowDefinition {
             inputs: vec![],
             steps: vec![],
             outputs: vec![],
+            finally: None,
         }
     }
 }
@@ -169,6 +171,7 @@ pub struct StepDefinition {
     pub name: String,
     pub when: Option<ConditionExpr>,
     pub action: StepAction,
+    pub finally: Option<CleanupDefinition>,
 }
 impl StepDefinition {
     pub fn new(id: impl Into<String>, action: StepAction) -> Self {
@@ -178,6 +181,7 @@ impl StepDefinition {
             id,
             when: None,
             action,
+            finally: None,
         }
     }
     pub fn when(mut self, condition: ConditionExpr) -> Self {
@@ -188,8 +192,31 @@ impl StepDefinition {
 #[derive(Clone)]
 pub enum StepAction {
     Domain(Arc<dyn DomainStep>),
+    Group(GroupDefinition),
     ForEach(ForEachDefinition),
     RepeatUntil(RepeatUntilDefinition),
+}
+/// A lexical sequence. Only declared exports escape; groups do not consume loop depth.
+#[derive(Clone)]
+pub struct GroupDefinition {
+    pub steps: Vec<StepDefinition>,
+    pub outputs: Vec<FlowOutputSpec>,
+}
+/// Cooperative cleanup. Direct stream drop still relies on synchronous resource guards.
+#[derive(Clone)]
+pub struct CleanupDefinition {
+    pub steps: Vec<StepDefinition>,
+    pub timeout_ms: u64,
+    pub max_steps: usize,
+}
+impl CleanupDefinition {
+    pub fn new(steps: Vec<StepDefinition>) -> Self {
+        Self {
+            steps,
+            timeout_ms: 5_000,
+            max_steps: 1_000,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopErrorPolicy {
@@ -259,17 +286,24 @@ pub struct IterationLocation {
     pub step_id: String,
     pub index: usize,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureOrigin {
     Step,
+    Cleanup,
     RunStart,
     RunFinish,
     FlowOutput,
 }
+impl FailureOrigin {
+    fn ordinary(&self) -> bool {
+        *self != Self::Cleanup
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationFailure {
     /// Typed provenance for adapters. Keep the existing failure JSON shape.
-    #[serde(skip)]
+    #[serde(rename = "phase", skip_serializing_if = "FailureOrigin::ordinary")]
     pub origin: FailureOrigin,
     pub iteration: Vec<IterationLocation>,
     pub failed_step: String,
@@ -287,6 +321,22 @@ pub struct RunReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum FlowEvent {
+    GroupStarted {
+        step_id: String,
+    },
+    GroupFinished {
+        step_id: String,
+    },
+    CleanupStarted {
+        step_id: String,
+        timeout_ms: u64,
+        max_steps: usize,
+    },
+    CleanupFinished {
+        step_id: String,
+        success: bool,
+        failure_count: usize,
+    },
     StepFailed {
         failure: IterationFailure,
     },

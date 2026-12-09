@@ -126,7 +126,8 @@ impl Snapshot {
             } else {
                 node.get("request").map_or("", |n| n.field("kind"))
             };
-            let projected = (!root.is_shared()
+            let projected = (node.get("finally").is_none()
+                && !root.is_shared()
                 && !flow.is_shared()
                 && !steps.is_shared()
                 && !node.has_anchor())
@@ -141,7 +142,8 @@ impl Snapshot {
                             "sql" | "sql_transaction" => {
                                 format!("{} · Readonly YAML", kind.replace('_', " ").to_uppercase())
                             }
-                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome" => {
+                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome"
+                            | "group" => {
                                 format!("{} · Readonly YAML", kind.replace('_', " "))
                             }
                             _ => format!("Unknown kind: {kind} · Check and Run blocked"),

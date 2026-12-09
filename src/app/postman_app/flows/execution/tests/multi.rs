@@ -22,6 +22,80 @@ fn source(steps: serde_json::Value) -> m::Document {
 }
 
 #[tokio::test]
+async fn group_and_flow_cleanup_results_keep_their_scope_paths() {
+    let doc = m::parse_document(include_str!(
+        "../../../../../../crates/postman-flow/tests/fixtures/cleanup.flow.yml"
+    ))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        doc.compile(&Default::default()).unwrap(),
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Succeeded);
+    for path in [
+        "scenario / poll / Iteration 1 / observe",
+        "scenario / poll / step_cleanup",
+        "scenario / group_cleanup",
+        "flow_cleanup",
+        "$flow",
+    ] {
+        assert!(
+            run.results
+                .nodes
+                .iter()
+                .any(|n| n.path == path && n.status == Status::Succeeded),
+            "missing {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelled_desktop_run_drains_and_projects_cleanup() {
+    let doc=m::parse_document(&json!({"schema_version":2,"flow":{"name":"Cleanup","steps":[{"kind":"http","id":"wait","method":"GET","url":"https://example.test/","finally":{"steps":[{"kind":"iteration_outcome","id":"clean"}]}}]}}).to_string()).unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let transport = controlled(Ok(HttpResponse::new(200, vec![], "".into())), true);
+    let requests = transport.requests.clone();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        doc.compile(&Default::default()).unwrap(),
+        transport,
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while requests.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.send(()).unwrap();
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Cancelled);
+    assert!(run
+        .results
+        .nodes
+        .iter()
+        .any(|n| n.step == "clean" && n.status == Status::Succeeded));
+    assert!(run
+        .results
+        .nodes
+        .iter()
+        .any(|n| n.values.iter().any(|v| v.name == "Cleanup")));
+}
+
+#[tokio::test]
 async fn legacy_output_failures_keep_redacted_diagnostic_details() {
     let source = r#"schema_version: 1
 flow:

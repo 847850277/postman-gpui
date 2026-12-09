@@ -10,6 +10,7 @@ use std::{
 };
 
 mod arithmetic;
+mod cleanup;
 mod compile_values;
 mod execution;
 mod lifecycle;

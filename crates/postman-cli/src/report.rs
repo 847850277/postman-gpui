@@ -23,6 +23,15 @@ pub struct RunReport {
     /// Declared flow returns. Sensitive values are replaced before entering the report.
     pub outputs: BTreeMap<String, serde_json::Value>,
     pub redacted_outputs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<CleanupReport>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CleanupReport {
+    pub step_id: String,
+    pub group_path: Vec<String>,
+    pub success: bool,
+    pub failure_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -32,6 +41,8 @@ pub struct StepSummary {
     pub status: StepStatus,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loop_path: Vec<LoopIteration>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -246,6 +257,7 @@ pub(crate) struct ReportBuilder {
     loop_specs: BTreeMap<String, (LoopKind, usize)>,
     requests: BTreeMap<String, RequestReport>,
     active_loops: Vec<ActiveLoop>,
+    groups: Vec<String>,
 }
 
 struct ActiveLoop {
@@ -284,6 +296,7 @@ impl ReportBuilder {
             kind: self.steps[id].kind,
             status,
             loop_path: path,
+            group_path: self.groups.clone(),
         });
     }
     pub(crate) fn record_kernel(
@@ -300,6 +313,28 @@ impl ReportBuilder {
             )
         };
         let projected = match event {
+            E::GroupStarted { step_id } => {
+                self.groups.push(step_id);
+                return;
+            }
+            E::GroupFinished { .. } => {
+                self.groups.pop();
+                return;
+            }
+            E::CleanupStarted { .. } => return,
+            E::CleanupFinished {
+                step_id,
+                success,
+                failure_count,
+            } => {
+                self.report.cleanup.push(CleanupReport {
+                    step_id,
+                    group_path: self.groups.clone(),
+                    success,
+                    failure_count,
+                });
+                return;
+            }
             E::StepStarted { step_id } => {
                 self.step_errors.remove(&step_id);
                 let info = &self.steps[&step_id];

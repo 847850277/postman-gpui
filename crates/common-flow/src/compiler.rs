@@ -1,7 +1,7 @@
 use crate::{
     expression::{Analysis, Reference},
     inspection::sensitive_name,
-    plan::{ActionPlan, StepPlan},
+    plan::{ActionPlan, CleanupPlan, StepPlan},
     *,
 };
 use std::{
@@ -70,6 +70,7 @@ struct Compiler {
     ids: BTreeSet<String>,
     count: usize,
     max_steps: Option<usize>,
+    nesting: usize,
 }
 
 /// Pure structural and domain compilation. Plans own the expression/metadata
@@ -132,6 +133,13 @@ fn compile(
         scope.outputs.clear();
         refresh_steps(&mut steps, &mut scope, false);
     }
+    let finally = c.cleanup(
+        source.finally.as_ref(),
+        &scope,
+        &DiagnosticLocation::root("flow.finally"),
+        0,
+        false,
+    );
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
     for (index, output) in source.outputs.iter().enumerate() {
@@ -147,12 +155,45 @@ fn compile(
             inputs: source.inputs.clone(),
             steps,
             outputs,
+            finally,
         })
     } else {
         Err(c.errors)
     }
 }
 impl Compiler {
+    fn cleanup(
+        &mut self,
+        source: Option<&CleanupDefinition>,
+        scope: &Scope,
+        at: &DiagnosticLocation,
+        depth: usize,
+        taint: bool,
+    ) -> Option<CleanupPlan> {
+        source.map(|source| {
+            if self.legacy
+                || !(1..=60_000).contains(&source.timeout_ms)
+                || !(1..=10_000).contains(&source.max_steps)
+            {
+                self.error(
+                    DiagnosticCode::InvalidExpression,
+                    at,
+                    "cleanup requires timeout_ms 1..=60000 and max_steps 1..=10000 in a typed flow",
+                    "provide bounded cleanup budgets",
+                );
+            }
+            let mut scope = scope.clone();
+            let mut steps = self.steps(&source.steps, &mut scope, at, depth, taint);
+            if self.errors.is_empty() {
+                refresh_steps(&mut steps, &mut scope, taint);
+            }
+            CleanupPlan {
+                steps,
+                timeout_ms: source.timeout_ms,
+                max_steps: source.max_steps,
+            }
+        })
+    }
     fn error(
         &mut self,
         code: DiagnosticCode,
@@ -313,6 +354,16 @@ impl Compiler {
         if depth > 3 {
             return vec![];
         }
+        if self.nesting >= 64 {
+            self.error(
+                DiagnosticCode::ExpressionTooDeep,
+                at,
+                "step scopes may nest at most 64 levels",
+                "reduce group, loop, or cleanup nesting",
+            );
+            return vec![];
+        }
+        self.nesting += 1;
         if source.is_empty() {
             self.error(
                 DiagnosticCode::EmptyFlow,
@@ -345,7 +396,27 @@ impl Compiler {
             if let Some(when) = &step.when {
                 taint |= self.condition(when, scope, &at.child("when"));
             }
+            let mut cleanup_scope = None;
             let action = match &step.action {
+                StepAction::Group(group) => {
+                    let mut child = scope.clone();
+                    let steps =
+                        self.steps(&group.steps, &mut child, &at.child("steps"), depth, taint);
+                    let mut names = BTreeSet::new();
+                    let mut outputs = Vec::new();
+                    for (i, output) in group.outputs.iter().enumerate() {
+                        let location = at.child(format!("outputs[{i}]"));
+                        self.unique(&output.name, &mut names, &location);
+                        let value_taint = self.value(&output.value, &child, &location);
+                        let sensitive = taint || value_taint || sensitive_name(&output.name);
+                        scope
+                            .outputs
+                            .insert((step.id.clone(), output.name.clone()), sensitive);
+                        outputs.push((output.clone(), sensitive));
+                    }
+                    cleanup_scope = Some(child);
+                    ActionPlan::Group { steps, outputs }
+                }
                 StepAction::Domain(domain) => {
                     let contract = match domain.compile(&at) {
                         Ok(contract) => contract,
@@ -496,13 +567,22 @@ impl Compiler {
                     }
                 }
             };
+            let finally = self.cleanup(
+                step.finally.as_ref(),
+                cleanup_scope.as_ref().unwrap_or(scope),
+                &at.child("finally"),
+                depth,
+                taint,
+            );
             plans.push(Arc::new(StepPlan {
                 id: step.id.clone(),
                 when: step.when.clone(),
                 sensitive: taint,
                 action,
+                finally,
             }));
         }
+        self.nesting -= 1;
         plans
     }
 }
@@ -543,7 +623,19 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
             let _ = analysis.condition(condition, 0);
             taint |= analyzed_sensitive(analysis, scope);
         }
+        let mut cleanup_scope = None;
         match &mut step.action {
+            ActionPlan::Group { steps, outputs } => {
+                let mut child = scope.clone();
+                refresh_steps(steps, &mut child, taint);
+                for (output, sensitive) in outputs {
+                    *sensitive |= taint || value_sensitive(&output.value, &child);
+                    scope
+                        .outputs
+                        .insert((step.id.clone(), output.name.clone()), *sensitive);
+                }
+                cleanup_scope = Some(child);
+            }
             ActionPlan::Domain { reads, writes, .. } => {
                 taint |= reads.values().any(|v| value_sensitive(v, scope));
                 for (name, write) in writes {
@@ -602,6 +694,13 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                     }
                 }
             }
+        }
+        if let Some(cleanup) = &mut step.finally {
+            refresh_steps(
+                &mut cleanup.steps,
+                &mut cleanup_scope.unwrap_or_else(|| scope.clone()),
+                taint,
+            );
         }
         step.sensitive = taint;
     }

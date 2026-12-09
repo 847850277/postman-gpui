@@ -1,0 +1,175 @@
+use super::*;
+use crate::plan::CleanupPlan;
+
+pub(super) struct Budget {
+    remaining: usize,
+    deadline: u64,
+}
+
+impl Runner {
+    pub(super) fn cleanup_budget(&mut self) -> Result<(), ExecutionError> {
+        let now = self.context.clock.monotonic_ms();
+        for budget in &mut self.cleanup_budgets {
+            if now >= budget.deadline {
+                return Err(ExecutionError::new(
+                    "CleanupTimeout",
+                    "cleanup time budget exhausted",
+                    LoopFinishReason::Timeout,
+                ));
+            }
+            if budget.remaining == 0 {
+                return Err(ExecutionError::new(
+                    "CleanupStepLimit",
+                    "cleanup step budget exhausted",
+                    LoopFinishReason::Timeout,
+                ));
+            }
+            budget.remaining -= 1;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn cleanup(
+        &mut self,
+        id: &str,
+        cleanup: Option<&CleanupPlan>,
+    ) -> Result<(), ExecutionError> {
+        let Some(cleanup) = cleanup else {
+            return Ok(());
+        };
+        let outer = self.context.clone();
+        let failure_start = self.failures.len();
+        let deadline = self
+            .context
+            .clock
+            .monotonic_ms()
+            .saturating_add(cleanup.timeout_ms)
+            .min(self.cleanup_budgets.last().map_or(u64::MAX, |b| b.deadline));
+        self.cleanup_budgets.push(Budget {
+            remaining: cleanup.max_steps,
+            deadline,
+        });
+        self.emit(FlowEvent::CleanupStarted {
+            step_id: id.into(),
+            timeout_ms: cleanup.timeout_ms,
+            max_steps: cleanup.max_steps,
+        })
+        .await;
+        let result = self
+            .sequence(&cleanup.steps, LoopErrorPolicy::Continue, Some(deadline))
+            .await;
+        if let Err(error) = &result {
+            if let Some(error) = &error.error {
+                self.failure(
+                    FailureOrigin::Cleanup,
+                    id,
+                    error.clone(),
+                    self.context.control_sensitive,
+                );
+            }
+        }
+        let failure_count = self.failures.len() - failure_start;
+        self.cleanup_budgets.pop();
+        self.context = outer;
+        if !self.path.is_empty() {
+            self.context
+                .failures
+                .extend_from_slice(&self.failures[failure_start..]);
+        }
+        let success = result.is_ok() && failure_count == 0;
+        self.emit(FlowEvent::CleanupFinished {
+            step_id: id.into(),
+            success,
+            failure_count,
+        })
+        .await;
+        if success {
+            Ok(())
+        } else {
+            Err(ExecutionError::failed())
+        }
+    }
+
+    pub(super) async fn group(
+        &mut self,
+        step: &StepPlan,
+        steps: &[Arc<StepPlan>],
+        outputs: &[(FlowOutputSpec, bool)],
+        sensitive: bool,
+        deadline: Option<u64>,
+    ) -> Result<(), ExecutionError> {
+        let outer = self.context.clone();
+        let failure_start = self.failures.len();
+        self.context.control_sensitive |= sensitive;
+        self.emit(FlowEvent::GroupStarted {
+            step_id: step.id.clone(),
+        })
+        .await;
+        let mut result = self
+            .sequence(steps, LoopErrorPolicy::FailFast, deadline)
+            .await;
+        let mut exports = BTreeMap::new();
+        if result.is_ok() {
+            for (output, taint) in outputs {
+                match output.value.evaluate(&self.context) {
+                    Ok(value) => {
+                        exports.insert(
+                            output.name.clone(),
+                            self.redactor.protect(value.taint(sensitive || *taint)),
+                        );
+                    }
+                    Err(message) => {
+                        self.failure(
+                            FailureOrigin::Step,
+                            &step.id,
+                            StepError::new("UnavailableOutput", message),
+                            sensitive || *taint,
+                        );
+                        result = Err(ExecutionError::failed());
+                    }
+                }
+            }
+        }
+        let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+        if result.is_ok() && cleanup.is_err() {
+            result = cleanup;
+        }
+        let acquired_taint = self
+            .context
+            .sensitive_steps
+            .iter()
+            .any(|id| !outer.sensitive_steps.contains(id))
+            || exports.values().any(FlowValue::is_sensitive)
+            || outputs
+                .iter()
+                .any(|(output, taint)| *taint || self.context.value_sensitive(&output.value));
+        self.context = outer;
+        if acquired_taint {
+            self.context.sensitive_steps.insert(step.id.clone());
+        }
+        if !self.path.is_empty() {
+            self.context
+                .failures
+                .extend_from_slice(&self.failures[failure_start..]);
+        }
+        if result.is_ok() {
+            for (name, value) in exports {
+                self.redactor.remember(&value);
+                self.context
+                    .outputs
+                    .insert((step.id.clone(), name.clone()), value.clone());
+                self.emit(FlowEvent::OutputExported {
+                    step_id: step.id.clone(),
+                    name,
+                    value,
+                })
+                .await;
+            }
+        }
+        self.emit(FlowEvent::GroupFinished {
+            step_id: step.id.clone(),
+        })
+        .await;
+        result
+    }
+}

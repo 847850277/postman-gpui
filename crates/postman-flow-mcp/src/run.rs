@@ -14,11 +14,24 @@ pub struct RunFlowOutput {
     pub outputs: BTreeMap<String, Value>,
     pub redacted_outputs: Vec<String>,
     pub diagnostics: Vec<FlowDiagnostic>,
+    pub cleanup: Vec<RunCleanup>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    groups: Vec<String>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunStep {
     pub id: String,
     pub outcome: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunCleanup {
+    pub step_id: String,
+    pub group_path: Vec<String>,
+    pub success: bool,
+    pub failure_count: usize,
 }
 
 impl FlowMcpServer {
@@ -63,6 +76,8 @@ impl FlowMcpServer {
             outputs: BTreeMap::new(),
             redacted_outputs: vec![],
             diagnostics: vec![],
+            cleanup: vec![],
+            groups: vec![],
         };
         let mut stream = multi::execute_document(compiled, transport, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles")?;
@@ -108,10 +123,25 @@ impl FlowMcpServer {
             }
             // Poll finish hooks for transaction rollback. Dropping a still-dirty
             // stream also discards its leases and the pending transport future.
-            let _ = timeout(Duration::from_millis(250), async {
-                while stream.next().await.is_some() {}
-            })
+            let drained = timeout(
+                Duration::from_millis(policy.budgets.cleanup_timeout_ms),
+                async {
+                    while let Some(event) = stream.next().await {
+                        if let Ok(event) = event {
+                            out.observe(event, &stream, policy);
+                        }
+                    }
+                },
+            )
             .await;
+            if drained.is_err() {
+                out.failure(
+                    "HostCleanupTimeout",
+                    None,
+                    "Cleanup exceeded the host budget",
+                    "Inspect cleanup results; synchronous resource guards remain active.",
+                );
+            }
             out.outcome = "timed_out".into();
             out.failure(
                 "RunTimeout",
@@ -138,6 +168,11 @@ impl RunFlowOutput {
         redact(&mut self.flow_name);
         for step in &mut self.steps {
             redact(&mut step.id);
+            step.group_path.iter_mut().for_each(&redact);
+        }
+        for cleanup in &mut self.cleanup {
+            redact(&mut cleanup.step_id);
+            cleanup.group_path.iter_mut().for_each(&redact);
         }
         for d in &mut self.diagnostics {
             if let Some(id) = &mut d.location.step_id {
@@ -176,6 +211,7 @@ impl RunFlowOutput {
         self.steps.push(RunStep {
             id,
             outcome: outcome.into(),
+            group_path: self.groups.clone(),
         });
     }
     fn output(&mut self, name: String, value: Value, sensitive: bool) {
@@ -195,6 +231,20 @@ impl RunFlowOutput {
         use kernel::FlowEvent as K;
         use multi::MultiEvent::{Http, Kernel};
         match event {
+            Kernel(K::GroupStarted { step_id }) => self.groups.push(step_id),
+            Kernel(K::GroupFinished { .. }) => {
+                self.groups.pop();
+            }
+            Kernel(K::CleanupFinished {
+                step_id,
+                success,
+                failure_count,
+            }) => self.cleanup.push(RunCleanup {
+                step_id,
+                group_path: self.groups.clone(),
+                success,
+                failure_count,
+            }),
             Kernel(K::StepFinished { step_id, success }) => {
                 self.step(step_id, if success { "succeeded" } else { "failed" })
             }

@@ -10,6 +10,7 @@ pub(crate) fn compile(
     outputs: &[FlowOutputSpec],
 ) -> Result<core::FlowPlan, Vec<Diagnostic>> {
     let definition = core::FlowDefinition {
+        finally: None,
         name: name.into(),
         inputs: inputs
             .iter()
@@ -54,6 +55,7 @@ pub(crate) fn compile(
 }
 fn step(s: &HttpStepPlan) -> core::StepDefinition {
     core::StepDefinition {
+        finally: None,
         id: s.id.clone(),
         name: s.name.clone(),
         when: s.when.as_ref().map(condition),
