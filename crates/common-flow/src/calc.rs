@@ -92,6 +92,15 @@ impl Expression {
         })
     }
 
+    /// Rename validated variable instructions without reparsing arithmetic or literals.
+    pub fn map_variables(&mut self, mut map: impl FnMut(&str) -> String) {
+        for instruction in &mut self.instructions {
+            if let Instruction::Variable(name) = instruction {
+                *name = map(name);
+            }
+        }
+    }
+
     pub fn variables(&self) -> impl Iterator<Item = &str> {
         self.instructions
             .iter()

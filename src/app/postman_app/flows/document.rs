@@ -211,6 +211,35 @@ impl Snapshot {
             multi::Document::V1(self.http.clone()).compile(options)
         }
     }
+    pub fn compile_at(
+        &self,
+        options: &multi::CompileOptions,
+        path: Option<&std::path::Path>,
+    ) -> Result<multi::CompiledFlow, multi::FlowProblem> {
+        let Some(path) = path else {
+            return self.compile(options);
+        };
+        let root = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let workspace = multi::ModuleWorkspace::new(root).map_err(|_| multi::FlowDiagnostic {
+            code: "ModuleWorkspace".into(),
+            location: multi::FlowDiagnosticLocation {
+                field: "imports".into(),
+                ..Default::default()
+            },
+            message: "Cannot open the flow workspace".into(),
+            hint: "Save the flow beneath an accessible workspace directory.".into(),
+        })?;
+        if let Some(raw) = &self.raw {
+            multi::parse_document(&raw.source)?.compile_with_resolver(
+                options,
+                &workspace,
+                path.file_name().and_then(|s| s.to_str()),
+                Default::default(),
+            )
+        } else {
+            self.compile(options)
+        }
+    }
     pub fn summary(&self) -> Result<multi::FlowSummary, multi::FlowProblem> {
         if let Some(raw) = &self.raw {
             Ok(multi::parse_document(&raw.source)?.summary())

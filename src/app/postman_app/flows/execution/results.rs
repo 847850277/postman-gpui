@@ -368,7 +368,21 @@ impl Results {
                 }
             })
         }
-        find(&self.templates, id)
+        find(&self.templates, id).or_else(|| {
+            id.contains("::").then(|| {
+                Arc::new(Template {
+                    generic: true,
+                    id: id.into(),
+                    name: id.chars().take(256).collect(),
+                    children: vec![],
+                    cleanup: vec![],
+                    checks: 0,
+                    exports: 0,
+                    limit: None,
+                    interval: None,
+                })
+            })
+        })
     }
     fn step(&self, step_id: &str) -> Option<usize> {
         let children = self

@@ -409,3 +409,59 @@ flow:
         assert!(!run.results.outputs_json().unwrap().contains("SYNTH"));
     }
 }
+
+#[tokio::test]
+async fn expanded_calls_project_readonly_children_and_safe_source_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("modules")).unwrap();
+    std::fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!(
+            "../../../../../../crates/postman-flow/tests/fixtures/modules/encode.flow.yml"
+        ),
+    )
+    .unwrap();
+    let doc = m::parse_document(include_str!(
+        "../../../../../../crates/postman-flow/tests/fixtures/modules/entry.flow.yml"
+    ))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let workspace = m::ModuleWorkspace::new(dir.path()).unwrap();
+    let plan = doc
+        .compile_with_resolver(
+            &Default::default(),
+            &workspace,
+            Some("entry.flow.yml"),
+            Default::default(),
+        )
+        .unwrap();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Succeeded);
+    let child = run
+        .results
+        .nodes
+        .iter()
+        .find(|n| n.step == "encode::validate")
+        .unwrap();
+    assert!(child.path.starts_with("encode / "));
+    assert_eq!(child.status, Status::Succeeded);
+    assert!(child.values.iter().any(|v| v.name == "Source"
+        && v.value
+            .value()
+            .is_some_and(|v| v["file"] == "modules/encode.flow.yml")));
+    assert!(!run
+        .results
+        .outputs_json()
+        .unwrap_or_default()
+        .contains("synthetic"));
+}

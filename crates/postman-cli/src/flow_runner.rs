@@ -67,9 +67,32 @@ pub fn prepare_flow(
     path: &Path,
     options: &CompileOptions,
 ) -> Result<CompiledFlow, String> {
-    multi::parse_document(source)
-        .and_then(|doc| doc.compile(options))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    prepare_flow_in_workspace(source, path, None, options)
+}
+
+pub fn prepare_flow_in_workspace(
+    source: &str,
+    path: &Path,
+    root: Option<&Path>,
+    options: &CompileOptions,
+) -> Result<CompiledFlow, String> {
+    let doc = multi::parse_document(source).map_err(|e| format!("{}: {e}", path.display()))?;
+    if !doc.requires_modules() {
+        return doc
+            .compile(options)
+            .map_err(|e| format!("{}: {e}", path.display()));
+    }
+    let entry = std::path::absolute(path).map_err(|_| "cannot resolve entry path")?;
+    let root = std::path::absolute(root.unwrap_or_else(|| entry.parent().expect("entry parent")))
+        .map_err(|_| "cannot resolve workspace root")?;
+    let name = entry
+        .strip_prefix(&root)
+        .ok()
+        .and_then(|p| p.to_str())
+        .ok_or("entry must be beneath the workspace root")?;
+    let workspace = multi::ModuleWorkspace::new(&root)?;
+    doc.compile_with_resolver(options, &workspace, Some(name), Default::default())
+        .map_err(|e| e.to_string())
 }
 
 pub async fn run_compiled_flow<T: HttpTransport>(
@@ -99,7 +122,17 @@ pub async fn run_compiled_flow<T: HttpTransport>(
             MultiEvent::Kernel(e) => report.record_kernel(e, &mut progress),
         }
     }
-    Ok(report.finish())
+    let mut report = report.finish();
+    for step in &mut report.steps {
+        if let Some(source) = &mut step.source {
+            source.redact_labels(|s| {
+                if events.is_sensitive_output("", &Value::String(s.clone())) {
+                    *s = "[REDACTED]".into();
+                }
+            });
+        }
+    }
+    Ok(report)
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(

@@ -157,3 +157,90 @@ with its existing header behavior. `value` and `fields` are mutually exclusive.
 All new forms share compile/reference checks, Schema/YAML, CLI/MCP reports, and
 GPUI lossless read-only projection. Raw and transformed sensitive values are
 protected in every report and inspection view.
+
+
+## Static modules and typed calls
+
+Imports are explicit workspace-root-relative files, with aliases unique within
+one document. API catalogs use `schema_version: 2`, an `apis` map in the existing
+inline API format, and optional API-only imports. Store them under `apis/` with an
+`.apis.yml` or `.apis.yaml` suffix. An import `{kind: apis, path: apis/shared.apis.yml}`
+aliased as `shared` exposes `api: shared::fetch`; collisions with inline names are
+errors. Nested catalog imports retain each alias segment. There is no directory
+scan, implicit import, remote import, or runtime filesystem access.
+
+```yaml
+schema_version: 2
+imports:
+  reusable: {kind: subflow, path: modules/reusable.flow.yml}
+flow:
+  name: Caller
+  steps:
+    - id: first
+      kind: subflow
+      module: reusable
+      bindings: {value: {literal: 7}}
+  outputs:
+    - name: result
+      value: {step: first, output: result}
+```
+
+A subflow file is a regular v2 document. When called as a module, every input and
+output must declare `type` (`null`, `bool`, `int`, `decimal`, `string`, `bytes`,
+`timestamp`, `array`, or `object`). Missing defaults mean required arguments;
+unknown bindings, missing types, duplicate names and invalid defaults are errors.
+Types are exact, without implicit coercion. Constant bindings/exports are checked
+at compilation; dynamic argument/export types are checked at execution. A boundary
+failure uses `SubflowType`, omits values, runs cleanup, and publishes no call outputs.
+
+```yaml
+schema_version: 2
+flow:
+  name: Reusable
+  inputs: [{name: value, type: int}]
+  steps:
+    - id: check
+      kind: assert
+      condition: {gte: [{input: value}, {literal: 0}]}
+  outputs: [{name: result, type: int, value: {input: value}}]
+```
+
+Only declared inputs, built-ins and local step exports exist inside a call.
+Caller inputs, step outputs and API catalogs are not ambient. Expanded IDs use
+`call::child`, recursively; module-local IDs use ASCII letters/digits/underscore/
+hyphen (up to 128 bytes). References and calc output variables are qualified,
+literal strings are not. Only declared exports escape. Argument/control taint and
+sensitive unavailable exports propagate monotonically, including coalesce fallbacks.
+Callee flow cleanup runs in its lexical scope; call-site `finally` runs in the
+caller scope. Both precede publication of successful call outputs.
+
+A SQL module declares credential-free datasource requirements and the call supplies
+`resources: {local_profile: caller_profile}`. Bindings are exact and aliases may
+not collapse two module profiles onto one host profile. Dialect, write permissions,
+table allowlists and sensitivity must be covered by the caller and host. SQL
+transaction names are qualified per call. A child cannot enlist in, commit or roll
+back a caller transaction; nested transactions on the same datasource remain
+forbidden. Unclosed child transactions remain subject to the SQL run-finish
+rollback/error guard. No implicit commit or distributed transaction is introduced.
+
+`Document::assemble` / `compile_with_resolver` snapshot dependencies before pure
+compilation. `ModuleWorkspace` performs bounded regular-file reads; on Unix every
+component is opened relative to a pinned directory descriptor with `NOFOLLOW`.
+Absolute paths, dot components, empty components, backslashes, NULs and platform
+prefixes are rejected. Imports are never followed through symlinks. Default limits
+are 16 import/call levels, 128 files including the entry, 8 MiB total source and
+expanded source, 2 MiB per file, 10,000 expanded steps including repeated calls
+and cleanup, and 4,096 graph visits. Hosts may lower these budgets. Cycles in all
+declared imports are checked, including unused imports. Every imported definition is also statically compiled,
+including unused subflows, under a separate aggregate expansion budget with the
+same limits. Definition validation checks declared capabilities; call compilation
+additionally checks the caller and host resource policies. Assembly diagnostics carry
+relative definition file/field and import/call chain; runtime step metadata carries
+the same identity without absolute host paths.
+
+CLI `check` and `run` share this resolver. `--root DIRECTORY` controls the workspace;
+by default it is the entry file's parent. MCP uses its configured `--root` for both
+inline drafts and saved paths. Flow Studio uses the saved entry's parent, retains
+module YAML losslessly, and projects calls/expanded children as read-only results.
+A dependency edit or removal cannot alter an already compiled plan. Single-file
+v1 and v2 documents retain their existing semantics.

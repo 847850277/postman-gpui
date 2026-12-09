@@ -390,3 +390,61 @@ fn rejects_invalid_invocations_and_confines_every_file_operation() {
             .is_err());
     }
 }
+
+#[test]
+fn module_validation_uses_host_root_and_keeps_declarations_lossless() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("modules")).unwrap();
+    std::fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!("../../postman-flow/tests/fixtures/modules/encode.flow.yml"),
+    )
+    .unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let source = include_str!("../../postman-flow/tests/fixtures/modules/entry.flow.yml");
+    let result = server
+        .validate_flow(Parameters(FlowSource {
+            yaml: Some(source.into()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(result.valid, "{:?}", result.diagnostics);
+    assert!(result
+        .canonical_yaml
+        .unwrap()
+        .contains("modules/encode.flow.yml"));
+    for path in [
+        "../encode.flow.yml",
+        "/encode.flow.yml",
+        "C:/encode.flow.yml",
+        "missing.flow.yml",
+    ] {
+        let source = source.replace("modules/encode.flow.yml", path);
+        let result = server
+            .validate_flow(Parameters(FlowSource {
+                yaml: Some(source),
+                ..Default::default()
+            }))
+            .unwrap()
+            .0;
+        assert!(!result.valid);
+        assert!(result.diagnostics[0].location.source.is_some());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            dir.path().join("modules/encode.flow.yml"),
+            dir.path().join("escape.flow.yml"),
+        )
+        .unwrap();
+        let result = server
+            .validate_flow(Parameters(FlowSource {
+                yaml: Some(source.replace("modules/encode.flow.yml", "escape.flow.yml")),
+                ..Default::default()
+            }))
+            .unwrap()
+            .0;
+        assert_eq!(result.diagnostics[0].code, "ModuleRead");
+    }
+}

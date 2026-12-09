@@ -1,4 +1,5 @@
 mod compile;
+mod modules;
 pub(super) mod summary;
 use super::FlowDiagnosticLocation as Location;
 use super::{
@@ -105,6 +106,15 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
 pub struct MultiDocument {
     #[serde(flatten)]
     source: Source<Step>,
+    #[serde(skip)]
+    origin: Option<Box<SourceLocation>>,
+    #[cfg(feature = "http")]
+    #[serde(skip)]
+    linked_apis: BTreeMap<String, http::Api>,
+    #[serde(skip)]
+    assembled: bool,
+    #[serde(skip)]
+    definitions: Vec<MultiDocument>,
     #[serde(skip_serializing_if = "Layout::is_empty")]
     pub editor: Layout,
 }
@@ -127,6 +137,8 @@ impl Layout {
 #[serde(deny_unknown_fields)]
 struct Source<S> {
     schema_version: u8,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    imports: BTreeMap<String, modules::Import>,
     #[cfg(feature = "http")]
     #[serde(
         default,
@@ -186,6 +198,13 @@ fn cleanup_steps() -> usize {
 struct Input {
     name: String,
     #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    value_type: Option<core::ValueType>,
+    #[serde(
         default,
         deserialize_with = "input_default",
         serialize_with = "write_default",
@@ -235,6 +254,13 @@ pub fn input_value(mut value: Value) -> Result<FlowValue, String> {
 #[serde(deny_unknown_fields)]
 struct Output {
     name: String,
+    #[serde(
+        rename = "type",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    value_type: Option<core::ValueType>,
     value: Expr,
 }
 
@@ -253,6 +279,15 @@ struct Step {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
+    Subflow {
+        module: String,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        bindings: BTreeMap<String, Expr>,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        resources: BTreeMap<String, String>,
+        #[serde(skip)]
+        resolved: Option<Box<MultiDocument>>,
+    },
     Assert {
         condition: Condition,
     },
@@ -393,6 +428,28 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         mut fields,
     } = decode(value, at)?;
     let action = match kind.as_str() {
+        "subflow" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Fields {
+                module: String,
+                #[serde(default)]
+                bindings: BTreeMap<String, Expr>,
+                #[serde(default)]
+                resources: BTreeMap<String, String>,
+            }
+            let Fields {
+                module,
+                bindings,
+                resources,
+            } = decode(Value::Object(fields), at)?;
+            Action::Subflow {
+                module,
+                bindings,
+                resources,
+                resolved: None,
+            }
+        }
         "assert" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -491,8 +548,14 @@ impl MultiDocument {
         let steps = parse_steps(steps, &Location::at("flow.steps"))?;
         Ok(Self {
             editor,
+            origin: None,
+            #[cfg(feature = "http")]
+            linked_apis: BTreeMap::new(),
+            assembled: false,
+            definitions: Vec::new(),
             source: Source {
                 schema_version: raw.schema_version,
+                imports: raw.imports,
                 #[cfg(feature = "http")]
                 apis: raw.apis,
                 #[cfg(feature = "sql")]

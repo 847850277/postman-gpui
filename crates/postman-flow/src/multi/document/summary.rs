@@ -95,6 +95,32 @@ impl Document {
 fn step(s: &Step) -> StepSummary {
     let mut nested = vec![];
     let (kind, checks, exports) = match &s.action {
+        Action::Subflow { resolved, .. } => {
+            if let Some(doc) = resolved {
+                nested = doc.source.flow.steps.iter().map(step).collect();
+                fn qualify(summary: &mut StepSummary, prefix: &str) {
+                    summary.id = format!("{prefix}::{}", summary.id);
+                    for child in summary.steps.iter_mut().chain(summary.cleanup.iter_mut()) {
+                        qualify(child, prefix);
+                    }
+                }
+                for child in &mut nested {
+                    qualify(child, &s.id);
+                }
+            }
+            (
+                "subflow",
+                0,
+                resolved.as_ref().map_or_else(Vec::new, |d| {
+                    d.source
+                        .flow
+                        .outputs
+                        .iter()
+                        .map(|o| o.name.clone())
+                        .collect()
+                }),
+            )
+        }
         Action::Assert { .. } => ("assert", 1, vec![]),
         Action::Group { steps, exports } => {
             nested = steps.iter().map(step).collect();

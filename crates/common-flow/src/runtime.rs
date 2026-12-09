@@ -788,7 +788,10 @@ impl Runner {
         sensitive |= !self.context.legacy
             && match &step.action {
                 ActionPlan::Assert(condition) => self.context.condition_sensitive(condition),
-                ActionPlan::Group { .. } => false,
+                ActionPlan::Group { inputs, .. } => inputs.as_ref().is_some_and(|v| {
+                    v.iter()
+                        .any(|i| i.sensitive || self.context.value_sensitive(&i.value))
+                }),
                 ActionPlan::Domain { reads, .. } => reads
                     .values()
                     .any(|value| self.context.value_sensitive(value)),
@@ -924,9 +927,7 @@ impl Runner {
                     ))
                 }
             }
-            ActionPlan::Group { steps, outputs } => {
-                self.group(step, steps, outputs, sensitive, deadline).await
-            }
+            ActionPlan::Group { .. } => self.group(step, sensitive, deadline).await,
             ActionPlan::Domain {
                 reads,
                 writes,

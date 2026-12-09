@@ -4,6 +4,7 @@ use crate::{
 };
 use bigdecimal::BigDecimal;
 mod functions;
+mod namespace;
 pub use functions::{UrlEncoding, ValueConversion};
 use std::collections::{BTreeMap, BTreeSet};
 

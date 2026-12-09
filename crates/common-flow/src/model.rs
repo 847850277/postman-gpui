@@ -194,6 +194,7 @@ pub enum StepAction {
     Assert(ConditionExpr),
     Domain(Arc<dyn DomainStep>),
     Group(GroupDefinition),
+    Subflow(crate::SubflowDefinition),
     ForEach(ForEachDefinition),
     RepeatUntil(RepeatUntilDefinition),
 }

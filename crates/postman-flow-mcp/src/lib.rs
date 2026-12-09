@@ -103,10 +103,27 @@ impl FlowMcpServer {
         }
     }
 
-    fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
+    fn compile(
+        &self,
+        doc: Document,
+        file: Option<&str>,
+    ) -> Result<multi::CompiledFlow, FlowProblem> {
+        doc.compile_with_resolver(
+            &self.options,
+            self.workspace.as_ref(),
+            file,
+            Default::default(),
+        )
+    }
+
+    fn canonical(
+        &self,
+        doc: Document,
+        file: Option<&str>,
+    ) -> Result<(FlowSummary, String), FlowProblem> {
         let summary = doc.summary();
         let yaml = multi::write_document_yaml(&doc)?;
-        doc.compile(&self.options)?;
+        self.compile(doc, file)?;
         let saved = multi::parse_document(&yaml)?;
         if saved.summary() != summary || multi::write_document_yaml(&saved)? != yaml {
             return Err(FlowDiagnostic {
@@ -120,7 +137,7 @@ impl FlowMcpServer {
             }
             .into());
         }
-        saved.compile(&self.options)?;
+        self.compile(saved, file)?;
         Ok((summary, yaml))
     }
 }
@@ -204,9 +221,10 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<ValidateFlowOutput>, String> {
+        let file = args.path.clone();
         let source = self.source(args)?;
         let (schema_version, doc) = multi::parse_versioned_document(&source);
-        let result = match doc.and_then(|d| self.canonical(d)) {
+        let result = match doc.and_then(|d| self.canonical(d, file.as_deref())) {
             Ok((summary, yaml)) => ValidateFlowOutput {
                 valid: true,
                 schema_version,
@@ -232,7 +250,11 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<FlowSummary>, String> {
-        let doc = multi::parse_document(&self.source(args)?).map_err(|p| details(&p))?;
+        let file = args.path.clone();
+        let doc = multi::parse_document(&self.source(args)?)
+            .map_err(|p| details(&p))?
+            .assemble(self.workspace.as_ref(), file.as_deref(), Default::default())
+            .map_err(|p| details(&p))?;
         let summary = doc.summary();
         doc.compile(&self.options).map_err(|p| details(&p))?;
         Ok(Json(summary))
@@ -250,7 +272,7 @@ impl FlowMcpServer {
             ..Default::default()
         })?;
         let (summary, canonical_yaml) = multi::parse_document(&source)
-            .and_then(|d| self.canonical(d))
+            .and_then(|d| self.canonical(d, Some(&args.path)))
             .map_err(|p| details(&p))?;
         self.workspace
             .write(&args.path, &canonical_yaml, args.overwrite)?;

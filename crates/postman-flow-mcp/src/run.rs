@@ -18,9 +18,14 @@ pub struct RunFlowOutput {
     #[serde(skip)]
     #[schemars(skip)]
     groups: Vec<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    sources: BTreeMap<String, multi::SourceLocation>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<multi::SourceLocation>,
     pub id: String,
     pub outcome: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -49,9 +54,12 @@ impl FlowMcpServer {
     ) -> Result<RunFlowOutput, String> {
         let policy = self.execution_policy()?;
         let deadline = Instant::now() + Duration::from_millis(policy.budgets.run_timeout_ms);
+        let file = args.source.path.clone();
         let doc = multi::parse_document(&self.source(args.source)?).map_err(|p| details(&p))?;
         let schema_version = doc.schema_version();
-        let compiled = doc.compile(&self.options).map_err(|p| details(&p))?;
+        let compiled = self
+            .compile(doc, file.as_deref())
+            .map_err(|p| details(&p))?;
         let mut session = multi::MultiSession {
             sql: Some(policy.sql.clone()),
             ..Default::default()
@@ -78,6 +86,11 @@ impl FlowMcpServer {
             diagnostics: vec![],
             cleanup: vec![],
             groups: vec![],
+            sources: compiled
+                .steps()
+                .iter()
+                .filter_map(|(id, s)| s.source.clone().map(|s| (id.clone(), s)))
+                .collect(),
         };
         let mut stream = multi::execute_document(compiled, transport, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles")?;
@@ -167,6 +180,9 @@ impl RunFlowOutput {
         };
         redact(&mut self.flow_name);
         for step in &mut self.steps {
+            if let Some(source) = &mut step.source {
+                source.redact_labels(redact);
+            }
             redact(&mut step.id);
             step.group_path.iter_mut().for_each(&redact);
         }
@@ -209,6 +225,7 @@ impl RunFlowOutput {
     }
     fn step(&mut self, id: String, outcome: &str) {
         self.steps.push(RunStep {
+            source: self.sources.get(&id).cloned(),
             id,
             outcome: outcome.into(),
             group_path: self.groups.clone(),

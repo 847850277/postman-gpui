@@ -208,7 +208,20 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
             }),
         ),
     );
+    defs.insert("valueType".into(), json!({"enum":["null","bool","int","decimal","string","bytes","timestamp","array","object"]}));
+    let mut import_kinds = vec!["subflow"];
+    if cfg!(feature = "http") && _domains.http {
+        import_kinds.push("apis");
+    }
+    defs.insert("moduleImport".into(), record(&["kind","path"], json!({"kind":{"enum":import_kinds},"path":{"type":"string","minLength":1,"maxLength":512}})));
     let kinds = vec![
+        step(
+            "subflow",
+            record(
+                &["module"],
+                json!({"module":name,"bindings":map(expr.clone()),"resources":map(name.clone())}),
+            ),
+        ),
         step(
             "assert",
             record(&["condition"], json!({"condition":reference("condition")})),
@@ -251,11 +264,12 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
     ];
     let props = json!({
         "schema_version":{"const":2},
+        "imports":map(reference("moduleImport")),
         "editor":record(&[],json!({"nodes":map(record(&["x","y"],json!({"x":{"type":"number"},"y":{"type":"number"}})))})),
         "flow":record(&["name","steps"],json!({
             "name":name,"steps":steps,"finally":reference("cleanup"),
-            "inputs":array(record(&["name"],json!({"name":name,"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
-            "outputs":array(record(&["name","value"],json!({"name":name,"value":expr})))
+            "inputs":array(record(&["name"],json!({"name":name,"type":reference("valueType"),"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
+            "outputs":array(record(&["name","value"],json!({"name":name,"type":reference("valueType"),"value":expr})))
         }))
     });
     #[cfg(any(feature = "http", feature = "sql"))]

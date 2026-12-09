@@ -680,3 +680,34 @@ async fn configured_connection_details_are_redacted_across_profiles_and_display_
     assert_eq!(result.steps[0].id, "[REDACTED]");
     assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
 }
+
+#[tokio::test]
+async fn module_execution_returns_source_identity_and_only_protected_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("modules")).unwrap();
+    fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!("../../postman-flow/tests/fixtures/modules/encode.flow.yml"),
+    )
+    .unwrap();
+    let server = configured(dir.path(), &json!({}));
+    let source = include_str!("../../postman-flow/tests/fixtures/modules/entry.flow.yml");
+    let result = server
+        .run_with_transport(args(json!({"yaml":source})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["result"], "[REDACTED]");
+    let child = result
+        .steps
+        .iter()
+        .find(|s| s.id == "encode::validate")
+        .unwrap();
+    assert_eq!(
+        child.source.as_ref().unwrap().file,
+        "modules/encode.flow.yml"
+    );
+    assert_eq!(child.group_path, ["encode"]);
+    let text = serde_json::to_string(&result).unwrap();
+    assert!(!text.contains("synthetic module") && !text.contains("synthetic%20module"));
+}

@@ -93,36 +93,88 @@ impl Runner {
     pub(super) async fn group(
         &mut self,
         step: &StepPlan,
-        steps: &[Arc<StepPlan>],
-        outputs: &[(FlowOutputSpec, bool)],
         sensitive: bool,
         deadline: Option<u64>,
     ) -> Result<(), ExecutionError> {
+        let ActionPlan::Group {
+            steps,
+            outputs,
+            inputs,
+            output_types,
+            inner_finally,
+        } = &step.action
+        else {
+            unreachable!("group action")
+        };
         let outer = self.context.clone();
         let failure_start = self.failures.len();
+        let mut boundary = Ok(());
+        if let Some(inputs) = inputs {
+            let mut values = BTreeMap::new();
+            for input in inputs {
+                match input.value.evaluate(&outer) {
+                    Ok(value) if input.value_type.accepts(&value) => {
+                        values.insert(
+                            input.name.clone(),
+                            self.redactor.protect(value.taint(
+                                sensitive || input.sensitive || sensitive_name(&input.name),
+                            )),
+                        );
+                    }
+                    _ => {
+                        self.failure(
+                            FailureOrigin::Step,
+                            &step.id,
+                            StepError::new(
+                                "SubflowType",
+                                "call argument is unavailable or has a different type",
+                            ),
+                            sensitive,
+                        );
+                        boundary = Err(ExecutionError::failed());
+                    }
+                }
+            }
+            self.context.inputs = values;
+            self.context.outputs.clear();
+            self.context.sensitive_steps.clear();
+            self.context.failures.clear();
+        }
         self.context.control_sensitive |= sensitive;
         self.emit(FlowEvent::GroupStarted {
             step_id: step.id.clone(),
         })
         .await;
-        let mut result = self
-            .sequence(steps, LoopErrorPolicy::FailFast, deadline)
-            .await;
+        let mut result = if boundary.is_ok() {
+            self.sequence(steps, LoopErrorPolicy::FailFast, deadline)
+                .await
+        } else {
+            boundary
+        };
         let mut exports = BTreeMap::new();
         if result.is_ok() {
             for (output, taint) in outputs {
                 match output.value.evaluate(&self.context) {
-                    Ok(value) => {
+                    Ok(value)
+                        if output_types
+                            .get(&output.name)
+                            .is_none_or(|kind| kind.accepts(&value)) =>
+                    {
                         exports.insert(
                             output.name.clone(),
                             self.redactor.protect(value.taint(sensitive || *taint)),
                         );
                     }
-                    Err(message) => {
+                    evaluated => {
+                        let (code, message) = if evaluated.is_ok() {
+                            ("SubflowType", "call output has a different type".to_owned())
+                        } else {
+                            ("UnavailableOutput", "call output is unavailable".to_owned())
+                        };
                         self.failure(
                             FailureOrigin::Step,
                             &step.id,
-                            StepError::new("UnavailableOutput", message),
+                            StepError::new(code, message),
                             sensitive || *taint,
                         );
                         result = Err(ExecutionError::failed());
@@ -130,7 +182,16 @@ impl Runner {
                 }
             }
         }
-        let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+        let cleanup = self
+            .cleanup(
+                &step.id,
+                if inputs.is_some() {
+                    inner_finally.as_ref()
+                } else {
+                    step.finally.as_ref()
+                },
+            )
+            .await;
         if result.is_ok() && cleanup.is_err() {
             result = cleanup;
         }
@@ -144,6 +205,12 @@ impl Runner {
                 .iter()
                 .any(|(output, taint)| *taint || self.context.value_sensitive(&output.value));
         self.context = outer;
+        if inputs.is_some() {
+            let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+            if result.is_ok() && cleanup.is_err() {
+                result = cleanup;
+            }
+        }
         if acquired_taint {
             self.context.sensitive_steps.insert(step.id.clone());
         }

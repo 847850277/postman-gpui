@@ -6,8 +6,8 @@ use std::{
 };
 
 use postman_cli::{
-    parse_http_file, prepare_flow, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport,
-    StepStatus,
+    parse_http_file, prepare_flow_in_workspace, prepare_http_file, run_compiled_flow,
+    run_flow_plan, RunReport, StepStatus,
 };
 use postman_flow::{
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
@@ -17,10 +17,11 @@ use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::LazyRequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
+    root: Option<PathBuf>,
     configs: Vec<PathBuf>,
     profiles: Vec<String>,
     variables: BTreeMap<String, String>,
@@ -250,7 +251,10 @@ fn prepare(
     let source = fs::read_to_string(&file.path)
         .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?;
     match file.kind {
-        FileKind::Flow => prepare_flow(&source, &file.path, options).map(Prepared::Flow),
+        FileKind::Flow => {
+            prepare_flow_in_workspace(&source, &file.path, arguments.root.as_deref(), options)
+                .map(Prepared::Flow)
+        }
         FileKind::Http => {
             let file_data =
                 parse_http_file(&source).map_err(|e| format!("{}:{e}", file.path.display()))?;
@@ -278,6 +282,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         None => return Err(USAGE.to_owned()),
     };
     let mut paths = Vec::new();
+    let mut root = None;
     let mut variables = BTreeMap::new();
     let mut timeout_ms = None;
     let mut follow_redirects = true;
@@ -300,6 +305,13 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
                     return Err(format!("`{argument}` name cannot be empty"));
                 }
                 variables.insert(name.to_owned(), value.to_owned());
+            }
+            "--root" => {
+                root = Some(PathBuf::from(
+                    arguments
+                        .next()
+                        .ok_or("--root requires a workspace directory")?,
+                ))
             }
             "--datasources" => configs.push(PathBuf::from(
                 arguments
@@ -341,6 +353,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
 
     Ok(RunArguments {
         paths,
+        root,
         configs,
         profiles,
         variables,
@@ -495,6 +508,7 @@ fn print_human_report(report: &SuiteReport) {
                 let kind = match step.kind {
                     StepKind::Assert => "assert",
                     StepKind::Group => "group",
+                    StepKind::Subflow => "subflow",
                     StepKind::Http => "http",
                     StepKind::Sql => "sql",
                     StepKind::SqlTransaction => "sql_transaction",

@@ -54,6 +54,9 @@ pub(crate) struct CleanupPlan {
 pub(crate) enum ActionPlan {
     Assert(ConditionExpr),
     Group {
+        inputs: Option<Vec<TypedBinding>>,
+        inner_finally: Option<CleanupPlan>,
+        output_types: BTreeMap<String, ValueType>,
         steps: Vec<Arc<StepPlan>>,
         outputs: Vec<(FlowOutputSpec, bool)>,
     },

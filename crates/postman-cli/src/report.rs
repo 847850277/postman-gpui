@@ -39,6 +39,8 @@ pub struct StepSummary {
     pub step_id: String,
     pub kind: StepKind,
     pub status: StepStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<postman_flow::multi::SourceLocation>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub loop_path: Vec<LoopIteration>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +297,7 @@ impl ReportBuilder {
             step_id: id.to_owned(),
             kind: self.steps[id].kind,
             status,
+            source: self.steps[id].source.clone(),
             loop_path: path,
             group_path: self.groups.clone(),
         });

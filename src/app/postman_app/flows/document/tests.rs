@@ -222,3 +222,27 @@ fn typed_sensitive_default_keeps_masking() {
         "Typed sensitive default appears unmasked in Inputs"
     );
 }
+
+#[test]
+fn module_calls_remain_readonly_and_compile_relative_to_saved_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("modules")).unwrap();
+    std::fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/modules/encode.flow.yml"),
+    )
+    .unwrap();
+    let source =
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/modules/entry.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.rows()[0].kind, "subflow");
+    assert_eq!(doc.yaml().unwrap(), source);
+    let plan = doc
+        .compile_at(
+            &Default::default(),
+            Some(&dir.path().join("entry.flow.yml")),
+        )
+        .unwrap();
+    assert!(plan.steps().contains_key("encode::validate"));
+}

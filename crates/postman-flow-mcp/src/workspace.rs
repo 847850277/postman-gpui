@@ -13,6 +13,7 @@ pub(crate) struct Workspace {
     #[cfg(unix)]
     directory: fs::File,
     root: PathBuf,
+    modules: postman_flow::multi::ModuleWorkspace,
 }
 impl Workspace {
     pub fn new(path: &Path) -> Result<Self, String> {
@@ -24,7 +25,9 @@ impl Workspace {
         }
         #[cfg(unix)]
         let directory = fs::File::open(&root).map_err(|_| "cannot open workspace root")?;
+        let modules = postman_flow::multi::ModuleWorkspace::new(&root)?;
         Ok(Self {
+            modules,
             root,
             #[cfg(unix)]
             directory,
@@ -144,5 +147,11 @@ impl Workspace {
                 "cannot persist flow file".into()
             }
         })
+    }
+}
+
+impl postman_flow::multi::ModuleResolver for Workspace {
+    fn read_module(&self, name: &str) -> Result<String, String> {
+        postman_flow::multi::ModuleResolver::read_module(&self.modules, name)
     }
 }

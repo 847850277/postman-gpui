@@ -15,6 +15,11 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
     sender: mpsc::Sender<Message>,
 ) {
     let count = plan.step_count();
+    let sources: std::collections::BTreeMap<_, _> = plan
+        .steps()
+        .iter()
+        .filter_map(|(id, step)| step.source.clone().map(|s| (id.clone(), s)))
+        .collect();
     for (name, value) in &session.inputs {
         inspector.observe(
             &value.to_json(),
@@ -72,8 +77,34 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                 };
                 // Keep consuming cleanup and finish events after cooperative cancellation.
                 // A closed UI mailbox is a hard drop and uses synchronous resource guards.
+                let source = match &message {
+                    Message::Event(H::StepStarted { step_id, .. }, _) => {
+                        sources.get(step_id).map(|source| {
+                            let raw = serde_json::to_value(source).expect("source metadata");
+                            let sensitive = stream.is_sensitive_output("", &raw);
+                            Message::Event(
+                                H::OutputExported {
+                                    step_id: step_id.clone(),
+                                    name: "Source".into(),
+                                    value: inspector.inspect_value(
+                                        "module_source",
+                                        &raw,
+                                        sensitive,
+                                    ),
+                                },
+                                Instant::now(),
+                            )
+                        })
+                    }
+                    _ => None,
+                };
                 if sender.send(message).await.is_err() {
                     return;
+                }
+                if let Some(source) = source {
+                    if sender.send(source).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
