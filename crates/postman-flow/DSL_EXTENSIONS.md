@@ -22,7 +22,9 @@ redaction apply equally to cleanup reads, exports, logs, and failure diagnostics
 
 Cleanup defaults to `timeout_ms: 5000` and `max_steps: 1000`; allowed values are
 1–60000 ms and 1–10000 attempted actions. Nested cleanup also consumes the
-enclosing cleanup budget. Ordinary cancellation stops body work but is shielded
+enclosing cleanup budget. An attempted action is charged only after all active
+cleanup deadlines and step budgets accept it; an inner rejection does not spend
+an outer slot. Ordinary cancellation stops body work but is shielded
 during cleanup. Cleanup continues through ordinary action failures within its
 budget. `CleanupTimeout` and `CleanupStepLimit` are secondary failures with
 `phase: cleanup`. A prior failure or cancellation is preserved; cleanup failure
@@ -81,7 +83,11 @@ checks:
 input/earlier-output scope. `exists/not_null` take neither operand field.
 `matches` requires a literal `pattern`. No response fields become implicit
 flow inputs. Comparisons preserve numeric/string distinctions, Int/Decimal
-precision, and lexical string ordering. `in` requires an array of at most
+precision, and lexical string ordering. v2 checks select original JSON fragments
+and parse number tokens directly into bounded Decimal values, including nested
+objects and wildcard results; binary floating-point rounding is never an
+intermediate step. Selected operands have at most 64 nesting levels and 100000
+nodes, and numbers use the explicit decimal conversion budgets below. `in` requires an array of at most
 100000 expected values; `len` compares the selected value's length to the
 expected number. `exists` is true for explicit null; `not_null` is false for
 null or a missing path. For wildcards, existence requires at least one match.
@@ -156,7 +162,11 @@ The existing `body: {kind: url_encoded, value: EXPR}` remains pre-encoded text
 with its existing header behavior. `value` and `fields` are mutually exclusive.
 All new forms share compile/reference checks, Schema/YAML, CLI/MCP reports, and
 GPUI lossless read-only projection. Raw and transformed sensitive values are
-protected in every report and inspection view.
+protected in every report and inspection view. Structured parameters register
+both their evaluated raw values and their encoded spellings before preparing a
+preview. If a declared sensitive response export cannot be selected, the run's
+HTTP inspector suppresses ordinary previews and classifies subsequent outputs
+conservatively; an unavailable path is never permission to display an echo.
 
 
 ## Static modules and typed calls
@@ -212,13 +222,17 @@ hyphen (up to 128 bytes). References and calc output variables are qualified,
 literal strings are not. Only declared exports escape. Argument/control taint and
 sensitive unavailable exports propagate monotonically, including coalesce fallbacks.
 Callee flow cleanup runs in its lexical scope; call-site `finally` runs in the
-caller scope. Both precede publication of successful call outputs.
+caller scope. After a successful body, callee cleanup and output type checks,
+call-site cleanup can read the declared outputs through a temporary call-local
+projection. Both cleanup phases precede public output publication. Failed or
+blocked calls never expose outputs to call-site cleanup.
 
 A SQL module declares credential-free datasource requirements and the call supplies
 `resources: {local_profile: caller_profile}`. Bindings are exact and aliases may
 not collapse two module profiles onto one host profile. Dialect, write permissions,
 table allowlists and sensitivity must be covered by the caller and host. SQL
-transaction names are qualified per call. A child cannot enlist in, commit or roll
+transactions use a structured key containing the lexical call path and the local
+transaction name as separate fields, with no delimiter-based concatenation. A child cannot enlist in, commit or roll
 back a caller transaction; nested transactions on the same datasource remain
 forbidden. Unclosed child transactions remain subject to the SQL run-finish
 rollback/error guard. No implicit commit or distributed transaction is introduced.
@@ -227,13 +241,18 @@ rollback/error guard. No implicit commit or distributed transaction is introduce
 compilation. `ModuleWorkspace` performs bounded regular-file reads; on Unix every
 component is opened relative to a pinned directory descriptor with `NOFOLLOW`.
 Absolute paths, dot components, empty components, backslashes, NULs and platform
-prefixes are rejected. Imports are never followed through symlinks. Default limits
+prefixes are rejected. Imports and CLI entries under an explicit `--root` are never followed through
+symlinks, including entries without imports and legacy `.http` inputs. Default limits
 are 16 import/call levels, 128 files including the entry, 8 MiB total source and
 expanded source, 2 MiB per file, 10,000 expanded steps including repeated calls
 and cleanup, and 4,096 graph visits. Hosts may lower these budgets. Cycles in all
 declared imports are checked, including unused imports. Every imported definition is also statically compiled,
 including unused subflows, under a separate aggregate expansion budget with the
-same limits. Definition validation checks declared capabilities; call compilation
+same limits. Parsed definitions, checked interfaces and dependency declarations
+are cached per file; aliases never reparse or recheck interfaces. Each interface
+constructs its input type table once. Parsing and deep snapshot copies share an
+additional non-resetting work budget of twice the source-byte limit, charged
+before the work begins (`ModuleValidationBudget`). Definition validation checks declared capabilities; call compilation
 additionally checks the caller and host resource policies. Assembly diagnostics carry
 relative definition file/field and import/call chain; runtime step metadata carries
 the same identity without absolute host paths.

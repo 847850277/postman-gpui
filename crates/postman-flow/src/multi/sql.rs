@@ -15,7 +15,7 @@ use std::{
 
 /// Preserve sql-flow's definition and checks, adapting the expression-bearing fields
 /// and enforcing the v2 wire shape for SQL projections.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct Query {
     #[serde(flatten, serialize_with = "wire::QueryFields::serialize")]
     base: SqlStepDefinition,
@@ -26,7 +26,7 @@ pub(super) struct Query {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     assertions: Vec<Assertion>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Params {
     Named(BTreeMap<String, Expr>),
@@ -37,7 +37,7 @@ impl Params {
         matches!(self,Self::Named(m) if m.is_empty())
     }
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Assertion {
     #[serde(
@@ -49,7 +49,7 @@ struct Assertion {
     predicate: Predicate,
     expected: Expr,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
     #[serde(

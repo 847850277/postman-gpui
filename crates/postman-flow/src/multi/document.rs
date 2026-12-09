@@ -73,7 +73,7 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
             let mut wire =
                 serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
             wire.sort_all_objects();
-            #[derive(Serialize)]
+            #[derive(Clone, Serialize)]
             struct Canonical {
                 schema_version: u8,
                 #[serde(flatten)]
@@ -102,7 +102,7 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct MultiDocument {
     #[serde(flatten)]
     source: Source<Step>,
@@ -133,7 +133,7 @@ impl Layout {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Source<S> {
     schema_version: u8,
@@ -162,7 +162,7 @@ pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "S: Deserialize<'de>"))]
 struct Flow<S> {
     name: String,
@@ -178,7 +178,7 @@ struct Flow<S> {
     )]
     finally: Option<Cleanup<S>>,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Cleanup<S> {
     steps: Vec<S>,
@@ -193,7 +193,7 @@ fn cleanup_timeout() -> u64 {
 fn cleanup_steps() -> usize {
     1_000
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     name: String,
@@ -250,7 +250,7 @@ pub fn input_value(mut value: Value) -> Result<FlowValue, String> {
     }
     Ok(FlowValue::from_json(value))
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     name: String,
@@ -264,14 +264,14 @@ struct Output {
     value: Expr,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Precondition {
     condition: Condition,
     reason: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Step {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,7 +287,7 @@ struct Step {
     #[serde(flatten)]
     action: Action,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
     Subflow {
@@ -328,7 +328,7 @@ enum Action {
         steps: Vec<Step>,
     },
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ForEach {
     items: Expr,
@@ -346,7 +346,7 @@ struct ForEach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Collection>,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RepeatUntil {
     max_iterations: usize,
@@ -362,7 +362,7 @@ struct RepeatUntil {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carry: Vec<Carry>,
 }
-#[derive(Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Policy {
     #[default]
@@ -374,13 +374,13 @@ impl Policy {
         matches!(self, Self::FailFast)
     }
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Collection {
     name: String,
     collect: StepRef,
 }
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Carry {
     name: String,

@@ -1,5 +1,6 @@
 use super::*;
 use crate::multi::workspace::validate_path;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -116,9 +117,11 @@ impl Document {
             visits: 0,
             expanded_bytes: 0,
             origins: BTreeMap::new(),
+            work: 0,
         };
         let source =
             serde_json::to_string(&doc).map_err(|_| error("Serialization", &Location::at("$")))?;
+        linker.charge_work(source.len())?;
         linker.bytes = source.len();
         linker.expanded_bytes = source.len();
         if linker.bytes > linker.limits.source_bytes || linker.limits.files == 0 {
@@ -139,12 +142,11 @@ impl Document {
         let definitions: Vec<_> = linker
             .files
             .iter()
-            .filter(|(_, (kind, _))| *kind == Kind::Subflow)
+            .filter(|(_, file)| file.kind == Kind::Subflow)
             .map(|(path, _)| path.clone())
             .collect();
         for path in definitions {
-            let mut tree = linker.snapshot(&path)?;
-            let mut definition = MultiDocument::parse(&mut tree)?;
+            let mut definition = linker.subflow(&path)?;
             let origin = linker.origins[&path].clone();
             linker.link(&mut definition, origin, 0)?;
             doc.definitions.push(definition);
@@ -165,15 +167,29 @@ impl Document {
     }
 }
 
+enum Definition {
+    Subflow(Box<MultiDocument>),
+    #[cfg(feature = "http")]
+    Apis(BTreeMap<String, http::Api>),
+}
+struct CachedFile {
+    kind: Kind,
+    definition: Definition,
+    imports: Arc<BTreeMap<String, Import>>,
+    bytes: usize,
+}
 struct Linker<'a> {
     resolver: &'a dyn ModuleResolver,
     limits: ModuleLimits,
-    files: BTreeMap<String, (Kind, Value)>,
+    files: BTreeMap<String, CachedFile>,
     bytes: usize,
     steps: usize,
     visits: usize,
     expanded_bytes: usize,
     origins: BTreeMap<String, SourceLocation>,
+    // Aggregate parsing, interface validation and snapshot construction work.
+    // Unlike expansion counters this never resets for unused-definition checks.
+    work: usize,
 }
 impl Linker<'_> {
     fn graph(
@@ -188,7 +204,7 @@ impl Linker<'_> {
                 origin,
             ));
         }
-        for (alias, import) in imports {
+        for (alias, import) in imports.iter() {
             self.visits += 1;
             if self.visits > 4096 {
                 return Err(located(
@@ -211,11 +227,20 @@ impl Linker<'_> {
                 if stack.len() >= self.limits.depth {
                     return Err(error("ModuleDepth", &at));
                 }
-                if let Some((kind, _)) = self.files.get(&import.path) {
-                    if *kind != import.kind {
+                let mut chain = origin.chain.clone();
+                chain.push(SourceFrame {
+                    file: origin.file.clone(),
+                    field: at.field.clone(),
+                });
+                let next = SourceLocation {
+                    file: safe_file(&import.path),
+                    field: "$".into(),
+                    chain,
+                };
+                if let Some(file) = self.files.get(&import.path) {
+                    if file.kind != import.kind {
                         return Err(error("ModuleKind", &at));
                     }
-                    // Cached content is still traversed: depth and cycle checks are call-path specific.
                 } else {
                     if self.files.len() + 1 >= self.limits.files {
                         return Err(error("ModuleBudget", &at));
@@ -228,45 +253,49 @@ impl Linker<'_> {
                     if self.bytes > self.limits.source_bytes || source.len() > yaml::LIMIT {
                         return Err(error("ModuleBudget", &at));
                     }
-                    let tree = yaml::read(&source).map_err(|p| {
-                        located(
-                            p,
-                            &SourceLocation {
-                                file: safe_file(&import.path),
-                                field: "$".into(),
-                                chain: vec![SourceFrame {
-                                    file: origin.file.clone(),
-                                    field: at.field.clone(),
-                                }],
-                            },
-                        )
-                    })?;
-                    self.files.insert(import.path.clone(), (import.kind, tree));
+                    self.charge_work(source.len())
+                        .map_err(|e| located(e, &next))?;
+                    let mut tree = yaml::read(&source).map_err(|e| located(e, &next))?;
+                    // Cache the typed, interface-checked definition and immutable
+                    // dependencies once per file, independently of import aliases.
+                    let (definition, imports) = match import.kind {
+                        Kind::Subflow => {
+                            let module =
+                                MultiDocument::parse(&mut tree).map_err(|e| located(e, &next))?;
+                            Self::interface(&module).map_err(|e| located(e, &next))?;
+                            let imports = module.source.imports.clone();
+                            (Definition::Subflow(Box::new(module)), imports)
+                        }
+                        Kind::Apis => {
+                            #[cfg(feature = "http")]
+                            {
+                                let (imports, apis) =
+                                    self.catalog(tree).map_err(|e| located(e, &next))?;
+                                (Definition::Apis(apis), imports)
+                            }
+                            #[cfg(not(feature = "http"))]
+                            return Err(located(
+                                disabled("HTTP catalog", &Location::at("apis")),
+                                &next,
+                            ));
+                        }
+                    };
+                    self.files.insert(
+                        import.path.clone(),
+                        CachedFile {
+                            kind: import.kind,
+                            definition,
+                            imports: Arc::new(imports),
+                            bytes: source.len(),
+                        },
+                    );
                 }
-                let tree = self.files[&import.path].1.clone();
-                let mut chain = origin.chain.clone();
-                chain.push(SourceFrame {
-                    file: origin.file.clone(),
-                    field: at.field.clone(),
-                });
-                let next = SourceLocation {
-                    file: safe_file(&import.path),
-                    field: "$".into(),
-                    chain,
-                };
                 self.origins
                     .entry(import.path.clone())
                     .or_insert_with(|| next.clone());
-                let deps = match import.kind {
-                    Kind::Subflow => {
-                        let mut tree = tree;
-                        let module =
-                            MultiDocument::parse(&mut tree).map_err(|e| located(e, &next))?;
-                        Self::interface(&module).map_err(|e| located(e, &next))?;
-                        module.source.imports
-                    }
-                    Kind::Apis => self.catalog(tree).map_err(|e| located(e, &next))?.0,
-                };
+                // Traversal is still call-path specific to preserve cycle/depth
+                // checks. Arc cloning never duplicates the module/interface AST.
+                let deps = self.files[&import.path].imports.clone();
                 stack.push(import.path.clone());
                 let result = self.graph(&deps, &next, stack);
                 stack.pop();
@@ -294,6 +323,13 @@ impl Linker<'_> {
             }
         }
         names.clear();
+        let inputs = doc
+            .source
+            .flow
+            .inputs
+            .iter()
+            .filter_map(|i| i.value_type.map(|t| (i.name.clone(), t)))
+            .collect();
         for (i, output) in doc.source.flow.outputs.iter().enumerate() {
             let at = Location::at(&format!("flow.outputs[{i}]"));
             if safe_id(&output.name).is_none() || !names.insert(&output.name) {
@@ -302,13 +338,6 @@ impl Linker<'_> {
             let expected = output
                 .value_type
                 .ok_or_else(|| error("ModuleTypeRequired", &at.child("type")))?;
-            let inputs = doc
-                .source
-                .flow
-                .inputs
-                .iter()
-                .filter_map(|i| i.value_type.map(|t| (i.name.clone(), t)))
-                .collect();
             if output
                 .value
                 .clone()
@@ -338,15 +367,16 @@ impl Linker<'_> {
         http::validate_apis(&catalog.apis)?;
         Ok((catalog.imports, catalog.apis))
     }
-    #[cfg(not(feature = "http"))]
-    fn catalog(&self, _: Value) -> Result<(BTreeMap<String, Import>, ()), FlowProblem> {
-        Err(disabled("HTTP catalog", &Location::at("apis")))
-    }
     #[cfg(feature = "http")]
     fn apis(&mut self, path: &str) -> Result<BTreeMap<String, http::Api>, FlowProblem> {
-        let tree = self.snapshot(path)?;
-        let (imports, mut apis) = self.catalog(tree)?;
-        for (alias, import) in imports {
+        self.snapshot_budget(path)?;
+        let file = &self.files[path];
+        let Definition::Apis(apis) = &file.definition else {
+            return Err(error("ModuleKind", &Location::at("apis")));
+        };
+        let mut apis = apis.clone();
+        let imports = file.imports.clone();
+        for (alias, import) in imports.iter() {
             for (name, api) in self.apis(&import.path)? {
                 if apis.insert(format!("{alias}::{name}"), api).is_some() {
                     return Err(error("DuplicateName", &Location::at("apis")));
@@ -355,13 +385,30 @@ impl Linker<'_> {
         }
         Ok(apis)
     }
-    fn snapshot(&mut self, path: &str) -> Result<Value, FlowProblem> {
-        let tree = &self.files[path].1;
-        self.expanded_bytes = self.expanded_bytes.saturating_add(tree.to_string().len());
+    fn charge_work(&mut self, bytes: usize) -> Result<(), FlowProblem> {
+        self.work = self.work.saturating_add(bytes);
+        // Source bytes bound AST and interface nodes; graph visits have their
+        // independent 4096-edge cap. Charge before every parse or deep clone.
+        if self.work > self.limits.source_bytes.saturating_mul(2) {
+            return Err(error("ModuleValidationBudget", &Location::at("imports")));
+        }
+        Ok(())
+    }
+    fn snapshot_budget(&mut self, path: &str) -> Result<(), FlowProblem> {
+        let bytes = self.files[path].bytes;
+        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
         if self.expanded_bytes > self.limits.source_bytes {
             return Err(error("ModuleExpansionBudget", &Location::at("imports")));
         }
-        Ok(tree.clone())
+        self.charge_work(bytes)
+    }
+    fn subflow(&mut self, path: &str) -> Result<MultiDocument, FlowProblem> {
+        self.snapshot_budget(path)?;
+        match &self.files[path].definition {
+            Definition::Subflow(doc) => Ok((**doc).clone()),
+            #[cfg(feature = "http")]
+            _ => Err(error("ModuleKind", &Location::at("imports"))),
+        }
     }
     fn link(
         &mut self,
@@ -451,10 +498,7 @@ impl Linker<'_> {
                         .ok_or_else(|| {
                             located(error("UnknownModule", &at.child("module")), origin)
                         })?;
-                    let mut tree = self
-                        .snapshot(&import.path)
-                        .map_err(|e| located(e, origin))?;
-                    let mut doc = MultiDocument::parse(&mut tree)?;
+                    let mut doc = self.subflow(&import.path).map_err(|e| located(e, origin))?;
                     let mut chain = origin.chain.clone();
                     chain.push(SourceFrame {
                         file: origin.file.clone(),
@@ -480,5 +524,112 @@ impl Linker<'_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    struct CountingResolver {
+        source: String,
+        reads: Cell<usize>,
+    }
+    impl ModuleResolver for CountingResolver {
+        fn read_module(&self, _: &str) -> Result<String, String> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(self.source.clone())
+        }
+    }
+    fn linker(resolver: &dyn ModuleResolver, limits: ModuleLimits) -> Linker<'_> {
+        Linker {
+            resolver,
+            limits,
+            files: BTreeMap::new(),
+            bytes: 0,
+            steps: 0,
+            visits: 0,
+            expanded_bytes: 0,
+            origins: BTreeMap::new(),
+            work: 0,
+        }
+    }
+    fn origin() -> SourceLocation {
+        SourceLocation {
+            file: "entry.flow.yml".into(),
+            field: "$".into(),
+            chain: vec![],
+        }
+    }
+    fn imports(alias: usize) -> BTreeMap<String, Import> {
+        BTreeMap::from([(
+            format!("alias_{alias}"),
+            Import {
+                kind: Kind::Subflow,
+                path: "shared.flow.yml".into(),
+            },
+        )])
+    }
+    fn module(size: usize) -> String {
+        let inputs: Vec<_> = (0..size)
+            .map(|n| serde_json::json!({"name":format!("input_{n}"),"type":"int","default":1}))
+            .collect();
+        let outputs:Vec<_>=(0..size).map(|n|serde_json::json!({"name":format!("output_{n}"),"type":"int","value":{"input":format!("input_{n}")}})).collect();
+        serde_json::json!({"schema_version":2,"flow":{"name":"Cached interface","inputs":inputs,"steps":[{"id":"check","kind":"assert","condition":{"eq":[{"literal":1},{"literal":1}]}}],"outputs":outputs}}).to_string()
+    }
+    #[test]
+    fn aliases_share_one_parsed_checked_interface_and_dependency_snapshot() {
+        let resolver = CountingResolver {
+            source: module(1000),
+            reads: Cell::new(0),
+        };
+        let mut linker = linker(&resolver, Default::default());
+        for alias in 0..128 {
+            linker
+                .graph(
+                    &imports(alias),
+                    &origin(),
+                    &mut vec!["entry.flow.yml".into()],
+                )
+                .unwrap();
+            // Parsing/interface work is charged once, regardless of alias count.
+            assert_eq!(linker.work, resolver.source.len());
+            assert_eq!(linker.files.len(), 1);
+        }
+        assert_eq!(resolver.reads.get(), 1);
+        assert_eq!(linker.visits, 128);
+        #[cfg(feature = "http")]
+        let Definition::Subflow(doc) = &linker.files["shared.flow.yml"].definition
+        else {
+            panic!("subflow definition");
+        };
+        #[cfg(not(feature = "http"))]
+        let Definition::Subflow(doc) = &linker.files["shared.flow.yml"].definition;
+        assert_eq!(doc.source.flow.inputs.len(), 1000);
+        assert_eq!(doc.source.flow.outputs.len(), 1000);
+    }
+    #[test]
+    fn validation_work_budget_survives_expansion_counter_resets() {
+        let resolver = CountingResolver {
+            source: module(1),
+            reads: Cell::new(0),
+        };
+        let mut linker = linker(
+            &resolver,
+            ModuleLimits {
+                source_bytes: resolver.source.len(),
+                ..Default::default()
+            },
+        );
+        linker
+            .graph(&imports(0), &origin(), &mut vec!["entry.flow.yml".into()])
+            .unwrap();
+        linker.subflow("shared.flow.yml").unwrap();
+        // Unused-definition validation starts its own expansion phase but cannot
+        // reset the total work budget or reparse a cached interface.
+        linker.expanded_bytes = 0;
+        let error = linker.subflow("shared.flow.yml").err().unwrap();
+        assert_eq!(error.diagnostics()[0].code, "ModuleValidationBudget");
+        assert_eq!(resolver.reads.get(), 1);
     }
 }
