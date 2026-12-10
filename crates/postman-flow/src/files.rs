@@ -131,14 +131,14 @@ impl Origin {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(transparent)]
 struct Node {
     value: Data,
     #[serde(skip)]
     origin: Origin,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 enum Data {
     Scalar(Value),

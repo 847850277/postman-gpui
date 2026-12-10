@@ -189,13 +189,42 @@ fn ident_char(ch: char) -> bool {
 }
 
 fn tokenize(source: &str, mode: ArithmeticMode) -> Result<Vec<Token>, CalcError> {
+    tokenize_with_identifiers(source, mode, |_, _| {})
+}
+
+/// Return decoded identifier tokens with their original UTF-8 byte ranges.
+/// Includes function names; numbers, whitespace and quoting remain untouched.
+/// Uses the same lexical rules and source/token limits as expression parsing.
+pub fn identifier_spans(
+    source: &str,
+    mode: ArithmeticMode,
+) -> Result<Vec<(std::ops::Range<usize>, String)>, CalcError> {
+    let mut identifiers = Vec::new();
+    tokenize_with_identifiers(source, mode, |range, name| {
+        identifiers.push((range, name.to_owned()));
+    })?;
+    Ok(identifiers)
+}
+
+fn tokenize_with_identifiers(
+    source: &str,
+    mode: ArithmeticMode,
+    mut identifier: impl FnMut(std::ops::Range<usize>, &str),
+) -> Result<Vec<Token>, CalcError> {
     if source.len() > MAX_BYTES {
         return Err(CalcError::ParseError("expression exceeds 64 KiB".into()));
     }
     let chars: Vec<char> = source.chars().collect();
+    let offsets: Vec<_> = source
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([source.len()])
+        .collect();
     let mut tokens = Vec::new();
     let mut i = 0;
+    let mut hyphen_run_end = 0;
     while i < chars.len() {
+        let begin = i;
         let ch = chars[i];
         if ch.is_whitespace() {
             i += 1;
@@ -280,12 +309,17 @@ fn tokenize(source: &str, mode: ArithmeticMode) -> Result<Vec<Token>, CalcError>
                 }
                 // Preserve existing step-1.output syntax. Elsewhere '-' is subtraction;
                 // input/output names containing '-' can be quoted with backticks.
-                let mut step_end = i;
-                while step_end < chars.len()
-                    && (ident_char(chars[step_end]) || chars[step_end] == '-')
-                {
-                    step_end += 1;
+                // A subtraction chain without a dot shares this lookahead end.
+                // Do not rescan its entire suffix for every subsequent identifier.
+                if i >= hyphen_run_end {
+                    hyphen_run_end = i;
+                    while hyphen_run_end < chars.len()
+                        && (ident_char(chars[hyphen_run_end]) || chars[hyphen_run_end] == '-')
+                    {
+                        hyphen_run_end += 1;
+                    }
                 }
+                let step_end = hyphen_run_end;
                 if chars.get(step_end) == Some(&'.')
                     && chars.get(step_end + 1).copied().is_some_and(ident_start)
                 {
@@ -294,7 +328,9 @@ fn tokenize(source: &str, mode: ArithmeticMode) -> Result<Vec<Token>, CalcError>
                         i += 1;
                     }
                 }
-                tokens.push(Token::Ident(chars[start..i].iter().collect()));
+                let name: String = chars[start..i].iter().collect();
+                identifier(offsets[start]..offsets[i], &name);
+                tokens.push(Token::Ident(name));
                 continue;
             }
             _ => {
@@ -303,6 +339,9 @@ fn tokenize(source: &str, mode: ArithmeticMode) -> Result<Vec<Token>, CalcError>
                 )))
             }
         };
+        if let Token::Ident(name) = &token {
+            identifier(offsets[begin]..offsets[i + 1], name);
+        }
         tokens.push(token);
         i += 1;
     }
@@ -420,6 +459,42 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifier_spans_preserve_utf8_quoting_and_numeric_boundaries() {
+        let source = r"1e2-取数.n + 1e-2-local.n + `本地\-值.n` + floor(balance-1)";
+        for mode in [
+            ArithmeticMode::LegacyF64,
+            ArithmeticMode::Decimal(Default::default()),
+        ] {
+            let spans = identifier_spans(source, mode).unwrap();
+            let names: Vec<_> = spans.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(
+                names,
+                ["取数.n", "local.n", "本地-值.n", "floor", "balance"]
+            );
+            let spelling: Vec<_> = spans
+                .iter()
+                .map(|(range, _)| &source[range.clone()])
+                .collect();
+            assert_eq!(
+                spelling,
+                ["取数.n", "local.n", r"`本地\-值.n`", "floor", "balance"]
+            );
+        }
+    }
+
+    #[test]
+    fn subtraction_lookahead_preserves_step_ids_and_rejects_excess_tokens() {
+        let source = format!("{} + step-1.n-1", vec!["a"; 1000].join("-"));
+        assert_eq!(
+            evaluate_calc(&source, |name| Ok(if name == "a" { 1.0 } else { 50.0 })).unwrap(),
+            -949.0
+        );
+        let over_limit = vec!["a"; 20_000].join("-");
+        assert!(identifier_spans(&over_limit, ArithmeticMode::LegacyF64).is_err());
+        assert!(Expression::parse(&over_limit).is_err());
+    }
 
     #[test]
     fn arithmetic_references_and_subtraction() {

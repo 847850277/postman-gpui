@@ -139,6 +139,29 @@ fn get_check_and_run_share_schema_errors_types_and_sensitive_outputs() {
 }
 
 #[test]
+fn explicit_root_deduplicates_entries_before_check_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    for action in ["check", "run"] {
+        let result = command(
+            dir.path(),
+            action,
+            "entry.flow.yml",
+            &["entry.flow.yml", "--json"],
+        );
+        success(&result);
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["files"].as_array().unwrap().len(), 1);
+    }
+    success(&command(
+        dir.path(),
+        "check",
+        "entry.flow.yml",
+        &["entry.flow.yml", "--print-merged"],
+    ));
+}
+
+#[test]
 fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());

@@ -317,6 +317,267 @@ fn nested_prefixes_compose_and_calculations_handle_hyphens_and_backticks() {
 }
 
 #[test]
+fn prefix_preserves_dotted_inputs_declared_in_any_fragment() {
+    for declaration in ["part.yml", "entry.flow.yml", "later.yml"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut part = json!({"flow":{"steps":[step("local")],"outputs":[
+            {"name":"input","value":{"calc":"local.failure_count + `local.failure_count`"}},
+            {"name":"step","value":{"step":"local","output":"failure_count"}}
+        ]}});
+        let mut root = entry(json!([]));
+        root["includes"] = json!([{"path":"part.yml","prefix":"p"},"later.yml"]);
+        let mut later = json!({"flow":{}});
+        let declared = match declaration {
+            "part.yml" => &mut part,
+            "entry.flow.yml" => &mut root,
+            _ => &mut later,
+        };
+        declared["flow"]["inputs"] = json!([{"name":"local.failure_count","default":7}]);
+        write(dir.path(), "part.yml", part);
+        write(dir.path(), "later.yml", later);
+        write(dir.path(), "entry.flow.yml", root);
+        let merged = load(dir.path());
+        let v = value(&merged);
+        assert_eq!(
+            v["flow"]["outputs"][0]["value"]["calc"], "local.failure_count + `local.failure_count`",
+            "{declaration}"
+        );
+        assert_eq!(v["flow"]["outputs"][1]["value"]["step"], "p_local");
+        let plan = compile(&merged);
+        let events = futures::executor::block_on(async {
+            use futures::StreamExt;
+            postman_flow::kernel::execute_flow(
+                plan.typed_plan().unwrap().clone(),
+                Default::default(),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await
+        });
+        let postman_flow::kernel::FlowEvent::FlowFinished { report } = events.last().unwrap()
+        else {
+            panic!("missing report")
+        };
+        assert_eq!(
+            report.outputs["input"].to_json(),
+            json!({"$flow":"decimal","value":"14"})
+        );
+        assert_eq!(report.outputs["step"].to_json(), json!(0));
+    }
+}
+
+#[test]
+fn prefix_scientific_numbers_and_subtraction_follow_the_shared_lexer() {
+    let dir = tempfile::tempdir().unwrap();
+    let expressions = [
+        "1e2-local.failure_count",
+        "1e-2-local.failure_count",
+        "1E+2-local.failure_count",
+        ".5-local.failure_count",
+        "1e2-`local.failure_count`",
+    ];
+    let outputs: Vec<_> = expressions
+        .iter()
+        .enumerate()
+        .map(|(i, calc)| json!({"name":format!("n{i}"),"value":{"calc":calc}}))
+        .collect();
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[step("local")],"outputs":outputs}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    for (i, calc) in expressions.iter().enumerate() {
+        assert_eq!(
+            value(&merged)["flow"]["outputs"][i]["value"]["calc"],
+            calc.replace("local.", "p_local.")
+        );
+    }
+    compile(&merged);
+}
+
+#[test]
+fn prefix_bounds_calculation_scanning_before_compilation() {
+    let dir = tempfile::tempdir().unwrap();
+    for calc in [vec!["a"; 20_000].join("-"), "a".repeat(65_537)] {
+        write(
+            dir.path(),
+            "part.yml",
+            json!({"flow":{"steps":[step("local")],"outputs":[{"name":"n","value":{"calc":calc}}]}}),
+        );
+        write(
+            dir.path(),
+            "entry.flow.yml",
+            entry(json!([{"include":"part.yml","prefix":"p"}])),
+        );
+        let e = error(dir.path());
+        assert!(
+            e.contains("InvalidExpression") && e.contains("part.yml") && e.contains("calc"),
+            "{e}"
+        );
+    }
+}
+
+#[test]
+fn prefix_respects_loop_scopes_without_leaking_them_to_outer_expressions() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[
+            step("local"),
+            {"id":"each","kind":"for_each","items":{"array":[{"calc":"local.failure_count"}]},
+             "as":"local.failure_count","index_as":"local.has_failure","max_iterations":1,
+             "steps":[{"id":"child","kind":"iteration_outcome","when":{"eq":[
+                 {"calc":"local.failure_count + local.has_failure"},{"literal":0}]}}]},
+            {"id":"poll","kind":"repeat_until","max_iterations":1,"interval_ms":1,"timeout_ms":20,
+             "carry":[{"name":"local.failure_count","initial":{"calc":"local.failure_count"},
+                       "from":{"step":"probe","output":"failure_count"}}],
+             "steps":[step("probe")],"until":{"eq":[{"calc":"local.failure_count"},{"literal":0}]}},
+            {"id":"after","kind":"iteration_outcome","when":{"eq":[{"calc":"local.failure_count"},{"literal":0}]}}
+        ]}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    let steps = &v["flow"]["steps"];
+    assert_eq!(
+        steps[1]["items"]["array"][0]["calc"],
+        "p_local.failure_count"
+    );
+    assert_eq!(
+        steps[1]["steps"][0]["when"]["eq"][0]["calc"],
+        "local.failure_count + local.has_failure"
+    );
+    assert_eq!(
+        steps[2]["carry"][0]["initial"]["calc"],
+        "p_local.failure_count"
+    );
+    assert_eq!(steps[2]["until"]["eq"][0]["calc"], "local.failure_count");
+    assert_eq!(steps[3]["when"]["eq"][0]["calc"], "p_local.failure_count");
+    compile(&merged);
+}
+
+#[test]
+fn prefix_inherits_locals_from_the_loop_containing_an_include() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[step("local"),
+            {"id":"check","kind":"iteration_outcome","when":{"eq":[{"calc":"local.failure_count"},{"literal":0}]}}
+        ]}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([
+            {"id":"each","kind":"for_each","items":{"literal":[0]},"as":"local.failure_count","max_iterations":1,
+             "steps":[{"include":"part.yml","prefix":"each"}]},
+            {"id":"poll","kind":"repeat_until","max_iterations":1,"interval_ms":1,"timeout_ms":20,
+             "carry":[{"name":"local.failure_count","initial":{"literal":0},"from":{"step":"poll_local","output":"failure_count"}}],
+             "until":{"eq":[{"calc":"local.failure_count"},{"literal":0}]},
+             "steps":[{"include":"part.yml","prefix":"poll"}]},
+            {"include":"part.yml","prefix":"outer"}
+        ])),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    for i in 0..2 {
+        assert_eq!(
+            v["flow"]["steps"][i]["steps"][1]["when"]["eq"][0]["calc"],
+            "local.failure_count"
+        );
+    }
+    assert_eq!(
+        v["flow"]["steps"][3]["when"]["eq"][0]["calc"],
+        "outer_local.failure_count"
+    );
+    compile(&merged);
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn prefix_respects_dotted_api_parameters_in_their_own_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "part.yml",
+        json!({
+            "apis":{"status":{"parameters":["fetch.n"],"request":{"method":"GET",
+                "url":{"concat":[{"literal":"https://example.test/"},{"calc":"fetch.n"}]}}}},
+            "flow":{"steps":[
+                {"id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test"}},"exports":[{"name":"n","path":"$.n"}]},
+                {"id":"call","request":{"kind":"api","api":"status","bindings":{"fetch.n":{"calc":"1e2-fetch.n"}}}}
+            ]}
+        }),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        json!({"schema_version":1,"includes":[{"path":"part.yml","prefix":"p"}],"flow":{"name":"entry"}}),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    assert_eq!(
+        v["apis"]["status"]["request"]["url"]["concat"][1]["calc"],
+        "fetch.n"
+    );
+    assert_eq!(
+        v["flow"]["steps"][1]["request"]["bindings"]["fetch.n"]["calc"],
+        "1e2-p_fetch.n"
+    );
+    compile(&merged);
+}
+
+#[test]
+fn large_named_merges_preserve_order_deduplication_and_first_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs: Vec<_> = (0..40_000)
+        .map(|i| json!({"name":format!("n{i}")}))
+        .collect();
+    write(dir.path(), "first.yml", json!({"flow":{"inputs":inputs}}));
+    write(
+        dir.path(),
+        "second.yml",
+        json!({"flow":{"inputs":[{"name":"n1"},{"name":"last"}]}}),
+    );
+    let mut root = entry(json!([step("ok")]));
+    root["includes"] = json!(["first.yml", "second.yml"]);
+    write(dir.path(), "entry.flow.yml", root.clone());
+    let merged = load(dir.path());
+    let v = value(&merged);
+    let names = v["flow"]["inputs"].as_array().unwrap();
+    assert_eq!(names.len(), 40_001);
+    for (i, input) in names[..40_000].iter().enumerate() {
+        assert_eq!(input["name"], format!("n{i}"));
+    }
+    assert_eq!(names[40_000]["name"], "last");
+    write(
+        dir.path(),
+        "conflict.yml",
+        json!({"flow":{"inputs":[{"name":"n1","default":7}]}}),
+    );
+    root["includes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("conflict.yml"));
+    write(dir.path(), "entry.flow.yml", root);
+    let e = error(dir.path());
+    assert!(e.contains("first.yml") && e.contains("conflict.yml"), "{e}");
+    assert!(!e.contains("second.yml"), "{e}");
+}
+
+#[test]
 fn all_definition_groups_deduplicate_structurally_and_report_both_conflicting_files() {
     for section in ["apis", "datasources", "inputs", "outputs"] {
         let dir = tempfile::tempdir().unwrap();

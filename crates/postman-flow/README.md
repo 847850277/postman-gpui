@@ -42,6 +42,11 @@ loop `collect` / `carry`, and `editor.nodes` keys. Caller references and literal
 values stay unchanged. Prefixes compose after nested expansion; API, datasource,
 input and output names are not namespaced. Named outputs with different rewritten
 definitions therefore still conflict. Conflicting editor node positions also fail.
+Exact `calc` input names take precedence over step references, including dotted
+names declared in later fragments, loop locals and API parameters in their scope.
+Prefix rewriting uses the calculation parser's lexer and its 64 KiB / 4096-token
+limits, so scientific notation, subtraction and escaped backticks retain their
+original meaning.
 
 Paths must be workspace-root-relative `.yml` / `.yaml` files. Absolute paths, dot
 components, platform prefixes and symlinks are rejected. Unix reads walk each
