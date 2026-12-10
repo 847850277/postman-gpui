@@ -14,6 +14,7 @@ mod compile_values;
 mod execution;
 mod get;
 mod lifecycle;
+mod merge;
 
 type Execute =
     dyn for<'a> Fn(StepContext<'a>) -> BoxFuture<'a, Result<FlowOutputs, StepError>> + Send + Sync;

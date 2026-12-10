@@ -389,6 +389,69 @@ flow:
 }
 
 #[tokio::test]
+async fn merge_validation_canonicalization_and_execution_preserve_types_and_taint() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(temp.path(), &json!({}));
+    let mut doc = draft(json!([{"id":"state","kind":"iteration_outcome"}]));
+    doc["flow"]["inputs"] =
+        json!([{"name":"private","sensitive":true,"default":{"value":"SYNTHETIC_SECRET_290"}}]);
+    doc["flow"]["outputs"] = json!([
+        {"name":"public","value":{"merge":[{"literal":{"n":1,"items":[1,2]}},{"literal":{"n":null,"items":[]}}]}},
+        {"name":"private","value":{"merge":[{"input":"private"},{"literal":{"value":null}}]}}
+    ]);
+    let checked = server
+        .validate_flow(Parameters(FlowSource {
+            yaml: Some(doc.to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(checked.valid);
+    let mock = Script::default();
+    let result = server
+        .run_with_transport(
+            args(json!({"yaml":checked.canonical_yaml.unwrap()})),
+            mock.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["public"], json!({"n":null,"items":[]}));
+    assert_eq!(result.outputs["private"], "[REDACTED]");
+    assert!(result.redacted_outputs.contains(&"private".into()));
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("SYNTHETIC_SECRET_290"));
+    doc["flow"]["outputs"][0]["value"] = json!({"merge":[{"literal":{}},{"literal":null}]});
+    let failed = server
+        .run_with_transport(args(json!({"yaml":doc.to_string()})), mock.clone())
+        .await
+        .unwrap();
+    assert_eq!(failed.outcome, "failed");
+    // The MCP report intentionally exposes categorical failures; detailed operand
+    // locations are covered by the kernel/CLI tests without widening its projection.
+    assert_eq!(failed.diagnostics[0].code, "UnavailableOutput");
+    assert_eq!(
+        failed.diagnostics[0].location.step_id.as_deref(),
+        Some("$outputs")
+    );
+    assert!(!serde_json::to_string(&failed)
+        .unwrap()
+        .contains("SYNTHETIC_SECRET_290"));
+    doc["flow"]["outputs"][0]["value"] = json!({"merge":false});
+    let invalid = server
+        .validate_flow(Parameters(FlowSource {
+            yaml: Some(doc.to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(!invalid.valid);
+    assert_eq!(invalid.diagnostics[0].code, "InvalidExpression");
+    assert_eq!(mock.calls(), 0);
+}
+
+#[tokio::test]
 async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
     let temp = tempfile::tempdir().unwrap();
     let db = Connection::open(temp.path().join("data.sqlite")).unwrap();

@@ -141,13 +141,61 @@ This syntax is available throughout the shared **v2** expressions used by CLI,
 MCP and the desktop YAML editor, including API bindings, requests, conditions,
 loop inputs, SQL parameters and flow outputs. The v1 DSL/schema are unchanged
 and do not accept `get`; v1 response exports continue to use JSONPath. Pure
-`map` / `filter` expressions and their shared operation/result-size budgets
-remain part of the separate array-transformation enhancement.
+`map` / `filter` expressions remain part of the separate array-transformation
+enhancement.
 
 The [cart example](examples/multi_domain/json_get.flow.yaml) reads a cart response
 and constructs an order through API bindings. It uses a fixture hostname;
 [the offline test](tests/get_expression.rs) supplies the response and verifies
 the exact order JSON and two HTTP requests.
+
+### Shallow object merge (v2)
+
+Use `merge` to reuse a shared object and override selected fields:
+
+```yaml
+body:
+  kind: json
+  value:
+    merge:
+      - {input: order_defaults}
+      - object:
+          addressId: {step: address, output: id}
+          couponId: {literal: null}
+```
+
+Operands are value expressions that must evaluate to objects. They are evaluated
+from left to right, with later fields replacing earlier fields. Nested objects
+and arrays are replaced in full; `null` retains the field with a null value.
+For example, merging `{delivery: {city: 成都, zip: '610000'}}` with
+`{delivery: {city: 重庆}}` yields `{delivery: {city: 重庆}}`. To preserve `zip`,
+explicitly merge the nested object read with `get`. There is no implicit deep
+merge, array concatenation, merging arrays by ID or field-deletion marker.
+`merge: []` returns `{}`; one operand produces an equal, independent object.
+
+The operation preserves native types and leaves source values unchanged. Any
+sensitive operand taints the result even when its fields are replaced, nulled
+or removed by replacing an entire nested object. All operands are statically
+checked, including overwritten fields and expressions in unused defaults or
+empty loop bodies. Include prefixes rewrite their step references, preserving
+literal data and object keys. Runtime errors identify `merge[index]` and expected
+/ actual types without printing values; loop failures also retain their index.
+
+The shared 64-level expression depth limit applies. Each expression or condition
+containing `merge` shares a cumulative budget across its nested expressions and
+scope bindings: 100,000 operations, 1,000,000 result nodes and 16 MiB of result
+payload, including intermediate/overwritten results. See the
+[kernel budget accounting](../common-flow/README.md) for the precise units.
+Exhaustion fails the whole expression and cannot be hidden by `coalesce`.
+HTTP body or SQL parameter failures prevent the corresponding operation.
+
+`merge` works in all v2 value-expression positions, including API bindings,
+conditions, SQL parameters and flow outputs, through CLI, MCP and the desktop
+YAML editor. The v1 DSL/schema do not accept it. The
+[order example](examples/multi_domain/json_merge.flow.yaml) demonstrates shallow
+overrides and explicit nested merging; its [offline test](tests/merge_expression.rs)
+checks the exact request JSON, unchanged defaults and exactly two requests
+(address lookup and order creation), with none added by data transformation.
 
 ### Reference flows
 

@@ -167,6 +167,46 @@ fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
     }
 }
 
+#[test]
+fn merge_check_and_run_share_types_redaction_and_operand_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = json!({"schema_version":2,"flow":{"name":"merge fields",
+        "inputs":[{"name":"private","default":{"value":"SYNTHETIC_SECRET_290"},"sensitive":true}],
+        "steps":[{"id":"state","kind":"iteration_outcome"}],
+        "outputs":[
+            {"name":"public","value":{"merge":[{"literal":{"n":1,"items":[1,2]}},{"literal":{"n":null,"items":[]}}]}},
+            {"name":"private","value":{"merge":[{"input":"private"},{"literal":{"value":null}}]}}
+        ]
+    }});
+    write(dir.path(), "merge.flow.yml", doc.clone());
+    success(&command(dir.path(), "check", "merge.flow.yml", &["--json"]));
+    let result = command(dir.path(), "run", "merge.flow.yml", &["--json"]);
+    success(&result);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        report["files"][0]["report"]["outputs"]["public"],
+        json!({"n":null,"items":[]})
+    );
+    assert_eq!(
+        report["files"][0]["report"]["outputs"]["private"],
+        "[REDACTED]"
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_290"));
+    doc["flow"]["outputs"][0]["value"] = json!({"merge":[{"literal":{}},{"literal":null}]});
+    write(dir.path(), "merge.flow.yml", doc.clone());
+    success(&command(dir.path(), "check", "merge.flow.yml", &["--json"]));
+    let failed = command(dir.path(), "run", "merge.flow.yml", &["--json"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("merge[1]: expected Object, got Null"));
+    doc["flow"]["outputs"][0]["value"] = json!({"merge":false});
+    write(dir.path(), "merge.flow.yml", doc);
+    for action in ["check", "run"] {
+        let failed = command(dir.path(), action, "merge.flow.yml", &["--json"]);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stdout).contains("InvalidExpression"));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn root_reader_rejects_entry_and_import_symlinks() {

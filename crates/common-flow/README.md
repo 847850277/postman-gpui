@@ -21,7 +21,7 @@ and returns either `Diagnostic { code, location, message, hint }` values or a
 - `Writes`: exported names and sensitivity flags.
 - An immutable, owned `StepExecutor` snapshot, with async execution.
 
-The host validates every AST branch, including unused get defaults and coalesce/boolean branches,
+The host validates every AST branch, including overwritten merge fields, unused get defaults and coalesce/boolean branches,
 against declared inputs and earlier, in-scope exports. The executor receives only
 declared bindings, iteration failures, its run's typed resource bag, and
 a buffered logging API. Returned keys must exactly match `Writes`. Domain
@@ -46,6 +46,27 @@ serializes the value, preserving exact native types and monotonic sensitivity,
 including source siblings and unused default branches. Both expressions share
 the existing depth and scope checks. The v2 document facade exposes this as `get`;
 the v1 wire language is unchanged.
+
+`ValueReference::merge(items)` evaluates object operands from left to right into
+a new object. Later fields replace earlier fields, including entire nested
+objects, arrays and nulls; sources remain unchanged. Empty input returns `{}`.
+Non-object operands fail with `merge[index]` and the actual type, without values
+in diagnostics. Native types and sensitivity survive replacement, including
+when every sensitive field is overwritten. Every operand participates in
+compile-time reference, scope and depth checks.
+
+A v2 expression or condition containing `merge` has one cumulative evaluation
+budget: 100,000 operations, 1,000,000 result value nodes, and 16 MiB of result
+payload. Operations count expression/condition nodes, text parts, get path
+segments and merged fields. Result accounting includes intermediate values,
+overwritten values and repeated parameter evaluation. Payload accounting uses
+UTF-8 key/string lengths, byte lengths, 1 byte per Bool, 16 per Int, decimal
+coefficient digits plus 16, and 32 plus timezone bytes per Timestamp. Null and
+container overhead count as nodes. The budget is forwarded through scopes and
+get defaults, and exhaustion cannot be swallowed by coalesce. Exceeding any
+limit fails instead of truncating or returning a partial result. The existing
+64-level depth limit still applies; expressions without `merge` and v1 retain
+their existing limits. No array-transform language is added here.
 
 `RunHooks::on_inspection_context` receives borrowed, raw lexical bindings before
 domain execution and value events. An authorized host can build its existing
