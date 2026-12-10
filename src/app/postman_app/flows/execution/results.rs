@@ -40,7 +40,6 @@ struct Template {
     id: String,
     name: String,
     children: Vec<Arc<Template>>,
-    cleanup: Vec<Arc<Template>>,
     checks: usize,
     exports: usize,
     limit: Option<usize>,
@@ -53,7 +52,6 @@ impl Template {
             id: step.id.clone(),
             name: step.name.chars().take(256).collect(),
             children: step.steps.iter().map(Self::from_summary).collect(),
-            cleanup: step.cleanup.iter().map(Self::from_summary).collect(),
             checks: step.checks,
             exports: step.exports.len(),
             limit: None,
@@ -70,7 +68,6 @@ impl Template {
                 HttpRequestSource::RepeatUntil(v) => v.steps.iter().map(Self::from_step).collect(),
                 _ => Vec::new(),
             },
-            cleanup: Vec::new(),
             checks: step.checks.len(),
             exports: match &step.request {
                 HttpRequestSource::ForEach(v) => v.collect.len(),
@@ -176,9 +173,7 @@ impl Node {
     }
     fn finish(&mut self, status: Status, observed: Instant) {
         self.settle_wait(observed);
-        if self.status != Status::Cancelled {
-            self.status = status;
-        }
+        self.status = status;
         self.elapsed = self.started.take().map(|t| {
             observed
                 .saturating_duration_since(t)
@@ -188,7 +183,6 @@ impl Node {
 }
 #[derive(Clone, Default)]
 pub(in super::super) struct Results {
-    classified_target: Option<(String, Option<usize>)>,
     pub nodes: Vec<Arc<Node>>,
     pub roots: Vec<usize>,
     pub total_rows: usize,
@@ -218,9 +212,6 @@ impl Results {
             result.insert(None, template, None);
         }
         result
-            .templates
-            .extend(summary.cleanup.iter().map(Template::from_summary));
-        result
     }
     pub fn outputs(&mut self, values: Vec<NamedValue>, count: usize) {
         self.output_count = count;
@@ -233,31 +224,6 @@ impl Results {
             .flatten()
             .map(|id| self.nodes[id].owner.as_str())
     }
-    pub fn classify(&mut self, id: &str, status: Status, value: InspectionValue) {
-        let target = self
-            .classified_target
-            .take()
-            .filter(|(step, _)| step == id)
-            .and_then(|(_, node)| node);
-        let retain = self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
-        if let Some(n) = self.node(target) {
-            n.status = status;
-            n.detail = status.label().into();
-            n.value_count += 1;
-            if retain && n.values.len() < MAX_VALUES {
-                n.values.push(NamedValue {
-                    name: "Classification".into(),
-                    value: value.clone(),
-                });
-                self.value_bytes += value.retained_byte_len();
-            }
-        }
-        if status == Status::Blocked {
-            for node in self.loops.iter().filter_map(|frame| frame.iteration) {
-                Arc::make_mut(&mut self.nodes[node]).status = Status::Blocked;
-            }
-        }
-    }
     pub fn diagnostic(&mut self, code: &str, value: InspectionValue) {
         let active = if self.active.is_empty() {
             self.insert(
@@ -267,7 +233,6 @@ impl Results {
                     id: "Run diagnostics".into(),
                     name: "Run diagnostics".into(),
                     children: Vec::new(),
-                    cleanup: Vec::new(),
                     checks: 0,
                     exports: 1,
                     limit: None,
@@ -378,54 +343,16 @@ impl Results {
         }
         Some(id)
     }
-    fn scope_parent(&self) -> Option<usize> {
-        let active = self.active.last().copied().flatten();
-        self.loops
-            .last()
-            .filter(|frame| frame.node == active)
-            .and_then(|frame| frame.iteration)
-            .or(active)
-    }
-    fn template(&self, id: &str) -> Option<Arc<Template>> {
-        fn find(items: &[Arc<Template>], id: &str) -> Option<Arc<Template>> {
-            items.iter().find_map(|t| {
-                if t.id == id {
-                    Some(t.clone())
-                } else {
-                    find(&t.children, id).or_else(|| find(&t.cleanup, id))
-                }
-            })
-        }
-        find(&self.templates, id).or_else(|| {
-            id.contains("::").then(|| {
-                Arc::new(Template {
-                    generic: true,
-                    id: id.into(),
-                    name: id.chars().take(256).collect(),
-                    children: vec![],
-                    cleanup: vec![],
-                    checks: 0,
-                    exports: 0,
-                    limit: None,
-                    interval: None,
-                })
-            })
-        })
-    }
     fn step(&self, step_id: &str) -> Option<usize> {
-        let children = self
-            .scope_parent()
-            .map_or(&self.roots, |id| &self.nodes[id].children);
+        let children = if let Some(frame) = self.loops.last() {
+            &self.nodes.get(frame.iteration?)?.children
+        } else {
+            &self.roots
+        };
         children
             .iter()
             .copied()
             .find(|i| self.nodes[*i].step == step_id)
-    }
-    fn ensure_step(&mut self, step_id: &str) -> Option<usize> {
-        self.step(step_id).or_else(|| {
-            self.template(step_id)
-                .and_then(|t| self.insert(self.scope_parent(), t, None))
-        })
     }
     fn node(&mut self, id: Option<usize>) -> Option<&mut Node> {
         id.map(|id| Arc::make_mut(&mut self.nodes[id]))
@@ -458,18 +385,25 @@ impl Results {
         let active = self.active.last().copied().flatten();
         match event {
             FlowEvent::StepStarted { step_id, .. } => {
-                let id = self.ensure_step(step_id);
+                let id = self.step(step_id);
                 if let Some(n) = self.node(id) {
                     n.status = Status::Running;
                     n.started = Some(observed);
                 }
-                let template = self.template(step_id);
+                let template = if let Some(frame) = self.loops.last() {
+                    frame
+                        .template
+                        .as_ref()
+                        .and_then(|t| t.children.iter().find(|t| &t.id == step_id))
+                        .cloned()
+                } else {
+                    self.templates.iter().find(|t| &t.id == step_id).cloned()
+                };
                 self.active_templates.push(template);
                 self.active.push(id);
             }
             FlowEvent::StepSkipped { step_id, .. } => {
-                let id = self.ensure_step(step_id);
-                self.classified_target = Some((step_id.clone(), id));
+                let id = self.step(step_id);
                 if let Some(n) = self.node(id) {
                     n.status = Status::Skipped;
                     n.detail = "Run condition was false; step not executed.".into();
@@ -504,38 +438,7 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::OutputExported {
-                step_id,
-                name,
-                value,
-            } => {
-                let active = if active.is_none() && step_id == "$flow" && name == "Cleanup" {
-                    let id = self.insert(
-                        None,
-                        Arc::new(Template {
-                            generic: true,
-                            id: step_id.clone(),
-                            name: "Flow cleanup".into(),
-                            children: vec![],
-                            cleanup: vec![],
-                            checks: 0,
-                            exports: 1,
-                            limit: None,
-                            interval: None,
-                        }),
-                        None,
-                    );
-                    if let Some(n) = self.node(id) {
-                        n.status = if value.value().is_some_and(|v| v["success"] == true) {
-                            Status::Succeeded
-                        } else {
-                            Status::Failed
-                        };
-                    }
-                    id
-                } else {
-                    active
-                };
+            FlowEvent::OutputExported { name, value, .. } => {
                 let retain =
                     self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
                 if let Some(n) = self.node(active) {
@@ -549,18 +452,9 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::StepFinished { step_id, outcome } => {
-                self.classified_target = Some((step_id.clone(), active));
+            FlowEvent::StepFinished { outcome, .. } => {
                 if let Some(n) = self.node(active) {
-                    n.finish(
-                        if n.status == Status::Blocked && matches!(outcome, StepOutcome::Succeeded)
-                        {
-                            Status::Blocked
-                        } else {
-                            outcome_status(outcome)
-                        },
-                        observed,
-                    );
+                    n.finish(outcome_status(outcome), observed);
                     if let StepOutcome::Failed { message } = outcome {
                         if n.detail.is_empty() {
                             n.detail = failure_summary(message).into();
@@ -614,15 +508,7 @@ impl Results {
             FlowEvent::IterationFinished { outcome, .. } => {
                 let id = self.loops.last().and_then(|f| f.iteration);
                 if let Some(n) = self.node(id) {
-                    n.finish(
-                        if n.status == Status::Blocked && matches!(outcome, StepOutcome::Succeeded)
-                        {
-                            Status::Blocked
-                        } else {
-                            outcome_status(outcome)
-                        },
-                        observed,
-                    );
+                    n.finish(outcome_status(outcome), observed);
                 }
                 if let Some(frame) = self.loops.last_mut() {
                     frame.iteration = None;
@@ -668,15 +554,6 @@ impl Results {
                 };
             }
             FlowEvent::FlowStarted { .. } => {}
-        }
-    }
-    pub(super) fn cancel_active(&mut self) {
-        for node in &mut self.nodes {
-            if node.status.active() {
-                let node = Arc::make_mut(node);
-                node.finish(Status::Cancelled, Instant::now());
-                node.detail = "Cancelled; partial evidence retained.".into();
-            }
         }
     }
     pub fn finish(&mut self, status: Status) {

@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::multi::{self, CompileOptions, Document, DomainSet, FlowDiagnostic, FlowProblem};
 pub use postman_flow::multi::{FlowSummary, InputSummary, StepSummary};
-pub use run::{RunCleanup, RunFlowOutput, RunStep};
+pub use run::{RunFlowOutput, RunStep};
 pub use transport::PolicyHttpTransport;
 pub use types::*;
 
@@ -24,11 +24,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const DSL_REFERENCE: &str = concat!(
-    include_str!("../../postman-flow/README.md"),
-    "\n",
-    include_str!("../../postman-flow/DSL_EXTENSIONS.md")
-);
+const DSL_REFERENCE: &str = include_str!("../../postman-flow/README.md");
 
 #[derive(Clone)]
 pub struct FlowMcpServer {
@@ -36,7 +32,7 @@ pub struct FlowMcpServer {
     options: CompileOptions,
     policy: Option<Arc<HostSecurityPolicy>>,
     #[cfg(feature = "http-client")]
-    client: Option<postman_request::LazyRequestClient>,
+    client: Option<postman_request::RequestClient>,
 }
 fn details(problem: &FlowProblem) -> String {
     serde_json::to_string(&problem.diagnostics()).expect("serializable flow diagnostics")
@@ -82,7 +78,9 @@ impl FlowMcpServer {
         #[cfg(feature = "http-client")]
         let client = policy
             .as_ref()
-            .map(|_| postman_request::LazyRequestClient::stateless("postman-flow-mcp"));
+            .map(|_| postman_request::RequestClient::try_new_stateless("postman-flow-mcp"))
+            .transpose()
+            .map_err(|_| "cannot initialize HTTP client")?;
         Ok(Self {
             #[cfg(feature = "http-client")]
             client,
@@ -103,27 +101,10 @@ impl FlowMcpServer {
         }
     }
 
-    fn compile(
-        &self,
-        doc: Document,
-        file: Option<&str>,
-    ) -> Result<multi::CompiledFlow, FlowProblem> {
-        doc.compile_with_resolver(
-            &self.options,
-            self.workspace.as_ref(),
-            file,
-            Default::default(),
-        )
-    }
-
-    fn canonical(
-        &self,
-        doc: Document,
-        file: Option<&str>,
-    ) -> Result<(FlowSummary, String), FlowProblem> {
+    fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
         let summary = doc.summary();
         let yaml = multi::write_document_yaml(&doc)?;
-        self.compile(doc, file)?;
+        doc.compile(&self.options)?;
         let saved = multi::parse_document(&yaml)?;
         if saved.summary() != summary || multi::write_document_yaml(&saved)? != yaml {
             return Err(FlowDiagnostic {
@@ -137,7 +118,7 @@ impl FlowMcpServer {
             }
             .into());
         }
-        self.compile(saved, file)?;
+        saved.compile(&self.options)?;
         Ok((summary, yaml))
     }
 }
@@ -221,10 +202,9 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<ValidateFlowOutput>, String> {
-        let file = args.path.clone();
         let source = self.source(args)?;
         let (schema_version, doc) = multi::parse_versioned_document(&source);
-        let result = match doc.and_then(|d| self.canonical(d, file.as_deref())) {
+        let result = match doc.and_then(|d| self.canonical(d)) {
             Ok((summary, yaml)) => ValidateFlowOutput {
                 valid: true,
                 schema_version,
@@ -250,11 +230,7 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<FlowSummary>, String> {
-        let file = args.path.clone();
-        let doc = multi::parse_document(&self.source(args)?)
-            .map_err(|p| details(&p))?
-            .assemble(self.workspace.as_ref(), file.as_deref(), Default::default())
-            .map_err(|p| details(&p))?;
+        let doc = multi::parse_document(&self.source(args)?).map_err(|p| details(&p))?;
         let summary = doc.summary();
         doc.compile(&self.options).map_err(|p| details(&p))?;
         Ok(Json(summary))
@@ -272,7 +248,7 @@ impl FlowMcpServer {
             ..Default::default()
         })?;
         let (summary, canonical_yaml) = multi::parse_document(&source)
-            .and_then(|d| self.canonical(d, Some(&args.path)))
+            .and_then(|d| self.canonical(d))
             .map_err(|p| details(&p))?;
         self.workspace
             .write(&args.path, &canonical_yaml, args.overwrite)?;

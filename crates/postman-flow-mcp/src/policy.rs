@@ -69,8 +69,6 @@ pub struct Budgets {
     pub max_steps: usize,
     pub max_request_timeout_ms: u64,
     pub run_timeout_ms: u64,
-    /// Additional wall-clock budget for cooperative cancellation and cleanup.
-    pub cleanup_timeout_ms: u64,
 }
 impl Default for Budgets {
     fn default() -> Self {
@@ -78,7 +76,6 @@ impl Default for Budgets {
             max_steps: 64,
             max_request_timeout_ms: 10_000,
             run_timeout_ms: 30_000,
-            cleanup_timeout_ms: 5_000,
         }
     }
 }
@@ -179,7 +176,6 @@ impl HostSecurityPolicy {
         if file.budgets.max_steps == 0
             || file.budgets.max_request_timeout_ms == 0
             || file.budgets.run_timeout_ms == 0
-            || !(1..=60_000).contains(&file.budgets.cleanup_timeout_ms)
         {
             return Err("all host resource budgets must be greater than zero".into());
         }

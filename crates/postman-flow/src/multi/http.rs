@@ -1,4 +1,3 @@
-mod checks;
 use super::{
     diagnostic::{decode, diagnostic, from_core, safe_id},
     expr::Expr,
@@ -12,7 +11,7 @@ use core::{
 };
 use futures::future::BoxFuture;
 use http_flow::{
-    protocol::{self, BoundedJsonPath, CompiledCheck},
+    protocol::{self, CompiledCheck, JsonPath},
     ExpectedError, FlowEvent,
 };
 use postman_http::{
@@ -33,7 +32,7 @@ pub(super) struct Api {
     parameters: Vec<String>,
     request: Template,
 }
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 pub(super) struct Http {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checks: Vec<Check>,
@@ -42,13 +41,13 @@ pub(super) struct Http {
     #[serde(flatten)]
     source: Source,
 }
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum Source {
     Inline(Box<Template>),
     Api(Call),
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
     api: String,
@@ -61,8 +60,6 @@ struct Template {
     #[serde(serialize_with = "uppercase_method")]
     method: String,
     url: Expr,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    query: Vec<Header>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
@@ -89,32 +86,11 @@ struct Header {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Body {
     None {},
-    Json {
-        value: Expr,
-    },
-    JsonTemplate {
-        value: Expr,
-    },
-    Raw {
-        value: Expr,
-    },
-    File {
-        value: Expr,
-    },
-    UrlEncoded {
-        #[serde(
-            default,
-            deserialize_with = "super::document::present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        value: Option<Expr>,
-        #[serde(
-            default,
-            deserialize_with = "super::document::present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        fields: Option<Vec<Header>>,
-    },
+    Json { value: Expr },
+    JsonTemplate { value: Expr },
+    Raw { value: Expr },
+    File { value: Expr },
+    UrlEncoded { value: Expr },
 }
 impl Body {
     fn is_none(&self) -> bool {
@@ -134,7 +110,6 @@ enum BodyKind {
     Raw,
     File,
     UrlEncoded,
-    Form(usize),
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -183,10 +158,9 @@ enum Redirect {
     Follow,
     DoNotFollow,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Check {
-    Json(checks::Source),
     Status { equals: u16 },
     Redirects { equals: usize },
     Error { equals: ExpectedError },
@@ -195,7 +169,7 @@ enum Check {
     BodyContains { equals: Expr },
     Jsonpath { path: String, equals: Expr },
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Export {
     name: String,
@@ -210,15 +184,13 @@ struct Domain {
 }
 struct Executable {
     id: String,
-    sensitive_literals: Vec<FlowValue>,
     method: HttpMethod,
     body: BodyKind,
     headers: usize,
-    query: usize,
     signature_param: Option<String>,
     options: Options,
-    checks: Vec<checks::Plan>,
-    exports: BTreeMap<String, (BoundedJsonPath, bool)>,
+    checks: Vec<CompiledCheck<(), ()>>,
+    exports: BTreeMap<String, (JsonPath, bool)>,
 }
 impl DomainStep for Domain {
     fn compile(&self, _: &core::DiagnosticLocation) -> Result<StepContract, Vec<core::Diagnostic>> {
@@ -243,9 +215,6 @@ impl DomainStep for Domain {
 }
 
 pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
-    if let Some(i) = read.strip_prefix("json_check_") {
-        return Some(format!("checks[{i}].expected"));
-    }
     if let Some(i) = read.strip_prefix("check_") {
         return Some(format!("checks[{i}].equals"));
     }
@@ -254,14 +223,6 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
     if let Some((i, part)) = read.strip_prefix("header_").and_then(|s| s.split_once('_')) {
         return Some(format!("headers[{i}].{part}"));
-    }
-    for (prefix, field) in [("query_", "query"), ("form_", "body.fields")] {
-        if let Some((i, part)) = read.strip_prefix(prefix).and_then(|s| s.split_once('_')) {
-            return Some(format!(
-                "{field}[{i}].{}",
-                part.strip_suffix("_raw").unwrap_or(part)
-            ));
-        }
     }
     match read {
         "url" => Some("url".into()),
@@ -439,34 +400,6 @@ impl Http {
             }
         }
         bind("url".into(), url);
-        let query = template.query.len();
-        if query > 1000 {
-            return Err(at
-                .child("query")
-                .error(
-                    "InvalidRequest",
-                    "Too many query parameters",
-                    "Use at most 1000 ordered parameters.",
-                )
-                .into());
-        }
-        for (i, entry) in template.query.into_iter().enumerate() {
-            // Retain the evaluated plaintext alongside its encoded representation.
-            // Form previews decode fields and responses can echo either spelling.
-            bind(format!("query_{i}_name_raw"), entry.name.clone().into_ref());
-            bind(
-                format!("query_{i}_value_raw"),
-                entry.value.clone().into_ref(),
-            );
-            bind(
-                format!("query_{i}_name"),
-                parameter(entry.name, core::UrlEncoding::Component),
-            );
-            bind(
-                format!("query_{i}_value"),
-                parameter(entry.value, core::UrlEncoding::Component),
-            );
-        }
         let headers = template.headers.len();
         for (i, h) in template.headers.into_iter().enumerate() {
             let name = h.name.into_ref();
@@ -488,52 +421,7 @@ impl Http {
             Body::JsonTemplate { value } => (BodyKind::JsonTemplate, Some(value)),
             Body::Raw { value } => (BodyKind::Raw, Some(value)),
             Body::File { value } => (BodyKind::File, Some(value)),
-            Body::UrlEncoded {
-                value: Some(value),
-                fields: None,
-            } => (BodyKind::UrlEncoded, Some(value)),
-            Body::UrlEncoded {
-                value: None,
-                fields: Some(fields),
-            } => {
-                let count = fields.len();
-                if count > 1000 {
-                    return Err(at
-                        .child("body.fields")
-                        .error(
-                            "InvalidRequest",
-                            "Too many form fields",
-                            "Use at most 1000 ordered fields.",
-                        )
-                        .into());
-                }
-                for (i, entry) in fields.into_iter().enumerate() {
-                    bind(format!("form_{i}_name_raw"), entry.name.clone().into_ref());
-                    bind(
-                        format!("form_{i}_value_raw"),
-                        entry.value.clone().into_ref(),
-                    );
-                    bind(
-                        format!("form_{i}_name"),
-                        parameter(entry.name, core::UrlEncoding::Form),
-                    );
-                    bind(
-                        format!("form_{i}_value"),
-                        parameter(entry.value, core::UrlEncoding::Form),
-                    );
-                }
-                (BodyKind::Form(count), None)
-            }
-            Body::UrlEncoded { .. } => {
-                return Err(at
-                    .child("body")
-                    .error(
-                        "InvalidRequest",
-                        "Ambiguous or missing url_encoded body",
-                        "Provide exactly one of value or fields.",
-                    )
-                    .into())
-            }
+            Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
         };
         if let Some(value) = body_expr {
             bind("body".into(), value.into_ref());
@@ -546,10 +434,7 @@ impl Http {
                     "Use a nonempty URL-unreserved parameter name.",
                 )
             })?;
-            if !matches!(
-                body,
-                BodyKind::None | BodyKind::UrlEncoded | BodyKind::Form(_)
-            ) {
+            if !matches!(body, BodyKind::None | BodyKind::UrlEncoded) {
                 return Err(at
                     .child("body")
                     .error(
@@ -567,12 +452,7 @@ impl Http {
         let mut checks = Vec::new();
         for (i, c) in self.checks.into_iter().enumerate() {
             let at = at.child(&format!("checks[{i}]"));
-            use checks::Plan::{Equality, Json, Legacy};
             let (check, expected) = match c {
-                Check::Json(source) => {
-                    let (check, expected) = source.compile(&at)?;
-                    (Json(check), expected)
-                }
                 Check::Status { equals } => {
                     http_flow::validate_response_status(equals).map_err(|_| {
                         at.child("equals").error(
@@ -581,66 +461,57 @@ impl Http {
                             "Choose a status between 100 and 599.",
                         )
                     })?;
-                    (Legacy(CompiledCheck::Status(equals)), None)
+                    (CompiledCheck::Status(equals), None)
                 }
-                Check::Redirects { equals } => (Legacy(CompiledCheck::Redirects(equals)), None),
-                Check::Error { equals } => (Legacy(CompiledCheck::Error(equals)), None),
+                Check::Redirects { equals } => (CompiledCheck::Redirects(equals), None),
+                Check::Error { equals } => (CompiledCheck::Error(equals), None),
                 Check::HeaderExists { name } => {
                     if !header_name(&name) {
                         return Err(diagnostic("InvalidHeader", &at.child("name")).into());
                     }
-                    (Legacy(CompiledCheck::HeaderExists { name }), None)
+                    (CompiledCheck::HeaderExists { name }, None)
                 }
                 Check::HeaderContains { name, equals } => {
                     if !header_name(&name) {
                         return Err(diagnostic("InvalidHeader", &at.child("name")).into());
                     }
                     (
-                        Legacy(CompiledCheck::HeaderContains { name, expected: () }),
+                        CompiledCheck::HeaderContains { name, expected: () },
                         Some(equals),
                     )
                 }
-                Check::BodyContains { equals } => (
-                    Legacy(CompiledCheck::BodyContains { expected: () }),
-                    Some(equals),
-                ),
+                Check::BodyContains { equals } => {
+                    (CompiledCheck::BodyContains { expected: () }, Some(equals))
+                }
                 Check::Jsonpath { path, equals } => (
-                    Equality(
-                        BoundedJsonPath::compile(&path)
+                    CompiledCheck::JsonValue {
+                        path: JsonPath::compile(&path)
                             .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?,
-                    ),
+                        expected: (),
+                    },
                     Some(equals),
                 ),
             };
             if let Some(value) = expected {
-                reads.insert(check.read_name(i), value.into_ref());
+                reads.insert(format!("check_{i}"), value.into_ref());
             }
             checks.push(check);
         }
         let mut exports = BTreeMap::new();
         for (i, e) in self.exports.into_iter().enumerate() {
             let at = at.child(&format!("exports[{i}]"));
-            let path = BoundedJsonPath::compile(&e.path)
+            let path = JsonPath::compile(&e.path)
                 .map_err(|_| diagnostic("InvalidJsonPath", &at.child("path")))?;
             if exports.insert(e.name, (path, e.sensitive)).is_some() {
                 return Err(diagnostic("DuplicateName", &at.child("name")).into());
             }
         }
-        // The kernel validates every read before execution. Seed inspection with
-        // its original sensitive constants as well as evaluated/encoded values;
-        // a transformed expression can be echoed as only its original operand.
-        let sensitive_literals = reads
-            .values()
-            .flat_map(|value| value.sensitive_literals().unwrap_or_default())
-            .collect();
         Ok(Arc::new(Domain {
             reads,
             executor: Arc::new(Executable {
                 id: id.into(),
-                sensitive_literals,
                 method,
                 headers,
-                query,
                 body,
                 signature_param,
                 options: template.options,
@@ -679,59 +550,45 @@ fn text_value(v: &FlowValue) -> String {
         v => v.to_string(),
     }
 }
-fn parameter(expr: Expr, mode: core::UrlEncoding) -> ValueReference {
-    ValueReference::UrlEncode {
-        value: Box::new(ValueReference::Convert {
-            value: Box::new(expr.into_ref()),
-            kind: core::ValueConversion::String,
-        }),
-        mode,
-    }
-}
-fn pairs(inputs: &core::FlowInputs, prefix: &str, count: usize) -> Result<String, StepError> {
-    let mut result = String::new();
-    for i in 0..count {
-        if i > 0 {
-            result.push('&');
-        }
-        result.push_str(&text_value(&inputs[&format!("{prefix}_{i}_name")]));
-        result.push('=');
-        result.push_str(&text_value(&inputs[&format!("{prefix}_{i}_value")]));
-        if result.len() > 4 * 1024 * 1024 {
-            return Err(StepError::new(
-                "HttpEncodingBudget",
-                "encoded parameters exceed 4 MiB",
-            ));
-        }
-    }
-    Ok(result)
-}
 
+// Request encoding turns Decimal into strings; JSON assertions must retain the
+// number/string distinction and compare numbers without an f64 round-trip.
+fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
+    match expected.value() {
+        FlowValueKind::Int(_) | FlowValueKind::Decimal(_) => {
+            if !actual.is_number() {
+                return false;
+            }
+            let actual = FlowValue::from_json(actual.clone());
+            match (actual.value(), expected.value()) {
+                (FlowValueKind::Int(a), FlowValueKind::Int(b)) => a == b,
+                (FlowValueKind::Decimal(a), FlowValueKind::Decimal(b)) => a == b,
+                (FlowValueKind::Int(a), FlowValueKind::Decimal(b)) => b.cmp(&(*a).into()).is_eq(),
+                (FlowValueKind::Decimal(a), FlowValueKind::Int(b)) => a.cmp(&(*b).into()).is_eq(),
+                _ => false,
+            }
+        }
+        FlowValueKind::Array(expected) => actual.as_array().is_some_and(|actual| {
+            actual.len() == expected.len()
+                && actual.iter().zip(expected).all(|(a, b)| json_matches(a, b))
+        }),
+        FlowValueKind::Object(expected) => actual.as_object().is_some_and(|actual| {
+            actual.len() == expected.len()
+                && expected.iter().all(|(name, value)| {
+                    actual
+                        .get(name)
+                        .is_some_and(|actual| json_matches(actual, value))
+                })
+        }),
+        _ => actual == &wire_value(expected),
+    }
+}
 impl Executable {
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
         let text = |name: &str| text_value(&inputs[name]);
-        let mut url = text("url");
+        let url = text("url");
         if url.trim().is_empty() {
             return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
-        }
-        if self.query > 0 {
-            let parameters = pairs(inputs, "query", self.query)?;
-            let (base, fragment) = url
-                .split_once('#')
-                .map_or((url.as_str(), None), |(b, f)| (b, Some(f)));
-            let separator = if base.contains('?') {
-                if base.ends_with(['?', '&']) {
-                    ""
-                } else {
-                    "&"
-                }
-            } else {
-                "?"
-            };
-            url = format!(
-                "{base}{separator}{parameters}{}",
-                fragment.map_or(String::new(), |f| format!("#{f}"))
-            );
         }
         let mut r = Request::new(self.method, url);
         for i in 0..self.headers {
@@ -752,16 +609,7 @@ impl Executable {
             BodyKind::File => RequestBody::File(text("body").into()),
             BodyKind::Raw => RequestBody::Raw(text("body")),
             BodyKind::UrlEncoded => RequestBody::UrlEncoded(text("body")),
-            BodyKind::Form(count) => RequestBody::UrlEncoded(pairs(inputs, "form", count)?),
         };
-        if matches!(self.body, BodyKind::Form(_))
-            && !r
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        {
-            r.add_header("Content-Type", "application/x-www-form-urlencoded");
-        }
         if let Some(param) = &self.signature_param {
             protocol::sign_request(&mut r, &text("hmac_key"), param)
                 .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
@@ -795,36 +643,36 @@ impl Executable {
         session: &mut HttpSession,
         response: Result<&HttpResponse, &HttpError>,
         cx: &mut core::StepContext<'_>,
-    ) -> Result<Vec<String>, StepError> {
-        let mut failed = Vec::new();
+    ) -> Result<bool, StepError> {
+        let mut passed = true;
         for (i, check) in self.checks.iter().enumerate() {
-            let result = check.evaluate(response, cx.inputs.get(&check.read_name(i)))?;
-            if !result.success {
-                failed.push(format!("checks[{i}]"));
-            }
+            let result = match (response, check) {
+                (Ok(r), CompiledCheck::JsonValue { path, .. }) => {
+                    protocol::evaluate_json_check(path, r, || {
+                        let expected = &cx.inputs[&format!("check_{i}")];
+                        Ok(move |actual: &Value| json_matches(actual, expected))
+                    })
+                }
+                (Ok(r), _) => protocol::evaluate_check(check, r, || {
+                    Ok(wire_value(&cx.inputs[&format!("check_{i}")]))
+                }),
+                (Err(e), _) => protocol::evaluate_error_check(check, e),
+            };
+            passed &= result.success;
             session
                 .emit(FlowEvent::CheckFinished {
                     step_id: self.id.clone(),
                     check: cx.redact(&result.description),
-                    inspection: check.inspect(response.ok()),
+                    inspection: protocol::inspect_check(check, response.ok()),
                     success: result.success,
                     message: result.message.map(|message| cx.redact(&message)),
                 })
                 .await?;
         }
-        Ok(failed)
+        Ok(passed)
     }
 }
 impl core::StepExecutor for Executable {
-    fn assertion_contracts(&self) -> BTreeMap<String, String> {
-        self.checks
-            .iter()
-            .enumerate()
-            .filter(|(_, check)| !check.expected_error())
-            .map(|(index, _)| (format!("checks[{index}]"), "HttpCheck".into()))
-            .collect()
-    }
-
     fn execute<'a>(
         &'a self,
         mut cx: core::StepContext<'a>,
@@ -838,9 +686,6 @@ impl core::StepExecutor for Executable {
             let request = self.prepare(cx.inputs)?;
             let inspection = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
-                for value in &self.sensitive_literals {
-                    inspector.observe(&wire_value(value), true);
-                }
                 for (name, v) in cx.inputs {
                     inspector.observe(&wire_value(v), v.is_sensitive() || name == "hmac_key");
                 }
@@ -875,9 +720,13 @@ impl core::StepExecutor for Executable {
             let response = match session.request(request, options).await {
                 Ok(r) => r,
                 Err(e) => {
-                    if self.checks.iter().any(checks::Plan::expected_error) {
+                    if self
+                        .checks
+                        .iter()
+                        .any(|c| matches!(c, CompiledCheck::Error(_)))
+                    {
                         let matched = self.checks(&mut session, Err(&e), &mut cx).await?;
-                        if matched.is_empty() && self.exports.is_empty() {
+                        if matched && self.exports.is_empty() {
                             return Ok(FlowOutputs::new());
                         }
                     }
@@ -895,13 +744,10 @@ impl core::StepExecutor for Executable {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
                 if let Some(v) = &json {
                     inspector.observe(v, false);
-                }
-                for (name, (path, sensitive)) in &self.exports {
-                    let sensitive = *sensitive || core::sensitive_name(name);
-                    match json.as_ref().map(|v| path.select(v)) {
-                        Some(Ok(Some(value))) => inspector.observe(&value, sensitive),
-                        _ if sensitive => inspector.suppress_unclassified_response(),
-                        _ => (),
+                    for (name, (path, sensitive)) in &self.exports {
+                        if let Ok(value) = path.resolve(v) {
+                            inspector.observe(value, *sensitive || core::sensitive_name(name));
+                        }
                     }
                 }
                 let inspection = if session.retain_local_originals {
@@ -915,12 +761,12 @@ impl core::StepExecutor for Executable {
                     .map(|(name, (path, sensitive))| {
                         let v = json
                             .as_ref()
-                            .and_then(|r| path.select(r).ok().flatten())
+                            .and_then(|r| path.resolve(r).ok())
                             .ok_or_else(|| {
                                 StepError::new("HttpExport", "declared HTTP export is unavailable")
                             })?;
-                        let sensitive = *sensitive || inspector.is_sensitive(name, &v);
-                        let value = FlowValue::from_json(v);
+                        let sensitive = *sensitive || inspector.is_sensitive(name, v);
+                        let value = FlowValue::from_json(v.clone());
                         let value = if sensitive { value.sensitive() } else { value };
                         Ok((name.clone(), value))
                     })
@@ -935,18 +781,8 @@ impl core::StepExecutor for Executable {
                     inspection,
                 })
                 .await?;
-            let failed = self.checks(&mut session, Ok(&response), &mut cx).await?;
-            if !failed.is_empty() {
-                // Preserve response-check error precedence, but independent export
-                // errors make this an operational failure that cannot become XFAIL.
-                if outputs.is_err() {
-                    return Err(StepError::new("HttpCheck", "HTTP response check failed"));
-                }
-                return Err(StepError::assertion(
-                    "HttpCheck",
-                    failed,
-                    "HTTP response check failed",
-                ));
+            if !self.checks(&mut session, Ok(&response), &mut cx).await? {
+                return Err(StepError::new("HttpCheck", "HTTP response check failed"));
             }
             outputs
         })

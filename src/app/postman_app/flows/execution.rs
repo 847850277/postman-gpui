@@ -1,9 +1,7 @@
 //! Run lifetimes and immutable engine commands. The bounded mailbox applies backpressure;
 //! only sanitized bounded projections reach rendering, and each batch is checked against its run ID.
 mod datasources;
-mod message;
 mod model;
-use message::Message;
 mod multi;
 pub(super) mod results;
 pub(super) use model::{Feedback, Run, Status};
@@ -14,7 +12,8 @@ use super::{FlowId, FlowsEvent, FlowsView};
 use crate::http::executor::RequestExecutor;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
-use std::collections::HashMap;
+use postman_flow::FlowEvent;
+use std::{collections::HashMap, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Execution {
@@ -45,6 +44,17 @@ impl Drop for RunningTask {
     fn drop(&mut self) {
         self.abort.abort();
     }
+}
+enum Message {
+    Event(FlowEvent, Instant),
+    Tick,
+    Finished(Status),
+    Outputs(Vec<results::NamedValue>, usize),
+    Diagnostic {
+        step: Option<String>,
+        code: String,
+        value: postman_flow::InspectionValue,
+    },
 }
 
 impl FlowsView {
@@ -280,11 +290,7 @@ impl FlowsView {
         }
         for message in messages {
             match message {
-                Message::Classification { id, kind, value } => {
-                    feedback.push(run.classify(&id, kind, value))
-                }
                 Message::Tick => run.tick(),
-                Message::Cancelling => run.cancelling(),
                 Message::Outputs(values, count) => {
                     run.output_count = count;
                     run.results.outputs(values, count);
@@ -384,14 +390,10 @@ impl FlowsView {
 pub(super) fn status_color(status: Status) -> crate::ui::theme::ColorToken {
     use crate::ui::theme::{ERROR, INFO, MUTED, OK, WARNING};
     match status {
-        Status::Succeeded | Status::Xfail => OK,
+        Status::Succeeded => OK,
         Status::Failed => ERROR,
         Status::Running | Status::Waiting => INFO,
-        Status::Blocked
-        | Status::Xpass
-        | Status::Cancelled
-        | Status::Stopping
-        | Status::CompletedWithErrors => WARNING,
+        Status::Cancelled | Status::Stopping | Status::CompletedWithErrors => WARNING,
         _ => MUTED,
     }
 }

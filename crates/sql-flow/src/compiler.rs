@@ -104,7 +104,6 @@ impl SqlStep {
             writes,
             executor: Arc::new(CompiledQuery {
                 definition: d.clone(),
-                transaction: d.transaction.as_ref().map(|name| self.scope.key(name)),
                 sql: binding.sql,
                 order: binding.order,
                 read_names,
@@ -140,10 +139,7 @@ impl DomainStep for TransactionStep {
         Ok(StepContract {
             reads: BTreeMap::new(),
             writes: BTreeMap::new(),
-            executor: Arc::new(CompiledTransaction {
-                definition: d.clone(),
-                transaction: self.scope.key(&d.transaction),
-            }),
+            executor: Arc::new(CompiledTransaction(d.clone())),
         })
     }
 }

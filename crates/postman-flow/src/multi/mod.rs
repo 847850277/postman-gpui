@@ -9,9 +9,7 @@ mod runtime;
 mod schema;
 #[cfg(feature = "sql")]
 mod sql;
-mod workspace;
 mod yaml;
-pub use workspace::{ModuleLimits, ModuleResolver, ModuleWorkspace};
 
 pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
 pub use document::summary::{FlowSummary, InputSummary, StepSummary};
@@ -25,7 +23,7 @@ pub use schema::multi_flow_schema_json;
 pub use sql::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles};
 
 use common_flow as core;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// Available domain variants are always intersected with the Cargo features.
@@ -79,9 +77,6 @@ pub struct CompileOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepKind {
-    Assert,
-    Group,
-    Subflow,
     Http,
     Sql,
     SqlTransaction,
@@ -90,38 +85,11 @@ pub enum StepKind {
     IterationOutcome,
 }
 
-/// Relative definition site and ordered import/call chain. Never an absolute host path.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct SourceLocation {
-    pub file: String,
-    pub field: String,
-    pub chain: Vec<SourceFrame>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct SourceFrame {
-    pub file: String,
-    pub field: String,
-}
-
-impl SourceLocation {
-    pub fn redact_labels(&mut self, redact: impl Fn(&mut String)) {
-        redact(&mut self.file);
-        redact(&mut self.field);
-        for frame in &mut self.chain {
-            redact(&mut frame.file);
-            redact(&mut frame.field);
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct StepInfo {
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
-    pub source: Option<SourceLocation>,
 }
 
 #[derive(Clone)]

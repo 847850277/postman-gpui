@@ -249,46 +249,17 @@ impl fmt::Debug for SqlStepDefinition {
         f.write_str("SqlStepDefinition([SQL and bindings redacted])")
     }
 }
-/// Lexical call ownership, separate from the user-supplied transaction name.
-/// Components are never joined or parsed as a delimiter-encoded string.
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TransactionScope(Vec<String>);
-impl TransactionScope {
-    pub fn child(&self, call: impl Into<String>) -> Self {
-        let mut path = self.0.clone();
-        path.push(call.into());
-        Self(path)
-    }
-    pub(crate) fn key(&self, name: &str) -> TransactionKey {
-        TransactionKey {
-            scope: self.clone(),
-            name: name.into(),
-        }
-    }
-}
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct TransactionKey {
-    scope: TransactionScope,
-    name: String,
-}
-
 #[derive(Clone)]
 pub struct SqlStep {
     pub definition: SqlStepDefinition,
     pub catalog: Arc<SqlCompileCatalog>,
-    pub(crate) scope: TransactionScope,
 }
 impl SqlStep {
     pub fn new(definition: SqlStepDefinition, catalog: Arc<SqlCompileCatalog>) -> Self {
         Self {
             definition,
             catalog,
-            scope: TransactionScope::default(),
         }
-    }
-    pub fn in_scope(mut self, scope: TransactionScope) -> Self {
-        self.scope = scope;
-        self
     }
 }
 
@@ -325,19 +296,13 @@ pub struct TransactionStepDefinition {
 pub struct TransactionStep {
     pub definition: TransactionStepDefinition,
     pub catalog: Arc<SqlCompileCatalog>,
-    pub(crate) scope: TransactionScope,
 }
 impl TransactionStep {
     pub fn new(definition: TransactionStepDefinition, catalog: Arc<SqlCompileCatalog>) -> Self {
         Self {
             definition,
             catalog,
-            scope: TransactionScope::default(),
         }
-    }
-    pub fn in_scope(mut self, scope: TransactionScope) -> Self {
-        self.scope = scope;
-        self
     }
 }
 
@@ -377,23 +342,4 @@ pub(crate) fn schema() -> serde_json::Value {
             "sqlWritePolicy":{"type":["object","null"],"additionalProperties":false,"properties":{"insert":{"type":"boolean"},"update":{"type":"boolean"},"delete":{"type":"boolean"},"upsert":{"type":"boolean"},"table_allowlist":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}}
         }
     })
-}
-
-#[cfg(test)]
-mod transaction_scope_tests {
-    use super::*;
-
-    #[test]
-    fn call_components_and_local_names_are_distinct_key_fields() {
-        let root = TransactionScope::default();
-        let keys = [
-            root.key("a::b::owned"),
-            root.child("a").key("b::owned"),
-            root.child("a::b").key("owned"),
-            root.child("a").child("b").key("owned"),
-            root.child("a").child("a::b").key("owned"),
-        ];
-        assert_eq!(keys.into_iter().collect::<BTreeSet<_>>().len(), 5);
-        assert!(root.child("a").key("owned") == root.child("a").key("owned"));
-    }
 }

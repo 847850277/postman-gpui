@@ -8,7 +8,7 @@ pub fn http_step_schema_json() -> Value {
     let expr = json!({"$ref":"#/$defs/httpValueRef"});
     let name = json!({"type":"string","pattern":r"\S"});
     let header_name = json!({"type":"string","pattern":r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"});
-    let jsonpath = json!({"type":"string","maxLength":4096,"pattern":r#"^\$(?:\.[^.\[\]*?]+|\[(?:[0-9]+|\*|'(?:[^'\\\r\n]|\\['\\])*'|"(?:[^"\\\r\n]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")\])*$"#});
+    let jsonpath = json!({"type":"string","pattern":r"^\$(?:\.[^.\[\]*?]+|\[[0-9]+\])*$"});
     // Dynamic references are checked at execution. Literal URL/header values
     // (including the typed encoding) can be checked during authoring.
     let text_field = |literal: &Value| {
@@ -26,7 +26,6 @@ pub fn http_step_schema_json() -> Value {
         "properties":{
             "method":{"enum":["GET","POST","PUT","DELETE","PATCH","HEAD","OPTIONS"]},
             "url":text_field(&name), "headers":{"type":"array","items":{"$ref":"#/$defs/httpHeader"}},
-            "query":{"type":"array","maxItems":1000,"items":{"$ref":"#/$defs/httpParameter"}},
             "body":{"$ref":"#/$defs/httpBody"}, "auth":{"$ref":"#/$defs/httpAuth"},
             "options":{"$ref":"#/$defs/httpOptions"}
         }
@@ -61,13 +60,11 @@ pub fn http_step_schema_json() -> Value {
                 "request":{"$ref":"#/$defs/httpRequest"}
             }},
             "httpHeader":{"type":"object","additionalProperties":false,"required":["name","value"],"properties":{"name":text_field(&header_name),"value":expr}},
-            "httpParameter":{"type":"object","additionalProperties":false,"required":["name","value"],"properties":{"name":expr,"value":expr}},
             "httpBody":{"oneOf":[
                 check("none", &[]),
                 {"type":"object","additionalProperties":false,"required":["kind","value"],"properties":{
                     "kind":{"enum":["raw","json","json_template","file","url_encoded"]},"value":expr
-                }},
-                check("url_encoded",&[("fields",json!({"type":"array","maxItems":1000,"items":{"$ref":"#/$defs/httpParameter"}}))])
+                }}
             ]},
             "httpAuth":{"type":"object","additionalProperties":false,"required":["type","secret"],"properties":{
                 "type":{"const":"hmac_sha256"},"secret":expr,"param":{"type":"string","pattern":"^[A-Za-z0-9._~-]+$"}
@@ -84,9 +81,6 @@ pub fn http_step_schema_json() -> Value {
                 check("header_exists",&[("name",header_name.clone())]),
                 check("header_contains",&[("name",header_name.clone()),("equals",expr.clone())]),
                 check("body_contains",&[("equals",expr.clone())]),
-                check("json",&[("path",jsonpath.clone()),("predicate",json!({"enum":["eq","ne","gt","gte","lt","lte","in","len"]})),("expected",expr.clone())]),
-                check("json",&[("path",jsonpath.clone()),("predicate",json!({"enum":["exists","not_null"]}))]),
-                check("json",&[("path",jsonpath.clone()),("predicate",json!({"const":"matches"})),("pattern",json!({"type":"string","maxLength":4096}))]),
                 check("jsonpath",&[("path",jsonpath.clone()),("equals",expr.clone())])
             ]},
             "httpExport":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{

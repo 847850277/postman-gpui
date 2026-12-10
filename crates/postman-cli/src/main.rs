@@ -6,22 +6,21 @@ use std::{
 };
 
 use postman_cli::{
-    parse_http_file, prepare_flow_in_workspace, prepare_http_file, read_source_in_workspace,
-    run_compiled_flow, run_flow_plan, RunReport, StepStatus,
+    parse_http_file, prepare_flow, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport,
+    StepStatus,
 };
 use postman_flow::{
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
     FlowInputs, FlowPlan,
 };
 use postman_http::request::{RedirectPolicy, RequestOptions};
-use postman_request::LazyRequestClient;
+use postman_request::RequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--root DIRECTORY] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [--strict] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
-    root: Option<PathBuf>,
     configs: Vec<PathBuf>,
     profiles: Vec<String>,
     variables: BTreeMap<String, String>,
@@ -30,7 +29,6 @@ struct RunArguments {
     json: bool,
     check: bool,
     verbose: bool,
-    strict: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -162,7 +160,8 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         return Ok(true);
     }
 
-    let client = LazyRequestClient::new(concat!("postman-g/", env!("CARGO_PKG_VERSION")));
+    let client = RequestClient::try_new(concat!("postman-g/", env!("CARGO_PKG_VERSION")))
+        .map_err(|error| format!("cannot initialize HTTP transport: {error}"))?;
     let options = RequestOptions {
         timeout_ms: arguments.timeout_ms,
         redirect_policy: if arguments.follow_redirects {
@@ -210,15 +209,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     }
     let report = SuiteReport {
         schema_version: 1,
-        success: reports.iter().all(|file| {
-            file.report.success
-                && (!arguments.strict
-                    || file
-                        .report
-                        .outcomes
-                        .as_ref()
-                        .is_none_or(|o| o.counts.xpass == 0))
-        }),
+        success: reports.iter().all(|file| file.report.success),
         files: reports,
     };
 
@@ -257,18 +248,10 @@ fn prepare(
     arguments: &RunArguments,
     options: &CompileOptions,
 ) -> Result<Prepared, String> {
-    let source = match (&arguments.root, file.kind) {
-        // The compiler reads the authoritative entry through its pinned workspace.
-        (Some(_), FileKind::Flow) => String::new(),
-        (Some(root), FileKind::Http) => read_source_in_workspace(&file.path, root)?,
-        (None, _) => fs::read_to_string(&file.path)
-            .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?,
-    };
+    let source = fs::read_to_string(&file.path)
+        .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?;
     match file.kind {
-        FileKind::Flow => {
-            prepare_flow_in_workspace(&source, &file.path, arguments.root.as_deref(), options)
-                .map(Prepared::Flow)
-        }
+        FileKind::Flow => prepare_flow(&source, &file.path, options).map(Prepared::Flow),
         FileKind::Http => {
             let file_data =
                 parse_http_file(&source).map_err(|e| format!("{}:{e}", file.path.display()))?;
@@ -296,7 +279,6 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         None => return Err(USAGE.to_owned()),
     };
     let mut paths = Vec::new();
-    let mut root = None;
     let mut variables = BTreeMap::new();
     let mut timeout_ms = None;
     let mut follow_redirects = true;
@@ -304,12 +286,10 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut configs = Vec::new();
     let mut profiles = Vec::new();
     let mut verbose = false;
-    let mut strict = false;
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "-v" | "--verbose" => verbose = true,
-            "--strict" => strict = true,
             "--var" | "--input" => {
                 let assignment = arguments
                     .next()
@@ -321,13 +301,6 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
                     return Err(format!("`{argument}` name cannot be empty"));
                 }
                 variables.insert(name.to_owned(), value.to_owned());
-            }
-            "--root" => {
-                root = Some(PathBuf::from(
-                    arguments
-                        .next()
-                        .ok_or("--root requires a workspace directory")?,
-                ))
             }
             "--datasources" => configs.push(PathBuf::from(
                 arguments
@@ -369,7 +342,6 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
 
     Ok(RunArguments {
         paths,
-        root,
         configs,
         profiles,
         variables,
@@ -378,7 +350,6 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         json,
         check,
         verbose,
-        strict,
     })
 }
 
@@ -456,19 +427,7 @@ fn print_human_report(report: &SuiteReport) {
     for file in &report.files {
         println!("\n==> {}", file.path);
         for request in &file.report.requests {
-            let marker = if let Some(c) = request.classification {
-                match c {
-                    postman_flow::kernel::StepClassificationKind::Blocked
-                    | postman_flow::kernel::StepClassificationKind::SkippedPrecondition => {
-                        "BLOCKED"
-                    }
-                    postman_flow::kernel::StepClassificationKind::Xfail => "XFAIL",
-                    postman_flow::kernel::StepClassificationKind::Xpass => "XPASS",
-                    _ if request.skipped => "SKIPPED",
-                    _ if request.success => "PASS",
-                    _ => "FAIL",
-                }
-            } else if request.skipped {
+            let marker = if request.skipped {
                 "SKIPPED"
             } else if request.success {
                 "PASS"
@@ -501,13 +460,7 @@ fn print_human_report(report: &SuiteReport) {
         for loop_report in &file.report.loops {
             println!("{}", loop_report.summary());
             for iteration in &loop_report.iterations {
-                let marker = if iteration.blocked {
-                    "BLOCKED"
-                } else if iteration.success {
-                    "PASS"
-                } else {
-                    "FAIL"
-                };
+                let marker = if iteration.success { "PASS" } else { "FAIL" };
                 println!(
                     "  {marker} iteration {} ({} ms)",
                     iteration.iteration, iteration.elapsed_ms
@@ -539,15 +492,8 @@ fn print_human_report(report: &SuiteReport) {
                     StepStatus::Succeeded => "PASS",
                     StepStatus::Skipped => "SKIPPED",
                     StepStatus::Failed => "FAIL",
-                    StepStatus::Blocked => "BLOCKED",
-                    StepStatus::Xfail => "XFAIL",
-                    StepStatus::Xpass => "XPASS",
-                    StepStatus::Cancelled => "CANCELLED",
                 };
                 let kind = match step.kind {
-                    StepKind::Assert => "assert",
-                    StepKind::Group => "group",
-                    StepKind::Subflow => "subflow",
                     StepKind::Http => "http",
                     StepKind::Sql => "sql",
                     StepKind::SqlTransaction => "sql_transaction",
@@ -556,43 +502,11 @@ fn print_human_report(report: &SuiteReport) {
                     StepKind::IterationOutcome => "iteration_outcome",
                 };
                 println!("  {marker} {} ({kind})", step.step_id);
-                if let Some(classification) = &step.classification {
-                    if let Some(reason) = &classification.reason {
-                        println!("    {reason}");
-                    }
-                    if let Some(issue) = &classification.known_issue {
-                        println!(
-                            "    {}: {} [{}: {}]",
-                            issue.reference,
-                            issue.reason,
-                            issue.expected_code,
-                            issue.expected_assertions.join(", ")
-                        );
-                        if let Some(failure) = &issue.original_failure {
-                            println!("    Original [{}] {}", failure.code, failure.message);
-                        }
-                    }
-                }
-            }
-            if let Some(outcomes) = &file.report.outcomes {
-                let c = &outcomes.counts;
-                println!(
-                    "  COUNTS pass={} fail={} blocked={} skipped={} xfail={} xpass={} cancelled={}",
-                    c.passed, c.failed, c.blocked, c.skipped, c.xfail, c.xpass, c.cancelled
-                );
             }
             for failure in &file.report.failures {
                 println!(
                     "  {} [{}] {}",
                     failure.failed_step, failure.code, failure.message
-                );
-            }
-            for cleanup in &file.report.cleanup {
-                println!(
-                    "  CLEANUP {} {} ({} failures)",
-                    cleanup.step_id,
-                    if cleanup.success { "PASS" } else { "FAIL" },
-                    cleanup.failure_count
                 );
             }
         }

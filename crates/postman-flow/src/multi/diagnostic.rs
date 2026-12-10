@@ -8,8 +8,6 @@ use std::fmt;
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct FlowDiagnosticLocation {
     pub field: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<super::SourceLocation>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub step_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -61,12 +59,6 @@ pub struct FlowDiagnostic {
 impl fmt::Display for FlowDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} at {}", self.code, self.location.field)?;
-        if let Some(source) = &self.location.source {
-            write!(f, " in {}", source.file)?;
-            for frame in &source.chain {
-                write!(f, " via {}:{}", frame.file, frame.field)?;
-            }
-        }
         if let Some(line) = self.location.line {
             write!(f, " ({line}:{})", self.location.column.unwrap_or(1))?;
         }
@@ -77,7 +69,6 @@ impl fmt::Display for FlowDiagnostic {
 pub enum FlowProblem {
     Document(Box<FlowDiagnostic>),
     Compile(Vec<core::Diagnostic>),
-    Modules(Vec<FlowDiagnostic>),
     #[cfg(feature = "http")]
     LegacyDocument(http_flow::DocumentError),
     #[cfg(feature = "http")]
@@ -93,7 +84,6 @@ impl From<FlowDiagnostic> for FlowProblem {
 impl FlowProblem {
     pub fn diagnostics(&self) -> Vec<FlowDiagnostic> {
         match self {
-            Self::Modules(ds) => ds.clone(),
             Self::Document(d) => vec![(**d).clone()],
             Self::Compile(ds) => ds.iter().map(from_core).collect(),
             #[cfg(feature = "http")]
@@ -101,9 +91,7 @@ impl FlowProblem {
                 .iter()
                 .map(|d| {
                     let mut at = FlowDiagnosticLocation::at(&safe_path(&d.location.field));
-                    at.step_id = d.location.step_id.as_deref().and_then(|id| {
-        (id.len() <= 4096 && id.split("::").all(|part| safe_id(part).is_some())).then(|| id.to_owned())
-    });
+                    at.step_id = d.location.step_id.as_deref().and_then(safe_id);
                     at.api_id = d.location.api_id.as_deref().and_then(safe_id);
                     let code=format!("{:?}", d.code);
                     // Legacy InvalidRequest covers several field-specific repairs.
@@ -156,7 +144,7 @@ pub(super) fn safe_id(s: &str) -> Option<String> {
     .then(|| s.into())
 }
 pub(super) fn safe_path(s: &str) -> String {
-    if s.len() <= 4096
+    if s.len() <= 512
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-[]$".contains(&c))
     {
@@ -168,10 +156,7 @@ pub(super) fn safe_path(s: &str) -> String {
 
 pub(super) fn from_core(d: &core::Diagnostic) -> FlowDiagnostic {
     let mut at = FlowDiagnosticLocation::at(&safe_path(&d.location.field));
-    at.step_id = d.location.step_id.as_deref().and_then(|id| {
-        (id.len() <= 4096 && id.split("::").all(|part| safe_id(part).is_some()))
-            .then(|| id.to_owned())
-    });
+    at.step_id = d.location.step_id.as_deref().and_then(safe_id);
     if let core::DiagnosticCode::Domain(code) = &d.code {
         // sql-flow supplies categorical, source-free messages and remediation.
         return at.error(

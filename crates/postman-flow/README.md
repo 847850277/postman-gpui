@@ -575,8 +575,3 @@ registered as secrets; ordinary parameters such as `page` and `q` are not. Use `
 for custom secret inputs/exports. URL credentials retain raw, decoded and encoded match patterns.
 Formatted JSON is prepared once; consumers additionally bound per-run retention. UI inspection is transient
 and must not be persisted with the Flow document. Existing CLI report schema remains version 1.
-
-## Shared v2 extensions
-
-See [DSL_EXTENSIONS.md](DSL_EXTENSIONS.md) for group/cleanup lifecycle, pure
-assertions, bounded collection access, and typed HTTP JSON predicates.

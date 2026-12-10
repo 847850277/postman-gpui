@@ -71,7 +71,6 @@ impl QueryData {
         definition: &SqlStepDefinition,
         inputs: &FlowInputs,
     ) -> Result<FlowOutputs, StepError> {
-        let mut failed = Vec::new();
         for (index, assertion) in definition.assertions.iter().enumerate() {
             let actual = self.project(&assertion.actual)?;
             let expected = inputs
@@ -88,7 +87,7 @@ impl QueryData {
                 Predicate::Lte => matches!(order, Some(Ordering::Less | Ordering::Equal)),
             };
             if !pass {
-                failed.push(format!("assertions[{index}]"));
+                return Err(error("SqlAssertion", "SQL result assertion failed; inspect redacted step inputs and the assertion definition"));
             }
         }
         let mut outputs = BTreeMap::new();
@@ -111,9 +110,6 @@ impl QueryData {
                     value
                 },
             );
-        }
-        if !failed.is_empty() {
-            return Err(StepError::assertion("SqlAssertion", failed, "SQL result assertion failed; inspect redacted step inputs and the assertion definition"));
         }
         Ok(outputs)
     }

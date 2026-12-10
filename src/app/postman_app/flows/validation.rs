@@ -87,25 +87,17 @@ impl FlowsView {
         let draft = self.library.get(flow).expect("open Flow");
         let mut issues = self.draft_issues(flow, cx);
         let document = draft.document();
-        let compiled = draft.snapshot().compile_at(
-            &multi::CompileOptions {
-                catalog: self
-                    .execution
-                    .datasources
-                    .as_ref()
-                    .map(|c| c.runtime.catalog()),
-                ..Default::default()
-            },
-            draft.saved().map(|s| s.path.as_path()),
-        );
+        let compiled = draft.snapshot().compile(&multi::CompileOptions {
+            catalog: self
+                .execution
+                .datasources
+                .as_ref()
+                .map(|c| c.runtime.catalog()),
+            ..Default::default()
+        });
         if let Err(problem) = &compiled {
             issues.extend(problem.diagnostics().iter().map(|error| {
-                let field = error
-                    .location
-                    .source
-                    .as_ref()
-                    .and_then(|s| s.chain.first())
-                    .map_or(&error.location.field, |c| &c.field);
+                let field = &error.location.field;
                 // Nested/API diagnostics reveal their top-level readonly owner. Do not confuse
                 // a scoped namesake with another top-level step or invent an editable field.
                 let target = indexed(field, "flow.steps")
@@ -140,11 +132,7 @@ impl FlowsView {
                     message: format!(
                         "{} · {}{}{}: {}. {}",
                         error.code,
-                        error
-                            .location
-                            .source
-                            .as_ref()
-                            .map_or_else(|| field.clone(), |s| format!("{}:{}", s.file, s.field)),
+                        field,
                         error
                             .location
                             .step_id

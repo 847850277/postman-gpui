@@ -136,16 +136,15 @@ struct Transaction {
 }
 struct RunState {
     profiles: Arc<BTreeMap<String, DatasourceProfile>>,
-    transactions: BTreeMap<TransactionKey, Transaction>,
+    transactions: BTreeMap<String, Transaction>,
 }
 impl RunState {
     fn arm_query(
         &mut self,
         d: &SqlStepDefinition,
-        transaction: Option<&TransactionKey>,
         run_failure_count: usize,
     ) -> Result<(), StepError> {
-        if let Some(id) = transaction {
+        if let Some(id) = &d.transaction {
             let tx = self
                 .transactions
                 .get_mut(id)
@@ -258,7 +257,6 @@ fn guard_error(code: &'static str) -> StepError {
 
 pub(crate) struct CompiledQuery {
     pub definition: SqlStepDefinition,
-    pub transaction: Option<TransactionKey>,
     pub sql: String,
     pub order: Vec<String>,
     pub read_names: Vec<String>,
@@ -287,7 +285,7 @@ impl CompiledQuery {
             column_types: d.column_types.clone(),
             is_query,
         };
-        if let Some(id) = &self.transaction {
+        if let Some(id) = &d.transaction {
             // Reborrow the scope after resolving reads through the step context.
             let tx = state(cx.resources)?
                 .transactions
@@ -321,15 +319,6 @@ impl CompiledQuery {
     }
 }
 impl StepExecutor for CompiledQuery {
-    fn assertion_contracts(&self) -> BTreeMap<String, String> {
-        self.definition
-            .assertions
-            .iter()
-            .enumerate()
-            .map(|(index, _)| (format!("assertions[{index}]"), "SqlAssertion".into()))
-            .collect()
-    }
-
     fn lazy_reads(&self) -> bool {
         true
     }
@@ -338,7 +327,7 @@ impl StepExecutor for CompiledQuery {
         Box::pin(async move {
             let d = &self.definition;
             let state = state(cx.resources)?;
-            state.arm_query(d, self.transaction.as_ref(), cx.run_failure_count)?;
+            state.arm_query(d, cx.run_failure_count)?;
             let profile = state
                 .profiles
                 .get(&d.datasource)
@@ -379,14 +368,11 @@ impl StepExecutor for CompiledQuery {
         })
     }
 }
-pub(crate) struct CompiledTransaction {
-    pub definition: TransactionStepDefinition,
-    pub transaction: TransactionKey,
-}
+pub(crate) struct CompiledTransaction(pub TransactionStepDefinition);
 impl StepExecutor for CompiledTransaction {
     fn execute<'a>(&'a self, cx: StepContext<'a>) -> BoxFuture<'a, Result<FlowOutputs, StepError>> {
         Box::pin(async move {
-            let d = &self.definition;
+            let d = &self.0;
             let state = state(cx.resources)?;
             let profile = state
                 .profiles
@@ -396,7 +382,7 @@ impl StepExecutor for CompiledTransaction {
                 .clone();
             match d.action {
                 TransactionAction::Begin => {
-                    if state.transactions.contains_key(&self.transaction)
+                    if state.transactions.contains_key(&d.transaction)
                         || state
                             .transactions
                             .values()
@@ -410,7 +396,7 @@ impl StepExecutor for CompiledTransaction {
                     let mut lease = DirtyResource::new_dirty(profile.pool.acquire().await?);
                     lease.dirty_mut().begin(d.mode, d.isolation).await?;
                     state.transactions.insert(
-                        self.transaction.clone(),
+                        d.transaction.clone(),
                         Transaction {
                             datasource: d.datasource.clone(),
                             mode: d.mode,
@@ -424,14 +410,14 @@ impl StepExecutor for CompiledTransaction {
                 TransactionAction::Commit | TransactionAction::Rollback => {
                     if !state
                         .transactions
-                        .get(&self.transaction)
+                        .get(&d.transaction)
                         .is_some_and(|tx| tx.datasource == d.datasource)
                     {
                         return Err(guard_error("SqlTransaction"));
                     }
                     let mut tx = state
                         .transactions
-                        .remove(&self.transaction)
+                        .remove(&d.transaction)
                         .expect("checked transaction");
                     let failed = tx.failed || cx.run_failure_count != tx.failures_at_begin;
                     let commit = d.action == TransactionAction::Commit && !tx.dry_run && !failed;
@@ -608,7 +594,6 @@ mod tests {
             let mut definition = SqlStepDefinition::new("main", SqlDialect::Sqlite, sql);
             definition.mode = mode;
             let executor = CompiledQuery {
-                transaction: None,
                 sql: definition.sql.clone(),
                 definition,
                 order: vec![],

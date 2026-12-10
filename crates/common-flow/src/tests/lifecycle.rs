@@ -195,40 +195,6 @@ fn drop_during_start_finish_or_cancel_cleanup_always_discards() {
     assert_eq!(state.discarded, 1);
     assert_eq!(state.dirty_returns, 0);
 }
-
-#[tokio::test]
-async fn cancelling_or_dropping_pending_dsl_cleanup_keeps_dirty_resource_safety() {
-    for hard_drop in [false, true] {
-        let (mut flow, mut env, state) = setup(false);
-        env.clock = Arc::new(SystemClock::default());
-        let pending = mock("pending_cleanup", BTreeMap::new(), &[], |_| {
-            Box::pin(futures::future::pending())
-        });
-        flow.finally = Some(CleanupDefinition {
-            steps: vec![pending],
-            timeout_ms: 20,
-            max_steps: 1,
-        });
-        let mut stream = execute_flow(plan(&flow), env).unwrap();
-        poll_until_pending(&mut stream);
-        stream.cancellation_token().cancel();
-        if hard_drop {
-            drop(stream);
-        } else {
-            let report = stream.cancel().await;
-            assert_eq!(report.outcome, RunOutcome::Cancelled);
-            assert!(report
-                .failures
-                .iter()
-                .any(|f| f.code == "CleanupTimeout" && f.origin == FailureOrigin::Cleanup));
-        }
-        let state = state.lock().unwrap();
-        assert_eq!(state.active, 0);
-        assert_eq!(state.dirty_returns, 0);
-        assert_eq!(state.discarded, usize::from(hard_drop));
-        assert_eq!(state.clean_returns, usize::from(!hard_drop));
-    }
-}
 #[tokio::test]
 async fn finish_runs_on_success_start_failure_and_step_failure() {
     for (start_fail, step_fail) in [(false, false), (true, false), (false, true)] {

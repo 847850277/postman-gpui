@@ -1,5 +1,4 @@
 mod compile;
-mod modules;
 pub(super) mod summary;
 use super::FlowDiagnosticLocation as Location;
 use super::{
@@ -73,7 +72,7 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
             let mut wire =
                 serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
             wire.sort_all_objects();
-            #[derive(Clone, Serialize)]
+            #[derive(Serialize)]
             struct Canonical {
                 schema_version: u8,
                 #[serde(flatten)]
@@ -102,19 +101,10 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 pub struct MultiDocument {
     #[serde(flatten)]
     source: Source<Step>,
-    #[serde(skip)]
-    origin: Option<Box<SourceLocation>>,
-    #[cfg(feature = "http")]
-    #[serde(skip)]
-    linked_apis: BTreeMap<String, http::Api>,
-    #[serde(skip)]
-    assembled: bool,
-    #[serde(skip)]
-    definitions: Vec<MultiDocument>,
     #[serde(skip_serializing_if = "Layout::is_empty")]
     pub editor: Layout,
 }
@@ -133,12 +123,10 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Source<S> {
     schema_version: u8,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    imports: BTreeMap<String, modules::Import>,
     #[cfg(feature = "http")]
     #[serde(
         default,
@@ -162,8 +150,8 @@ pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields, bound(deserialize = "S: Deserialize<'de>"))]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Flow<S> {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,39 +159,11 @@ struct Flow<S> {
     steps: Vec<S>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     outputs: Vec<Output>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    finally: Option<Cleanup<S>>,
 }
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Cleanup<S> {
-    steps: Vec<S>,
-    #[serde(default = "cleanup_timeout")]
-    timeout_ms: u64,
-    #[serde(default = "cleanup_steps")]
-    max_steps: usize,
-}
-fn cleanup_timeout() -> u64 {
-    5_000
-}
-fn cleanup_steps() -> usize {
-    1_000
-}
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
     name: String,
-    #[serde(
-        rename = "type",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    value_type: Option<core::ValueType>,
     #[serde(
         default,
         deserialize_with = "input_default",
@@ -250,63 +210,26 @@ pub fn input_value(mut value: Value) -> Result<FlowValue, String> {
     }
     Ok(FlowValue::from_json(value))
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     name: String,
-    #[serde(
-        rename = "type",
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    value_type: Option<core::ValueType>,
     value: Expr,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Precondition {
-    condition: Condition,
-    reason: String,
-}
-
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 struct Step {
     id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     when: Option<Condition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    precondition: Option<Precondition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    known_issue: Option<core::KnownIssue>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    finally: Option<Cleanup<Step>>,
     #[serde(flatten)]
     action: Action,
 }
-#[derive(Clone, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Action {
-    Subflow {
-        module: String,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        bindings: BTreeMap<String, Expr>,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        resources: BTreeMap<String, String>,
-        #[serde(skip)]
-        resolved: Option<Box<MultiDocument>>,
-    },
-    Assert {
-        condition: Condition,
-    },
-    Group {
-        steps: Vec<Step>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        exports: Vec<Output>,
-    },
     #[cfg(feature = "http")]
     Http(Box<http::Http>),
     #[cfg(feature = "sql")]
@@ -328,7 +251,7 @@ enum Action {
         steps: Vec<Step>,
     },
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ForEach {
     items: Expr,
@@ -346,7 +269,7 @@ struct ForEach {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Collection>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RepeatUntil {
     max_iterations: usize,
@@ -362,7 +285,7 @@ struct RepeatUntil {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     carry: Vec<Carry>,
 }
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 enum Policy {
     #[default]
@@ -374,13 +297,13 @@ impl Policy {
         matches!(self, Self::FailFast)
     }
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Collection {
     name: String,
     collect: StepRef,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Carry {
     name: String,
@@ -408,13 +331,6 @@ fn parse_steps(steps: Vec<Value>, at: &Location) -> Result<Vec<Step>, FlowProble
         })
         .collect()
 }
-fn parse_cleanup(source: Cleanup<Value>, at: &Location) -> Result<Cleanup<Step>, FlowProblem> {
-    Ok(Cleanup {
-        steps: parse_steps(source.steps, &at.child("steps"))?,
-        timeout_ms: source.timeout_ms,
-        max_steps: source.max_steps,
-    })
-}
 
 fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
     #[derive(Deserialize)]
@@ -424,12 +340,6 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         name: Option<String>,
         #[serde(default, deserialize_with = "present")]
         when: Option<Condition>,
-        #[serde(default, deserialize_with = "present")]
-        precondition: Option<Precondition>,
-        #[serde(default, deserialize_with = "present")]
-        known_issue: Option<core::KnownIssue>,
-        #[serde(default, deserialize_with = "present")]
-        finally: Option<Cleanup<Value>>,
         kind: String,
         #[serde(flatten)]
         fields: serde_json::Map<String, Value>,
@@ -438,44 +348,10 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
-        precondition,
-        known_issue,
-        finally,
         kind,
         mut fields,
     } = decode(value, at)?;
     let action = match kind.as_str() {
-        "subflow" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Fields {
-                module: String,
-                #[serde(default)]
-                bindings: BTreeMap<String, Expr>,
-                #[serde(default)]
-                resources: BTreeMap<String, String>,
-            }
-            let Fields {
-                module,
-                bindings,
-                resources,
-            } = decode(Value::Object(fields), at)?;
-            Action::Subflow {
-                module,
-                bindings,
-                resources,
-                resolved: None,
-            }
-        }
-        "assert" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Fields {
-                condition: Condition,
-            }
-            let Fields { condition } = decode(Value::Object(fields), at)?;
-            Action::Assert { condition }
-        }
         #[cfg(feature = "http")]
         "http" => Action::Http(Box::new(http::Http::parse(fields, at)?)),
         #[cfg(not(feature = "http"))]
@@ -486,21 +362,12 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         "sql_transaction" => Action::SqlTransaction(decode(Value::Object(fields), at)?),
         #[cfg(not(feature = "sql"))]
         "sql" | "sql_transaction" => return Err(disabled("SQL domain", &at.child("kind"))),
-        "group" | "for_each" | "repeat_until" => {
+        "for_each" | "repeat_until" => {
             let children = fields
                 .remove("steps")
                 .ok_or_else(|| diagnostic("MissingField", &at.child("steps")))?;
             let steps = parse_steps(decode(children, &at.child("steps"))?, &at.child("steps"))?;
-            if kind == "group" {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Fields {
-                    #[serde(default)]
-                    exports: Vec<Output>,
-                }
-                let Fields { exports } = decode(Value::Object(fields), at)?;
-                Action::Group { steps, exports }
-            } else if kind == "for_each" {
+            if kind == "for_each" {
                 Action::ForEach {
                     fields: decode(Value::Object(fields), at)?,
                     steps,
@@ -528,11 +395,6 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         id,
         name,
         when,
-        precondition,
-        known_issue,
-        finally: finally
-            .map(|c| parse_cleanup(c, &at.child("finally")))
-            .transpose()?,
         action,
     })
 }
@@ -562,19 +424,12 @@ impl MultiDocument {
             inputs,
             outputs,
             steps,
-            finally,
         } = raw.flow;
         let steps = parse_steps(steps, &Location::at("flow.steps"))?;
         Ok(Self {
             editor,
-            origin: None,
-            #[cfg(feature = "http")]
-            linked_apis: BTreeMap::new(),
-            assembled: false,
-            definitions: Vec::new(),
             source: Source {
                 schema_version: raw.schema_version,
-                imports: raw.imports,
                 #[cfg(feature = "http")]
                 apis: raw.apis,
                 #[cfg(feature = "sql")]
@@ -584,9 +439,6 @@ impl MultiDocument {
                     inputs,
                     outputs,
                     steps,
-                    finally: finally
-                        .map(|c| parse_cleanup(c, &Location::at("flow.finally")))
-                        .transpose()?,
                 },
             },
         })

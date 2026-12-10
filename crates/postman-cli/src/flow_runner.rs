@@ -67,55 +67,9 @@ pub fn prepare_flow(
     path: &Path,
     options: &CompileOptions,
 ) -> Result<CompiledFlow, String> {
-    prepare_flow_in_workspace(source, path, None, options)
-}
-
-/// An explicit root makes the filesystem entry authoritative: caller-provided
-/// source text cannot bypass the shared descriptor-relative entry reader.
-pub fn prepare_flow_in_workspace(
-    source: &str,
-    path: &Path,
-    root: Option<&Path>,
-    options: &CompileOptions,
-) -> Result<CompiledFlow, String> {
-    if let Some(root) = root {
-        let (workspace, name) = workspace_entry(path, root)?;
-        let source = workspace.read_entry(&name)?;
-        let doc = multi::parse_document(&source).map_err(|e| format!("{}: {e}", path.display()))?;
-        return doc
-            .compile_with_resolver(options, &workspace, Some(&name), Default::default())
-            .map_err(|e| e.to_string());
-    }
-    let doc = multi::parse_document(source).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !doc.requires_modules() {
-        return doc
-            .compile(options)
-            .map_err(|e| format!("{}: {e}", path.display()));
-    }
-    let entry = std::path::absolute(path).map_err(|_| "cannot resolve entry path")?;
-    let (workspace, name) =
-        workspace_entry(&entry, entry.parent().ok_or("entry parent unavailable")?)?;
-    doc.compile_with_resolver(options, &workspace, Some(&name), Default::default())
-        .map_err(|e| e.to_string())
-}
-
-fn workspace_entry(path: &Path, root: &Path) -> Result<(multi::ModuleWorkspace, String), String> {
-    let entry = std::path::absolute(path).map_err(|_| "cannot resolve entry path")?;
-    let root = std::path::absolute(root).map_err(|_| "cannot resolve workspace root")?;
-    let name = entry
-        .strip_prefix(&root)
-        .ok()
-        .and_then(|p| p.to_str())
-        .ok_or("entry must be beneath the workspace root")?
-        .to_owned();
-    Ok((multi::ModuleWorkspace::new(&root)?, name))
-}
-
-/// Bounded entry reading for hosts with an explicit workspace root, including
-/// legacy .http files. It never canonicalizes or follows the entry path.
-pub fn read_source_in_workspace(path: &Path, root: &Path) -> Result<String, String> {
-    let (workspace, name) = workspace_entry(path, root)?;
-    workspace.read_entry(&name)
+    multi::parse_document(source)
+        .and_then(|doc| doc.compile(options))
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub async fn run_compiled_flow<T: HttpTransport>(
@@ -145,9 +99,7 @@ pub async fn run_compiled_flow<T: HttpTransport>(
             MultiEvent::Kernel(e) => report.record_kernel(e, &mut progress),
         }
     }
-    let mut report = report.finish();
-    report.redact(|name, value| events.is_sensitive_output(name, value));
-    Ok(report)
+    Ok(report.finish())
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(
