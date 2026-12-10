@@ -272,25 +272,28 @@ async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() 
     assert!(!serde_json::to_string(&result)
         .unwrap()
         .contains("SYNTHETIC_SECRET_289"));
-    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!([-1]);
-    let invalid = server
-        .validate_flow(Parameters(FlowSource {
-            yaml: Some(doc.to_string()),
-            ..Default::default()
-        }))
-        .unwrap()
-        .0;
-    assert!(!invalid.valid);
-    assert_eq!(invalid.diagnostics[0].code, "InvalidGetPath");
-    assert!(invalid.diagnostics[0]
-        .location
-        .field
-        .ends_with("get.path[0]"));
-    assert!(server
-        .run_with_transport(args(json!({"yaml":doc.to_string()})), mock.clone())
-        .await
-        .unwrap_err()
-        .contains("InvalidGetPath"));
+    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!(["INDEX"]);
+    for number in ["-1", "0.99999999999999999", "-1e-400"] {
+        let source = doc.to_string().replace("\"INDEX\"", number);
+        let invalid = server
+            .validate_flow(Parameters(FlowSource {
+                yaml: Some(source.clone()),
+                ..Default::default()
+            }))
+            .unwrap()
+            .0;
+        assert!(!invalid.valid);
+        assert_eq!(invalid.diagnostics[0].code, "InvalidGetPath");
+        assert!(invalid.diagnostics[0]
+            .location
+            .field
+            .ends_with("get.path[0]"));
+        assert!(server
+            .run_with_transport(args(json!({"yaml":source})), mock.clone())
+            .await
+            .unwrap_err()
+            .contains("InvalidGetPath"));
+    }
     assert_eq!(mock.calls(), 0);
 }
 

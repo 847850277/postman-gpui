@@ -47,6 +47,41 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn included_get_paths_are_checked_before_merge_can_round_numeric_scalars() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        json!({
+            "schema_version":2,"includes":"part.yml",
+            "flow":{"name":"exact indices","steps":[step("state")]}
+        }),
+    );
+    for number in ["0.99999999999999999", "-1e-400", "18446744073709551615.0"] {
+        fs::write(dir.path().join("part.yml"), format!(
+            "flow:\n  outputs:\n    - name: result\n      value: {{get: {{value: {{literal: []}}, path: [{number}], default: {{literal: true}}}}}}\n"
+        )).unwrap();
+        let merged = load(dir.path());
+        if number == "18446744073709551615.0" {
+            compile(&merged);
+            assert_eq!(
+                value(&merged)["flow"]["outputs"][0]["value"]["get"]["path"][0],
+                u64::MAX
+            );
+        } else {
+            let error = multi::parse_document(&merged.yaml).err().unwrap();
+            let diagnostics = merged.diagnostics(&error);
+            assert_eq!(diagnostics[0].code, "InvalidGetPath");
+            assert_eq!(diagnostics[0].location.file.as_deref(), Some("part.yml"));
+            assert_eq!(
+                diagnostics[0].location.field,
+                "flow.outputs[0].value.get.path[0]"
+            );
+        }
+    }
+}
+
+#[test]
 fn common_a_b_merge_in_order_with_entry_name_and_diamond_deduplication() {
     let dir = tempfile::tempdir().unwrap();
     let common = json!({"flow":{"inputs":[{"name":"n","default":1}],"outputs":[{"name":"answer","value":{"literal":42}}]}});

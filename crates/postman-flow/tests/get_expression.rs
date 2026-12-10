@@ -21,6 +21,130 @@ fn validator() -> jsonschema::Validator {
     jsonschema::validator_for(&multi::multi_flow_schema_json(DomainSet::ALL)).unwrap()
 }
 
+fn numeric_path_sources(number: &str) -> [String; 2] {
+    let json = document(get(
+        json!({"literal":["first", "second"]}),
+        json!(["INDEX"]),
+    ))
+    .to_string()
+    .replace("\"INDEX\"", number);
+    let yaml = format!(
+        "schema_version: 2\nflow:\n  name: exact index\n  steps: [{{id: state, kind: iteration_outcome}}]\n  outputs:\n    - name: result\n      value: {{get: {{value: {{literal: [first, second]}}, path: [{number}]}}}}\n"
+    );
+    [json, yaml]
+}
+
+#[test]
+fn numeric_paths_reject_fractional_and_negative_source_values_before_rounding() {
+    for number in [
+        "0.99999999999999999",
+        "1.00000000000000001",
+        "-1e-400",
+        "1e-400",
+        "18446744073709551615.1",
+        "18446744073709551616.0",
+    ] {
+        for source in numeric_path_sources(number) {
+            let problem = multi::parse_document(&source)
+                .err()
+                .unwrap_or_else(|| panic!("accepted index {number}"));
+            let diagnostics = problem.diagnostics();
+            assert_eq!(diagnostics[0].code, "InvalidGetPath", "{problem}");
+            assert_eq!(
+                diagnostics[0].location.field, "flow.outputs[0].value.get.path[0]",
+                "{problem}"
+            );
+            assert!(!problem.to_string().contains(number));
+        }
+    }
+}
+
+#[test]
+fn numeric_paths_canonicalize_exact_integral_source_values() {
+    for (number, expected) in [
+        ("0.0", 0),
+        ("-0.0", 0),
+        ("1e0", 1),
+        ("10e-1", 1),
+        ("9007199254740993.0", 9_007_199_254_740_993),
+        ("18446744073709551615.0", u64::MAX),
+        ("184467440737095516150e-1", u64::MAX),
+    ] {
+        for source in numeric_path_sources(number) {
+            let doc = multi::parse_document(&source)
+                .unwrap_or_else(|e| panic!("rejected index {number}: {e}"));
+            let yaml = multi::write_document_yaml(&doc).unwrap();
+            let value: Value = yaml_serde::from_str(&yaml).unwrap();
+            assert_eq!(
+                value["flow"]["outputs"][0]["value"]["get"]["path"][0],
+                expected
+            );
+            multi::parse_document(&yaml).unwrap();
+        }
+    }
+}
+
+#[test]
+fn numeric_paths_check_aliases_and_nested_expressions_without_retyping_literal_data() {
+    let source = "schema_version: 2\nflow:\n  name: aliased index\n  inputs: [{name: n, default: &n -1e-400}]\n  steps: [{id: state, kind: iteration_outcome}]\n  outputs:\n    - name: result\n      value: {get: {value: {literal: [first]}, path: [*n]}}\n";
+    let error = multi::parse_document(source).err().unwrap();
+    assert_eq!(error.diagnostics()[0].code, "InvalidGetPath");
+    assert_eq!(
+        error.diagnostics()[0].location.field,
+        "flow.outputs[0].value.get.path[0]"
+    );
+
+    let bad = get(json!({"literal":[true]}), json!(["INDEX"]));
+    for expr in [
+        json!({"get":{"value":bad,"path":[]}}),
+        json!({"get":{"value":{"literal":true},"path":[],"default":bad}}),
+        json!({"object":{"literal":bad}}),
+        json!({"object":{"get":bad}}),
+        json!({"array":[bad]}),
+        json!({"concat":[bad]}),
+    ] {
+        let source = document(expr)
+            .to_string()
+            .replace("\"INDEX\"", "0.99999999999999999");
+        let error = multi::parse_document(&source).err().unwrap();
+        assert_eq!(error.diagnostics()[0].code, "InvalidGetPath", "{error}");
+        assert!(error.diagnostics()[0]
+            .location
+            .field
+            .ends_with("get.path[0]"));
+    }
+
+    // A get-shaped input default or literal is user data, not an expression.
+    let data = json!({"get":{"value":{"literal":[]},"path":["INDEX"]}});
+    let mut source = document(json!({"object":{
+        "data":{"literal":data},
+        "selected":{"get":{"value":{"literal":{"0.99999999999999999":true}},"path":["0.99999999999999999"]}},
+        "numeric":{"get":{"value":{"literal":[true]},"path":[0.0]}}
+    }}));
+    source["flow"]["inputs"] = json!([{"name":"data","default":data}]);
+    let source = source
+        .to_string()
+        .replace("\"INDEX\"", "0.99999999999999999");
+    let doc = multi::parse_document(&source).unwrap();
+    let canonical: Value =
+        yaml_serde::from_str(&multi::write_document_yaml(&doc).unwrap()).unwrap();
+    doc.compile(&CompileOptions::default()).unwrap();
+    let original: Value = yaml_serde::from_str(&source).unwrap();
+    assert_eq!(
+        multi::input_value(canonical["flow"]["inputs"][0]["default"].clone()).unwrap(),
+        multi::input_value(original["flow"]["inputs"][0]["default"].clone()).unwrap()
+    );
+    let expressions = &canonical["flow"]["outputs"][0]["value"]["object"];
+    assert_eq!(
+        expressions["data"],
+        original["flow"]["outputs"][0]["value"]["object"]["data"]
+    );
+    assert_eq!(
+        expressions["selected"]["get"]["path"],
+        json!(["0.99999999999999999"])
+    );
+}
+
 #[cfg(feature = "http")]
 #[derive(Clone, Default)]
 struct Transport(std::sync::Arc<std::sync::Mutex<Vec<postman_http::request::Request>>>);

@@ -120,15 +120,21 @@ fn get_check_and_run_share_schema_errors_types_and_sensitive_outputs() {
         "[REDACTED]"
     );
     assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_289"));
-    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!([-1]);
-    write(dir.path(), "get.flow.yml", doc);
-    for action in ["check", "run"] {
-        let result = command(dir.path(), action, "get.flow.yml", &["--json"]);
-        assert!(!result.status.success());
-        let text = String::from_utf8(result.stdout).unwrap();
-        assert!(text.contains("InvalidGetPath"));
-        assert!(text.contains("get.path[0]"));
-        assert!(!text.contains("SYNTHETIC_SECRET_289"));
+    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!(["INDEX"]);
+    for number in ["-1", "0.99999999999999999", "-1e-400"] {
+        fs::write(
+            dir.path().join("get.flow.yml"),
+            doc.to_string().replace("\"INDEX\"", number),
+        )
+        .unwrap();
+        for action in ["check", "run"] {
+            let result = command(dir.path(), action, "get.flow.yml", &["--json"]);
+            assert!(!result.status.success());
+            let text = String::from_utf8(result.stdout).unwrap();
+            assert!(text.contains("InvalidGetPath"));
+            assert!(text.contains("get.path[0]"));
+            assert!(!text.contains("SYNTHETIC_SECRET_289"));
+        }
     }
 }
 

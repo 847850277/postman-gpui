@@ -61,50 +61,7 @@ fn get_default<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<Expr>>, D::
     Expr::deserialize(d).map(|expr| Some(Box::new(expr)))
 }
 
-mod get_path {
-    use super::*;
-    pub(super) fn serialize<S: Serializer>(
-        path: &[ValuePathSegment],
-        s: S,
-    ) -> Result<S::Ok, S::Error> {
-        path.iter()
-            .map(|segment| match segment {
-                ValuePathSegment::Key(key) => Value::String(key.clone()),
-                ValuePathSegment::Index(index) => Value::from(*index),
-            })
-            .collect::<Vec<_>>()
-            .serialize(s)
-    }
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Vec<ValuePathSegment>, D::Error> {
-        let value = Value::deserialize(d)?;
-        let Value::Array(items) = value else {
-            return Err(D::Error::custom("invalid get path"));
-        };
-        items
-            .into_iter()
-            .enumerate()
-            .map(|(ix, item)| match item {
-                Value::String(key) => Ok(ValuePathSegment::Key(key)),
-                Value::Number(number) => index(&number)
-                    .map(ValuePathSegment::Index)
-                    .ok_or_else(|| D::Error::custom(format!("invalid get path at [{ix}]"))),
-                _ => Err(D::Error::custom(format!("invalid get path at [{ix}]"))),
-            })
-            .collect()
-    }
-
-    fn index(number: &serde_json::Number) -> Option<u64> {
-        number.as_u64().or_else(|| {
-            // JSON Schema's integer type also includes 0.0 / 1e0. Keep ordinary
-            // integer tokens exact, and reject 2^64 before a float cast can saturate.
-            let value = number.as_f64()?;
-            ((0.0..u64::MAX as f64).contains(&value) && value.fract() == 0.0)
-                .then_some(value as u64)
-        })
-    }
-}
+pub(super) mod get_path;
 
 #[derive(Clone)]
 struct Calculation {
