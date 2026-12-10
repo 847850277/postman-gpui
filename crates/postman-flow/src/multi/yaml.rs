@@ -5,9 +5,9 @@ use super::{
 use serde_json::Value;
 use yaml_serde::Value as Yaml;
 
-pub(super) const LIMIT: usize = 2 * 1024 * 1024;
+pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 
-pub(super) fn read(source: &str) -> Result<Value, FlowProblem> {
+pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     let at = Location::at("$");
     if source.len() > LIMIT {
         return Err(at

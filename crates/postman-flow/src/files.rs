@@ -1,0 +1,305 @@
+//! Static file composition only. The result is ordinary v1/v2 YAML consumed by
+//! the existing parser/compiler; execution never knows about imports.
+mod merge;
+mod prefix;
+mod reader;
+
+use crate::multi::{
+    self, diagnostic::safe_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
+};
+pub use reader::FileLoader;
+use serde::Serialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, sync::Arc};
+
+const LIMIT: usize = multi::yaml::LIMIT;
+
+/// Expanded source plus a small, source-only diagnostic map (never runtime values).
+pub struct MergedDocument {
+    pub yaml: String,
+    origins: BTreeMap<String, Origin>,
+    expanded: bool,
+}
+
+impl MergedDocument {
+    /// Attribute existing parser/compiler diagnostics to their original file and field.
+    pub fn diagnostics(&self, problem: &FlowProblem) -> Vec<FlowDiagnostic> {
+        let diagnostics = problem.diagnostics();
+        // V1 uses quoted map keys in compiler paths. Recover only identifier-shaped
+        // keys for source lookup; arbitrary keys or source values remain redacted.
+        #[cfg(feature = "http")]
+        let diagnostics = {
+            let mut diagnostics = diagnostics;
+            if let FlowProblem::LegacyCompile(legacy) = problem {
+                for (diagnostic, original) in diagnostics.iter_mut().zip(legacy) {
+                    diagnostic.location.field = compiler_field(&original.location.field);
+                }
+            }
+            diagnostics
+        };
+        diagnostics
+            .into_iter()
+            .map(|mut d| {
+                let field = &d.location.field;
+                if let Some((path, origin)) = self
+                    .origins
+                    .iter()
+                    .filter(|(p, _)| {
+                        p.as_str() == "$"
+                            || field == *p
+                            || field
+                                .strip_prefix(p.as_str())
+                                .is_some_and(|s| s.starts_with(['.', '[']))
+                    })
+                    .max_by_key(|(p, _)| p.len())
+                {
+                    d.location.file = Some(origin.file.to_string());
+                    if path != "$" {
+                        d.location.field = format!("{}{}", origin.field, &field[path.len()..]);
+                    }
+                    if self.expanded {
+                        // Serialized merged YAML line numbers do not describe the source file.
+                        d.location.line = None;
+                        d.location.column = None;
+                    }
+                }
+                d
+            })
+            .collect()
+    }
+
+    pub fn describe(&self, problem: &FlowProblem) -> String {
+        self.diagnostics(problem)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(feature = "http")]
+fn compiler_field(field: &str) -> String {
+    let mut rest = field;
+    let mut path = String::new();
+    while let Some((before, after)) = rest.split_once("[\"") {
+        let Some((key, after)) = after.split_once("\"]") else {
+            return "$".into();
+        };
+        if multi::diagnostic::safe_id(key).is_none() {
+            return "$".into();
+        }
+        path.push_str(before);
+        path.push('.');
+        path.push_str(key);
+        rest = after;
+    }
+    path.push_str(rest);
+    safe_path(&path)
+}
+
+#[derive(Clone)]
+struct Origin {
+    file: Arc<str>,
+    field: String,
+}
+impl Origin {
+    fn child(&self, key: &str) -> Self {
+        let field = if self.field == "$" {
+            key.to_owned()
+        } else if key.starts_with('[') {
+            format!("{}{key}", self.field)
+        } else {
+            format!("{}.{key}", self.field)
+        };
+        Self {
+            file: self.file.clone(),
+            field: safe_path(&field),
+        }
+    }
+    fn error(&self, code: &str, message: impl Into<String>) -> FlowProblem {
+        FlowDiagnostic {
+            code: code.into(),
+            location: FlowDiagnosticLocation {
+                file: Some(self.file.to_string()),
+                field: self.field.clone(),
+                ..Default::default()
+            },
+            message: message.into(),
+            hint: "Check the source file and include chain.".into(),
+        }
+        .into()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Node {
+    value: Data,
+    #[serde(skip)]
+    origin: Origin,
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Data {
+    Scalar(Value),
+    Array(Vec<Node>),
+    Object(BTreeMap<String, Node>),
+}
+impl Node {
+    fn new(value: Value, origin: Origin) -> Self {
+        let value = match value {
+            Value::Array(items) => Data::Array(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, v)| Self::new(v, origin.child(&format!("[{i}]"))))
+                    .collect(),
+            ),
+            Value::Object(fields) => Data::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let n = Self::new(v, origin.child(&k));
+                        (k, n)
+                    })
+                    .collect(),
+            ),
+            scalar => Data::Scalar(scalar),
+        };
+        Self { value, origin }
+    }
+    fn object(&mut self) -> Result<&mut BTreeMap<String, Node>, FlowProblem> {
+        match &mut self.value {
+            Data::Object(fields) => Ok(fields),
+            _ => Err(self.origin.error("IncludeShape", "Expected a mapping")),
+        }
+    }
+    fn array(&mut self) -> Result<&mut Vec<Node>, FlowProblem> {
+        match &mut self.value {
+            Data::Array(items) => Ok(items),
+            _ => Err(self.origin.error("IncludeShape", "Expected a sequence")),
+        }
+    }
+    fn text(&self) -> Option<&str> {
+        match &self.value {
+            Data::Scalar(Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+    fn get(&self, key: &str) -> Option<&Self> {
+        match &self.value {
+            Data::Object(fields) => fields.get(key),
+            _ => None,
+        }
+    }
+    fn take(&mut self, key: &str) -> Result<Option<Self>, FlowProblem> {
+        Ok(self.object()?.remove(key))
+    }
+    fn empty(&self, array: bool) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            value: if array {
+                Data::Array(vec![])
+            } else {
+                Data::Object(BTreeMap::new())
+            },
+        }
+    }
+    fn same(&self, other: &Self) -> bool {
+        // Equality ignores source location and mapping key order, but not sequence order.
+        match (&self.value, &other.value) {
+            (Data::Scalar(a), Data::Scalar(b)) => a == b,
+            (Data::Array(a), Data::Array(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.same(b))
+            }
+            (Data::Object(a), Data::Object(b)) => {
+                a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| a.same(b)))
+            }
+            _ => false,
+        }
+    }
+    fn origins(&self, field: &str, out: &mut BTreeMap<String, Origin>) {
+        out.insert(field.into(), self.origin.clone());
+        match &self.value {
+            Data::Object(fields) => {
+                for (key, node) in fields {
+                    node.origins(
+                        &if field == "$" {
+                            key.clone()
+                        } else {
+                            format!("{field}.{key}")
+                        },
+                        out,
+                    );
+                }
+            }
+            Data::Array(items) => {
+                for (i, node) in items.iter().enumerate() {
+                    node.origins(&format!("{field}[{i}]"), out);
+                }
+            }
+            Data::Scalar(_) => (),
+        }
+    }
+}
+
+impl FileLoader {
+    pub fn load(&self, path: &str) -> Result<MergedDocument, FlowProblem> {
+        reader::relative(path).map_err(|e| origin("<entry>").error("IncludeRead", e))?;
+        let source = self
+            .read(path)
+            .map_err(|e| origin(path).error("IncludeRead", e))?;
+        self.merge(&source, path)
+    }
+
+    /// Resolve an in-memory draft against the same workspace as path-based sources.
+    /// `name` is diagnostic context, not a new filesystem root.
+    pub fn merge(&self, source: &str, name: &str) -> Result<MergedDocument, FlowProblem> {
+        let at = origin(name);
+        let tree = multi::yaml::read(source).map_err(|p| attach_file(p, &at))?;
+        let mut root = Node::new(tree, at);
+        let expanded = merge::has_includes(&root);
+        if expanded {
+            let version = match root.get("schema_version").map(|v| &v.value) {
+                Some(Data::Scalar(Value::Number(n))) if matches!(n.as_u64(), Some(1 | 2)) => {
+                    n.as_u64().unwrap()
+                }
+                _ => {
+                    return Err(root
+                        .origin
+                        .child("schema_version")
+                        .error("UnsupportedVersion", "Expected schema_version 1 or 2"))
+                }
+            };
+            root = merge::expand(self, root, version)?;
+        }
+        let yaml = if expanded {
+            merge::serialize(&root)?
+        } else {
+            source.to_owned()
+        };
+        let mut origins = BTreeMap::new();
+        root.origins("$", &mut origins);
+        Ok(MergedDocument {
+            yaml,
+            origins,
+            expanded,
+        })
+    }
+}
+
+fn origin(path: &str) -> Origin {
+    Origin {
+        file: path
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .collect::<String>()
+            .into(),
+        field: "$".into(),
+    }
+}
+fn attach_file(problem: FlowProblem, at: &Origin) -> FlowProblem {
+    let mut d = problem.diagnostics().remove(0);
+    d.location.file = Some(at.file.to_string());
+    d.into()
+}

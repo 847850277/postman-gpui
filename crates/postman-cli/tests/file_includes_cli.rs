@@ -1,0 +1,174 @@
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+fn command(root: &Path, action: &str, path: &str, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg(action)
+        .arg(path)
+        .arg("--root")
+        .arg(root)
+        .args(args)
+        .env_remove("RUST_LOG")
+        .output()
+        .unwrap()
+}
+fn write(root: &Path, name: &str, doc: Value) {
+    fs::write(root.join(name), doc.to_string()).unwrap();
+}
+fn setup(root: &Path) {
+    write(
+        root,
+        "common.yml",
+        json!({"flow":{"inputs":[{"name":"secret","sensitive":true,"default":"SYNTHETIC_SECRET_286"}]}}),
+    );
+    write(
+        root,
+        "steps.yml",
+        json!({"includes":"common.yml","flow":{"steps":[{"id":"state","kind":"iteration_outcome"}],"outputs":[{"name":"secret_result","value":{"input":"secret"}}]}}),
+    );
+    write(
+        root,
+        "entry.flow.yml",
+        json!({"schema_version":2,"includes":"steps.yml","flow":{"name":"composed"}}),
+    );
+}
+fn success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn check_run_and_print_merged_share_compilation_and_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    let checked = command(dir.path(), "check", "entry.flow.yml", &["--json"]);
+    success(&checked);
+    assert!(!String::from_utf8_lossy(&checked.stdout).contains("SYNTHETIC_SECRET_286"));
+    let run = command(dir.path(), "run", "entry.flow.yml", &["--json"]);
+    success(&run);
+    assert!(!String::from_utf8_lossy(&run.stdout).contains("SYNTHETIC_SECRET_286"));
+    let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["success"], true);
+    let merged = command(dir.path(), "check", "entry.flow.yml", &["--print-merged"]);
+    success(&merged);
+    let text = String::from_utf8(merged.stdout).unwrap();
+    assert!(!text.contains("includes:"));
+    assert!(
+        text.contains("SYNTHETIC_SECRET_286"),
+        "Explicit export keeps authored source literals"
+    );
+    postman_flow::multi::parse_document(&text)
+        .unwrap()
+        .compile(&Default::default())
+        .unwrap();
+    fs::write(dir.path().join("merged.flow.yml"), &text).unwrap();
+    let flattened = command(dir.path(), "run", "merged.flow.yml", &["--json"]);
+    success(&flattened);
+    let flat: Value = serde_json::from_slice(&flattened.stdout).unwrap();
+    assert_eq!(
+        flat["files"][0]["report"]["outputs"],
+        report["files"][0]["report"]["outputs"]
+    );
+    // Without --root, references use the entry's parent, regardless of cwd.
+    let implicit = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg("check")
+        .arg(dir.path().join("entry.flow.yml"))
+        .output()
+        .unwrap();
+    success(&implicit);
+    assert!(
+        !command(dir.path(), "run", "entry.flow.yml", &["--print-merged"])
+            .status
+            .success()
+    );
+    assert!(!command(
+        dir.path(),
+        "check",
+        "entry.flow.yml",
+        &["--print-merged", "--json"]
+    )
+    .status
+    .success());
+}
+
+#[test]
+fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    for action in ["check", "run"] {
+        for path in [
+            "../entry.flow.yml",
+            "sub/../entry.flow.yml",
+            "/tmp/entry.flow.yml",
+            "C:/entry.flow.yml",
+        ] {
+            let out = command(dir.path(), action, path, &[]);
+            assert!(!out.status.success());
+        }
+    }
+    for path in ["../common.yml", "/tmp/common.yml", "a/../common.yml"] {
+        write(
+            dir.path(),
+            "entry.flow.yml",
+            json!({"schema_version":2,"includes":path,"flow":{"name":"bad"}}),
+        );
+        for action in ["check", "run"] {
+            let out = command(dir.path(), action, "entry.flow.yml", &["--json"]);
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stdout).contains("IncludeRead"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn root_reader_rejects_entry_and_import_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    setup(outside.path());
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("link")).unwrap();
+    std::os::unix::fs::symlink(
+        outside.path().join("entry.flow.yml"),
+        dir.path().join("link.flow.yml"),
+    )
+    .unwrap();
+    for action in ["check", "run"] {
+        for path in ["link/entry.flow.yml", "link.flow.yml"] {
+            assert!(!command(dir.path(), action, path, &[]).status.success());
+        }
+    }
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        json!({"schema_version":2,"includes":"link/common.yml","flow":{"name":"bad"}}),
+    );
+    let out = command(dir.path(), "check", "entry.flow.yml", &[]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symlink"));
+}
+
+#[test]
+fn invalid_import_diagnostics_identify_original_field_without_source_values() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path());
+    write(
+        dir.path(),
+        "steps.yml",
+        json!({"flow":{"steps":[{"id":"bad","kind":"iteration_outcome","when":{"calc":"SYNTHETIC_SECRET_286"}}]}}),
+    );
+    let out = command(dir.path(), "check", "entry.flow.yml", &["--json"]);
+    assert!(!out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("steps.yml") && text.contains("flow.steps[0].when"),
+        "{text}"
+    );
+    assert!(!text.contains("SYNTHETIC_SECRET_286"));
+}

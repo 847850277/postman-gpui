@@ -6,10 +6,11 @@ use std::{
 };
 
 use postman_cli::{
-    parse_http_file, prepare_flow, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport,
-    StepStatus,
+    parse_http_file, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport, StepStatus,
 };
 use postman_flow::{
+    files::FileLoader,
+    multi,
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
     FlowInputs, FlowPlan,
 };
@@ -17,10 +18,12 @@ use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::RequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json]\n       postman-g run <file-or-directory>... [--check] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json] [--root DIR] [--print-merged]\n       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
+    root: Option<PathBuf>,
+    print_merged: bool,
     configs: Vec<PathBuf>,
     profiles: Vec<String>,
     variables: BTreeMap<String, String>,
@@ -91,7 +94,25 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             .with_writer(std::io::stderr)
             .try_init();
     }
-    let files = discover_files(&arguments.paths)?;
+    let files = if arguments.root.is_some() {
+        arguments
+            .paths
+            .iter()
+            .map(|path| {
+                Ok(DiscoveredFile {
+                    path: path.clone(),
+                    kind: classify_file(path).ok_or(
+                        "--root requires explicit .http, .http.yml or .flow.yml file paths",
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        discover_files(&arguments.paths)?
+    };
+    if arguments.print_merged && (files.len() != 1 || files[0].kind != FileKind::Flow) {
+        return Err("--print-merged requires exactly one YAML flow file".into());
+    }
 
     let config = DatasourceConfig::load(&arguments.configs, &arguments.profiles)?;
     let runtime = config.runtime();
@@ -116,7 +137,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
                     Prepared::Flow(p) => (p.name().to_owned(), p.step_count()),
                     Prepared::Http(p, _) => (file.path.display().to_string(), p.step_count()),
                 };
-                if arguments.check && !arguments.json {
+                if arguments.check && !arguments.json && !arguments.print_merged {
                     let unit = if file.kind == FileKind::Http {
                         "requests"
                     } else {
@@ -248,11 +269,37 @@ fn prepare(
     arguments: &RunArguments,
     options: &CompileOptions,
 ) -> Result<Prepared, String> {
-    let source = fs::read_to_string(&file.path)
-        .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?;
     match file.kind {
-        FileKind::Flow => prepare_flow(&source, &file.path, options).map(Prepared::Flow),
+        FileKind::Flow => {
+            let (root, path) = if let Some(root) = &arguments.root {
+                (root.as_path(), file.path.as_path())
+            } else {
+                (
+                    file.path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(Path::new(".")),
+                    Path::new(file.path.file_name().ok_or("missing flow filename")?),
+                )
+            };
+            let merged = FileLoader::new(root)?
+                .load(path.to_str().ok_or("flow path must be UTF-8")?)
+                .map_err(|e| e.to_string())?;
+            let plan = multi::parse_document(&merged.yaml)
+                .and_then(|doc| doc.compile(options))
+                .map_err(|e| merged.describe(&e))?;
+            if arguments.print_merged {
+                print!("{}", merged.yaml);
+            }
+            Ok(Prepared::Flow(plan))
+        }
         FileKind::Http => {
+            let source = if let Some(root) = &arguments.root {
+                FileLoader::new(root)?.read(file.path.to_str().ok_or("file path must be UTF-8")?)?
+            } else {
+                fs::read_to_string(&file.path)
+                    .map_err(|e| format!("cannot read {}: {e}", file.path.display()))?
+            };
             let file_data =
                 parse_http_file(&source).map_err(|e| format!("{}:{e}", file.path.display()))?;
             let empty = BTreeMap::new();
@@ -286,9 +333,17 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut configs = Vec::new();
     let mut profiles = Vec::new();
     let mut verbose = false;
+    let mut root = None;
+    let mut print_merged = false;
 
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
+            "--root" => {
+                root = Some(PathBuf::from(
+                    arguments.next().ok_or("--root requires a directory")?,
+                ))
+            }
+            "--print-merged" => print_merged = true,
             "-v" | "--verbose" => verbose = true,
             "--var" | "--input" => {
                 let assignment = arguments
@@ -340,8 +395,13 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         ));
     }
 
+    if print_merged && (!check || json) {
+        return Err("--print-merged requires check (or run --check), without --json".into());
+    }
     Ok(RunArguments {
         paths,
+        root,
+        print_merged,
         configs,
         profiles,
         variables,

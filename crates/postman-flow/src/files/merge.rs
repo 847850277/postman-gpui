@@ -1,0 +1,314 @@
+use super::*;
+
+pub(super) fn has_includes(node: &Node) -> bool {
+    node.get("includes").is_some()
+        || node
+            .get("flow")
+            .and_then(|f| f.get("steps"))
+            .is_some_and(step_includes)
+}
+fn step_includes(steps: &Node) -> bool {
+    matches!(&steps.value, Data::Array(items) if items.iter().any(|s| s.get("include").is_some() || s.get("steps").is_some_and(step_includes)))
+}
+
+pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
+    let mut pending = vec![(node, 0)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > 96 {
+            return Err(node.origin.error(
+                "NestingLimit",
+                "Merged document exceeds 96 levels of nesting",
+            ));
+        }
+        match &node.value {
+            Data::Object(fields) => pending.extend(fields.values().map(|v| (v, depth + 1))),
+            Data::Array(items) => pending.extend(items.iter().map(|v| (v, depth + 1))),
+            Data::Scalar(_) => (),
+        }
+    }
+    let yaml = yaml_serde::to_string(node).map_err(|_| {
+        node.origin
+            .error("Serialization", "Cannot serialize merged document")
+    })?;
+    if yaml.len() > LIMIT {
+        return Err(node
+            .origin
+            .error("DocumentTooLarge", "Merged document exceeds 2 MiB"));
+    }
+    Ok(yaml)
+}
+
+pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<Node, FlowProblem> {
+    let mut merger = Merger {
+        loader,
+        version,
+        stack: vec![root.origin.file.clone()],
+        loads: 1,
+    };
+    merger.document(root)
+}
+struct Merger<'a> {
+    loader: &'a FileLoader,
+    version: u64,
+    stack: Vec<Arc<str>>,
+    loads: usize,
+}
+impl Merger<'_> {
+    fn include(&mut self, mut spec: Node, key: &str) -> Result<Node, FlowProblem> {
+        let (path, prefix) = if key == "path" && spec.text().is_some() {
+            (spec.text().unwrap().to_owned(), None)
+        } else {
+            allowed(&mut spec, &[key, "prefix"])?;
+            let path = spec
+                .get(key)
+                .and_then(Node::text)
+                .ok_or_else(|| {
+                    spec.origin
+                        .child(key)
+                        .error("IncludeShape", "Expected a file path string")
+                })?
+                .to_owned();
+            let prefix = spec
+                .get("prefix")
+                .map(|p| {
+                    p.text()
+                        .filter(|s| prefix::valid(s))
+                        .map(str::to_owned)
+                        .ok_or_else(|| {
+                            p.origin
+                                .error("IncludePrefix", "Prefix must match [A-Za-z_][A-Za-z0-9_]*")
+                        })
+                })
+                .transpose()?;
+            (path, prefix)
+        };
+        if !path.ends_with(".yml") && !path.ends_with(".yaml") {
+            return Err(spec
+                .origin
+                .error("IncludePath", "Include paths must end in .yml or .yaml"));
+        }
+        // Never print an unvalidated path (it might be a URL containing credentials).
+        reader::relative(&path).map_err(|e| spec.origin.error("IncludeRead", e))?;
+        if self.stack.iter().any(|p| p.as_ref() == path) {
+            let mut chain: Vec<_> = self.stack.iter().map(|s| s.as_ref()).collect();
+            chain.push(&path);
+            return Err(spec.origin.error(
+                "IncludeCycle",
+                format!("Include cycle: {}", chain.join(" -> ")),
+            ));
+        }
+        if self.stack.len() >= 16 || self.loads >= 64 {
+            return Err(spec.origin.error(
+                "IncludeLimit",
+                "Includes exceed 16 nested files or 64 total file loads",
+            ));
+        }
+        let source = self.loader.read(&path).map_err(|e| {
+            spec.origin
+                .error("IncludeRead", format!("{}: {e}", origin(&path).file))
+        })?;
+        self.loads += 1;
+        let at = origin(&path);
+        let tree = multi::yaml::read(&source).map_err(|p| attach_file(p, &at))?;
+        self.stack.push(at.file.clone());
+        let mut node = self.document(Node::new(tree, at))?;
+        self.stack.pop();
+        if let Some(prefix) = prefix {
+            prefix::apply(&mut node, &prefix)?;
+        }
+        Ok(node)
+    }
+
+    fn document(&mut self, mut own: Node) -> Result<Node, FlowProblem> {
+        allowed(
+            &mut own,
+            &[
+                "schema_version",
+                "includes",
+                "datasources",
+                "apis",
+                "flow",
+                "editor",
+            ],
+        )?;
+        if let Some(version) = own.get("schema_version") {
+            if !matches!(&version.value, Data::Scalar(v) if v.as_u64() == Some(self.version)) {
+                return Err(version.origin.error(
+                    "IncludeVersion",
+                    "All included schema versions must match the entry document",
+                ));
+            }
+        }
+        let mut out = own.empty(false);
+        if let Some(mut includes) = own.take("includes")? {
+            let specs = if includes.text().is_some() {
+                vec![includes]
+            } else {
+                std::mem::take(includes.array()?)
+            };
+            for spec in specs {
+                merge_document(&mut out, self.include(spec, "path")?, true)?;
+            }
+        }
+        if let Some(mut flow) = own.take("flow")? {
+            allowed(&mut flow, &["name", "inputs", "steps", "outputs"])?;
+            if let Some(mut steps) = flow.take("steps")? {
+                self.steps(&mut steps, &mut out)?;
+                flow.object()?.insert("steps".into(), steps);
+            }
+            own.object()?.insert("flow".into(), flow);
+        }
+        // Only this file owns its name and schema version. Import metadata cannot override them.
+        if let Some(version) = own.take("schema_version")? {
+            out.object()?.insert("schema_version".into(), version);
+        }
+        if let Some(name) = own
+            .object()?
+            .get_mut("flow")
+            .map(|f| f.take("name"))
+            .transpose()?
+            .flatten()
+        {
+            let empty = own.empty(false);
+            out.object()?
+                .entry("flow".into())
+                .or_insert(empty)
+                .object()?
+                .insert("name".into(), name);
+        }
+        merge_document(&mut out, own, true)?;
+        serialize(&out)?;
+        Ok(out)
+    }
+
+    fn steps(&mut self, steps: &mut Node, definitions: &mut Node) -> Result<(), FlowProblem> {
+        let mut expanded = Vec::new();
+        let mut bytes = 0;
+        for mut step in std::mem::take(steps.array()?) {
+            if step.get("include").is_some() {
+                let mut fragment = self.include(step, "include")?;
+                if let Some(flow) = fragment.object()?.get_mut("flow") {
+                    if let Some(mut children) = flow.take("steps")? {
+                        bytes += serialize(&children)?.len();
+                        expanded.append(children.array()?);
+                    }
+                }
+                merge_document(definitions, fragment, false)?;
+            } else {
+                if matches!(
+                    step.get("kind").and_then(Node::text),
+                    Some("for_each" | "repeat_until")
+                ) {
+                    if let Some(mut children) = step.take("steps")? {
+                        self.steps(&mut children, definitions)?;
+                        step.object()?.insert("steps".into(), children);
+                    }
+                }
+                bytes += serialize(&step)?.len();
+                expanded.push(step);
+            }
+            if bytes > LIMIT {
+                return Err(steps
+                    .origin
+                    .error("DocumentTooLarge", "Merged steps exceed 2 MiB"));
+            }
+        }
+        *steps.array()? = expanded;
+        Ok(())
+    }
+}
+
+fn allowed(node: &mut Node, keys: &[&str]) -> Result<(), FlowProblem> {
+    for (key, child) in node.object()? {
+        if !keys.contains(&key.as_str()) {
+            return Err(child.origin.error("UnknownField", "Unknown fragment field"));
+        }
+    }
+    Ok(())
+}
+fn conflict(a: &Node, b: &Node) -> FlowProblem {
+    b.origin.error(
+        "IncludeConflict",
+        format!(
+            "Conflicting definition; first defined in {} at {}",
+            a.origin.file, a.origin.field
+        ),
+    )
+}
+fn merge_map(to: &mut Node, mut from: Node) -> Result<(), FlowProblem> {
+    for (key, value) in std::mem::take(from.object()?) {
+        if let Some(previous) = to.object()?.get(&key) {
+            if !previous.same(&value) {
+                return Err(conflict(previous, &value));
+            }
+        } else {
+            to.object()?.insert(key, value);
+        }
+    }
+    Ok(())
+}
+fn merge_named(to: &mut Node, mut from: Node) -> Result<(), FlowProblem> {
+    for value in std::mem::take(from.array()?) {
+        let name = value.get("name").and_then(Node::text).ok_or_else(|| {
+            value
+                .origin
+                .child("name")
+                .error("IncludeShape", "Expected a definition name")
+        })?;
+        if let Some(previous) = to
+            .array()?
+            .iter()
+            .find(|v| v.get("name").and_then(Node::text) == Some(name))
+        {
+            if !previous.same(&value) {
+                return Err(conflict(previous, &value));
+            }
+        } else {
+            to.array()?.push(value);
+        }
+    }
+    Ok(())
+}
+fn merge_document(to: &mut Node, mut from: Node, with_steps: bool) -> Result<(), FlowProblem> {
+    for key in ["datasources", "apis"] {
+        if let Some(value) = from.take(key)? {
+            let empty = value.empty(false);
+            merge_map(to.object()?.entry(key.into()).or_insert(empty), value)?;
+        }
+    }
+    if let Some(mut flow) = from.take("flow")? {
+        let empty = flow.empty(false);
+        let target = to.object()?.entry("flow".into()).or_insert(empty);
+        for key in ["inputs", "outputs", "steps"] {
+            if let Some(mut value) = flow.take(key)? {
+                let empty = value.empty(true);
+                if key == "steps" {
+                    if with_steps {
+                        target
+                            .object()?
+                            .entry(key.into())
+                            .or_insert(empty)
+                            .array()?
+                            .append(value.array()?);
+                    }
+                } else {
+                    merge_named(target.object()?.entry(key.into()).or_insert(empty), value)?;
+                }
+            }
+        }
+    }
+    if let Some(mut editor) = from.take("editor")? {
+        allowed(&mut editor, &["nodes"])?;
+        let empty = editor.empty(false);
+        let target = to.object()?.entry("editor".into()).or_insert(empty);
+        if let Some(nodes) = editor.take("nodes")? {
+            let empty = nodes.empty(false);
+            merge_map(
+                target.object()?.entry("nodes".into()).or_insert(empty),
+                nodes,
+            )?;
+        }
+    }
+    serialize(to)?;
+    Ok(())
+}

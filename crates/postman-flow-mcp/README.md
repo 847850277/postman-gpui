@@ -1,5 +1,13 @@
 # postman-flow-mcp
 
+All authoring and execution tools use the shared static
+[file pre-merge](../postman-flow/README.md#local-file-composition-v1-and-v2).
+`includes` and step-position `include` paths in files, YAML and JSON drafts resolve
+under the host's existing `--root`, with the same traversal, symlink and size limits.
+Validation returns flattened canonical YAML; `create_flow` saves that document.
+Diagnostics retain source files and fields. Execution policy, domain selection,
+sensitivity and runtime behavior are unchanged.
+
 This stdio MCP server lets an agent draft, validate, inspect and save versioned flow documents. It starts with execution disabled. Both the legacy HTTP v1 DSL and the composable v2 DSL use the same compilers as the headless CLI. Standard output carries MCP messages and logs go to standard error.
 
 ```sh

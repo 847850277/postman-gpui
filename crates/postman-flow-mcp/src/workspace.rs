@@ -1,6 +1,5 @@
 use std::{
     fs,
-    io::Read,
     path::{Component, Path, PathBuf},
 };
 
@@ -13,6 +12,7 @@ pub(crate) struct Workspace {
     #[cfg(unix)]
     directory: fs::File,
     root: PathBuf,
+    pub loader: postman_flow::files::FileLoader,
 }
 impl Workspace {
     pub fn new(path: &Path) -> Result<Self, String> {
@@ -24,7 +24,9 @@ impl Workspace {
         }
         #[cfg(unix)]
         let directory = fs::File::open(&root).map_err(|_| "cannot open workspace root")?;
+        let loader = postman_flow::files::FileLoader::new(&root)?;
         Ok(Self {
+            loader,
             root,
             #[cfg(unix)]
             directory,
@@ -76,28 +78,8 @@ impl Workspace {
         Ok(())
     }
     pub fn read(&self, name: &str) -> Result<String, String> {
-        let path = self.path(name)?;
-        self.check_ancestors(&path)?;
-        #[cfg(unix)]
-        let file = unix::read(
-            &self.directory,
-            path.strip_prefix(&self.root).expect("validated path"),
-        )?;
-        #[cfg(not(unix))]
-        let file = {
-            let path = path
-                .canonicalize()
-                .map_err(|_| "cannot resolve flow path")?;
-            if !path.starts_with(&self.root) || !path.is_file() {
-                return Err("expected a regular file in the workspace".into());
-            }
-            fs::File::open(path).map_err(|_| "cannot open flow file")?
-        };
-        let mut bytes = vec![];
-        file.take(2 * 1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "cannot read flow file")?;
-        String::from_utf8(bytes).map_err(|_| "flow file must contain UTF-8".into())
+        self.path(name)?;
+        self.loader.read(name)
     }
     pub fn write(&self, name: &str, yaml: &str, overwrite: bool) -> Result<(), String> {
         let path = self.path(name)?;

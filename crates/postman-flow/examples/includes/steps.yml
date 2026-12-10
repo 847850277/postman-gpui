@@ -1,0 +1,3 @@
+flow:
+  steps:
+    - {id: state, kind: iteration_outcome}

@@ -2,6 +2,74 @@
 
 `postman_flow::multi` parses versioned flow documents and compiles immutable plans for CLI, MCP and GPUI hosts. Both HTTP and SQL are enabled by default. Cargo features select the available adapters. A host can further restrict an individual compilation or editor schema with `DomainSet::HTTP`, `SQL`, `ALL` or `NONE`.
 
+## Local file composition (v1 and v2)
+
+`files::FileLoader::new(root)?.load("entry.flow.yml")` performs a static file merge.
+Pass its `yaml` to the existing `multi::parse_document` → `compile` → execute pipeline.
+Use `merged.diagnostics(&problem)` to map compiler fields back to their source files.
+No import syntax or file reads reach the runtime. Single files without imports retain
+their original source bytes.
+
+```yaml
+# entry.flow.yml (all paths below are relative to the workspace root)
+schema_version: 2
+includes: [common.yml, a.yml, b.yml]
+flow:
+  name: composed
+  steps:
+    - include: steps.yml
+    - include: steps.yml
+      prefix: again
+```
+
+`includes` also accepts a single string (`includes: common.yml`) or ordered entries
+such as `{path: steps.yml, prefix: first}`. Nested imports expand before their owner's
+content, in list order. A step-position `include` inserts the fragment's `flow.steps`
+exactly there, including inside `for_each.steps` and `repeat_until.steps`.
+See the runnable [split example](examples/includes/entry.flow.yml).
+
+Fragments may contain just `apis` / `datasources`, or a partial `flow` with `inputs`,
+`steps` and `outputs`. Their optional `schema_version` must match the entry's version.
+The entry owns `flow.name`. Named APIs, datasources, inputs and outputs deduplicate
+when structurally equal; differing definitions report both files and the field,
+never their values. Steps concatenate and are never deduplicated.
+
+Without `prefix`, IDs and references are unchanged: duplicate step IDs remain
+ordinary compiler errors. An explicit prefix matching `[A-Za-z_][A-Za-z0-9_]*` renames
+local step IDs to `<prefix>_<id>`. Only references to steps defined in that expanded
+fragment change: output references, `calc` tokens (including backtick references),
+loop `collect` / `carry`, and `editor.nodes` keys. Caller references and literal
+values stay unchanged. Prefixes compose after nested expansion; API, datasource,
+input and output names are not namespaced. Named outputs with different rewritten
+definitions therefore still conflict. Conflicting editor node positions also fail.
+
+Paths must be workspace-root-relative `.yml` / `.yaml` files. Absolute paths, dot
+components, platform prefixes and symlinks are rejected. Unix reads walk each
+component relative to a pinned directory descriptor using `O_NOFOLLOW`. Other
+platforms check ancestors and canonical containment. Cycles report the include chain.
+Limits are 16 nested files, 64 total file loads (including repeated references),
+2 MiB per source and 2 MiB after merging; intermediate and prefix expansion are
+also bounded. The ordinary parser still validates YAML nesting and the compiler
+still validates steps and domain restrictions.
+
+```sh
+postman-g check entry.flow.yml --root ./flows
+postman-g check entry.flow.yml --root ./flows --print-merged > merged.flow.yml
+postman-g run entry.flow.yml --root ./flows
+```
+
+An explicit CLI root accepts explicit relative file paths and constrains the entry
+through the same reader. Without `--root`, the entry's parent is the import root.
+`--print-merged` requires one YAML file and a successful static check; it cannot be
+combined with `--json`. It exports authored source literals to stdout and never
+resolves runtime inputs or secrets. Normal errors and reports remain sanitized.
+MCP uses its configured `--root` for path, YAML and JSON drafts; `create_flow` saves
+the flattened canonical document. Desktop preserves include-bearing YAML as read-only
+source and directs Check/Run to CLI or MCP without reading imports.
+
+This is file composition only: no new runtime step kinds, binding/type system,
+cleanup/control-flow constructs, implicit directory scanning, or remote imports.
+
 ## Multi-domain documents
 
 Call `multi::parse_document(source)?.compile(&options)` to check a document. For v2, every step, expression, condition and export is lowered to a typed kernel plan before execution. Compilation checks API bindings in their local parameter scope, SQL syntax and write permissions, and the visibility of outputs across domain and loop boundaries. `CompileOptions::catalog` can supply credential-free runtime metadata for comparison with every declared datasource. Flows can share a profile with the same dialect, at least their declared write operations and tables, and any required sensitivity. Each flow still enforces its own write policy.

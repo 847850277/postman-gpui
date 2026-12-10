@@ -1,5 +1,26 @@
 use super::*;
 
+#[test]
+fn file_includes_are_preserved_without_file_io_or_partial_execution() {
+    for version in [1, 2] {
+        for body in [
+            "includes: missing.yml\nflow: {name: referenced}\n",
+            "flow: {name: referenced, steps: [{include: missing.yml, prefix: p}]}\n",
+            "flow: {name: referenced, steps: [{id: loop, kind: for_each, items: {literal: []}, as: item, steps: [{include: missing.yml}]}]}\n",
+        ] {
+            let source = format!("# preserve references\nschema_version: {version}\n{body}");
+            let doc = Snapshot::parse(&source).unwrap();
+            assert!(doc.is_raw());
+            assert_eq!(doc.yaml().unwrap(), source);
+            assert!(doc.http.flow.steps.is_empty());
+            let problem = doc.compile(&Default::default()).err().unwrap();
+            assert_eq!(problem.diagnostics()[0].code, "FileIncludes");
+            assert!(problem.to_string().contains("CLI") || problem.to_string().contains("postman-g"));
+            assert!(doc.summary().is_err());
+        }
+    }
+}
+
 const MIXED: &str = "# keep this comment\nschema_version: 2\ndatasources: {db: {dialect: sqlite}}\nflow:\n  name: 混合流程\n  steps:\n    - id: fetch\n      kind: http\n      method: GET\n      url: https://example.test\n    # SQL formatting must survive HTTP edits\n    - id: read\n      kind: sql\n      datasource: db\n      dialect: sqlite\n      sql: |\n        SELECT 1 AS n\n      exports: {n: {projection: {kind: scalar}}}\n";
 
 #[test]

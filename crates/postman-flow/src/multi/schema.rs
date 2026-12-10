@@ -140,6 +140,26 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
     let named = record(&["step", "name"], json!({"step":name,"name":name}));
     let mut defs = Map::new();
     defs.insert(
+        "include".into(),
+        record(
+            &["include"],
+            json!({
+                "include":reference("includePath"),"prefix":reference("includePrefix")
+            }),
+        ),
+    );
+    defs.insert(
+        "includePath".into(),
+        json!({"type":"string","minLength":1,"pattern":"\\.ya?ml$"}),
+    );
+    defs.insert(
+        "includePrefix".into(),
+        json!({"type":"string","pattern":"^[A-Za-z_][A-Za-z0-9_]*$"}),
+    );
+    let includes = json!({"oneOf":[reference("includePath"), array(json!({"oneOf":[
+        reference("includePath"), record(&["path"],json!({"path":reference("includePath"),"prefix":reference("includePrefix")}))
+    ]}))]});
+    defs.insert(
         "name".into(),
         json!({"type":"string","minLength":1,"pattern":"\\S"}),
     );
@@ -180,6 +200,7 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
     ]);
     defs.insert("condition".into(), json!({"oneOf":conditions}));
     let kinds = vec![
+        reference("include"),
         step("iteration_outcome", record(&[], json!({}))),
         step(
             "for_each",
@@ -209,17 +230,18 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
             ),
         ),
     ];
-    let props = json!({
+    let mut props = json!({
         "schema_version":{"const":2},
+        "includes":includes,
         "editor":record(&[],json!({"nodes":map(record(&["x","y"],json!({"x":{"type":"number"},"y":{"type":"number"}})))})),
-        "flow":record(&["name","steps"],json!({
+        "flow":record(&["name"],json!({
             "name":name,"steps":steps,
             "inputs":array(record(&["name"],json!({"name":name,"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
             "outputs":array(record(&["name","value"],json!({"name":name,"value":expr})))
         }))
     });
     #[cfg(any(feature = "http", feature = "sql"))]
-    let (mut kinds, mut props) = (kinds, props);
+    let mut kinds = kinds;
     #[cfg(feature = "http")]
     if _domains.http {
         let mut fragment = http_flow::http_step_schema_json();
@@ -265,8 +287,13 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         ));
         props["datasources"]["propertyNames"] = name;
     }
+    props["flow"]["properties"]["steps"]["minItems"] = json!(0);
     defs.insert("step".into(), json!({"oneOf":kinds}));
     let mut schema = record(&["schema_version", "flow"], props);
+    schema["allOf"] = json!([{
+        "if":{"not":{"required":["includes"]}},
+        "then":{"properties":{"flow":{"required":["steps"],"properties":{"steps":{"minItems":1}}}}}
+    }]);
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
     schema["$defs"] = Value::Object(defs);
     schema

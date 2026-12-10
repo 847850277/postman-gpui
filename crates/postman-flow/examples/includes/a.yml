@@ -1,0 +1,4 @@
+includes: common.yml
+flow:
+  steps:
+    - {id: first, kind: iteration_outcome}

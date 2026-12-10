@@ -34,23 +34,6 @@ fn parent<'a>(root: &File, path: &'a Path, create: bool) -> Result<(File, &'a Os
     Ok((dir, path.file_name().expect("relative filename")))
 }
 
-pub(super) fn read(root: &File, path: &Path) -> Result<File, String> {
-    let (dir, name) = parent(root, path, false)?;
-    let file = File::from(
-        openat(
-            dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|_| "cannot open flow file")?,
-    );
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err("expected a regular flow file".into());
-    }
-    Ok(file)
-}
-
 pub(super) fn write(
     root: &File,
     path: &Path,

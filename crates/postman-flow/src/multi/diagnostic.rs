@@ -9,6 +9,8 @@ use std::fmt;
 pub struct FlowDiagnosticLocation {
     pub field: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub step_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub api_id: Option<String>,
@@ -58,6 +60,9 @@ pub struct FlowDiagnostic {
 
 impl fmt::Display for FlowDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(file) = &self.location.file {
+            write!(f, "{file}: ")?;
+        }
         write!(f, "{} at {}", self.code, self.location.field)?;
         if let Some(line) = self.location.line {
             write!(f, " ({line}:{})", self.location.column.unwrap_or(1))?;
@@ -136,14 +141,14 @@ impl fmt::Display for FlowProblem {
 impl std::error::Error for FlowProblem {}
 
 // Report identifiers and field paths, never an arbitrary quoted key, URL or SQL fragment.
-pub(super) fn safe_id(s: &str) -> Option<String> {
+pub(crate) fn safe_id(s: &str) -> Option<String> {
     (!s.is_empty()
         && s.len() <= 128
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
     .then(|| s.into())
 }
-pub(super) fn safe_path(s: &str) -> String {
+pub(crate) fn safe_path(s: &str) -> String {
     if s.len() <= 512
         && s.bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-[]$".contains(&c))

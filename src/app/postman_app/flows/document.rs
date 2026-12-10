@@ -23,6 +23,7 @@ struct RawDocument {
     source: String,
     root: syntax::Node,
     version: u64,
+    includes: bool,
     rows: Vec<StepRow>,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -56,11 +57,16 @@ impl Snapshot {
             return Err("Flow YAML needs schema_version 1 or 2.".into());
         }
         let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
-        let steps = flow.get("steps").ok_or("Flow YAML needs flow.steps.")?;
-        if !steps.is_sequence() {
+        let includes =
+            root.get("includes").is_some() || flow.get("steps").is_some_and(has_includes);
+        let steps = flow.get("steps");
+        if steps.is_none() && !includes {
+            return Err("Flow YAML needs flow.steps.".into());
+        }
+        if steps.is_some_and(|s| !s.is_sequence()) {
             return Err("flow.steps must be a sequence.".into());
         }
-        if version == 1 && !unknown_legacy_step(steps) {
+        if version == 1 && !includes && !steps.is_some_and(unknown_legacy_step) {
             return Err(legacy_error.to_string());
         }
         let decoded: Option<Value> = yaml_serde::from_str(source).ok();
@@ -103,14 +109,12 @@ impl Snapshot {
         }
         // Reserve source IDs before allocating row identities for incomplete or
         // duplicate steps, so a synthetic row can never redirect an HTTP edit.
-        let mut reserved: std::collections::HashSet<_> = steps
-            .items()
-            .iter()
-            .map(|n| n.field("id").to_owned())
-            .collect();
+        let items = steps.map_or(&[][..], syntax::Node::items);
+        let mut reserved: std::collections::HashSet<_> =
+            items.iter().map(|n| n.field("id").to_owned()).collect();
         let mut ids = std::collections::HashSet::new();
         let mut rows = Vec::new();
-        for (ix, node) in steps.items().iter().enumerate() {
+        for (ix, node) in items.iter().enumerate() {
             let source_id = node.field("id");
             let id = if !source_id.is_empty() && ids.insert(source_id.to_owned()) {
                 source_id.to_owned()
@@ -126,9 +130,10 @@ impl Snapshot {
             } else {
                 node.get("request").map_or("", |n| n.field("kind"))
             };
-            let projected = (!root.is_shared()
+            let projected = (!includes
+                && !root.is_shared()
                 && !flow.is_shared()
-                && !steps.is_shared()
+                && !steps.is_some_and(syntax::Node::is_shared)
                 && !node.has_anchor())
             .then(|| http::project(&excerpt(source, node), version))
             .flatten()
@@ -137,14 +142,22 @@ impl Snapshot {
                 projected.as_ref().map(request_summary).unwrap_or_else(|| {
                     (
                         None,
-                        match kind {
-                            "sql" | "sql_transaction" => {
-                                format!("{} · Readonly YAML", kind.replace('_', " ").to_uppercase())
+                        if includes {
+                            "File includes · Readonly YAML · Check/Run with CLI or MCP".into()
+                        } else {
+                            match kind {
+                                "sql" | "sql_transaction" => {
+                                    format!(
+                                        "{} · Readonly YAML",
+                                        kind.replace('_', " ").to_uppercase()
+                                    )
+                                }
+                                "http" | "api" | "for_each" | "repeat_until"
+                                | "iteration_outcome" => {
+                                    format!("{} · Readonly YAML", kind.replace('_', " "))
+                                }
+                                _ => format!("Unknown kind: {kind} · Check and Run blocked"),
                             }
-                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome" => {
-                                format!("{} · Readonly YAML", kind.replace('_', " "))
-                            }
-                            _ => format!("Unknown kind: {kind} · Check and Run blocked"),
                         },
                     )
                 });
@@ -183,6 +196,7 @@ impl Snapshot {
                 source: source.into(),
                 root,
                 version,
+                includes,
                 rows,
             }),
         })
@@ -204,6 +218,7 @@ impl Snapshot {
         options: &multi::CompileOptions,
     ) -> Result<multi::CompiledFlow, multi::FlowProblem> {
         if let Some(raw) = &self.raw {
+            check_includes(raw.includes)?;
             multi::parse_document(&raw.source)?.compile(options)
         } else {
             multi::Document::V1(self.http.clone()).compile(options)
@@ -211,6 +226,7 @@ impl Snapshot {
     }
     pub fn summary(&self) -> Result<multi::FlowSummary, multi::FlowProblem> {
         if let Some(raw) = &self.raw {
+            check_includes(raw.includes)?;
             Ok(multi::parse_document(&raw.source)?.summary())
         } else {
             Ok(multi::Document::V1(self.http.clone()).summary())
@@ -338,6 +354,36 @@ fn excerpt(source: &str, node: &syntax::Node) -> String {
         result.push_str(line.strip_prefix(&" ".repeat(indent)).unwrap_or(line));
     }
     result
+}
+
+fn check_includes(includes: bool) -> Result<(), multi::FlowProblem> {
+    if includes {
+        return Err(multi::FlowDiagnostic {
+            code: "FileIncludes".into(),
+            location: multi::FlowDiagnosticLocation { field: "includes".into(), ..Default::default() },
+            message: "File includes are preserved as source YAML".into(),
+            hint: "Check or run this file with postman-g --root or MCP; desktop does not resolve files.".into(),
+        }.into());
+    }
+    Ok(())
+}
+
+fn has_includes(steps: &syntax::Node) -> bool {
+    let mut pending: Vec<_> = steps.items().iter().collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(node) = pending.pop() {
+        let node = node.resolved();
+        if !visited.insert((node.range.start, node.range.end)) {
+            continue;
+        }
+        if node.get("include").is_some() {
+            return true;
+        }
+        if let Some(steps) = node.get("steps") {
+            pending.extend(steps.items());
+        }
+    }
+    false
 }
 
 fn unknown_legacy_step(steps: &syntax::Node) -> bool {

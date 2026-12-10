@@ -1,0 +1,10 @@
+schema_version: 2
+includes: [common.yml, a.yml, b.yml]
+flow:
+  name: composed
+  steps:
+    - include: steps.yml
+    - include: steps.yml
+      prefix: again
+  outputs:
+    - {name: label, value: {input: label}}
