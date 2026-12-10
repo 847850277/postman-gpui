@@ -42,7 +42,7 @@ pub(super) fn evaluate(
         };
         let at = |error| format!("{kind}.{field}[{index}]: {error}");
         if let Some(budget) = context.budget() {
-            budget.operations(1).map_err(at)?;
+            budget.evaluation_operations(1).map_err(at)?;
         }
         let local = LocalResolver {
             parent: context,
@@ -89,7 +89,7 @@ impl LocalResolver<'_> {
     }
 }
 impl Resolver for LocalResolver<'_> {
-    fn budget(&self) -> Option<&Budget> {
+    fn budget(&self) -> Option<&std::rc::Rc<Budget>> {
         self.parent.budget()
     }
     fn resolve(&self, reference: &Reference) -> Result<FlowValue, String> {

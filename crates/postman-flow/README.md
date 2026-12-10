@@ -190,7 +190,11 @@ literal data and object keys. Runtime errors identify `merge[index]` and expecte
 The shared 64-level expression depth limit applies. Each expression or condition
 containing `merge`, `map` or `filter` shares a cumulative budget across its nested expressions and
 scope bindings: 100,000 operations, 1,000,000 result nodes and 16 MiB of result
-payload, including intermediate/overwritten results. See the
+payload, including intermediate/overwritten results. The operation budget also
+counts analysis of unused branches and dependency/sensitivity work. Structural
+analysis is cached per evaluation, shared by all elements and nested transforms,
+and has separate limits of 1,000,000 analysis nodes/reference entries and 16 MiB
+of accounted storage. See the
 [kernel budget accounting](../common-flow/README.md) for the precise units.
 Exhaustion fails the whole expression and cannot be hidden by `coalesce`.
 HTTP body or SQL parameter failures prevent the corresponding operation.
@@ -250,6 +254,13 @@ nested transforms, and no binding leaks into sibling or outer expressions.
 API expressions still see only declared parameters and built-ins, plus their
 own transform locals. Static checks visit all bodies and branches, even when
 an array is empty or a condition/default is never evaluated.
+
+`max_items` accepts exact positive integer numbers, including `1.0` and `1e2`,
+up to the host's `usize::MAX`. Both document parsing and public JSON
+deserialization validate the original spelling without floating-point rounding;
+fractions, nonpositive numbers, overflow, strings, booleans and null are invalid.
+The JSON Schema describes the same integer range; validators must preserve
+numeric precision when checking values near the range or integer boundaries.
 
 The shared transform budget above applies across nested transforms, iterations,
 conditions and parameter bindings. Any element error fails the entire transform;

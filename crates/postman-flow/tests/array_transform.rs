@@ -200,8 +200,60 @@ async fn output_and_nested_errors_keep_sensitivity_and_element_locations() {
         .contains("map.value[1]: map.value[0]: get.path[0]"));
 }
 
+// jsonschema 0.33 evaluates numeric constraints through f64. For precision
+// boundaries, evaluate the emitted integer/minimum/maximum contract in decimal
+// arithmetic as well, without first rounding the original JSON number.
+fn exact_limit_schema_accepts(schema: &Value, spelling: &str) -> bool {
+    assert_eq!(schema["type"], "integer");
+    let Ok(value) = spelling.parse::<bigdecimal::BigDecimal>() else {
+        return false;
+    };
+    let min: bigdecimal::BigDecimal = schema["minimum"].to_string().parse().unwrap();
+    let max: bigdecimal::BigDecimal = schema["maximum"].to_string().parse().unwrap();
+    value.is_integer() && value >= min && value <= max
+}
+
 #[test]
-fn numeric_input_limits_are_integral_and_never_rounded_by_yaml() {
+fn numeric_input_limits_match_public_deserialization_and_schema_without_rounding() {
+    let schema = multi::multi_flow_schema_json(DomainSet::ALL);
+    let validator = validator();
+    let maximum = usize::MAX.to_string();
+    let maximum_float = format!("{maximum}.0");
+    let overflow = (usize::MAX as u128 + 1).to_string();
+    let overflow_float = format!("{overflow}.0");
+    let mut cases = vec![
+        ("1", true),
+        ("1.0", true),
+        ("100.0", true),
+        ("1e2", true),
+        ("10e-1", true),
+        (&maximum, true),
+        (&maximum_float, true),
+        ("0", false),
+        ("0.0", false),
+        ("-0.0", false),
+        ("-1", false),
+        ("-1.0", false),
+        ("1.5", false),
+        ("1.0000001", false),
+        ("0.99999999999999999", false),
+        ("1.00000000000000001", false),
+        ("-1e-400", false),
+        (&overflow, false),
+        (&overflow_float, false),
+        ("18446744073709551614.9", false),
+        ("\"1\"", false),
+        ("true", false),
+        ("false", false),
+        ("null", false),
+        ("[]", false),
+        ("{}", false),
+        ("{\"limit\":1}", false),
+    ];
+    if usize::BITS == 64 {
+        // These exact integers are valid even though f64 cannot represent them.
+        cases.extend([("9007199254740993", true), ("9007199254740993.0", true)]);
+    }
     for mut expr in [
         map(json!({"literal":[]}), json!({"input":"item"})),
         filter(json!({"literal":[]}), json!({"and":[]})),
@@ -211,25 +263,100 @@ fn numeric_input_limits_are_integral_and_never_rounded_by_yaml() {
         } else {
             "filter"
         };
+        let limit_schema = schema["$defs"]["expr"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|branch| branch.pointer(&format!("/properties/{kind}/properties/max_items")))
+            .unwrap();
         expr[kind]["max_items"] = json!("LIMIT");
         let template = document(expr).to_string();
-        for number in ["1.0", "1e2", "18446744073709551615.0"] {
+        for &(number, accepted) in &cases {
             let source = template.replace("\"LIMIT\"", number);
-            let parsed = multi::parse_document(&source).unwrap();
-            let yaml = multi::write_document_yaml(&parsed).unwrap();
-            parsed.compile(&CompileOptions::default()).unwrap();
-            let wire: Value = yaml_serde::from_str(&yaml).unwrap();
-            assert!(validator().is_valid(&wire));
+            assert_eq!(
+                exact_limit_schema_accepts(limit_schema, number),
+                accepted,
+                "schema {kind}: {number}"
+            );
+            let raw_wire: Value = serde_json::from_str(&source).unwrap();
+            let limit = &raw_wire["flow"]["outputs"][0]["value"][kind]["max_items"];
+            // Also exercise the complete schema on raw input whenever the test
+            // validator's JSON representation retained the original value.
+            if !limit.is_number()
+                || number.parse::<bigdecimal::BigDecimal>().unwrap()
+                    == limit.to_string().parse::<bigdecimal::BigDecimal>().unwrap()
+            {
+                assert_eq!(
+                    validator.is_valid(&raw_wire),
+                    accepted,
+                    "raw schema: {number}"
+                );
+            }
+            let parsed = multi::parse_document(&source);
+            let direct = serde_json::from_str::<multi::MultiDocument>(&source);
+            assert_eq!(parsed.is_ok(), accepted, "parse_document {kind}: {number}");
+            assert_eq!(
+                direct.is_ok(),
+                accepted,
+                "Deserialize {kind}: {number}: {:?}",
+                direct.as_ref().err().map(|e| e.to_string())
+            );
+            if accepted {
+                let parsed = parsed.unwrap();
+                let direct = direct.unwrap();
+                let wire = serde_json::to_value(&direct).unwrap();
+                let expected: bigdecimal::BigDecimal = number.parse().unwrap();
+                let actual: bigdecimal::BigDecimal = wire["flow"]["outputs"][0]["value"][kind]
+                    ["max_items"]
+                    .to_string()
+                    .parse()
+                    .unwrap();
+                assert_eq!(actual, expected, "limit changed: {number}");
+                assert!(validator.is_valid(&wire), "canonical schema: {number}");
+                assert_eq!(
+                    multi::write_document_yaml(&parsed).unwrap(),
+                    multi::write_document_yaml(&multi::Document::V2(direct)).unwrap()
+                );
+                parsed.compile(&CompileOptions::default()).unwrap();
+            }
         }
-        for number in [
-            "0.99999999999999999",
-            "1.00000000000000001",
-            "-1e-400",
-            "18446744073709551616.0",
+        // Retain the non-JSON Serde and materialized-Value entry points, too.
+        let source = template.replace("\"LIMIT\"", "100.0");
+        let value: Value = serde_json::from_str(&source).unwrap();
+        assert!(serde_json::from_value::<multi::MultiDocument>(value).is_ok());
+        assert!(serde_json::from_slice::<multi::MultiDocument>(source.as_bytes()).is_ok());
+        assert!(serde_json::from_reader::<_, multi::MultiDocument>(source.as_bytes()).is_ok());
+        let integer_source = template.replace("\"LIMIT\"", "100");
+        assert!(yaml_serde::from_str::<multi::MultiDocument>(&integer_source).is_ok());
+        // Generic YAML Serde has no raw-number protocol. Keep its strict integer
+        // requirement rather than accepting values already rounded through f64;
+        // parse_document is the lossless YAML text entry point.
+        for number in ["100.0", "1.00000000000000001"] {
+            assert!(yaml_serde::from_str::<multi::MultiDocument>(
+                &template.replace("\"LIMIT\"", number)
+            )
+            .is_err());
+        }
+    }
+}
+
+#[test]
+fn yaml_aliases_preserve_exact_transform_limit_spellings() {
+    for (number, accepted) in [
+        ("1.0", true),
+        ("1e2", true),
+        ("1.00000000000000001", false),
+        ("-1e-400", false),
+    ] {
+        for (kind, body) in [
+            ("map", "value: {input: item}"),
+            ("filter", "where: {and: []}"),
         ] {
-            assert!(
-                multi::parse_document(&template.replace("\"LIMIT\"", number)).is_err(),
-                "{number}"
+            let source = format!("schema_version: 2\nflow:\n  name: limits\n  inputs: [{{name: unused, default: &limit {number}}}]\n  steps: [{{id: state, kind: iteration_outcome}}]\n  outputs:\n    - name: result\n      value:\n        {kind}:\n          items: {{literal: []}}\n          as: item\n          max_items: *limit\n          {body}\n");
+            assert_eq!(
+                multi::parse_document(&source).is_ok(),
+                accepted,
+                "{kind}: {number}"
             );
         }
     }

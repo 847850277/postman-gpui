@@ -110,11 +110,46 @@ pub struct MultiDocument {
 }
 impl<'de> Deserialize<'de> for MultiDocument {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut tree = Value::deserialize(d)?;
-        if tree.get("schema_version").and_then(Value::as_u64) != Some(2) {
-            return Err(D::Error::custom("expected schema_version 2"));
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = MultiDocument;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a schema_version 2 flow document")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                // serde_json's RawValue protocol supplies the original JSON text.
+                // Use the same lossless numeric normalization as the YAML entry.
+                let raw = Box::<serde_json::value::RawValue>::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                let tree = yaml::read(raw.get()).map_err(A::Error::custom)?;
+                Self::parse(tree)
+            }
+
+            fn visit_newtype_struct<D: Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<Self::Value, D::Error> {
+                // Other Serde formats unwrap newtypes normally. Retain support
+                // for callers deserializing already materialized YAML values.
+                Self::parse(Value::deserialize(d)?)
+            }
         }
-        Self::parse(&mut tree).map_err(D::Error::custom)
+        impl Visitor {
+            fn parse<E: serde::de::Error>(mut tree: Value) -> Result<MultiDocument, E> {
+                if tree.get("schema_version").and_then(Value::as_u64) != Some(2) {
+                    return Err(E::custom("expected schema_version 2"));
+                }
+                MultiDocument::parse(&mut tree).map_err(E::custom)
+            }
+        }
+        // Match RawValue's newtype name while also handling non-JSON formats.
+        d.deserialize_newtype_struct("$serde_json::private::RawValue", Visitor)
     }
 }
 impl Layout {

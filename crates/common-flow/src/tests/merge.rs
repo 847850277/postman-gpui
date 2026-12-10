@@ -232,7 +232,7 @@ async fn merge_errors_keep_loop_indices_and_budget_exhaustion_prevents_domain_ex
     assert!(report.failures[0]
         .message
         .contains("merge[0]: expected Object, got Null"));
-    let huge = V::merge((0..100_000).map(|_| V::merge([])));
+    let huge = V::merge((0..60_000).map(|_| V::merge([])));
     let (events, report) = run(&definition(vec![echo("read", huge)]), environment()).await;
     assert_eq!(report.outcome, RunOutcome::Failed);
     assert!(report.failures[0]

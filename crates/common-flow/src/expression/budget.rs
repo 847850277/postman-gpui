@@ -1,18 +1,39 @@
-//! One cumulative budget for an entire expression/condition containing a transform.
+//! One cumulative budget and analysis cache per typed expression/condition.
 //! Resolver forwarding keeps lexical parameters, get defaults and nested transforms
-//! in the same evaluation. Existing expressions without transforms keep their limits.
-use super::{FlowValue, FlowValueKind, Reference, Resolver};
-use std::cell::Cell;
+//! in the same evaluation. Static analysis also has a bounded working set.
+use super::{
+    Analysis, AnalyzedValue, ConditionExpr, FlowValue, FlowValueKind, Reference, Resolver,
+    ValueReference,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 const MAX_OPERATIONS: usize = 100_000;
 const MAX_RESULT_NODES: usize = 1_000_000;
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    // Count work across *all* budgets, so accidentally creating a fresh budget
+    // inside the element loop cannot make the cache regression test pass.
+    static ANALYSIS_VISITS: Cell<usize> = const { Cell::new(0) };
+}
 
 pub(crate) struct Budget {
     operations: Cell<usize>,
     nodes: Cell<usize>,
     bytes: Cell<usize>,
     error: Cell<Option<&'static str>>,
+    analysis_nodes: Cell<usize>,
+    analysis_bytes: Cell<usize>,
+    // AST addresses are identities only, never dereferenced. This cache belongs
+    // to one synchronous evaluation of an immutable AST, not to a session/plan.
+    values: RefCell<BTreeMap<*const ValueReference, Rc<AnalyzedValue>>>,
+    conditions: RefCell<BTreeSet<*const ConditionExpr>>,
+    evaluation: Cell<bool>,
 }
 
 impl Default for Budget {
@@ -28,6 +49,11 @@ impl Budget {
             nodes: Cell::new(nodes),
             bytes: Cell::new(bytes),
             error: Cell::new(None),
+            analysis_nodes: Cell::new(MAX_RESULT_NODES),
+            analysis_bytes: Cell::new(MAX_RESULT_BYTES),
+            values: RefCell::default(),
+            conditions: RefCell::default(),
+            evaluation: Cell::new(true),
         }
     }
 
@@ -65,7 +91,88 @@ impl Budget {
         )
     }
 
+    pub(super) fn evaluation_operations(&self, amount: usize) -> Result<(), String> {
+        self.operations(if self.evaluation.get() { amount } else { 0 })
+    }
+
+    pub(super) fn analysis_node(&self) -> Result<(), String> {
+        #[cfg(test)]
+        ANALYSIS_VISITS.with(|visits| visits.set(visits.get() + 1));
+        self.operations(1)?;
+        self.spend(
+            &self.analysis_nodes,
+            1,
+            "expression analysis node budget exceeded",
+        )?;
+        self.analysis_bytes(std::mem::size_of::<AnalyzedValue>())
+    }
+
+    pub(super) fn analysis_bytes(&self, amount: usize) -> Result<(), String> {
+        self.spend(
+            &self.analysis_bytes,
+            amount,
+            "expression analysis byte budget exceeded",
+        )
+    }
+
+    pub(super) fn reference(&self, reference: &Reference) -> Result<(), String> {
+        self.analysis_node()?;
+        let bytes = match reference {
+            Reference::Input(name) | Reference::Symbol(name) => name.len(),
+            Reference::Output(step, name) => step.len().saturating_add(name.len()),
+        };
+        self.analysis_bytes(bytes)
+    }
+
+    pub(super) fn cached_value(&self, value: &ValueReference) -> Option<Rc<AnalyzedValue>> {
+        self.values.borrow().get(&(value as *const _)).cloned()
+    }
+
+    pub(super) fn cache_value(&self, value: &ValueReference, facts: Rc<AnalyzedValue>) {
+        self.values.borrow_mut().insert(value, facts);
+    }
+
+    pub(super) fn cache_condition(&self, condition: &ConditionExpr) {
+        self.conditions.borrow_mut().insert(condition);
+    }
+
+    pub(super) fn analyze(
+        self: &Rc<Self>,
+        value: &ValueReference,
+    ) -> Result<Rc<AnalyzedValue>, String> {
+        self.operations(0)?; // Exhaustion is sticky, including on cache hits.
+        if let Some(facts) = self.cached_value(value) {
+            return Ok(facts);
+        }
+        let mut analysis = Analysis {
+            budget: self.clone(),
+            ..Default::default()
+        };
+        analysis.value(value, 0)?;
+        Ok(self
+            .cached_value(value)
+            .expect("successful analysis caches the root"))
+    }
+
+    pub(super) fn analyze_condition(
+        self: &Rc<Self>,
+        condition: &ConditionExpr,
+    ) -> Result<(), String> {
+        self.operations(0)?;
+        if !self.conditions.borrow().contains(&(condition as *const _)) {
+            Analysis {
+                budget: self.clone(),
+                ..Default::default()
+            }
+            .condition(condition, 0)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn result(&self, value: &FlowValue) -> Result<(), String> {
+        if !self.evaluation.get() {
+            return self.operations(0);
+        }
         let mut pending = vec![value];
         while let Some(value) = pending.pop() {
             self.spend(&self.nodes, 1, "expression result node budget exceeded")?;
@@ -112,20 +219,37 @@ impl Budget {
 
 pub(super) struct BudgetedResolver<'a> {
     parent: &'a dyn Resolver,
-    budget: Budget,
+    budget: Rc<Budget>,
 }
 
 impl<'a> BudgetedResolver<'a> {
     pub(super) fn new(parent: &'a dyn Resolver) -> Self {
-        Self {
-            parent,
-            budget: Budget::default(),
-        }
+        Self::with_budget(parent, Rc::default())
+    }
+
+    pub(super) fn with_budget(parent: &'a dyn Resolver, budget: Rc<Budget>) -> Self {
+        Self { parent, budget }
+    }
+
+    pub(super) fn value(&self, value: &ValueReference) -> Result<FlowValue, String> {
+        let facts = self.budget.analyze(value)?;
+        self.budget.evaluation.set(facts.transforms);
+        value.evaluate(self)
+    }
+
+    pub(super) fn condition(&self, condition: &ConditionExpr) -> Result<bool, String> {
+        let mut analysis = Analysis {
+            budget: self.budget.clone(),
+            ..Default::default()
+        };
+        analysis.condition(condition, 0)?;
+        self.budget.evaluation.set(analysis.transforms);
+        condition.evaluate(self)
     }
 }
 
 impl Resolver for BudgetedResolver<'_> {
-    fn budget(&self) -> Option<&Budget> {
+    fn budget(&self) -> Option<&Rc<Budget>> {
         Some(&self.budget)
     }
     fn legacy(&self) -> bool {
@@ -159,7 +283,7 @@ mod tests {
     ) -> Result<FlowValue, String> {
         value.evaluate(&BudgetedResolver {
             parent: &ConstantResolver,
-            budget: Budget::new(operations, nodes, bytes),
+            budget: Rc::new(Budget::new(operations, nodes, bytes)),
         })
     }
 
@@ -167,16 +291,19 @@ mod tests {
     fn nested_merges_and_scoped_parameters_share_operations() {
         let empty = V::merge([]);
         let nested = V::merge([empty.clone(), empty.clone()]);
-        assert!(evaluate(&nested, 3, 100, 100).is_ok());
-        assert!(evaluate(&nested, 2, 100, 100)
+        assert!(evaluate(&nested, 6, 100, 100).is_ok());
+        assert!(evaluate(&nested, 5, 100, 100)
             .unwrap_err()
             .contains("merge[1]: expression operation budget exceeded"));
         let scoped = V::Scope {
             bindings: [("part".into(), empty)].into(),
             value: Box::new(V::merge([V::input("part"), V::input("part")])),
         };
-        assert!(evaluate(&scoped, 6, 100, 100).is_ok());
-        assert!(evaluate(&scoped, 5, 100, 100)
+        let context = BudgetedResolver::new(&ConstantResolver);
+        scoped.evaluate(&context).unwrap();
+        let spent = MAX_OPERATIONS - context.budget.operations.get();
+        assert!(evaluate(&scoped, spent, 100, 100).is_ok());
+        assert!(evaluate(&scoped, spent - 1, 100, 100)
             .unwrap_err()
             .contains("operation budget"));
     }
@@ -202,7 +329,7 @@ mod tests {
             [ValuePathSegment::Key("missing".into())],
             Some(V::merge([])),
         );
-        assert!(evaluate(&fallback, 3, 100, 100)
+        assert!(evaluate(&fallback, 6, 100, 100)
             .unwrap_err()
             .contains("get.default"));
         let candidate = V::coalesce([V::merge([V::merge([])]), V::literal(true)]);
@@ -212,7 +339,7 @@ mod tests {
         let condition = ConditionExpr::Eq(V::merge([]), V::merge([]));
         let context = BudgetedResolver {
             parent: &ConstantResolver,
-            budget: Budget::new(2, 100, 100),
+            budget: Rc::new(Budget::new(2, 100, 100)),
         };
         assert!(condition
             .evaluate(&context)
@@ -259,5 +386,203 @@ mod tests {
                 .unwrap_err()
                 .contains("operation budget"));
         }
+    }
+
+    #[test]
+    fn analysis_is_reused_across_elements_nested_predicates_and_lazy_parameters() {
+        struct Rows(usize);
+        impl Resolver for Rows {
+            fn resolve(&self, reference: &Reference) -> Result<FlowValue, String> {
+                assert_eq!(*reference, Reference::Input("rows".into()));
+                Ok(FlowValue::from_json(serde_json::json!(vec![
+                    vec![1, 2];
+                    self.0
+                ])))
+            }
+            fn sensitive(&self, _: &Reference) -> bool {
+                false
+            }
+            fn failures(&self) -> FlowValue {
+                unreachable!()
+            }
+        }
+        let unused = V::array((0i64..16).map(V::literal));
+        let predicate = ConditionExpr::Eq(
+            V::coalesce([V::input("item"), unused.clone()]),
+            V::input("item"),
+        );
+        let scoped = V::Scope {
+            bindings: [(
+                "p".into(),
+                V::get(V::input("item"), [], Some(unused.clone())),
+            )]
+            .into(),
+            value: Box::new(V::coalesce([V::input("p"), unused])),
+        };
+        let expr = V::map(
+            V::input("rows"),
+            "item",
+            None,
+            8,
+            V::map(
+                V::filter(V::input("item"), "item", 2, predicate),
+                "item",
+                None,
+                2,
+                scoped,
+            ),
+        );
+        let mut previous_analysis = None;
+        for count in [0, 1, 8] {
+            let rows = Rows(count);
+            let context = BudgetedResolver::new(&rows);
+            let before = ANALYSIS_VISITS.with(Cell::get);
+            context.budget.analyze(&expr).unwrap();
+            let prepared = ANALYSIS_VISITS.with(Cell::get);
+            let analyzed = (
+                context.budget.analysis_nodes.get(),
+                context.budget.analysis_bytes.get(),
+                context.budget.values.borrow().len(),
+                context.budget.conditions.borrow().len(),
+            );
+            let operations = context.budget.operations.get();
+            if let Some(previous) = previous_analysis {
+                assert_eq!(
+                    operations, previous,
+                    "analysis cost cannot depend on item count"
+                );
+            }
+            previous_analysis = Some(operations);
+            let value = expr.evaluate(&context).unwrap();
+            assert_eq!(value.to_json(), serde_json::json!(vec![vec![1, 2]; count]));
+            assert_eq!(
+                analyzed,
+                (
+                    context.budget.analysis_nodes.get(),
+                    context.budget.analysis_bytes.get(),
+                    context.budget.values.borrow().len(),
+                    context.budget.conditions.borrow().len(),
+                ),
+                "evaluation must not traverse or copy structural analysis again"
+            );
+            assert!(context.budget.operations.get() < operations);
+            assert_eq!(ANALYSIS_VISITS.with(Cell::get), prepared);
+            assert_eq!(expr.evaluate(&rows).unwrap(), value);
+            assert_eq!(
+                ANALYSIS_VISITS.with(Cell::get) - prepared,
+                prepared - before,
+                "the public evaluation path must prepare once, even without an existing budget"
+            );
+        }
+    }
+
+    #[test]
+    fn unused_branches_stop_analysis_at_operation_node_and_byte_limits() {
+        let unused = V::array((0i64..32).map(V::literal));
+        for body in [
+            V::coalesce([V::literal(true), unused.clone()]),
+            V::get(V::literal(true), [], Some(unused)),
+        ] {
+            for expr in [
+                V::map(
+                    V::literal(FlowValue::from_json(serde_json::json!([]))),
+                    "item",
+                    None,
+                    1,
+                    body.clone(),
+                ),
+                V::filter(
+                    V::literal(FlowValue::from_json(serde_json::json!([1]))),
+                    "item",
+                    1,
+                    ConditionExpr::And(vec![
+                        ConditionExpr::Or(vec![]),
+                        ConditionExpr::Eq(body.clone(), V::literal(true)),
+                    ]),
+                ),
+                V::map(
+                    V::literal(FlowValue::from_json(serde_json::json!([[]]))),
+                    "item",
+                    None,
+                    1,
+                    V::map(V::input("item"), "item", None, 1, body.clone()),
+                ),
+            ] {
+                for limit in ["operation", "analysis node", "analysis byte"] {
+                    let context = BudgetedResolver::new(&ConstantResolver);
+                    match limit {
+                        "operation" => context.budget.operations.set(12),
+                        "analysis node" => context.budget.analysis_nodes.set(12),
+                        _ => context
+                            .budget
+                            .analysis_bytes
+                            .set(12 * std::mem::size_of::<super::super::AnalyzedValue>()),
+                    }
+                    let error = expr.evaluate(&context).unwrap_err();
+                    assert!(
+                        error.contains(&format!("{limit} budget exceeded")),
+                        "{error}"
+                    );
+                    assert!(
+                        context.budget.values.borrow().len() <= 12,
+                        "stop before walking the unused subtree"
+                    );
+                    assert!(context.budget.exhausted());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_and_text_parts_share_the_transform_budget() {
+        use crate::{calc::Expression, TemplatePart, TextTemplate};
+        let calc = Expression::parse("item + 1 + 2 + 3").unwrap();
+        for body in [
+            V::Calc(calc.clone()),
+            V::String(TextTemplate::parts([TemplatePart::Calc(calc.clone())])),
+        ] {
+            let text_part = usize::from(matches!(body, V::String(_)));
+            let expr = V::map(
+                V::literal(FlowValue::from_json(serde_json::json!([1, 2, 3]))),
+                "item",
+                None,
+                3,
+                body,
+            );
+            let context = BudgetedResolver::new(&ConstantResolver);
+            context.budget.analyze(&expr).unwrap();
+            let before = context.budget.operations.get();
+            expr.evaluate(&context).unwrap();
+            // Map/source, then iteration + value + sensitivity + instructions
+            // (and one text part for the template) for each element.
+            assert_eq!(
+                before - context.budget.operations.get(),
+                2 + 3 * (3 + calc.instruction_count() + text_part)
+            );
+        }
+        let expr = V::map(
+            V::literal(FlowValue::from_json(serde_json::json!([0]))),
+            "item",
+            None,
+            1,
+            V::String(TextTemplate::parts(vec![
+                TemplatePart::Literal(
+                    "abcd".into()
+                );
+                3
+            ])),
+        );
+        let context = BudgetedResolver::new(&ConstantResolver);
+        context.budget.bytes.set(25); // 16 for the source Int, 9 for text parts.
+        let error = expr.evaluate(&context).unwrap_err();
+        assert!(
+            error.contains("map.value[0]: expression result byte budget exceeded"),
+            "{error}"
+        );
+        assert_eq!(
+            context.budget.bytes.get(),
+            1,
+            "fail while appending parts, before building the full string"
+        );
     }
 }

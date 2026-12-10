@@ -70,16 +70,24 @@ dependencies conservatively taint results, including empty or null-only results.
 
 A v2 expression or condition containing `merge`, `map` or `filter` has one cumulative evaluation
 budget: 100,000 operations, 1,000,000 result value nodes, and 16 MiB of result
-payload. Operations count expression/condition nodes, text parts, get path
+payload. Operations include structural analysis of all branches (even unused
+coalesce candidates and get defaults), dependency aggregation and sensitivity
+lookups, as well as evaluated expression/condition nodes, arithmetic instructions, text parts, get path
 segments, merged fields and array iterations. Result accounting includes intermediate values,
 overwritten values and repeated parameter evaluation. Payload accounting uses
 UTF-8 key/string lengths, byte lengths, 1 byte per Bool, 16 per Int, decimal
 coefficient digits plus 16, and 32 plus timezone bytes per Timestamp. Null and
 container overhead count as nodes. The budget is forwarded through scopes and
 get defaults, and exhaustion cannot be swallowed by coalesce. Exceeding any
-limit fails instead of truncating or returning a partial result. The existing
-64-level depth limit still applies; expressions without these transforms and v1
-retain their existing limits.
+limit fails instead of truncating or returning a partial result. Structural facts
+are cached once per AST node for that evaluation; sensitivity is resolved against
+the current lexical bindings, never cached across elements. Analysis itself is
+bounded even before a transform is found: 100,000 operations, 1,000,000 analysis
+nodes/reference entries and 16 MiB of accounted analysis storage (node records
+and UTF-8 names/keys). Analysis and evaluation share the operation counter;
+analysis storage and result payload have separate counters. The 64-level depth
+limit still applies. Expressions without transforms retain their evaluation
+limits and also receive the bounded structural analysis.
 
 `RunHooks::on_inspection_context` receives borrowed, raw lexical bindings before
 domain execution and value events. An authorized host can build its existing

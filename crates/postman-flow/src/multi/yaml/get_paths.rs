@@ -12,12 +12,13 @@ use std::{collections::BTreeMap, fmt};
 #[derive(Default)]
 struct Selection {
     numeric: bool,
+    invalid: bool,
     children: BTreeMap<String, Self>,
 }
 
 impl Selection {
     fn insert(&mut self, key: impl Into<String>, child: Self) {
-        if child.numeric || !child.children.is_empty() {
+        if child.numeric || child.invalid || !child.children.is_empty() {
             self.children.insert(key.into(), child);
         }
     }
@@ -48,11 +49,12 @@ impl Selection {
                     for kind in ["map", "filter"] {
                         if let Some(transform) = fields.get(kind).and_then(Value::as_object) {
                             let mut body = Self::default();
-                            if transform.get("max_items").is_some_and(Value::is_f64) {
+                            if let Some(limit) = transform.get("max_items") {
                                 body.insert(
                                     "max_items",
                                     Self {
-                                        numeric: true,
+                                        numeric: limit.is_f64(),
+                                        invalid: !limit.is_number(),
                                         ..Self::default()
                                     },
                                 );
@@ -147,7 +149,13 @@ impl<'de> DeserializeSeed<'de> for Read<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        if self.selected.numeric {
+        if self.selected.invalid {
+            // Validate the original scalar type before further Serde decoding.
+            // Non-numeric wire values must never be coerced into item limits.
+            IgnoredAny::deserialize(d)?;
+            *self.value = Value::Null;
+            Ok(())
+        } else if self.selected.numeric {
             let spelling = String::deserialize(d)?;
             // Null is invalid in paths and limits. Let the ordinary decoder report
             // InvalidGetPath / InvalidExpression with its step/API/source location.

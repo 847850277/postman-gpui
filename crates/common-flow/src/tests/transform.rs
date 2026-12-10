@@ -228,6 +228,10 @@ fn transforms_check_unexecuted_branches_and_do_not_leak_bindings() {
         for expr in [
             map(literal(json!([])), invalid.clone()),
             map(
+                literal(json!([1])),
+                V::coalesce([V::literal(true), invalid.clone()]),
+            ),
+            map(
                 V::filter(literal(json!([1])), "candidate", 1, truth(false)),
                 invalid.clone(),
             ),
@@ -314,6 +318,13 @@ async fn transforms_keep_source_and_external_dependency_taint_even_when_empty() 
                 (map(V::input("rows"), V::literal(FlowValue::null())), false),
                 (map(V::input("rows"), dependency.clone()), true),
                 (
+                    map(
+                        V::input("rows"),
+                        V::coalesce([V::literal(true), V::input("private")]),
+                    ),
+                    true,
+                ),
+                (
                     V::filter(
                         V::input("rows"),
                         "item",
@@ -353,4 +364,32 @@ async fn transforms_keep_source_and_external_dependency_taint_even_when_empty() 
         V::literal(FlowValue::from("transform-secret-canary").sensitive()),
     );
     assert!(expr.constant_value().unwrap().is_sensitive());
+}
+
+#[tokio::test]
+async fn cached_dependencies_respect_local_and_parameter_shadowing() {
+    for rows in [json!([]), json!([1, 2])] {
+        let local = V::Scope {
+            bindings: [("item".into(), V::input("item"))].into(),
+            value: Box::new(V::coalesce([
+                V::input("item"),
+                V::Calc(calc::Expression::parse("item + 1").unwrap()),
+            ])),
+        };
+        let mut flow = definition(vec![echo("read", map(literal(rows.clone()), local))]);
+        flow.inputs.push(FlowInputSpec::required("item"));
+        output(&mut flow, "result", V::step_output("read", "value"));
+        let mut session = environment();
+        session.inputs.insert(
+            "item".into(),
+            FlowValue::from("unused outer secret").sensitive(),
+        );
+        let (_, report) = run(&flow, session).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert_eq!(report.outputs["result"].to_json(), rows);
+        assert!(
+            !report.outputs["result"].is_sensitive(),
+            "locals shadow the unrelated outer secret"
+        );
+    }
 }
