@@ -318,6 +318,8 @@ YAML、紧凑布局或最大化 Console 恢复对应编辑区。嵌套/API 错�
 
 Flow v1 支持顺序 HTTP 步骤、带类型的输入输出、JSONPath 提取、断言、条件步骤、有界
 `for_each` / `repeat_until` 循环及可复用 API 定义。报告保留 JSON 类型，并对标记为敏感的输出脱敏。
+Flow v2 增加 SQL 步骤与数据源、包含 `get` / `merge` / `filter` / `map` 的类型化表达式，以及
+HTTP/SQL 混合流程。通过 `schema_version: 1` 或 `schema_version: 2` 明确选择协议；v1 仍拒绝 v2 专用语法。
 
 在仓库根目录使用内置 API 目录示例：
 
@@ -335,20 +337,25 @@ cargo run --locked -p postman-cli -- run \
 安装独立二进制后可直接使用 `postman-g run <文件或目录>`。`--input` 和 `--var` 是别名。
 目录会递归发现请求文件并按路径排序执行；同一次运行中的文件共享 Cookie 会话。
 
-详细语法见 [CLI 说明](../crates/postman-cli/README.md)、[Flow v1 规范](../crates/postman-flow/README.md)、
-[JSON Schema](../crates/postman-flow/flow-v1.schema.json) 和[流程示例](../crates/postman-flow/examples/flows)。
+详细语法见 [CLI 说明](../crates/postman-cli/README.md)、[Flow v1/v2 参考](../crates/postman-flow/README.md)、
+[v1 示例](../crates/postman-flow/examples/flows) 和 [v2 示例](../crates/postman-flow/examples/multi_domain)。
+原有 [flow-v1.schema.json](../crates/postman-flow/flow-v1.schema.json) URL 现在提供 Draft 2020-12 联合
+Schema，按 `schema_version` 精确选择 v1 或 v2；两种文档可沿用同一个编辑器 Schema URL。
+[HTTP 适配器 Schema](../crates/http-flow/flow-v1.schema.json) 仍为纯 v1。
 
 ## 供 Agent 生成 Flow 的 MCP Server
 
-`postman-flow-mcp` 通过 MCP stdio 暴露 Flow v1 Schema、完整参考、已验证示例、编译诊断、结构检查和
+`postman-flow-mcp` 通过 MCP stdio 暴露 Flow v1/v2 Schema、完整参考、已验证示例、编译诊断、结构检查和
 规范化 YAML 创建能力。Agent 提交结构化 JSON 文档，服务端编译通过后才写入文件，并将全部文件访问
-限制在配置的工作目录中；该服务不会执行网络请求。
+限制在配置的工作目录中。执行默认关闭；宿主同时配置 `--enable-run` 与 `--policy` 后可使用
+`run_flow`，HTTP 和 SQL 执行受宿主策略约束。
+`get_dsl_schema` 默认返回按所选领域生成的动态 v2 Schema；传入 `schema_version: 1` 则返回纯 HTTP v1 Schema。
 
 ```bash
 cargo run --locked -p postman-flow-mcp -- --root /absolute/path/to/flow-project
 ```
 
-六个 MCP 工具和客户端配置见 [MCP Server 说明](../crates/postman-flow-mcp/README.md)。
+MCP 工具和客户端配置见 [MCP Server 说明](../crates/postman-flow-mcp/README.md)。
 
 ## HTML UI 原型
 

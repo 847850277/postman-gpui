@@ -45,9 +45,16 @@ JSON/Debug/Display output. The shared sensitive-name policy exempts CORS
 redacted. The inspection hook supplies active lexical values without requiring
 an HTTP copy of the loop engine.
 
-The schema is copied byte-for-byte from the preserved facade schema; a test
-checks equality so both paths and `FLOW_DOCUMENT_SCHEMA_JSON` stay consistent.
-See [`postman-flow/README.md`](../postman-flow/README.md) for the unchanged DSL.
+[`flow-v1.schema.json`](flow-v1.schema.json) and `http_flow::FLOW_DOCUMENT_SCHEMA_JSON`
+remain pure HTTP v1 schemas. The facade's existing
+[`postman-flow/flow-v1.schema.json`](../postman-flow/flow-v1.schema.json) URL now serves
+a Draft 2020-12 v1/v2 union for editors; its complete v1 branch is checked against
+this file. The facade still reexports the pure v1 constant under the original name,
+and exposes the editor union as `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
+The MCP server defaults to a dynamic v2 schema with the selected domains, while
+`get_dsl_schema(schema_version: 1)` returns this pure v1 schema. V2-only expressions
+and SQL steps remain invalid in v1. See [`postman-flow/README.md`](../postman-flow/README.md)
+for both protocols and examples.
 
 ## Offline regression tests
 

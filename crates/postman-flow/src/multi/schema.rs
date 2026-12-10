@@ -322,6 +322,14 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         "then":{"properties":{"flow":{"required":["steps"],"properties":{"steps":{"minItems":1}}}}}
     }]);
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    // Each domain selection is a separate schema resource. An embedded v2
+    // branch must resolve its local definitions independently of the v1 branch.
+    schema["$id"] = json!(format!(
+        "urn:postman-flow:schema:v2:http:{}:sql:{}",
+        _domains.http && cfg!(feature = "http"),
+        _domains.sql && cfg!(feature = "sql")
+    ));
+    schema["title"] = json!("postman-flow document v2");
     schema["$defs"] = Value::Object(defs);
     schema
 }

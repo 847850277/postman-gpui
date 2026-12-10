@@ -308,7 +308,7 @@ done
 
 ## HTTP v1 compatibility
 
-The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML and legacy f64 calculations. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
+The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
 
 Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
 GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an
@@ -369,13 +369,27 @@ without invoking external state changes or billing effects.
 
 ## YAML v1 Specification
 
-[flow-v1.schema.json](flow-v1.schema.json) is the Draft 2020-12 JSON Schema for the
-JSON representation of executable `.http.yml` documents. Editors and other tools can use it
-for structural validation. Rust consumers can access the same file through
-`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON`; the MCP server also uses this single source.
+[flow-v1.schema.json](flow-v1.schema.json) retains its established URL and is now a
+Draft 2020-12 `oneOf` editor schema for **both v1 and v2**, selected by `schema_version`.
+The v1 branch preserves the pure HTTP protocol; the v2 branch includes HTTP, SQL,
+datasources, includes and typed expressions such as `get`, `merge`, `filter` and `map`.
+Rust callers can access this union through `postman_flow::VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
+
+`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON` remains the pure v1 HTTP re-export from
+[`http-flow/flow-v1.schema.json`](../http-flow/flow-v1.schema.json).
+`multi_flow_schema_json(DomainSet::ALL)` generates the v2 schema for all compiled domains;
+other domain selections restrict it accordingly. The MCP server's `get_dsl_schema`
+defaults to this dynamic v2 schema and also accepts `schema_version: 1` for pure HTTP v1.
+It does not return the editor union for a version-specific request.
+
+Contract tests compare both embedded branches with their authoritative schemas and
+validate every shipped v1/v2 document. When changing the v2 generator, synchronize
+the v2 branch here too. The checked-in schema uses the 64-bit `usize` maximum for
+`max_items`; a runtime schema uses its host's maximum. The drift test permits only
+those two platform-dependent bounds to differ on a 32-bit build.
 
 For editors supporting YAML language-server schema comments, add this line at the top of
-your `.http.yml` file:
+your v1 or v2 YAML flow file:
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json
@@ -385,7 +399,8 @@ This URL follows `main`. For reproducible validation, replace `main` with the co
 tag matching your Flow version, or configure your editor to use a local copy of the schema.
 
 The Schema checks fields, types, required properties and variants. References and lexical scopes
-still require `compile_flow`. Some editable drafts accepted by the parser (such as empty steps)
+still require `Document::compile` for versioned documents or `compile_flow` for the HTTP v1 API.
+Some editable drafts accepted by the parser (such as empty steps)
 intentionally fail the executable-document Schema. Runtime inputs and HTTP results are not validated
 by this document Schema. The runtime does not load a JSON Schema validator on each execution.
 

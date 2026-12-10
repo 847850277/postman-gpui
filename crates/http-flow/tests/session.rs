@@ -118,11 +118,11 @@ async fn dropping_an_inflight_stream_synchronously_drops_the_borrowed_transport_
     assert!(dropped.load(Ordering::SeqCst));
 }
 #[test]
-fn facade_schema_stays_byte_for_byte_identical() {
-    assert_eq!(
-        FLOW_DOCUMENT_SCHEMA_JSON,
-        include_str!("../../postman-flow/flow-v1.schema.json")
-    );
+fn facade_union_preserves_the_complete_http_v1_schema() {
+    let v1: serde_json::Value = serde_json::from_str(FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
+    let union: serde_json::Value =
+        serde_json::from_str(include_str!("../../postman-flow/flow-v1.schema.json")).unwrap();
+    assert_eq!(v1, union["oneOf"][0]);
 }
 
 #[test]

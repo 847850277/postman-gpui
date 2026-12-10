@@ -275,6 +275,60 @@ mod tests {
     use super::*;
     use crate::{ConditionExpr, ValuePathSegment, ValueReference as V};
 
+    #[test]
+    fn legacy_analysis_uses_no_new_operations_nodes_bytes_or_cache() {
+        use crate::{calc, TemplatePart, TextTemplate};
+        let budget = Rc::new(Budget::new(0, 0, 0));
+        budget.analysis_nodes.set(0);
+        budget.analysis_bytes.set(0);
+        let mut analysis = Analysis {
+            legacy: true,
+            budget: budget.clone(),
+            ..Default::default()
+        };
+        let value = V::Scope {
+            bindings: [("local".into(), V::input("outer"))].into(),
+            value: Box::new(V::object([
+                ("token", V::input("local")),
+                (
+                    "calculated",
+                    V::Calc(calc::Expression::parse("local + 1").unwrap()),
+                ),
+                (
+                    "text",
+                    V::String(TextTemplate::parts([
+                        TemplatePart::input("local"),
+                        TemplatePart::Calc(calc::Expression::parse("local + 1").unwrap()),
+                    ])),
+                ),
+            ])),
+        };
+        let condition = ConditionExpr::Eq(value, V::step_output("previous", "result"));
+        analysis.condition(&condition, 0).unwrap();
+        assert!(analysis.sensitive);
+        assert_eq!(
+            analysis.references,
+            BTreeSet::from([
+                Reference::Input("outer".into()),
+                Reference::Output("previous".into(), "result".into()),
+            ])
+        );
+        assert!(!budget.exhausted());
+        assert_eq!(budget.operations.get(), 0);
+        assert_eq!(budget.analysis_nodes.get(), 0);
+        assert_eq!(budget.analysis_bytes.get(), 0);
+        assert!(budget.values.borrow().is_empty());
+        assert!(budget.conditions.borrow().is_empty());
+        assert!(analysis.value(&V::literal(0_i64), 65).is_err());
+        assert!(analysis.value(&V::coalesce([]), 0).is_err());
+        assert!(Analysis {
+            budget,
+            ..Default::default()
+        }
+        .condition(&condition, 0)
+        .is_err());
+    }
+
     fn evaluate(
         value: &V,
         operations: usize,

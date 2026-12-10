@@ -3,6 +3,30 @@ use postman_http::request::HttpMethod;
 use serde_json::json;
 
 #[test]
+fn legacy_json_body_keeps_its_per_calc_limit_without_a_new_aggregate_limit() {
+    let calc = std::iter::repeat_n("1", 2000)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let fields: serde_json::Map<String, serde_json::Value> = (0..26)
+        .map(|i| (format!("field{i}"), json!({"calc":calc})))
+        .collect();
+    let document = json!({"schema_version":1,"flow":{"name":"large legacy body","steps":[{
+        "id":"send","request":{"kind":"http","method":"POST","url":{"literal":"https://example.test/"},
+        "body":{"kind":"json","value":{"object":fields}}}
+    }]}});
+    let parsed = parse_flow_yaml(&document.to_string()).unwrap();
+    compile_flow(&parsed.flow, &parsed.apis, &CompileEnvironment::default()).unwrap();
+
+    let mut oversized = document;
+    oversized["flow"]["steps"][0]["request"]["body"]["value"]["object"]["field0"]["calc"] =
+        json!(std::iter::repeat_n("1", 2050)
+            .collect::<Vec<_>>()
+            .join(" + "));
+    let parsed = parse_flow_yaml(&oversized.to_string()).unwrap();
+    assert!(compile_flow(&parsed.flow, &parsed.apis, &CompileEnvironment::default()).is_err());
+}
+
+#[test]
 fn field_codec_matches_document_codec_without_resolving_or_stringifying() {
     let texts = [
         json!({"literal":"https://httpbingo.org/{{literal}}/中文:\""}),

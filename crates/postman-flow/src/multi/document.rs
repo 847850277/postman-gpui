@@ -123,11 +123,11 @@ impl<'de> Deserialize<'de> for MultiDocument {
                 map: A,
             ) -> Result<Self::Value, A::Error> {
                 // serde_json's RawValue protocol supplies the original JSON text.
-                // Use the same lossless numeric normalization as the YAML entry.
+                // Decode strings as JSON, while retaining original number tokens.
                 let raw = Box::<serde_json::value::RawValue>::deserialize(
                     serde::de::value::MapAccessDeserializer::new(map),
                 )?;
-                let tree = yaml::read(raw.get()).map_err(A::Error::custom)?;
+                let tree = yaml::read_json(raw.get(), 2).map_err(A::Error::custom)?;
                 Self::parse(tree)
             }
 
@@ -137,7 +137,7 @@ impl<'de> Deserialize<'de> for MultiDocument {
             ) -> Result<Self::Value, D::Error> {
                 // Other Serde formats unwrap newtypes normally. Retain support
                 // for callers deserializing already materialized YAML values.
-                Self::parse(Value::deserialize(d)?)
+                Self::parse(yaml::read_value(d)?)
             }
         }
         impl Visitor {

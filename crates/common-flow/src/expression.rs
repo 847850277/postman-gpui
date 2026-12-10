@@ -245,6 +245,15 @@ impl AnalyzedValue {
     }
 }
 impl Analysis {
+    // V1 retains its original per-expression depth/token limits. The aggregate
+    // analysis budgets belong to typed expressions, including unused branches.
+    fn account(&self, work: impl FnOnce(&Budget) -> Result<(), String>) -> Result<(), String> {
+        if self.legacy {
+            Ok(())
+        } else {
+            work(&self.budget)
+        }
+    }
     fn child(&self) -> Self {
         Self {
             legacy: self.legacy,
@@ -257,7 +266,7 @@ impl Analysis {
         }
     }
     fn reference(&mut self, reference: Reference) -> Result<(), String> {
-        self.budget.reference(&reference)?;
+        self.account(|budget| budget.reference(&reference))?;
         self.references.insert(reference);
         Ok(())
     }
@@ -266,15 +275,15 @@ impl Analysis {
         self.iteration_failures |= facts.iteration_failures;
         self.transforms |= facts.transforms;
         for reference in &facts.references {
-            self.budget.reference(reference)?;
+            self.account(|budget| budget.reference(reference))?;
             self.references.insert(reference.clone());
         }
         Ok(())
     }
     fn calc(&mut self, expr: &Expression) -> Result<(), String> {
-        self.budget.operations(expr.instruction_count())?;
+        self.account(|budget| budget.operations(expr.instruction_count()))?;
         for name in expr.variables() {
-            self.budget.analysis_bytes(name.len())?;
+            self.account(|budget| budget.analysis_bytes(name.len()))?;
             self.reference(calc_reference(name))?;
         }
         Ok(())
@@ -288,18 +297,19 @@ impl Analysis {
     }
     fn text(&mut self, text: &TextTemplate, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
-        self.budget.analysis_node()?;
+        self.account(Budget::analysis_node)?;
         for part in &text.parts {
-            self.budget.analysis_node()?;
+            self.account(Budget::analysis_node)?;
             match part {
                 TemplatePart::Literal(_) => {}
                 TemplatePart::Input(name) => {
-                    self.budget.analysis_bytes(name.len())?;
+                    self.account(|budget| budget.analysis_bytes(name.len()))?;
                     self.reference(Reference::Input(name.clone()))?;
                 }
                 TemplatePart::StepOutput { step_id, name } => {
-                    self.budget
-                        .analysis_bytes(step_id.len().saturating_add(name.len()))?;
+                    self.account(|budget| {
+                        budget.analysis_bytes(step_id.len().saturating_add(name.len()))
+                    })?;
                     self.reference(Reference::Output(step_id.clone(), name.clone()))?;
                 }
                 TemplatePart::Calc(expr) => self.calc(expr)?,
@@ -317,11 +327,14 @@ impl Analysis {
     }
     pub(crate) fn value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        if self.legacy {
+            return self.visit_value(value, depth);
+        }
         let cached = self.budget.cached_value(value);
         let facts = if let Some(facts) = cached {
             facts
         } else {
-            self.budget.analysis_node()?;
+            self.account(Budget::analysis_node)?;
             let mut node = self.child();
             node.visit_value(value, depth)?;
             let facts = Rc::new(AnalyzedValue {
@@ -339,12 +352,13 @@ impl Analysis {
         match value {
             ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
             ValueReference::Input(name) => {
-                self.budget.analysis_bytes(name.len())?;
+                self.account(|budget| budget.analysis_bytes(name.len()))?;
                 self.reference(Reference::Input(name.clone()))?;
             }
             ValueReference::StepOutput { step_id, name } => {
-                self.budget
-                    .analysis_bytes(step_id.len().saturating_add(name.len()))?;
+                self.account(|budget| {
+                    budget.analysis_bytes(step_id.len().saturating_add(name.len()))
+                })?;
                 self.reference(Reference::Output(step_id.clone(), name.clone()))?;
             }
             ValueReference::Scope { bindings, value } => {
@@ -360,7 +374,7 @@ impl Analysis {
                 self.iteration_failures |= inner.iteration_failures;
                 self.transforms |= inner.transforms;
                 for reference in inner.references {
-                    self.budget.operations(1)?;
+                    self.account(|budget| budget.operations(1))?;
                     match &reference {
                         Reference::Input(name) | Reference::Symbol(name)
                             if bindings.contains_key(name) => {}
@@ -430,7 +444,7 @@ impl Analysis {
             }
             ValueReference::Object(fields) => {
                 for (key, value) in fields {
-                    self.budget.analysis_bytes(key.len())?;
+                    self.account(|budget| budget.analysis_bytes(key.len()))?;
                     self.sensitive |= crate::inspection::sensitive_name(key);
                     self.value(value, depth + 1)?;
                 }
@@ -453,7 +467,7 @@ impl Analysis {
             return Err("max_items must be positive".into());
         }
         for (field, name) in [("as", Some(names.0)), ("index_as", names.1)] {
-            self.budget.analysis_bytes(name.map_or(0, str::len))?;
+            self.account(|budget| budget.analysis_bytes(name.map_or(0, str::len)))?;
             if name.is_some_and(|name| name.trim().is_empty() || crate::is_builtin_variable(name)) {
                 return Err(format!(
                     "{field}: binding must be nonempty and cannot shadow a built-in"
@@ -472,7 +486,7 @@ impl Analysis {
         self.sensitive |= inner.sensitive;
         self.iteration_failures |= inner.iteration_failures;
         for reference in inner.references {
-            self.budget.operations(1)?;
+            self.account(|budget| budget.operations(1))?;
             if !matches!(&reference, Reference::Input(name) | Reference::Symbol(name)
                 if name == names.0 || Some(name.as_str()) == names.1)
             {
@@ -483,7 +497,7 @@ impl Analysis {
     }
     pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
-        self.budget.analysis_node()?;
+        self.account(Budget::analysis_node)?;
         match expr {
             ConditionExpr::Eq(a, b)
             | ConditionExpr::Ne(a, b)
@@ -502,7 +516,9 @@ impl Analysis {
             }
             ConditionExpr::Not(inner) => self.condition(inner, depth + 1)?,
         }
-        self.budget.cache_condition(expr);
+        if !self.legacy {
+            self.budget.cache_condition(expr);
+        }
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-//! Recover numeric get-path and transform-limit spellings before YAML's f64 conversion.
+//! Recover numeric get-path and transform-limit spellings before f64 conversion.
 //! Only selected numeric scalars are read as text; literals and input defaults retain
 //! their existing representation. The second pass also follows YAML aliases.
 use super::*;
@@ -17,6 +17,22 @@ struct Selection {
 }
 
 impl Selection {
+    fn document(value: &Value) -> Self {
+        let mut selected = Self::default();
+        if let Some(apis) = value.get("apis") {
+            selected.insert("apis", Self::dictionary(apis));
+        }
+        if let Some(flow) = value.get("flow") {
+            let mut fields = Self::default();
+            for key in ["steps", "outputs"] {
+                if let Some(value) = flow.get(key) {
+                    fields.insert(key, Self::expressions(value));
+                }
+            }
+            selected.insert("flow", fields);
+        }
+        selected
+    }
     fn insert(&mut self, key: impl Into<String>, child: Self) {
         if child.numeric || child.invalid || !child.children.is_empty() {
             self.children.insert(key.into(), child);
@@ -116,33 +132,37 @@ impl Selection {
 }
 
 pub(super) fn normalize(source: &str, value: &mut Value) -> Result<(), FlowProblem> {
-    let mut selected = Selection::default();
-    if let Some(apis) = value.get("apis") {
-        selected.insert("apis", Selection::dictionary(apis));
-    }
-    if let Some(flow) = value.get("flow") {
-        let mut fields = Selection::default();
-        for key in ["steps", "outputs"] {
-            if let Some(value) = flow.get(key) {
-                fields.insert(key, Selection::expressions(value));
-            }
-        }
-        selected.insert("flow", fields);
-    }
+    let selected = Selection::document(value);
     if selected.children.is_empty() {
         return Ok(());
     }
     Read {
         value,
         selected: &selected,
+        json: false,
     }
     .deserialize(yaml_serde::Deserializer::from_str(source))
+    .map_err(|_| diagnostic("Syntax", &Location::at("$")).into())
+}
+
+pub(super) fn normalize_json(source: &str, value: &mut Value) -> Result<(), FlowProblem> {
+    let selected = Selection::document(value);
+    if selected.children.is_empty() {
+        return Ok(());
+    }
+    Read {
+        value,
+        selected: &selected,
+        json: true,
+    }
+    .deserialize(&mut serde_json::Deserializer::from_str(source))
     .map_err(|_| diagnostic("Syntax", &Location::at("$")).into())
 }
 
 struct Read<'a> {
     value: &'a mut Value,
     selected: &'a Selection,
+    json: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Read<'_> {
@@ -156,7 +176,13 @@ impl<'de> DeserializeSeed<'de> for Read<'_> {
             *self.value = Value::Null;
             Ok(())
         } else if self.selected.numeric {
-            let spelling = String::deserialize(d)?;
+            let spelling = if self.json {
+                Box::<serde_json::value::RawValue>::deserialize(d)?
+                    .get()
+                    .to_owned()
+            } else {
+                String::deserialize(d)?
+            };
             // Null is invalid in paths and limits. Let the ordinary decoder report
             // InvalidGetPath / InvalidExpression with its step/API/source location.
             *self.value = index(&spelling).map(Value::from).unwrap_or(Value::Null);
@@ -171,7 +197,7 @@ impl<'de> Visitor<'de> for Read<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-        formatter.write_str("the previously validated YAML collection")
+        formatter.write_str("the previously validated collection")
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
@@ -180,6 +206,7 @@ impl<'de> Visitor<'de> for Read<'_> {
                 map.next_value_seed(Read {
                     value: &mut self.value[&key],
                     selected,
+                    json: self.json,
                 })?;
             } else {
                 map.next_value::<IgnoredAny>()?;
@@ -197,7 +224,11 @@ impl<'de> Visitor<'de> for Read<'_> {
             .enumerate()
         {
             if let Some(selected) = self.selected.children.get(&ix.to_string()) {
-                sequence.next_element_seed(Read { value, selected })?;
+                sequence.next_element_seed(Read {
+                    value,
+                    selected,
+                    json: self.json,
+                })?;
             } else {
                 sequence.next_element::<IgnoredAny>()?;
             }
