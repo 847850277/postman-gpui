@@ -46,7 +46,8 @@ Exact `calc` input names take precedence over step references, including dotted
 names declared in later fragments, loop locals and API parameters in their scope.
 Prefix rewriting uses the calculation parser's lexer and its 64 KiB / 4096-token
 limits, so scientific notation, subtraction and escaped backticks retain their
-original meaning.
+original meaning. If a rewritten step symbol would become an exact input/local
+name, expansion reports `IncludeConflict`; use a different binding name or prefix.
 
 Paths must be workspace-root-relative `.yml` / `.yaml` files. Absolute paths, dot
 components, platform prefixes and symlinks are rejected. Unix reads walk each
@@ -187,7 +188,7 @@ literal data and object keys. Runtime errors identify `merge[index]` and expecte
 / actual types without printing values; loop failures also retain their index.
 
 The shared 64-level expression depth limit applies. Each expression or condition
-containing `merge` shares a cumulative budget across its nested expressions and
+containing `merge`, `map` or `filter` shares a cumulative budget across its nested expressions and
 scope bindings: 100,000 operations, 1,000,000 result nodes and 16 MiB of result
 payload, including intermediate/overwritten results. See the
 [kernel budget accounting](../common-flow/README.md) for the precise units.
@@ -201,6 +202,72 @@ YAML editor. The v1 DSL/schema do not accept it. The
 overrides and explicit nested merging; its [offline test](tests/merge_expression.rs)
 checks the exact request JSON, unchanged defaults and exactly two requests
 (address lookup and order creation), with none added by data transformation.
+
+### Array filtering and mapping (v2)
+
+Use `filter` to select array elements with existing conditions, and `map` to
+construct a value for each element:
+
+```yaml
+map:
+  items:
+    filter:
+      items: {step: cart, output: items}
+      as: candidate
+      max_items: 1000
+      where:
+        and:
+          - eq:
+              - {get: {value: {input: candidate}, path: [selected]}}
+              - {literal: true}
+          - gte:
+              - {get: {value: {input: candidate}, path: [stock]}}
+              - {get: {value: {input: candidate}, path: [quantity]}}
+  as: item
+  index_as: item_index
+  max_items: 1000
+  value:
+    object:
+      skuId: {get: {value: {input: item}, path: [skuId]}}
+      quantity: {get: {value: {input: item}, path: [quantity]}}
+```
+
+Both sources must evaluate to arrays. Filtering preserves order, duplicates and
+the original elements; mapping preserves order and length, including `null`
+results. A map body can return any value, including an array, object or scalar.
+Empty sources and filters with no matches return `[]`. No implicit sorting,
+deduplication, string conversion or domain execution occurs. Conditions retain
+their existing comparison semantics.
+
+Each transform requires a positive integer `max_items`, checked against its
+input length **before** filtering. Exceeding it fails rather than truncating.
+`as` is required; `index_as` is optional and supported by `map` only, producing
+a zero-based Int. These bindings follow `for_each` scope rules: names must be
+nonempty, distinct within a transform and cannot shadow built-ins. They may
+shadow enclosing inputs or transform locals. `items` uses the enclosing scope;
+only `where` / `value` sees the new bindings. Outer locals remain visible in
+nested transforms, and no binding leaks into sibling or outer expressions.
+API expressions still see only declared parameters and built-ins, plus their
+own transform locals. Static checks visit all bodies and branches, even when
+an array is empty or a condition/default is never evaluated.
+
+The shared transform budget above applies across nested transforms, iterations,
+conditions and parameter bindings. Any element error fails the entire transform;
+errors include `map.value[index]` or `filter.where[index]`, nested indices, and
+the inner field/path or expected/actual type, without element values. A failed
+HTTP body or SQL parameter prevents that operation. Sensitive sources or body
+dependencies taint the result even when a map drops sensitive fields, returns
+`null`, or the final array is empty.
+
+These expressions work in all v2 value slots, including API bindings, request
+bodies, conditions, SQL parameters and flow outputs, through CLI, MCP and the
+desktop YAML editor. Include prefixes rewrite source/body step references while
+preserving local names, object keys and literals. The v1 DSL/schema do not accept
+`map` or `filter`; existing v1 behavior is unchanged.
+The [shopping-cart example](examples/multi_domain/json_transform.flow.yaml)
+combines `filter`, `map`, `get` and `merge`. Its [offline test](tests/array_transform.rs)
+checks the exact order JSON, retained duplicates, unchanged defaults, two source
+reads and exactly one order request; predicate or mapping failures send no order.
 
 ### Reference flows
 

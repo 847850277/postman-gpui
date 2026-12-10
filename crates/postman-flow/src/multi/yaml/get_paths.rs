@@ -1,5 +1,5 @@
-//! Recover numeric get-path spellings before YAML's f64 conversion can round them.
-//! Only selected path scalars are read as text; literals and input defaults retain
+//! Recover numeric get-path and transform-limit spellings before YAML's f64 conversion.
+//! Only selected numeric scalars are read as text; literals and input defaults retain
 //! their existing representation. The second pass also follows YAML aliases.
 use super::*;
 use crate::multi::expr::get_path::index;
@@ -44,6 +44,27 @@ impl Selection {
                     if let Some(object) = fields.get("object") {
                         selected.insert("object", Self::dictionary(object));
                         return selected;
+                    }
+                    for kind in ["map", "filter"] {
+                        if let Some(transform) = fields.get(kind).and_then(Value::as_object) {
+                            let mut body = Self::default();
+                            if transform.get("max_items").is_some_and(Value::is_f64) {
+                                body.insert(
+                                    "max_items",
+                                    Self {
+                                        numeric: true,
+                                        ..Self::default()
+                                    },
+                                );
+                            }
+                            for field in ["items", "value", "where"] {
+                                if let Some(value) = transform.get(field) {
+                                    body.insert(field, Self::expressions(value));
+                                }
+                            }
+                            selected.insert(kind, body);
+                            return selected;
+                        }
                     }
                     if let Some(get) = fields.get("get").filter(|v| v.get("value").is_some()) {
                         let mut body = Self::default();
@@ -128,8 +149,8 @@ impl<'de> DeserializeSeed<'de> for Read<'_> {
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
         if self.selected.numeric {
             let spelling = String::deserialize(d)?;
-            // Null is an invalid path segment. Let the ordinary expression decoder
-            // report InvalidGetPath with its step/API and include-source location.
+            // Null is invalid in paths and limits. Let the ordinary decoder report
+            // InvalidGetPath / InvalidExpression with its step/API/source location.
             *self.value = index(&spelling).map(Value::from).unwrap_or(Value::Null);
             Ok(())
         } else {

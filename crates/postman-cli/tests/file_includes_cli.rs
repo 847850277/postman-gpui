@@ -162,6 +162,59 @@ fn explicit_root_deduplicates_entries_before_check_and_run() {
 }
 
 #[test]
+fn array_transforms_check_run_and_report_errors_without_leaking_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = json!({"schema_version":2,"flow":{"name":"transform rows",
+        "inputs":[{"name":"rows","sensitive":true,"default":["SYNTHETIC_SECRET_291"]}],
+        "steps":[{"id":"state","kind":"iteration_outcome"}],
+        "outputs":[
+            {"name":"public","value":{"map":{"items":{"filter":{"items":{"literal":[2,1,2]},"as":"candidate","max_items":3,
+                "where":{"gte":[{"input":"candidate"},{"literal":2}]}}},"as":"item","index_as":"ix","max_items":3,
+                "value":{"array":[{"input":"item"},{"input":"ix"}]}}}},
+            {"name":"private","value":{"map":{"items":{"input":"rows"},"as":"item","max_items":1,"value":{"literal":null}}}}
+        ]
+    }});
+    write(dir.path(), "arrays.flow.yml", doc.clone());
+    success(&command(
+        dir.path(),
+        "check",
+        "arrays.flow.yml",
+        &["--json"],
+    ));
+    let result = command(dir.path(), "run", "arrays.flow.yml", &["--json"]);
+    success(&result);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(
+        report["files"][0]["report"]["outputs"]["public"],
+        json!([[2, 0], [2, 1]])
+    );
+    assert_eq!(
+        report["files"][0]["report"]["outputs"]["private"],
+        "[REDACTED]"
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_291"));
+    doc["flow"]["outputs"][0]["value"]["map"]["value"] =
+        json!({"get":{"value":{"input":"item"},"path":["quantity"]}});
+    write(dir.path(), "arrays.flow.yml", doc.clone());
+    success(&command(
+        dir.path(),
+        "check",
+        "arrays.flow.yml",
+        &["--json"],
+    ));
+    let failed = command(dir.path(), "run", "arrays.flow.yml", &["--json"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("map.value[0]: get.path[0]"));
+    doc["flow"]["outputs"][0]["value"]["map"]["value"] = json!({"input":"unbound"});
+    write(dir.path(), "arrays.flow.yml", doc);
+    for action in ["check", "run"] {
+        let failed = command(dir.path(), action, "arrays.flow.yml", &["--json"]);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stdout).contains("UnknownInput"));
+    }
+}
+
+#[test]
 fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());

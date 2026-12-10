@@ -39,8 +39,41 @@ enum Tagged {
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
     Merge(Vec<Expr>),
+    Map(Box<Map>),
+    Filter(Box<Filter>),
     Get(Get),
     IterationFailures(bool),
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Map {
+    items: Box<Expr>,
+    #[serde(rename = "as")]
+    item_name: String,
+    #[serde(
+        default,
+        deserialize_with = "index_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    index_as: Option<String>,
+    max_items: std::num::NonZeroUsize,
+    value: Box<Expr>,
+}
+
+fn index_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Filter {
+    items: Box<Expr>,
+    #[serde(rename = "as")]
+    item_name: String,
+    max_items: std::num::NonZeroUsize,
+    #[serde(rename = "where")]
+    condition: Box<Condition>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -136,6 +169,19 @@ impl Expr {
             Tagged::Coalesce(v) => ValueReference::coalesce(v.into_iter().map(Self::into_ref)),
             Tagged::Array(v) => ValueReference::array(v.into_iter().map(Self::into_ref)),
             Tagged::Merge(v) => ValueReference::merge(v.into_iter().map(Self::into_ref)),
+            Tagged::Map(v) => ValueReference::map(
+                v.items.into_ref(),
+                v.item_name,
+                v.index_as,
+                v.max_items.get(),
+                v.value.into_ref(),
+            ),
+            Tagged::Filter(v) => ValueReference::filter(
+                v.items.into_ref(),
+                v.item_name,
+                v.max_items.get(),
+                (*v.condition).into(),
+            ),
             Tagged::Object(v) => {
                 ValueReference::object(v.into_iter().map(|(k, v)| (k, v.into_ref())))
             }

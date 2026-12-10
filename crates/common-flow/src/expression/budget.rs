@@ -219,4 +219,45 @@ mod tests {
             .unwrap_err()
             .contains("operation budget"));
     }
+
+    #[test]
+    fn array_elements_nested_transforms_and_filter_predicates_share_one_budget() {
+        let rows = V::literal(FlowValue::from_json(serde_json::json!([
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+        ])));
+        let nested = V::map(
+            rows.clone(),
+            "outer",
+            None,
+            10,
+            V::map(rows.clone(), "inner", None, 10, V::input("outer")),
+        );
+        assert!(evaluate(&nested, 1000, 10000, 100000).is_ok());
+        let error = evaluate(&nested, 100, 10000, 100000).unwrap_err();
+        assert!(
+            error.contains("map.value[") && error.contains("operation budget"),
+            "{error}"
+        );
+        assert!(evaluate(&nested, 1000, 100, 100000)
+            .unwrap_err()
+            .contains("node budget"));
+        let repeated = V::map(rows.clone(), "item", None, 10, V::literal("x".repeat(100)));
+        assert!(evaluate(&repeated, 1000, 10000, 500)
+            .unwrap_err()
+            .contains("byte budget"));
+        let filter = V::filter(
+            rows,
+            "item",
+            10,
+            ConditionExpr::Eq(V::input("item"), V::literal(0i64)),
+        );
+        let error = evaluate(&filter, 10, 10000, 100000).unwrap_err();
+        assert!(error.contains("filter.where[") && error.contains("operation budget"));
+        for value in [nested, filter] {
+            let fallback = V::coalesce([value, V::literal(true)]);
+            assert!(evaluate(&fallback, 10, 10000, 100000)
+                .unwrap_err()
+                .contains("operation budget"));
+        }
+    }
 }

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod budget;
 mod get;
 mod merge;
+mod transform;
 use budget::{Budget, BudgetedResolver};
 pub use get::ValuePathSegment;
 
@@ -27,6 +28,10 @@ pub enum ValueReference {
     Object(BTreeMap<String, ValueReference>),
     /// Shallow, left-to-right object merge. Empty input produces an empty object.
     Merge(Vec<ValueReference>),
+    /// Ordered array mapping with lexical item/index bindings in `value` only.
+    Map(Box<MapExpression>),
+    /// Ordered array filtering. A failed predicate fails the whole expression.
+    Filter(Box<FilterExpression>),
     /// Read a static object/array path, preserving the selected value's type.
     /// The default handles missing keys and indices only, and is evaluated lazily.
     Get {
@@ -44,6 +49,26 @@ pub enum ValueReference {
         value: Box<ValueReference>,
     },
 }
+
+/// Array mapping configuration, boxed to keep ordinary expressions and plans compact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapExpression {
+    pub items: ValueReference,
+    pub item_name: String,
+    pub index_name: Option<String>,
+    pub max_items: usize,
+    pub value: ValueReference,
+}
+
+/// Array filtering configuration with a lexical item binding in the predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterExpression {
+    pub items: ValueReference,
+    pub item_name: String,
+    pub max_items: usize,
+    pub condition: ConditionExpr,
+}
+
 pub type JsonTemplate = ValueReference;
 impl ValueReference {
     pub fn input(name: impl Into<String>) -> Self {
@@ -69,6 +94,34 @@ impl ValueReference {
     }
     pub fn merge(items: impl IntoIterator<Item = Self>) -> Self {
         Self::Merge(items.into_iter().collect())
+    }
+    pub fn map(
+        items: Self,
+        item_name: impl Into<String>,
+        index_name: Option<String>,
+        max_items: usize,
+        value: Self,
+    ) -> Self {
+        Self::Map(Box::new(MapExpression {
+            items,
+            item_name: item_name.into(),
+            index_name,
+            max_items,
+            value,
+        }))
+    }
+    pub fn filter(
+        items: Self,
+        item_name: impl Into<String>,
+        max_items: usize,
+        condition: ConditionExpr,
+    ) -> Self {
+        Self::Filter(Box::new(FilterExpression {
+            items,
+            item_name: item_name.into(),
+            max_items,
+            condition,
+        }))
     }
     pub fn get(
         value: Self,
@@ -240,6 +293,34 @@ impl Analysis {
                 }
             }
             ValueReference::IterationFailures => self.iteration_failures = true,
+            ValueReference::Map(map) => {
+                self.transform(
+                    &map.items,
+                    (&map.item_name, map.index_name.as_deref()),
+                    map.max_items,
+                    depth,
+                    |inner| {
+                        inner
+                            .value(&map.value, depth + 1)
+                            .map_err(|e| format!("value: {e}"))
+                    },
+                )
+                .map_err(|e| format!("map.{e}"))?;
+            }
+            ValueReference::Filter(filter) => {
+                self.transform(
+                    &filter.items,
+                    (&filter.item_name, None),
+                    filter.max_items,
+                    depth,
+                    |inner| {
+                        inner
+                            .condition(&filter.condition, depth + 1)
+                            .map_err(|e| format!("where: {e}"))
+                    },
+                )
+                .map_err(|e| format!("filter.{e}"))?;
+            }
             ValueReference::Get { value, default, .. } => {
                 self.value(value, depth + 1)?;
                 if let Some(default) = default {
@@ -268,6 +349,48 @@ impl Analysis {
                 }
             }
         }
+        Ok(())
+    }
+    fn transform(
+        &mut self,
+        items: &ValueReference,
+        names: (&str, Option<&str>),
+        max_items: usize,
+        depth: usize,
+        body: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.legacy {
+            return Err("array transforms require typed expressions".into());
+        }
+        if max_items == 0 {
+            return Err("max_items must be positive".into());
+        }
+        for (field, name) in [("as", Some(names.0)), ("index_as", names.1)] {
+            if name.is_some_and(|name| name.trim().is_empty() || crate::is_builtin_variable(name)) {
+                return Err(format!(
+                    "{field}: binding must be nonempty and cannot shadow a built-in"
+                ));
+            }
+        }
+        if names.1 == Some(names.0) {
+            return Err("index_as: item and index bindings must be distinct".into());
+        }
+        self.transforms = true;
+        // Items resolve in the enclosing scope; only the body sees the bindings.
+        self.value(items, depth + 1)
+            .map_err(|e| format!("items: {e}"))?;
+        let mut inner = Self {
+            scope_depth: self.scope_depth,
+            ..Default::default()
+        };
+        body(&mut inner)?;
+        self.sensitive |= inner.sensitive;
+        self.iteration_failures |= inner.iteration_failures;
+        self.references
+            .extend(inner.references.into_iter().filter(|reference| {
+                !matches!(reference, Reference::Input(name) | Reference::Symbol(name)
+                if name == names.0 || Some(name.as_str()) == names.1)
+            }));
         Ok(())
     }
     pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
@@ -346,6 +469,20 @@ impl ValueReference {
             }
             Self::IterationFailures => context.failures(),
             Self::Merge(items) => merge::evaluate(items, context)?,
+            Self::Map(map) => transform::evaluate(
+                &map.items,
+                (&map.item_name, map.index_name.as_deref()),
+                map.max_items,
+                transform::Body::Map(&map.value),
+                context,
+            )?,
+            Self::Filter(filter) => transform::evaluate(
+                &filter.items,
+                (&filter.item_name, None),
+                filter.max_items,
+                transform::Body::Filter(&filter.condition),
+                context,
+            )?,
             Self::Get {
                 value,
                 path,

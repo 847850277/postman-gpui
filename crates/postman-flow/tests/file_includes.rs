@@ -367,6 +367,104 @@ fn prefix_preserves_dotted_inputs_declared_in_any_fragment() {
 }
 
 #[test]
+fn prefix_rewrites_transform_sources_and_bodies_with_lexical_local_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let expr = json!({"map":{
+        "items":{"array":[{"calc":"1e2-local.failure_count"}]},
+        "as":"local.failure_count","index_as":"local.has_failure","max_items":1,
+        "value":{"object":{
+            "local.failure_count":{"calc":"local.failure_count + local.has_failure"},
+            "direct":{"step":"local","output":"failure_count"},
+            "nested":{"map":{"items":{"array":[{"calc":"local.failure_count"}]},"as":"local.failure_count","max_items":1,
+                "value":{"calc":"local.failure_count + local.has_failure"}}},
+            "selected":{"filter":{"items":{"array":[{"step":"local","output":"failure_count"}]},"as":"local.failure_count","max_items":1,
+                "where":{"eq":[{"calc":"local.failure_count"},{"step":"local","output":"failure_count"}]}}},
+            "literal":{"literal":{"map":{"as":"local.failure_count","value":{"calc":"local.failure_count"}}}}
+        }}
+    }});
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[step("local")],"outputs":[
+            {"name":"result","value":expr},{"name":"outer","value":{"calc":"local.failure_count"}}
+        ]}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    let mapping = &v["flow"]["outputs"][0]["value"]["map"];
+    assert_eq!(
+        mapping["items"]["array"][0]["calc"],
+        "1e2-p_local.failure_count"
+    );
+    assert_eq!(mapping["as"], "local.failure_count");
+    assert_eq!(mapping["index_as"], "local.has_failure");
+    let fields = &mapping["value"]["object"];
+    assert_eq!(
+        fields["local.failure_count"]["calc"],
+        "local.failure_count + local.has_failure"
+    );
+    assert_eq!(fields["direct"]["step"], "p_local");
+    assert_eq!(
+        fields["nested"]["map"]["items"]["array"][0]["calc"],
+        "local.failure_count"
+    );
+    assert_eq!(
+        fields["nested"]["map"]["value"]["calc"],
+        "local.failure_count + local.has_failure"
+    );
+    assert_eq!(
+        fields["selected"]["filter"]["items"]["array"][0]["step"],
+        "p_local"
+    );
+    assert_eq!(
+        fields["selected"]["filter"]["where"]["eq"][0]["calc"],
+        "local.failure_count"
+    );
+    assert_eq!(
+        fields["selected"]["filter"]["where"]["eq"][1]["step"],
+        "p_local"
+    );
+    assert_eq!(fields["literal"], expr["map"]["value"]["object"]["literal"]);
+    assert_eq!(
+        v["flow"]["outputs"][1]["value"]["calc"],
+        "p_local.failure_count"
+    );
+    compile(&merged);
+}
+
+#[test]
+fn prefix_rejects_calculation_rewrites_that_would_capture_a_transform_local() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["p_local.failure_count", "p_local.has_failure"] {
+        write(
+            dir.path(),
+            "part.yml",
+            json!({"flow":{"steps":[step("local")],"outputs":[
+                {"name":"result","value":{"map":{"items":{"literal":[1]},"as":"p_local.failure_count","index_as":"p_local.has_failure","max_items":1,
+                    "value":{"calc":name.trim_start_matches("p_")}}}}
+            ]}}),
+        );
+        write(
+            dir.path(),
+            "entry.flow.yml",
+            entry(json!([{"include":"part.yml","prefix":"p"}])),
+        );
+        let problem = error(dir.path());
+        assert!(
+            problem.contains("IncludeConflict")
+                && problem.contains("part.yml")
+                && problem.contains("calc"),
+            "{problem}"
+        );
+    }
+}
+
+#[test]
 fn prefix_scientific_numbers_and_subtraction_follow_the_shared_lexer() {
     let dir = tempfile::tempdir().unwrap();
     let expressions = [

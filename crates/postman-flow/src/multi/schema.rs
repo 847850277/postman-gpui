@@ -184,6 +184,22 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("array", array(expr.clone())),
         variant("merge", array(expr.clone())),
         variant(
+            "map",
+            record(
+                &["items", "as", "max_items", "value"],
+                json!({"items":expr, "as":name, "index_as":name,
+                "max_items":{"type":"integer","minimum":1,"maximum":usize::MAX}, "value":expr}),
+            ),
+        ),
+        variant(
+            "filter",
+            record(
+                &["items", "as", "max_items", "where"],
+                json!({"items":expr, "as":name,
+                "max_items":{"type":"integer","minimum":1,"maximum":usize::MAX}, "where":reference("condition")}),
+            ),
+        ),
+        variant(
             "get",
             record(
                 &["value", "path"],
