@@ -1,0 +1,36 @@
+schema_version: 2
+apis:
+  place_order:
+    parameters: [cart, defaults]
+    request:
+      method: POST
+      url: http://fixture.test/orders
+      body:
+        kind: json
+        value:
+          object:
+            skuId: {get: {value: {input: cart}, path: [items, 0, skuId]}}
+            quantity: {get: {value: {input: cart}, path: [items, 0, quantity]}}
+            addressId: {get: {value: {input: defaults}, path: [delivery, addressId]}}
+            remark: {get: {value: {input: cart}, path: [remark], default: {literal: "No remark"}}}
+            note: {get: {value: {input: cart}, path: [note], default: {literal: ""}}}
+flow:
+  name: Read cart fields for an order
+  inputs:
+    - name: order_defaults
+      default: {delivery: {addressId: 7}}
+  steps:
+    - id: cart
+      kind: http
+      method: GET
+      url: http://fixture.test/cart
+      exports: [{name: data, path: "$"}]
+    - id: order
+      kind: http
+      api: place_order
+      bindings:
+        cart: {step: cart, output: data}
+        defaults: {get: {value: {input: order_defaults}, path: []}}
+  outputs:
+    - name: sku_id
+      value: {get: {value: {step: cart, output: data}, path: [items, 0, skuId]}}

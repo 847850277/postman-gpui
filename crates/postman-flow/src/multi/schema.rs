@@ -182,6 +182,16 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("string", expr.clone()),
         variant("object", map(expr.clone())),
         variant("array", array(expr.clone())),
+        variant(
+            "get",
+            record(
+                &["value", "path"],
+                json!({
+                    "value": expr, "default": expr,
+                    "path": array(json!({"oneOf":[{"type":"string"},{"type":"integer","minimum":0,"maximum":u64::MAX}]}))
+                }),
+            ),
+        ),
     ];
     defs.insert("expr".into(), json!({"oneOf": expressions}));
     let mut conditions: Vec<_> = ["eq", "ne", "gt", "gte", "lt", "lte", "in"]

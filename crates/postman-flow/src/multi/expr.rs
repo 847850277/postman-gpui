@@ -1,4 +1,6 @@
-use common_flow::{calc, ConditionExpr, FlowValue, TemplatePart, TextTemplate, ValueReference};
+use common_flow::{
+    calc, ConditionExpr, FlowValue, TemplatePart, TextTemplate, ValuePathSegment, ValueReference,
+};
 use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -36,8 +38,30 @@ enum Tagged {
     String(Box<Expr>),
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
+    Get(Get),
     IterationFailures(bool),
 }
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Get {
+    value: Box<Expr>,
+    #[serde(with = "get_path")]
+    path: Vec<ValuePathSegment>,
+    // An explicit null is not an expression; use {literal: null} instead.
+    #[serde(
+        default,
+        deserialize_with = "get_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    default: Option<Box<Expr>>,
+}
+
+fn get_default<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<Expr>>, D::Error> {
+    Expr::deserialize(d).map(|expr| Some(Box::new(expr)))
+}
+
+pub(super) mod get_path;
 
 #[derive(Clone)]
 struct Calculation {
@@ -72,13 +96,27 @@ impl<'de> Deserialize<'de> for Expr {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = Value::deserialize(d)?;
         let expr = if value.get("step").is_some() {
-            serde_json::from_value(value).map(Tagged::Output)
+            serde_path_to_error::deserialize(value).map(Tagged::Output)
         } else if let Value::String(_) = value {
             Ok(Tagged::Literal(value))
         } else {
-            serde_json::from_value(value)
+            serde_path_to_error::deserialize(value)
         }
-        .map_err(|_| D::Error::custom("invalid flow expression"))?;
+        .map_err(|error| {
+            let message = error.inner().to_string();
+            if message == "invalid get path" || message.starts_with("invalid get path at ") {
+                let mut path = super::diagnostic::safe_path(&error.path().to_string());
+                if let Some(tail) = message.strip_prefix("invalid get path at ") {
+                    if !tail.starts_with('[') {
+                        path.push('.');
+                    }
+                    path.push_str(&super::diagnostic::safe_path(tail));
+                }
+                D::Error::custom(format!("invalid get path at {path}"))
+            } else {
+                D::Error::custom("invalid flow expression")
+            }
+        })?;
         if matches!(expr, Tagged::IterationFailures(false)) {
             return Err(D::Error::custom("invalid flow expression"));
         }
@@ -99,6 +137,11 @@ impl Expr {
             Tagged::Object(v) => {
                 ValueReference::object(v.into_iter().map(|(k, v)| (k, v.into_ref())))
             }
+            Tagged::Get(v) => ValueReference::get(
+                v.value.into_ref(),
+                v.path,
+                v.default.map(|expr| expr.into_ref()),
+            ),
             Tagged::String(v) => concat(vec![*v]),
             Tagged::Concat(v) => concat(v),
             Tagged::IterationFailures(_) => ValueReference::IterationFailures,

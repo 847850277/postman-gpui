@@ -8,6 +8,10 @@ use yaml_serde::Value as Yaml;
 pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 
 pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
+    read_fragment(source, 2)
+}
+
+pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowProblem> {
     let at = Location::at("$");
     if source.len() > LIMIT {
         return Err(at
@@ -41,7 +45,11 @@ pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     if source.contains('!') && tags::validate(source).is_err() {
         return Err(tag_error(&at).into());
     }
-    json(root, 0, &at)
+    let mut value = json(root, 0, &at)?;
+    if version == 2 && value.get("schema_version").and_then(Value::as_u64) != Some(1) {
+        get_paths::normalize(source, &mut value)?;
+    }
+    Ok(value)
 }
 
 fn too_deep(at: &Location) -> super::FlowDiagnostic {
@@ -102,5 +110,6 @@ fn json(node: Yaml, depth: usize, at: &Location) -> Result<Value, FlowProblem> {
     })
 }
 
+mod get_paths;
 #[allow(unsafe_code)]
 mod tags;

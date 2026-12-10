@@ -47,6 +47,41 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn included_get_paths_are_checked_before_merge_can_round_numeric_scalars() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        json!({
+            "schema_version":2,"includes":"part.yml",
+            "flow":{"name":"exact indices","steps":[step("state")]}
+        }),
+    );
+    for number in ["0.99999999999999999", "-1e-400", "18446744073709551615.0"] {
+        fs::write(dir.path().join("part.yml"), format!(
+            "flow:\n  outputs:\n    - name: result\n      value: {{get: {{value: {{literal: []}}, path: [{number}], default: {{literal: true}}}}}}\n"
+        )).unwrap();
+        let merged = load(dir.path());
+        if number == "18446744073709551615.0" {
+            compile(&merged);
+            assert_eq!(
+                value(&merged)["flow"]["outputs"][0]["value"]["get"]["path"][0],
+                u64::MAX
+            );
+        } else {
+            let error = multi::parse_document(&merged.yaml).err().unwrap();
+            let diagnostics = merged.diagnostics(&error);
+            assert_eq!(diagnostics[0].code, "InvalidGetPath");
+            assert_eq!(diagnostics[0].location.file.as_deref(), Some("part.yml"));
+            assert_eq!(
+                diagnostics[0].location.field,
+                "flow.outputs[0].value.get.path[0]"
+            );
+        }
+    }
+}
+
+#[test]
 fn common_a_b_merge_in_order_with_entry_name_and_diamond_deduplication() {
     let dir = tempfile::tempdir().unwrap();
     let common = json!({"flow":{"inputs":[{"name":"n","default":1}],"outputs":[{"name":"answer","value":{"literal":42}}]}});
@@ -164,6 +199,50 @@ fn prefix_rewrites_local_references_calc_collect_carry_and_layout_only() {
     );
     assert_eq!(v["editor"]["nodes"]["p_local"], json!({"x":1,"y":2}));
     assert_eq!(v["editor"]["nodes"]["caller"], json!({"x":3,"y":4}));
+    compile(&merged);
+}
+
+#[test]
+fn prefix_rewrites_nested_get_sources_and_defaults_without_touching_path_keys_or_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let expr = json!({"get":{
+        "value":{"object":{
+            "step":{"step":"local","output":"failure_count"},
+            "output":{"get":{"value":{"array":[{"step":"local","output":"has_failure"}]},"path":[0]}},
+            "literal":{"literal":{"step":"local","output":"failure_count"}}
+        }},
+        "path":["local.failure_count","step","output","a.b/c","0",0],
+        "default":{"get":{"value":{"step":"local","output":"failures"},"path":[],
+            "default":{"object":{"local":{"step":"local","output":"failure_count"}}}}}
+    }});
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[step("local")],"outputs":[{"name":"result","value":expr}]}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    let out = &v["flow"]["outputs"][0]["value"]["get"];
+    assert_eq!(out["value"]["object"]["step"]["step"], "p_local");
+    assert_eq!(
+        out["value"]["object"]["output"]["get"]["value"]["array"][0]["step"],
+        "p_local"
+    );
+    assert_eq!(
+        out["value"]["object"]["literal"],
+        expr["get"]["value"]["object"]["literal"]
+    );
+    assert_eq!(out["path"], expr["get"]["path"]);
+    assert_eq!(out["default"]["get"]["value"]["step"], "p_local");
+    assert_eq!(
+        out["default"]["get"]["default"]["object"]["local"]["step"],
+        "p_local"
+    );
     compile(&merged);
 }
 

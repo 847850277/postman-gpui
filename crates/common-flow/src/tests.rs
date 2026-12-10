@@ -12,6 +12,7 @@ use std::{
 mod arithmetic;
 mod compile_values;
 mod execution;
+mod get;
 mod lifecycle;
 
 type Execute =

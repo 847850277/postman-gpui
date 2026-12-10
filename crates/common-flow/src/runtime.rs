@@ -624,7 +624,7 @@ async fn drive(
                             if runner.context.legacy {
                                 format!("compiled flow output '{}' is unavailable", output.name)
                             } else {
-                                message
+                                format!("outputs.{}: {message}", output.name)
                             },
                         ),
                         *sensitive,
@@ -857,7 +857,14 @@ impl Runner {
                         value
                             .evaluate(&self.context)
                             .map_err(|message| ExecutionError {
-                                error: Some(StepError::new("UnavailableInput", message)),
+                                error: Some(StepError::new(
+                                    "UnavailableInput",
+                                    crate::expression::at_expression(
+                                        &self.context,
+                                        &format!("reads.{name}"),
+                                        message,
+                                    ),
+                                )),
                                 reason: LoopFinishReason::StepFailed,
                             })?;
                     taint |= value.is_sensitive();
@@ -868,6 +875,13 @@ impl Runner {
                         .get(name)
                         .ok_or_else(|| "undeclared read binding".to_owned())?
                         .evaluate(&self.context)
+                        .map_err(|message| {
+                            crate::expression::at_expression(
+                                &self.context,
+                                &format!("reads.{name}"),
+                                message,
+                            )
+                        })
                 };
                 let redact = |text: &str| {
                     if self.context.legacy {

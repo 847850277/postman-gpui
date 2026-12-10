@@ -109,7 +109,8 @@ impl Merger<'_> {
         })?;
         self.loads += 1;
         let at = origin(&path);
-        let tree = multi::yaml::read(&source).map_err(|p| attach_file(p, &at))?;
+        let tree =
+            multi::yaml::read_fragment(&source, self.version).map_err(|p| attach_file(p, &at))?;
         self.stack.push(at.file.clone());
         let mut node = self.document(Node::new(tree, at))?;
         self.stack.pop();
