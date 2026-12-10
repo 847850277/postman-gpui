@@ -4,6 +4,68 @@ use sql_flow::*;
 use std::collections::BTreeMap;
 use support::*;
 
+#[test]
+fn json_helper_allowlist_remains_narrow_in_both_dialects() {
+    for dialect in [SqlDialect::Sqlite, SqlDialect::MySql] {
+        let catalog = std::sync::Arc::new(SqlCompileCatalog {
+            profiles: BTreeMap::from([(
+                "main".into(),
+                DatasourceProfileSpec {
+                    dialect,
+                    write_policy: WritePolicy::default(),
+                    sensitive: false,
+                },
+            )]),
+        });
+        for text in [
+            "SELECT json_extract('{\"n\":7}', '$.n')",
+            "SELECT json_type('[]')",
+            "SELECT json_valid('[]')",
+            "SELECT length('abc')",
+            "SELECT char_length('abc')",
+        ] {
+            assert!(
+                SqlStep::new(query(text, dialect), catalog.clone())
+                    .compile(&DiagnosticLocation::root("test"))
+                    .is_ok(),
+                "{text}"
+            );
+        }
+        for text in [
+            "SELECT json_length('[]')",
+            "SELECT json_array_length('[]')",
+            "SELECT load_extension('example')",
+            "SELECT get_lock('example',1)",
+            "SELECT * FROM json_each('[]')",
+        ] {
+            assert!(
+                SqlStep::new(query(text, dialect), catalog.clone())
+                    .compile(&DiagnosticLocation::root("test"))
+                    .is_err(),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_existing_json_helpers_execute_without_expanding_permissions() {
+    let fixture = Fixture::new();
+    let (_, report) = run(
+        &flow(vec![sql(
+            "json",
+            query(
+                "SELECT json_extract('{\"n\":7}', '$.n'), json_type('[]'), json_valid('[]')",
+                SqlDialect::Sqlite,
+            ),
+            &fixture.runtime,
+        )]),
+        &fixture.runtime,
+    )
+    .await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+}
+
 struct Fixture {
     directory: tempfile::TempDir,
     runtime: SqlRuntime,
@@ -1323,4 +1385,96 @@ async fn timestamp_assertions_compare_instants_with_different_offsets_and_zone_l
     )
     .await;
     assert_eq!(report.outcome, RunOutcome::Succeeded);
+}
+
+#[tokio::test]
+async fn known_sql_assertions_match_exactly_and_never_allow_a_failed_transaction_to_commit() {
+    let fixture = Fixture::new();
+    let mut d = query("SELECT 1", SqlDialect::Sqlite);
+    d.assertions = vec![
+        assert_eq_projection(Projection::Scalar, 2_i64),
+        assert_eq_projection(Projection::RowCount, 3_i64),
+    ];
+    for ids in [
+        vec!["assertions[0]"],
+        vec!["assertions[0]", "assertions[1]"],
+    ] {
+        let mut step = sql("contract", d.clone(), &fixture.runtime);
+        step.known_issue = Some(KnownIssue {
+            reference: "#123".into(),
+            reason: "Tracked result mismatch".into(),
+            expected: ExpectedFailure {
+                code: "SqlAssertion".into(),
+                assertions: ids.iter().map(|s| (*s).into()).collect(),
+            },
+        });
+        let (_, report) = run(&flow(vec![step]), &fixture.runtime).await;
+        assert_eq!(
+            report.outcome,
+            if ids.len() == 2 {
+                RunOutcome::Succeeded
+            } else {
+                RunOutcome::Failed
+            }
+        );
+        assert_eq!(
+            report.outcomes.unwrap().counts.xfail,
+            usize::from(ids.len() == 2)
+        );
+    }
+    let mut check = StepDefinition::new(
+        "check",
+        StepAction::Assert(ConditionExpr::Eq(
+            ValueReference::literal(1_i64),
+            ValueReference::literal(2_i64),
+        )),
+    );
+    check.known_issue = Some(KnownIssue {
+        reference: "#123".into(),
+        reason: "Tracked invariant".into(),
+        expected: ExpectedFailure {
+            code: "AssertionFailed".into(),
+            assertions: vec!["condition".into()],
+        },
+    });
+    let plan = flow(vec![
+        tx(
+            "begin",
+            TransactionAction::Begin,
+            ExecutionMode::Write,
+            false,
+            SqlDialect::Sqlite,
+            &fixture.runtime,
+        ),
+        sql("insert", enlisted(fixture.insert(42)), &fixture.runtime),
+        check,
+        tx(
+            "commit",
+            TransactionAction::Commit,
+            ExecutionMode::ReadOnly,
+            false,
+            SqlDialect::Sqlite,
+            &fixture.runtime,
+        ),
+    ]);
+    let (_, report) = run(&plan, &fixture.runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Failed);
+    assert!(report
+        .failures
+        .iter()
+        .any(|f| f.code == "SqlTransactionFailed"));
+    assert_eq!(report.outcomes.unwrap().counts.xfail, 1);
+    assert_eq!(fixture.count(), 0);
+    let mut blocked = sql("blocked", fixture.insert(43), &fixture.runtime);
+    blocked.precondition = Some(Precondition {
+        condition: ConditionExpr::Eq(
+            ValueReference::literal(false),
+            ValueReference::literal(true),
+        ),
+        reason: "Required sample missing".into(),
+    });
+    let (_, report) = run(&flow(vec![blocked]), &fixture.runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Blocked);
+    assert_eq!(fixture.count(), 0);
+    assert!(report.outputs.is_empty());
 }

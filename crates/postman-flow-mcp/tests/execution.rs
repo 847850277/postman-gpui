@@ -62,6 +62,72 @@ fn args(value: Value) -> RunFlowArguments {
 fn draft(steps: Value) -> Value {
     json!({"schema_version":2,"flow":{"name":"controlled","steps":steps}})
 }
+
+#[tokio::test]
+async fn converted_and_encoded_outputs_never_expose_sensitive_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = configured(dir.path(), &json!({}));
+    let doc: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/encoding.flow.yml"
+    ))
+    .unwrap();
+    let result = host
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["id"], "9007199254740993");
+    assert_eq!(result.outputs["component"], "[REDACTED]");
+    assert_eq!(result.outputs["form"], "[REDACTED]");
+    let json = serde_json::to_string(&result).unwrap();
+    for s in ["synthetic value", "synthetic%20value", "synthetic+value"] {
+        assert!(!json.contains(s));
+    }
+    let result = host
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"id":"synthetic-invalid-value"}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "failed");
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("synthetic-invalid-value"));
+}
+
+#[tokio::test]
+async fn pure_assertions_run_without_transport_and_have_distinct_failure_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(dir.path(), &json!({}));
+    for (condition, expected) in [
+        (json!({"eq":[{"literal":1},{"literal":1}]}), None),
+        (
+            json!({"eq":[{"literal":1},{"literal":2}]}),
+            Some("AssertionFailed"),
+        ),
+        (
+            json!({"eq":[{"len":{"literal":null}},{"literal":0}]}),
+            Some("AssertionEvaluation"),
+        ),
+    ] {
+        let mock = Script::default();
+        let result=server.run_with_transport(args(json!({"document":draft(json!([{"id":"check","kind":"assert","condition":condition}]))})),mock.clone()).await.unwrap();
+        assert_eq!(mock.calls(), 0);
+        assert_eq!(
+            result.outcome,
+            if expected.is_some() {
+                "failed"
+            } else {
+                "succeeded"
+            }
+        );
+        assert_eq!(
+            result.diagnostics.first().map(|d| d.code.as_str()),
+            expected
+        );
+    }
+}
 fn http(url: &str) -> Value {
     json!({"kind":"http","id":"fetch","method":"GET","url":url})
 }
@@ -474,6 +540,44 @@ async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
 
 #[derive(Default, Clone)]
 struct Stall(Arc<std::sync::atomic::AtomicBool>);
+
+#[tokio::test]
+async fn host_timeout_drains_cleanup_and_reports_its_separate_budget() {
+    for stalled_cleanup in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = configured(
+            dir.path(),
+            &json!({"http_allowlist":[{"schemes":["https"],"host":"example.test"}],"budgets":{"run_timeout_ms":20,"cleanup_timeout_ms":20}}),
+        );
+        let mut request = http("https://example.test/pending");
+        let mut cleanup = if stalled_cleanup {
+            http("https://example.test/release")
+        } else {
+            json!({"kind":"iteration_outcome"})
+        };
+        cleanup["id"] = json!("release");
+        request["finally"] = json!({"steps":[cleanup]});
+        let result = server
+            .run_with_transport(
+                args(json!({"document":draft(json!([request]))})),
+                Stall::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "timed_out");
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "HostCleanupTimeout"),
+            stalled_cleanup
+        );
+        if !stalled_cleanup {
+            assert_eq!(result.cleanup.len(), 1);
+            assert!(result.cleanup[0].success);
+        }
+    }
+}
 impl HttpTransport for Stall {
     async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
         struct Dropped<'a>(&'a std::sync::atomic::AtomicBool);
@@ -575,4 +679,85 @@ async fn configured_connection_details_are_redacted_across_profiles_and_display_
     assert_eq!(result.flow_name, "[REDACTED]");
     assert_eq!(result.steps[0].id, "[REDACTED]");
     assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+}
+
+#[tokio::test]
+async fn module_execution_returns_source_identity_and_only_protected_values() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("modules")).unwrap();
+    fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!("../../postman-flow/tests/fixtures/modules/encode.flow.yml"),
+    )
+    .unwrap();
+    let server = configured(dir.path(), &json!({}));
+    let source = include_str!("../../postman-flow/tests/fixtures/modules/entry.flow.yml");
+    let result = server
+        .run_with_transport(args(json!({"yaml":source})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["result"], "[REDACTED]");
+    let child = result
+        .steps
+        .iter()
+        .find(|s| s.id == "encode::validate")
+        .unwrap();
+    assert_eq!(
+        child.source.as_ref().unwrap().file,
+        "modules/encode.flow.yml"
+    );
+    assert_eq!(child.group_path, ["encode"]);
+    let text = serde_json::to_string(&result).unwrap();
+    assert!(!text.contains("synthetic module") && !text.contains("synthetic%20module"));
+}
+
+#[tokio::test]
+async fn classifications_retain_counts_reasons_and_original_failures_without_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = configured(dir.path(), &json!({}));
+    let doc: Value = yaml_serde::from_str(include_str!(
+        "../../postman-flow/tests/fixtures/outcomes.flow.yml"
+    ))
+    .unwrap();
+    for (ready, actual, kind) in [
+        (false, 1, "blocked"),
+        (true, 1, "xfail"),
+        (true, 2, "xpass"),
+    ] {
+        let mock = Script::default();
+        let result = host
+            .run_with_transport(
+                args(json!({"document":doc,"inputs":{"ready":ready,"actual":actual}})),
+                mock.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mock.calls(), 0);
+        let v = serde_json::to_value(&result).unwrap();
+        assert_eq!(v["outcomes"]["counts"][kind], 1);
+        if ready {
+            assert_eq!(v["steps"][0]["outcome"], kind);
+            assert_eq!(
+                v["steps"][0]["classification"]["known_issue"]["reference"],
+                "#123"
+            );
+            assert_eq!(v["cleanup"][0]["success"], true);
+        } else {
+            assert_eq!(result.outcome, "blocked");
+            assert!(result.outputs.is_empty() && result.cleanup.is_empty());
+            assert_eq!(
+                v["steps"][0]["classification"]["reason"],
+                "Required sample is available"
+            );
+        }
+    }
+    let secret = "synthetic-outcome-secret";
+    let doc = json!({"schema_version":2,"flow":{"name":"Redaction","inputs":[{"name":"credential","default":secret,"sensitive":true}],"steps":[{"id":"check","kind":"assert","condition":{"eq":[{"input":"credential"},{"literal":"different"}]},"known_issue":{"reference":secret,"reason":secret,"expected":{"code":"AssertionFailed","assertions":["condition"]}}}]}});
+    let result = host
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&result).unwrap().contains(secret));
+    assert!(!format!("{result:?}").contains(secret));
 }

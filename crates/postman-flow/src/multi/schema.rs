@@ -22,6 +22,9 @@ fn step(kind: &str, mut body: Value) -> Value {
     props.insert("kind".into(), json!({"const":kind}));
     props.insert("name".into(), reference("name"));
     props.insert("when".into(), reference("condition"));
+    props.insert("precondition".into(), reference("precondition"));
+    props.insert("known_issue".into(), reference("knownIssue"));
+    props.insert("finally".into(), reference("cleanup"));
     body["required"]
         .as_array_mut()
         .unwrap()
@@ -160,6 +163,24 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         ),
         variant("concat", array(expr.clone())),
         variant("string", expr.clone()),
+        variant("len", expr.clone()),
+        variant("to_string", expr.clone()),
+        variant("to_int", expr.clone()),
+        variant("to_decimal", expr.clone()),
+        variant(
+            "url_encode",
+            record(
+                &["value"],
+                json!({"value":expr,"mode":{"enum":["component","form"]}}),
+            ),
+        ),
+        variant(
+            "get",
+            record(
+                &["value", "path"],
+                json!({"value":expr,"path":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":[{"type":"string","maxLength":4096},{"type":"integer","minimum":0}]}}}),
+            ),
+        ),
         variant("object", map(expr.clone())),
         variant("array", array(expr.clone())),
     ];
@@ -179,7 +200,59 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("not", reference("condition")),
     ]);
     defs.insert("condition".into(), json!({"oneOf":conditions}));
+    let reason =
+        json!({"type":"string","minLength":1,"maxLength":1024,"pattern":r"^[^\x00-\x1f\x7f]+$"});
+    defs.insert(
+        "precondition".into(),
+        record(
+            &["condition", "reason"],
+            json!({"condition":reference("condition"),"reason":reason}),
+        ),
+    );
+    defs.insert("knownIssue".into(), record(&["reference", "reason", "expected"], json!({
+        "reference":{"type":"string","minLength":1,"maxLength":512,"pattern":r"^[^\x00-\x1f\x7f]+$"},
+        "reason":reason,
+        "expected":record(&["code", "assertions"], json!({
+            "code":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
+            "assertions":{"type":"array","minItems":1,"maxItems":32,"uniqueItems":true,"items":{"type":"string","minLength":1,"maxLength":128}}
+        }))
+    })));
+
+    defs.insert(
+        "cleanup".into(),
+        record(
+            &["steps"],
+            json!({
+                "steps":steps,"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},
+                "max_steps":{"type":"integer","minimum":1,"maximum":10000}
+            }),
+        ),
+    );
+    defs.insert("valueType".into(), json!({"enum":["null","bool","int","decimal","string","bytes","timestamp","array","object"]}));
+    let mut import_kinds = vec!["subflow"];
+    if cfg!(feature = "http") && _domains.http {
+        import_kinds.push("apis");
+    }
+    defs.insert("moduleImport".into(), record(&["kind","path"], json!({"kind":{"enum":import_kinds},"path":{"type":"string","minLength":1,"maxLength":512}})));
     let kinds = vec![
+        step(
+            "subflow",
+            record(
+                &["module"],
+                json!({"module":name,"bindings":map(expr.clone()),"resources":map(name.clone())}),
+            ),
+        ),
+        step(
+            "assert",
+            record(&["condition"], json!({"condition":reference("condition")})),
+        ),
+        step(
+            "group",
+            record(
+                &["steps"],
+                json!({"steps":steps,"exports":array(record(&["name","value"],json!({"name":name,"value":expr})))}),
+            ),
+        ),
         step("iteration_outcome", record(&[], json!({}))),
         step(
             "for_each",
@@ -211,11 +284,12 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
     ];
     let props = json!({
         "schema_version":{"const":2},
+        "imports":map(reference("moduleImport")),
         "editor":record(&[],json!({"nodes":map(record(&["x","y"],json!({"x":{"type":"number"},"y":{"type":"number"}})))})),
         "flow":record(&["name","steps"],json!({
-            "name":name,"steps":steps,
-            "inputs":array(record(&["name"],json!({"name":name,"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
-            "outputs":array(record(&["name","value"],json!({"name":name,"value":expr})))
+            "name":name,"steps":steps,"finally":reference("cleanup"),
+            "inputs":array(record(&["name"],json!({"name":name,"type":reference("valueType"),"default":{"if":{"type":"object","required":["typed"],"maxProperties":1},"then":{"properties":{"typed":reference("typedValue")}}},"sensitive":{"type":"boolean"}}))),
+            "outputs":array(record(&["name","value"],json!({"name":name,"type":reference("valueType"),"value":expr})))
         }))
     });
     #[cfg(any(feature = "http", feature = "sql"))]

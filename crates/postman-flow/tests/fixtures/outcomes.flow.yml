@@ -1,0 +1,27 @@
+schema_version: 2
+flow:
+  name: Classified contract
+  inputs:
+    - {name: ready, default: true}
+    - {name: actual, default: 1}
+  steps:
+    - id: scenario
+      kind: group
+      precondition:
+        condition: {eq: [{input: ready}, {literal: true}]}
+        reason: Required sample is available
+      steps:
+        - id: contract
+          kind: assert
+          condition: {eq: [{input: actual}, {literal: 2}]}
+          known_issue:
+            reference: '#123'
+            reason: Tracked contract mismatch
+            expected:
+              code: AssertionFailed
+              assertions: [condition]
+      finally:
+        steps:
+          - id: cleanup
+            kind: assert
+            condition: {eq: [{literal: true}, {literal: true}]}

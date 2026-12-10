@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn structured_parameters_and_conversion_expressions_preserve_read_only_yaml() {
+    let source="schema_version: 2\nflow: {name: Encoding, steps: [{kind: http, id: send, method: POST, url: 'https://example.test', query: [{name: id, value: {to_string: {literal: 7}}}], body: {kind: url_encoded, fields: [{name: value, value: 'a +&'}]}}]}\n";
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    doc.compile(&Default::default()).unwrap();
+}
+
+#[test]
+fn pure_assertions_preserve_yaml_and_read_only_metadata() {
+    let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/assert.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.summary().unwrap().steps[1].request_kind, "assert");
+    doc.compile(&Default::default()).unwrap();
+}
+
+#[test]
+fn group_and_cleanup_have_lossless_read_only_projection() {
+    let source = include_str!("../../../../../crates/postman-flow/tests/fixtures/cleanup.flow.yml");
+    let snapshot = Snapshot::parse(source).unwrap();
+    assert_eq!(snapshot.yaml().unwrap(), source);
+    assert!(snapshot.http.flow.steps.is_empty());
+    assert_eq!(snapshot.rows().len(), 1);
+    let summary = snapshot.summary().unwrap();
+    assert_eq!(summary.steps[0].request_kind, "group");
+    assert_eq!(summary.cleanup.len(), 1);
+    snapshot.compile(&Default::default()).unwrap();
+}
+
 const MIXED: &str = "# keep this comment\nschema_version: 2\ndatasources: {db: {dialect: sqlite}}\nflow:\n  name: 混合流程\n  steps:\n    - id: fetch\n      kind: http\n      method: GET\n      url: https://example.test\n    # SQL formatting must survive HTTP edits\n    - id: read\n      kind: sql\n      datasource: db\n      dialect: sqlite\n      sql: |\n        SELECT 1 AS n\n      exports: {n: {projection: {kind: scalar}}}\n";
 
 #[test]
@@ -189,4 +221,42 @@ fn typed_sensitive_default_keeps_masking() {
         snapshot.http.flow.inputs[0].sensitive,
         "Typed sensitive default appears unmasked in Inputs"
     );
+}
+
+#[test]
+fn module_calls_remain_readonly_and_compile_relative_to_saved_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("modules")).unwrap();
+    std::fs::write(
+        dir.path().join("modules/encode.flow.yml"),
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/modules/encode.flow.yml"),
+    )
+    .unwrap();
+    let source =
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/modules/entry.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.rows()[0].kind, "subflow");
+    assert_eq!(doc.yaml().unwrap(), source);
+    let plan = doc
+        .compile_at(
+            &Default::default(),
+            Some(&dir.path().join("entry.flow.yml")),
+        )
+        .unwrap();
+    assert!(plan.steps().contains_key("encode::validate"));
+}
+
+#[test]
+fn classifications_preserve_lossless_yaml_and_http_steps_are_read_only() {
+    let source =
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/outcomes.flow.yml");
+    let doc = Snapshot::parse(source).unwrap();
+    assert_eq!(doc.yaml().unwrap(), source);
+    assert!(doc.http.flow.steps.is_empty());
+    doc.compile(&Default::default()).unwrap();
+    let source="schema_version: 2\nflow: {name: Conditional request, steps: [{id: call, kind: http, method: GET, url: 'https://example.test/', precondition: {condition: {eq: [{literal: false}, {literal: true}]}, reason: Required sample}}]}";
+    let doc = Snapshot::parse(source).unwrap();
+    assert!(doc.http.flow.steps.is_empty());
+    assert_eq!(doc.yaml().unwrap(), source);
 }

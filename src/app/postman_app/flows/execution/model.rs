@@ -10,6 +10,9 @@ pub(in super::super) enum Status {
     Waiting,
     Stopping,
     Succeeded,
+    Blocked,
+    Xfail,
+    Xpass,
     CompletedWithErrors,
     Failed,
     Skipped,
@@ -23,6 +26,9 @@ impl Status {
             Self::Waiting => "Waiting",
             Self::Stopping => "Stopping…",
             Self::Succeeded => "Succeeded",
+            Self::Blocked => "Blocked",
+            Self::Xfail => "XFAIL",
+            Self::Xpass => "XPASS",
             Self::CompletedWithErrors => "Completed with errors",
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
@@ -50,6 +56,7 @@ pub(in super::super) struct Run {
     pub(in super::super) steps: Vec<Step>,
     pub(in super::super) elapsed: Duration,
     pub(in super::super) output_count: usize,
+    pub(in super::super) outcome_counts: Option<postman_flow::kernel::OutcomeCounts>,
     pub(in super::super) results: super::results::Results,
     started: Instant,
     loops: Vec<String>,
@@ -75,6 +82,7 @@ impl Run {
             started: Instant::now(),
             loops: Vec::new(),
             output_count: 0,
+            outcome_counts: None,
             steps: summary
                 .steps
                 .iter()
@@ -95,6 +103,7 @@ impl Run {
             started: Instant::now(),
             loops: Vec::new(),
             output_count: 0,
+            outcome_counts: None,
             steps: document
                 .flow
                 .steps
@@ -108,20 +117,69 @@ impl Run {
     }
     pub(in super::super) fn label(&self, revision: u64) -> String {
         format!(
-            "{} · {:.1}s{}",
+            "{} · {:.1}s{}{}",
             self.status.label(),
             self.elapsed.as_secs_f32(),
             if revision == self.revision {
                 ""
             } else {
                 " · Earlier revision"
-            }
+            },
+            self.outcome_counts
+                .as_ref()
+                .map(|c| format!(
+                    " · pass={} fail={} blocked={} skipped={} xfail={} xpass={} cancelled={}",
+                    c.passed, c.failed, c.blocked, c.skipped, c.xfail, c.xpass, c.cancelled
+                ))
+                .unwrap_or_default()
         )
+    }
+    pub(super) fn classify(
+        &mut self,
+        id: &str,
+        kind: postman_flow::kernel::StepClassificationKind,
+        value: postman_flow::InspectionValue,
+    ) -> Feedback {
+        use postman_flow::kernel::StepClassificationKind as C;
+        let status = match kind {
+            C::Passed => Status::Succeeded,
+            C::Failed => Status::Failed,
+            C::Skipped => Status::Skipped,
+            C::Blocked | C::SkippedPrecondition => Status::Blocked,
+            C::Xfail => Status::Xfail,
+            C::Xpass => Status::Xpass,
+            C::Cancelled => Status::Cancelled,
+        };
+        self.outcome_counts
+            .get_or_insert_with(Default::default)
+            .observe(kind);
+        self.results.classify(id, status, value);
+        if let Some(step) = self.steps.iter_mut().find(|s| s.id == id) {
+            step.status = status;
+        }
+        Feedback {
+            status,
+            step: Some(id.into()),
+            http: None,
+            message: format!(
+                "{} · inspect Classification in Steps for details.",
+                status.label()
+            ),
+        }
     }
     pub(super) fn tick(&mut self) {
         if self.status.active() {
             self.elapsed = self.started.elapsed();
         }
+    }
+    pub(super) fn cancelling(&mut self) {
+        self.status = Status::Stopping;
+        for step in &mut self.steps {
+            if step.status.active() {
+                step.status = Status::Cancelled;
+            }
+        }
+        self.results.cancel_active();
     }
     pub(super) fn finish(&mut self, status: Status) {
         self.tick();
@@ -318,8 +376,9 @@ impl Run {
         };
         let owner = self.loops.first().cloned().unwrap_or_else(|| id.clone());
         if let Some(step) = self.steps.iter_mut().find(|s| s.id == owner) {
-            if terminal_step && self.loops.is_empty()
-                || matches!(status, Status::Running | Status::Waiting)
+            if step.status != Status::Cancelled
+                && (terminal_step && self.loops.is_empty()
+                    || matches!(status, Status::Running | Status::Waiting))
             {
                 step.status = status;
             }
@@ -363,6 +422,7 @@ pub(super) fn failure_summary(message: &str) -> &'static str {
 pub(super) fn loop_reason(reason: LoopFinishReason) -> &'static str {
     match reason {
         LoopFinishReason::Completed => "Completed",
+        LoopFinishReason::Blocked => "Blocked by precondition",
         LoopFinishReason::ConditionMet => "Condition met",
         LoopFinishReason::FailureCondition => "Failure condition met",
         LoopFinishReason::MaxIterations => "Iteration limit reached",

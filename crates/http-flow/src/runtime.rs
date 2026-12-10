@@ -433,7 +433,13 @@ impl<T> Pump<T> {
                 };
                 FlowEvent::FlowFinished { success, outputs }
             }
-            core::FlowEvent::Log { .. } => return None,
+            core::FlowEvent::StepClassified { .. }
+            | core::FlowEvent::Log { .. }
+            | core::FlowEvent::CleanupStarted { .. }
+            | core::FlowEvent::CleanupFinished { .. }
+            | core::FlowEvent::GroupStarted { .. }
+            | core::FlowEvent::AssertionEvaluated { .. }
+            | core::FlowEvent::GroupFinished { .. } => return None,
         }))
     }
 }
@@ -444,6 +450,7 @@ fn loop_reason(r: core::LoopFinishReason) -> LoopFinishReason {
         core::LoopFinishReason::FailureCondition => LoopFinishReason::FailureCondition,
         core::LoopFinishReason::MaxIterations => LoopFinishReason::MaxIterations,
         core::LoopFinishReason::Timeout => LoopFinishReason::Timeout,
+        core::LoopFinishReason::Blocked => LoopFinishReason::Blocked,
         core::LoopFinishReason::StepFailed => LoopFinishReason::StepFailed,
         core::LoopFinishReason::Cancelled => LoopFinishReason::Cancelled,
     }

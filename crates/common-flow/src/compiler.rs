@@ -1,7 +1,8 @@
+mod outcomes;
 use crate::{
     expression::{Analysis, Reference},
     inspection::sensitive_name,
-    plan::{ActionPlan, StepPlan},
+    plan::{ActionPlan, CleanupPlan, StepPlan},
     *,
 };
 use std::{
@@ -61,15 +62,20 @@ pub struct CompileEnvironment {
 #[derive(Clone, Default)]
 struct Scope {
     inputs: BTreeMap<String, bool>,
+    types: BTreeMap<String, ValueType>,
+    output_types: BTreeMap<(String, String), ValueType>,
     outputs: BTreeMap<(String, String), bool>,
 }
 #[derive(Default)]
 struct Compiler {
     legacy: bool,
+    classifications: bool,
+    cleanup_depth: usize,
     errors: Vec<Diagnostic>,
     ids: BTreeSet<String>,
     count: usize,
     max_steps: Option<usize>,
+    nesting: usize,
 }
 
 /// Pure structural and domain compilation. Plans own the expression/metadata
@@ -132,6 +138,13 @@ fn compile(
         scope.outputs.clear();
         refresh_steps(&mut steps, &mut scope, false);
     }
+    let finally = c.cleanup(
+        source.finally.as_ref(),
+        &scope,
+        &DiagnosticLocation::root("flow.finally"),
+        0,
+        false,
+    );
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
     for (index, output) in source.outputs.iter().enumerate() {
@@ -143,16 +156,68 @@ fn compile(
     if c.errors.is_empty() {
         Ok(FlowPlan {
             legacy,
+            classifications: c.classifications,
             name: source.name.clone(),
             inputs: source.inputs.clone(),
             steps,
             outputs,
+            finally,
         })
     } else {
         Err(c.errors)
     }
 }
 impl Compiler {
+    fn cleanup(
+        &mut self,
+        source: Option<&CleanupDefinition>,
+        scope: &Scope,
+        at: &DiagnosticLocation,
+        depth: usize,
+        taint: bool,
+    ) -> Option<CleanupPlan> {
+        source.map(|source| {
+            if self.legacy
+                || !(1..=60_000).contains(&source.timeout_ms)
+                || !(1..=10_000).contains(&source.max_steps)
+            {
+                self.error(
+                    DiagnosticCode::InvalidExpression,
+                    at,
+                    "cleanup requires timeout_ms 1..=60000 and max_steps 1..=10000 in a typed flow",
+                    "provide bounded cleanup budgets",
+                );
+            }
+            let mut scope = scope.clone();
+            self.cleanup_depth += 1;
+            let mut steps = self.steps(&source.steps, &mut scope, &at.child("steps"), depth, taint);
+            self.cleanup_depth -= 1;
+            if self.errors.is_empty() {
+                refresh_steps(&mut steps, &mut scope, taint);
+            }
+            CleanupPlan {
+                steps,
+                timeout_ms: source.timeout_ms,
+                max_steps: source.max_steps,
+            }
+        })
+    }
+    fn value_type(
+        &mut self,
+        value: &ValueReference,
+        kind: ValueType,
+        at: &DiagnosticLocation,
+        scope: &Scope,
+    ) {
+        if static_type(value, scope).is_some_and(|t| t != kind) {
+            self.error(
+                DiagnosticCode::Domain("SubflowType".into()),
+                at,
+                "value does not match the declared type",
+                "use an explicit conversion or correct the binding",
+            );
+        }
+    }
     fn error(
         &mut self,
         code: DiagnosticCode,
@@ -313,6 +378,16 @@ impl Compiler {
         if depth > 3 {
             return vec![];
         }
+        if self.nesting >= 64 {
+            self.error(
+                DiagnosticCode::ExpressionTooDeep,
+                at,
+                "step scopes may nest at most 64 levels",
+                "reduce group, loop, or cleanup nesting",
+            );
+            return vec![];
+        }
+        self.nesting += 1;
         if source.is_empty() {
             self.error(
                 DiagnosticCode::EmptyFlow,
@@ -342,10 +417,105 @@ impl Compiler {
                 self.duplicate(&at.child("id"));
             }
             let mut taint = parent_taint;
+            if let Some(precondition) = &step.precondition {
+                taint |= self.condition(
+                    &precondition.condition,
+                    scope,
+                    &at.child("precondition.condition"),
+                );
+            }
             if let Some(when) = &step.when {
                 taint |= self.condition(when, scope, &at.child("when"));
             }
+            let mut cleanup_scope = None;
             let action = match &step.action {
+                StepAction::Assert(condition) => {
+                    taint |= self.condition(condition, scope, &at.child("condition"));
+                    ActionPlan::Assert(condition.clone())
+                }
+                StepAction::Group(group)
+                | StepAction::Subflow(SubflowDefinition { body: group, .. }) => {
+                    let (inputs, output_types, mut child) =
+                        if let StepAction::Subflow(call) = &step.action {
+                            let mut child = Scope::default();
+                            for (i, input) in call.inputs.iter().enumerate() {
+                                let location = at.child(format!("bindings[{i}]"));
+                                self.name(&input.name, &location);
+                                if is_builtin_variable(&input.name) {
+                                    self.error(
+                                        DiagnosticCode::InvalidName,
+                                        &location,
+                                        "reserved call input",
+                                        "rename the input",
+                                    );
+                                }
+                                let t = self.value(&input.value, scope, &location)
+                                    || input.sensitive
+                                    || sensitive_name(&input.name);
+                                taint |= t;
+                                if child.inputs.insert(input.name.clone(), t).is_some() {
+                                    self.duplicate(&location);
+                                }
+                                self.value_type(&input.value, input.value_type, &location, scope);
+                                child.types.insert(input.name.clone(), input.value_type);
+                            }
+                            if call.output_types.len() != group.outputs.len()
+                                || group
+                                    .outputs
+                                    .iter()
+                                    .any(|o| !call.output_types.contains_key(&o.name))
+                            {
+                                self.error(
+                                    DiagnosticCode::InvalidExpression,
+                                    &at.child("outputs"),
+                                    "call outputs require exact type declarations",
+                                    "declare a type for every output",
+                                );
+                            }
+                            (Some(call.inputs.clone()), call.output_types.clone(), child)
+                        } else {
+                            (None, BTreeMap::new(), scope.clone())
+                        };
+                    let steps =
+                        self.steps(&group.steps, &mut child, &at.child("steps"), depth, taint);
+                    let mut names = BTreeSet::new();
+                    let mut outputs = Vec::new();
+                    for (i, output) in group.outputs.iter().enumerate() {
+                        let location = at.child(format!("outputs[{i}]"));
+                        self.unique(&output.name, &mut names, &location);
+                        let value_taint = self.value(&output.value, &child, &location);
+                        if let Some(kind) = output_types.get(&output.name) {
+                            self.value_type(&output.value, *kind, &location, &child);
+                            scope
+                                .output_types
+                                .insert((step.id.clone(), output.name.clone()), *kind);
+                        }
+                        let sensitive = taint || value_taint || sensitive_name(&output.name);
+                        scope
+                            .outputs
+                            .insert((step.id.clone(), output.name.clone()), sensitive);
+                        outputs.push((output.clone(), sensitive));
+                    }
+                    let inner_finally = if let StepAction::Subflow(call) = &step.action {
+                        self.cleanup(
+                            call.finally.as_ref(),
+                            &child,
+                            &at.child("module.finally"),
+                            depth,
+                            taint,
+                        )
+                    } else {
+                        cleanup_scope = Some(child);
+                        None
+                    };
+                    ActionPlan::Group {
+                        steps,
+                        outputs,
+                        inputs,
+                        output_types,
+                        inner_finally,
+                    }
+                }
                 StepAction::Domain(domain) => {
                     let contract = match domain.compile(&at) {
                         Ok(contract) => contract,
@@ -496,13 +666,25 @@ impl Compiler {
                     }
                 }
             };
+            self.classifications(step, &action, &at);
+            let finally = self.cleanup(
+                step.finally.as_ref(),
+                cleanup_scope.as_ref().unwrap_or(scope),
+                &at.child("finally"),
+                depth,
+                taint,
+            );
             plans.push(Arc::new(StepPlan {
+                precondition: step.precondition.clone(),
+                known_issue: step.known_issue.clone(),
                 id: step.id.clone(),
                 when: step.when.clone(),
                 sensitive: taint,
                 action,
+                finally,
             }));
         }
+        self.nesting -= 1;
         plans
     }
 }
@@ -538,12 +720,57 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
     for step in steps {
         let step = Arc::make_mut(step);
         let mut taint = parent || step.sensitive;
+        if let Some(precondition) = &step.precondition {
+            let mut analysis = Analysis::default();
+            let _ = analysis.condition(&precondition.condition, 0);
+            taint |= analyzed_sensitive(analysis, scope);
+        }
         if let Some(condition) = &step.when {
             let mut analysis = Analysis::default();
             let _ = analysis.condition(condition, 0);
             taint |= analyzed_sensitive(analysis, scope);
         }
+        let mut cleanup_scope = None;
         match &mut step.action {
+            ActionPlan::Assert(condition) => {
+                let mut analysis = Analysis::default();
+                let _ = analysis.condition(condition, 0);
+                taint |= analyzed_sensitive(analysis, scope);
+            }
+            ActionPlan::Group {
+                steps,
+                outputs,
+                inputs,
+                inner_finally,
+                ..
+            } => {
+                let isolated = inputs.is_some();
+                let mut child = if let Some(inputs) = inputs {
+                    let mut child = Scope::default();
+                    for input in inputs {
+                        input.sensitive |=
+                            value_sensitive(&input.value, scope) || sensitive_name(&input.name);
+                        taint |= input.sensitive;
+                        child.inputs.insert(input.name.clone(), input.sensitive);
+                    }
+                    child
+                } else {
+                    scope.clone()
+                };
+                refresh_steps(steps, &mut child, taint);
+                for (output, sensitive) in outputs {
+                    *sensitive |= taint || value_sensitive(&output.value, &child);
+                    scope
+                        .outputs
+                        .insert((step.id.clone(), output.name.clone()), *sensitive);
+                }
+                if let Some(cleanup) = inner_finally {
+                    refresh_steps(&mut cleanup.steps, &mut child, taint);
+                }
+                if !isolated {
+                    cleanup_scope = Some(child);
+                }
+            }
             ActionPlan::Domain { reads, writes, .. } => {
                 taint |= reads.values().any(|v| value_sensitive(v, scope));
                 for (name, write) in writes {
@@ -603,6 +830,23 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                 }
             }
         }
+        if let Some(cleanup) = &mut step.finally {
+            refresh_steps(
+                &mut cleanup.steps,
+                &mut cleanup_scope.unwrap_or_else(|| scope.clone()),
+                taint,
+            );
+        }
         step.sensitive = taint;
     }
+}
+
+fn static_type(value: &ValueReference, scope: &Scope) -> Option<ValueType> {
+    value.inferred_type(&scope.types).or_else(|| match value {
+        ValueReference::StepOutput { step_id, name } => scope
+            .output_types
+            .get(&(step_id.clone(), name.clone()))
+            .copied(),
+        _ => None,
+    })
 }

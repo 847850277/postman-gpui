@@ -479,4 +479,5 @@ pub(super) fn request_summary(step: &HttpStepDefinition) -> (Option<HttpMethod>,
 }
 
 #[cfg(test)]
+#[path = "model/tests.rs"]
 mod tests;

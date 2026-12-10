@@ -443,6 +443,12 @@ impl HttpInspector {
         }
         self.0.discover(value);
     }
+    /// Fail closed when a declared sensitive response value cannot be located.
+    /// Its unknown contents may also be echoed by headers or later steps, so this
+    /// run's inspector remains fully redacted rather than guessing safe fields.
+    pub fn suppress_unclassified_response(&mut self) {
+        self.0.exhausted = true;
+    }
     /// Protect an entire host-supplied string, including encoded credentials if it is a URL.
     pub fn protect(&mut self, private: &str) {
         self.0.remember_text(private);

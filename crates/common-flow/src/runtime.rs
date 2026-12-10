@@ -249,6 +249,7 @@ pub fn execute_flow(
         inputs,
         outputs: BTreeMap::new(),
         sensitive_steps: BTreeSet::new(),
+        blocked_steps: BTreeSet::new(),
         failures: vec![],
         control_sensitive: false,
         clock: environment.clock.clone(),
@@ -279,6 +280,7 @@ struct Bindings {
     // still taint a coalesce fallback. Loops restore this with their outer scope
     // before each iteration, independently of run-wide redaction patterns.
     sensitive_steps: BTreeSet<String>,
+    blocked_steps: BTreeSet<String>,
     failures: Vec<IterationFailure>,
     control_sensitive: bool,
     clock: Arc<dyn Clock>,
@@ -507,6 +509,9 @@ impl Redactor {
         result
     }
 }
+mod cleanup;
+mod outcomes;
+
 struct Runner {
     hooks: Arc<dyn RunHooks>,
     context: Bindings,
@@ -516,15 +521,20 @@ struct Runner {
     failures: Vec<IterationFailure>,
     path: Vec<IterationLocation>,
     redactor: Redactor,
+    cleanup_budgets: Vec<cleanup::Budget>,
+    outcomes: Option<OutcomeReport>,
+    blocked: usize,
+    raw_failure_count: usize,
+    failure_evidence: Vec<Option<ExpectedFailure>>,
 }
 struct ExecutionError {
-    error: Option<StepError>,
+    error: Option<Box<StepError>>,
     reason: LoopFinishReason,
 }
 impl ExecutionError {
     fn new(code: &str, message: &str, reason: LoopFinishReason) -> Self {
         Self {
-            error: Some(StepError::new(code, message)),
+            error: Some(Box::new(StepError::new(code, message))),
             reason,
         }
     }
@@ -559,18 +569,47 @@ async fn drive(
         failures: vec![],
         path: vec![],
         redactor: Redactor::default(),
+        cleanup_budgets: Vec::new(),
+        outcomes: plan.classifications.then(OutcomeReport::default),
+        blocked: 0,
+        raw_failure_count: 0,
+        failure_evidence: Vec::new(),
     };
     for value in runner.context.inputs.values() {
         runner.redactor.remember(value);
     }
-    let result = {
+    if plan.classifications {
+        runner.remember_steps(&plan.steps);
+        if let Some(cleanup) = &plan.finally {
+            runner.remember_steps(&cleanup.steps);
+        }
+        for (output, _) in &plan.outputs {
+            runner.remember_value(&output.value);
+        }
+    }
+    let scope_started = !cancel.is_cancelled();
+    let mut result = {
         let run = async {
             runner
                 .emit(FlowEvent::FlowStarted {
                     name: plan.name.clone(),
                 })
                 .await;
-            if let Err(error) = environment.hooks.on_run_start(&mut runner.resources).await {
+            let start = environment.hooks.on_run_start(&mut runner.resources);
+            let start = if plan.legacy {
+                start.await
+            } else {
+                match select(Box::pin(cancel.cancelled()), start).await {
+                    Either::Left(_) => {
+                        return Err(ExecutionError {
+                            error: None,
+                            reason: LoopFinishReason::Cancelled,
+                        })
+                    }
+                    Either::Right((result, _)) => result,
+                }
+            };
+            if let Err(error) = start {
                 runner.failure(FailureOrigin::RunStart, "$run_start", error, true);
                 return Err(ExecutionError::failed());
             }
@@ -578,8 +617,10 @@ async fn drive(
                 .sequence(&plan.steps, LoopErrorPolicy::FailFast, None)
                 .await
         };
-        if cancel.is_cancelled() {
+        if !scope_started {
             None
+        } else if !plan.legacy {
+            Some(run.await)
         } else {
             // Poll cancellation first on every resume, including after an event
             // send yielded to the consumer. Finish hooks remain outside this race.
@@ -589,10 +630,21 @@ async fn drive(
             }
         }
     };
+    if scope_started
+        && runner
+            .cleanup("$flow", plan.finally.as_ref())
+            .await
+            .is_err()
+        && result.as_ref().is_some_and(Result::is_ok)
+    {
+        result = Some(Err(ExecutionError::failed()));
+    }
     let mut outcome = match result {
+        _ if cancel.is_cancelled() => RunOutcome::Cancelled,
         None => RunOutcome::Cancelled,
         Some(Err(error)) if error.reason == LoopFinishReason::Cancelled => RunOutcome::Cancelled,
         Some(Err(_)) => RunOutcome::Failed,
+        Some(Ok(())) if runner.failures.is_empty() && runner.blocked > 0 => RunOutcome::Blocked,
         Some(Ok(())) if runner.context.legacy || runner.failures.is_empty() => {
             RunOutcome::Succeeded
         }
@@ -647,6 +699,7 @@ async fn drive(
     // Final events are emitted only after hook completion and synchronous cleanup.
     drop(std::mem::take(&mut runner.resources));
     let report = RunReport {
+        outcomes: runner.outcomes.clone(),
         outcome,
         outputs,
         failures: runner.failures.clone(),
@@ -665,7 +718,7 @@ async fn drive(
 }
 impl Runner {
     fn check_cancelled(&self) -> Result<(), ExecutionError> {
-        if self.cancellation.is_cancelled() {
+        if self.cleanup_budgets.is_empty() && self.cancellation.is_cancelled() {
             Err(ExecutionError {
                 error: None,
                 reason: LoopFinishReason::Cancelled,
@@ -688,6 +741,19 @@ impl Runner {
             .on_inspection_context(&self.context.inputs, &self.context.outputs);
     }
     fn failure(&mut self, origin: FailureOrigin, step: &str, error: StepError, sensitive: bool) {
+        self.raw_failure_count += 1;
+        self.failure_evidence
+            .push(
+                (error.kind == StepErrorKind::Assertion).then(|| ExpectedFailure {
+                    code: error.code.clone(),
+                    assertions: error.assertions.to_vec(),
+                }),
+            );
+        let origin = if self.cleanup_budgets.is_empty() {
+            origin
+        } else {
+            FailureOrigin::Cleanup
+        };
         let code = if error.code.len() <= 128
             && error
                 .code
@@ -743,13 +809,22 @@ impl Runner {
         })
     }
     async fn step(&mut self, step: &StepPlan, deadline: Option<u64>) -> Result<(), ExecutionError> {
+        self.cleanup_budget()?;
         let mut sensitive =
             !self.context.legacy && (step.sensitive || self.context.control_sensitive);
+        if let Some(precondition) = &step.precondition {
+            sensitive |= self.context.condition_sensitive(&precondition.condition);
+        }
         if let Some(when) = &step.when {
             sensitive |= !self.context.legacy && self.context.condition_sensitive(when);
         }
         sensitive |= !self.context.legacy
             && match &step.action {
+                ActionPlan::Assert(condition) => self.context.condition_sensitive(condition),
+                ActionPlan::Group { inputs, .. } => inputs.as_ref().is_some_and(|v| {
+                    v.iter()
+                        .any(|i| i.sensitive || self.context.value_sensitive(&i.value))
+                }),
                 ActionPlan::Domain { reads, .. } => reads
                     .values()
                     .any(|value| self.context.value_sensitive(value)),
@@ -761,6 +836,15 @@ impl Runner {
         if sensitive {
             self.context.sensitive_steps.insert(step.id.clone());
         }
+        if self.blocked_dependency(step) {
+            self.block(
+                step,
+                "Required output was blocked by a precondition",
+                sensitive,
+            )
+            .await;
+            return Ok(());
+        }
         if let Some(when) = &step.when {
             match when.evaluate(&self.context) {
                 Ok(false) => {
@@ -768,11 +852,13 @@ impl Runner {
                         step_id: step.id.clone(),
                     })
                     .await;
+                    self.classify(step, StepClassificationKind::Skipped, None, None)
+                        .await;
                     return Ok(());
                 }
                 Ok(true) => {}
                 Err(message) => {
-                    if self.context.legacy {
+                    if self.context.legacy || self.outcomes.is_some() {
                         self.emit(FlowEvent::StepStarted {
                             step_id: step.id.clone(),
                         })
@@ -798,24 +884,127 @@ impl Runner {
                         success: false,
                     })
                     .await;
+                    self.classify(step, StepClassificationKind::Failed, None, None)
+                        .await;
                     return Err(ExecutionError::failed());
                 }
             }
         }
+        if let Some(precondition) = &step.precondition {
+            match precondition.condition.evaluate(&self.context) {
+                Ok(false) => {
+                    self.block(step, &precondition.reason, sensitive).await;
+                    return Ok(());
+                }
+                Ok(true) => (),
+                Err(_) => {
+                    self.emit(FlowEvent::StepStarted {
+                        step_id: step.id.clone(),
+                    })
+                    .await;
+                    self.failure(
+                        FailureOrigin::Step,
+                        &step.id,
+                        StepError::new(
+                            "PreconditionEvaluation",
+                            "precondition expression could not be evaluated",
+                        ),
+                        sensitive,
+                    );
+                    self.emit(FlowEvent::StepFailed {
+                        failure: self.failures.last().unwrap().clone(),
+                    })
+                    .await;
+                    self.emit(FlowEvent::StepFinished {
+                        step_id: step.id.clone(),
+                        success: false,
+                    })
+                    .await;
+                    self.classify(step, StepClassificationKind::Failed, None, None)
+                        .await;
+                    return Err(ExecutionError::failed());
+                }
+            }
+        }
+        let failure_start = self.failures.len();
+        let blocked_start = self.blocked;
         self.emit(FlowEvent::StepStarted {
             step_id: step.id.clone(),
         })
         .await;
-        self.check_cancelled()?;
-        let result = if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
-            Err(ExecutionError::timeout())
+        let mut action_started = false;
+        let mut result = if let Err(error) = self.check_cancelled() {
+            Err(error)
+        } else if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
+            Err(if self.cleanup_budgets.is_empty() {
+                ExecutionError::timeout()
+            } else {
+                ExecutionError::new(
+                    "CleanupTimeout",
+                    "cleanup time budget exhausted",
+                    LoopFinishReason::Timeout,
+                )
+            })
         } else {
+            action_started = true;
             self.action(step, sensitive, deadline).await
         };
         if let Err(error) = &result {
             if let Some(error) = &error.error {
-                self.failure(FailureOrigin::Step, &step.id, error.clone(), sensitive);
+                self.failure(
+                    FailureOrigin::Step,
+                    &step.id,
+                    error.as_ref().clone(),
+                    sensitive,
+                );
             }
+        }
+        let body_succeeded = result.is_ok();
+        let body_end = self.failures.len();
+        let cancelled = result
+            .as_ref()
+            .is_err_and(|e| e.reason == LoopFinishReason::Cancelled);
+        let mut cleanup_failed = false;
+        if !action_started || !matches!(step.action, ActionPlan::Group { .. }) {
+            let cleanup = self.cleanup(&step.id, step.finally.as_ref()).await;
+            cleanup_failed = cleanup.is_err();
+            if result.is_ok() && cleanup.is_err() {
+                result = cleanup;
+            }
+        }
+        sensitive |= self.context.sensitive_steps.contains(&step.id)
+            || self.failures[failure_start..]
+                .iter()
+                .any(|f| f.message == "[REDACTED]")
+            || self
+                .context
+                .outputs
+                .iter()
+                .any(|((id, _), value)| id == &step.id && value.is_sensitive());
+        let expectation = if action_started && !cancelled {
+            self.expectation(step, failure_start, body_end, body_succeeded, sensitive)
+        } else {
+            None
+        };
+        if expectation
+            .as_ref()
+            .is_some_and(|e| e.outcome == ExpectationOutcome::Xfail)
+            && !cleanup_failed
+        {
+            result = Ok(());
+        }
+        let blocked = self.blocked > blocked_start;
+        if blocked {
+            self.context.blocked_steps.insert(step.id.clone());
+        }
+        if (result.is_err()
+            || blocked
+            || expectation
+                .as_ref()
+                .is_some_and(|e| e.outcome == ExpectationOutcome::Xfail))
+            && !self.context.legacy
+        {
+            self.context.outputs.retain(|(id, _), _| id != &step.id);
         }
         if result.is_err() {
             if let Some(failure) = self
@@ -828,11 +1017,27 @@ impl Runner {
                 self.emit(FlowEvent::StepFailed { failure }).await;
             }
         }
+        let descendant_failure = self.failures.len() > failure_start;
         self.emit(FlowEvent::StepFinished {
             step_id: step.id.clone(),
-            success: result.is_ok(),
+            success: result.is_ok() && !blocked && (self.outcomes.is_none() || !descendant_failure),
         })
         .await;
+        let outcome = if cancelled {
+            StepClassificationKind::Cancelled
+        } else if result.is_err() || descendant_failure {
+            StepClassificationKind::Failed
+        } else if blocked {
+            StepClassificationKind::Blocked
+        } else {
+            match expectation.as_ref().map(|e| e.outcome) {
+                Some(ExpectationOutcome::Xfail) => StepClassificationKind::Xfail,
+                Some(ExpectationOutcome::Xpass) => StepClassificationKind::Xpass,
+                Some(ExpectationOutcome::Unmatched) => StepClassificationKind::Failed,
+                None => StepClassificationKind::Passed,
+            }
+        };
+        self.classify(step, outcome, None, expectation).await;
         result
     }
     async fn action(
@@ -842,6 +1047,33 @@ impl Runner {
         deadline: Option<u64>,
     ) -> Result<(), ExecutionError> {
         match &step.action {
+            ActionPlan::Assert(condition) => {
+                let success = condition.evaluate(&self.context).map_err(|_| {
+                    ExecutionError::new(
+                        "AssertionEvaluation",
+                        "assertion expression could not be evaluated",
+                        LoopFinishReason::StepFailed,
+                    )
+                })?;
+                self.emit(FlowEvent::AssertionEvaluated {
+                    step_id: step.id.clone(),
+                    success,
+                })
+                .await;
+                if success {
+                    Ok(())
+                } else {
+                    Err(ExecutionError {
+                        error: Some(Box::new(StepError::assertion(
+                            "AssertionFailed",
+                            vec!["condition".into()],
+                            "assertion was false",
+                        ))),
+                        reason: LoopFinishReason::StepFailed,
+                    })
+                }
+            }
+            ActionPlan::Group { .. } => self.group(step, sensitive, deadline).await,
             ActionPlan::Domain {
                 reads,
                 writes,
@@ -857,7 +1089,7 @@ impl Runner {
                         value
                             .evaluate(&self.context)
                             .map_err(|message| ExecutionError {
-                                error: Some(StepError::new("UnavailableInput", message)),
+                                error: Some(Box::new(StepError::new("UnavailableInput", message))),
                                 reason: LoopFinishReason::StepFailed,
                             })?;
                     taint |= value.is_sensitive();
@@ -886,9 +1118,25 @@ impl Runner {
                         .map(|d| d.saturating_sub(self.context.clock.monotonic_ms())),
                     resources: &mut self.resources,
                     failures: &self.context.failures,
-                    run_failure_count: self.failures.len(),
+                    run_failure_count: self.raw_failure_count,
                     logs: &mut logs,
                 });
+                let cancellation = self.cancellation.clone();
+                let mut externally_cancelled = false;
+                let future: BoxFuture<'_, _> =
+                    if self.context.legacy || !self.cleanup_budgets.is_empty() {
+                        future
+                    } else {
+                        Box::pin(async {
+                            match select(Box::pin(cancellation.cancelled()), future).await {
+                                Either::Left(_) => {
+                                    externally_cancelled = true;
+                                    Err(StepError::cancelled())
+                                }
+                                Either::Right((result, _)) => result,
+                            }
+                        })
+                    };
                 let mut deadline_expired = false;
                 let result = if let Some(deadline) = deadline {
                     let sleep = self
@@ -906,8 +1154,16 @@ impl Runner {
                         Either::Right(_) => {
                             deadline_expired = true;
                             Err(StepError::new(
-                                "Timeout",
-                                "step exceeded the repeat_until deadline",
+                                if self.cleanup_budgets.is_empty() {
+                                    "Timeout"
+                                } else {
+                                    "CleanupTimeout"
+                                },
+                                if self.cleanup_budgets.is_empty() {
+                                    "step exceeded the repeat_until deadline"
+                                } else {
+                                    "cleanup time budget exhausted"
+                                },
                             ))
                         }
                     }
@@ -949,6 +1205,12 @@ impl Runner {
                     Ok(outputs) => outputs,
                     Err(error) => {
                         let cancelled = error.kind == StepErrorKind::Cancelled;
+                        if externally_cancelled {
+                            return Err(ExecutionError {
+                                error: None,
+                                reason: LoopFinishReason::Cancelled,
+                            });
+                        }
                         self.failure(
                             FailureOrigin::Step,
                             &step.id,
@@ -1041,6 +1303,7 @@ impl Runner {
                 .await;
                 let outer = self.context.clone();
                 let failure_start = self.failures.len();
+                let blocked_start = self.blocked;
                 let mut collected: BTreeMap<String, Vec<FlowValue>> =
                     collect.iter().map(|c| (c.name.clone(), vec![])).collect();
                 let mut collected_sensitive = BTreeSet::new();
@@ -1150,10 +1413,17 @@ impl Runner {
                         LoopFinishReason::MaxIterations,
                     ));
                 }
-                let reason = result
-                    .as_ref()
-                    .map_or_else(|e| e.reason, |_| LoopFinishReason::Completed);
-                if result.is_ok() {
+                let reason = result.as_ref().map_or_else(
+                    |e| e.reason,
+                    |_| {
+                        if self.blocked > blocked_start {
+                            LoopFinishReason::Blocked
+                        } else {
+                            LoopFinishReason::Completed
+                        }
+                    },
+                );
+                if result.is_ok() && self.blocked == blocked_start {
                     for collection in collect {
                         let name = collection.name.clone();
                         let values = collected.remove(&name).expect("compiled collection");
@@ -1187,10 +1457,10 @@ impl Runner {
                 if self.context.legacy {
                     if let Err(error) = &mut result {
                         if error.reason != LoopFinishReason::MaxIterations {
-                            error.error = Some(StepError::new(
+                            error.error = Some(Box::new(StepError::new(
                                 "IterationFailed",
                                 "for_each iteration failed",
-                            ));
+                            )));
                         }
                     }
                 }
@@ -1219,6 +1489,7 @@ impl Runner {
                     .min(deadline.unwrap_or(u64::MAX));
                 let outer = self.context.clone();
                 let failure_start = self.failures.len();
+                let blocked_start = self.blocked;
                 let mut locals = BTreeMap::new();
                 for c in carry {
                     let value = match c.initial.evaluate(&self.context) {
@@ -1285,12 +1556,16 @@ impl Runner {
                     if let Err(error) = body {
                         let mut error = error;
                         if self.context.legacy {
-                            error.error = Some(StepError::new(
+                            error.error = Some(Box::new(StepError::new(
                                 "IterationFailed",
                                 "repeat_until body failed",
-                            ));
+                            )));
                         }
                         result = Err(error);
+                        break;
+                    }
+                    if self.blocked > blocked_start {
+                        result = Ok(());
                         break;
                     }
                     let condition = (|| {
@@ -1397,10 +1672,22 @@ impl Runner {
                     })
                     .await;
                     let remaining = deadline.saturating_sub(self.context.clock.monotonic_ms());
-                    self.context
-                        .clock
-                        .sleep((*interval_ms).min(remaining))
-                        .await;
+                    let sleep = self.context.clock.sleep((*interval_ms).min(remaining));
+                    if self.context.legacy || !self.cleanup_budgets.is_empty() {
+                        sleep.await;
+                    } else {
+                        let cancel = self.cancellation.clone();
+                        if matches!(
+                            select(Box::pin(cancel.cancelled()), sleep).await,
+                            Either::Left(_)
+                        ) {
+                            result = Err(ExecutionError {
+                                error: None,
+                                reason: LoopFinishReason::Cancelled,
+                            });
+                            break;
+                        }
+                    }
                 }
                 self.context = outer;
                 if !self.path.is_empty() {
@@ -1408,9 +1695,16 @@ impl Runner {
                         .failures
                         .extend_from_slice(&self.failures[failure_start..]);
                 }
-                let reason = result
-                    .as_ref()
-                    .map_or_else(|e| e.reason, |_| LoopFinishReason::ConditionMet);
+                let reason = result.as_ref().map_or_else(
+                    |e| e.reason,
+                    |_| {
+                        if self.blocked > blocked_start {
+                            LoopFinishReason::Blocked
+                        } else {
+                            LoopFinishReason::ConditionMet
+                        }
+                    },
+                );
                 self.emit(FlowEvent::LoopFinished {
                     step_id: step.id.clone(),
                     total_executed: executed,

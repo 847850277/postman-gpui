@@ -525,6 +525,7 @@ pub enum LoopKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopFinishReason {
     Completed,
+    Blocked,
     ConditionMet,
     FailureCondition,
     MaxIterations,

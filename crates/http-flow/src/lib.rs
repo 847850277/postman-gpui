@@ -55,7 +55,7 @@ pub use validation::{validate_definition_name, validate_json_path, validate_resp
 /// expectation; JSONPath compilation, signing and inspection use the same v1 implementations.
 pub mod protocol {
     pub use crate::inspection::HttpInspector;
-    pub use crate::json_path::JsonPath;
+    pub use crate::json_path::{BoundedJsonPath, JsonPath};
     pub use crate::model::validate_signature_param;
     pub use crate::plan::CompiledCheck;
     pub use crate::runtime::{

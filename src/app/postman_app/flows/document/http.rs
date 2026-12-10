@@ -46,7 +46,13 @@ fn condition(value: &Value) -> Option<Value> {
 pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> {
     let mut step: Value = yaml_serde::from_str(source).ok()?;
     if version == 2 {
-        if step["kind"] != "http" || step.get("api").is_some() {
+        if step["kind"] != "http"
+            || step.get("api").is_some()
+            || step.get("query").is_some()
+            || step.get("precondition").is_some()
+            || step.get("known_issue").is_some()
+            || step["body"].get("fields").is_some()
+        {
             return None;
         }
         let mut request = step.as_object_mut()?.clone();

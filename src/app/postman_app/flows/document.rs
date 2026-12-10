@@ -1,11 +1,16 @@
 //! Authoring keeps source distinct from the HTTP form projection. Compilation and
 //! persistence always consume the complete source, never the editable subset.
+#[path = "document/http.rs"]
 mod http;
+#[path = "document/inputs.rs"]
 mod inputs;
 #[cfg(test)]
+#[path = "document/review_tests.rs"]
 mod review_tests;
+#[path = "document/syntax.rs"]
 mod syntax;
 #[cfg(test)]
+#[path = "document/tests.rs"]
 mod tests;
 
 use super::model::{request_summary, StepEdit};
@@ -126,7 +131,8 @@ impl Snapshot {
             } else {
                 node.get("request").map_or("", |n| n.field("kind"))
             };
-            let projected = (!root.is_shared()
+            let projected = (node.get("finally").is_none()
+                && !root.is_shared()
                 && !flow.is_shared()
                 && !steps.is_shared()
                 && !node.has_anchor())
@@ -141,7 +147,8 @@ impl Snapshot {
                             "sql" | "sql_transaction" => {
                                 format!("{} · Readonly YAML", kind.replace('_', " ").to_uppercase())
                             }
-                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome" => {
+                            "http" | "api" | "for_each" | "repeat_until" | "iteration_outcome"
+                            | "group" | "assert" => {
                                 format!("{} · Readonly YAML", kind.replace('_', " "))
                             }
                             _ => format!("Unknown kind: {kind} · Check and Run blocked"),
@@ -207,6 +214,35 @@ impl Snapshot {
             multi::parse_document(&raw.source)?.compile(options)
         } else {
             multi::Document::V1(self.http.clone()).compile(options)
+        }
+    }
+    pub fn compile_at(
+        &self,
+        options: &multi::CompileOptions,
+        path: Option<&std::path::Path>,
+    ) -> Result<multi::CompiledFlow, multi::FlowProblem> {
+        let Some(path) = path else {
+            return self.compile(options);
+        };
+        let root = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let workspace = multi::ModuleWorkspace::new(root).map_err(|_| multi::FlowDiagnostic {
+            code: "ModuleWorkspace".into(),
+            location: multi::FlowDiagnosticLocation {
+                field: "imports".into(),
+                ..Default::default()
+            },
+            message: "Cannot open the flow workspace".into(),
+            hint: "Save the flow beneath an accessible workspace directory.".into(),
+        })?;
+        if let Some(raw) = &self.raw {
+            multi::parse_document(&raw.source)?.compile_with_resolver(
+                options,
+                &workspace,
+                path.file_name().and_then(|s| s.to_str()),
+                Default::default(),
+            )
+        } else {
+            self.compile(options)
         }
     }
     pub fn summary(&self) -> Result<multi::FlowSummary, multi::FlowProblem> {

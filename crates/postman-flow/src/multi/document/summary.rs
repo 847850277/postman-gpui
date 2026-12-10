@@ -10,6 +10,8 @@ pub struct FlowSummary {
     pub inputs: Vec<InputSummary>,
     pub steps: Vec<StepSummary>,
     pub outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<StepSummary>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
@@ -30,6 +32,8 @@ pub struct StepSummary {
     pub checks: usize,
     pub exports: Vec<String>,
     pub steps: Vec<StepSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cleanup: Vec<StepSummary>,
 }
 impl Document {
     pub fn schema_version(&self) -> u64 {
@@ -43,6 +47,7 @@ impl Document {
         match self {
             #[cfg(feature = "http")]
             Self::V1(d) => FlowSummary {
+                cleanup: vec![],
                 schema_version: 1,
                 name: d.flow.name.clone(),
                 step_count: d.flow.steps.len(),
@@ -62,6 +67,10 @@ impl Document {
             Self::V2(d) => {
                 let flow = &d.source.flow;
                 FlowSummary {
+                    cleanup: flow
+                        .finally
+                        .as_ref()
+                        .map_or_else(Vec::new, |c| c.steps.iter().map(step).collect()),
                     schema_version: 2,
                     name: flow.name.clone(),
                     step_count: flow.steps.len(),
@@ -86,6 +95,37 @@ impl Document {
 fn step(s: &Step) -> StepSummary {
     let mut nested = vec![];
     let (kind, checks, exports) = match &s.action {
+        Action::Subflow { resolved, .. } => {
+            if let Some(doc) = resolved {
+                nested = doc.source.flow.steps.iter().map(step).collect();
+                fn qualify(summary: &mut StepSummary, prefix: &str) {
+                    summary.id = format!("{prefix}::{}", summary.id);
+                    for child in summary.steps.iter_mut().chain(summary.cleanup.iter_mut()) {
+                        qualify(child, prefix);
+                    }
+                }
+                for child in &mut nested {
+                    qualify(child, &s.id);
+                }
+            }
+            (
+                "subflow",
+                0,
+                resolved.as_ref().map_or_else(Vec::new, |d| {
+                    d.source
+                        .flow
+                        .outputs
+                        .iter()
+                        .map(|o| o.name.clone())
+                        .collect()
+                }),
+            )
+        }
+        Action::Assert { .. } => ("assert", 1, vec![]),
+        Action::Group { steps, exports } => {
+            nested = steps.iter().map(step).collect();
+            ("group", 0, exports.iter().map(|e| e.name.clone()).collect())
+        }
         #[cfg(feature = "http")]
         Action::Http(h) => h.inspection(),
         #[cfg(feature = "sql")]
@@ -118,10 +158,14 @@ fn step(s: &Step) -> StepSummary {
         }
     };
     StepSummary {
+        cleanup: s
+            .finally
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.steps.iter().map(step).collect()),
         id: s.id.clone(),
         name: s.name.as_ref().unwrap_or(&s.id).clone(),
         request_kind: kind.into(),
-        conditional: s.when.is_some(),
+        conditional: s.when.is_some() || s.precondition.is_some(),
         checks,
         exports,
         steps: nested,
@@ -148,6 +192,7 @@ fn legacy(s: &http_flow::HttpStepDefinition) -> StepSummary {
         _ => (vec![], s.exports.iter().map(|e| e.name.clone()).collect()),
     };
     StepSummary {
+        cleanup: vec![],
         id: s.id.clone(),
         name: s.name.clone(),
         request_kind: kind.into(),

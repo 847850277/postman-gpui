@@ -10,10 +10,12 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone)]
 pub struct FlowPlan {
     pub(crate) legacy: bool,
+    pub(crate) classifications: bool,
     pub(crate) name: String,
     pub(crate) inputs: Vec<FlowInputSpec>,
     pub(crate) steps: Vec<Arc<StepPlan>>,
     pub(crate) outputs: Vec<(FlowOutputSpec, bool)>,
+    pub(crate) finally: Option<CleanupPlan>,
 }
 impl FlowPlan {
     pub fn name(&self) -> &str {
@@ -37,13 +39,30 @@ impl FlowPlan {
 }
 #[derive(Clone)]
 pub(crate) struct StepPlan {
+    pub precondition: Option<Precondition>,
+    pub known_issue: Option<KnownIssue>,
     pub id: String,
     pub when: Option<ConditionExpr>,
     pub sensitive: bool,
     pub action: ActionPlan,
+    pub finally: Option<CleanupPlan>,
+}
+#[derive(Clone)]
+pub(crate) struct CleanupPlan {
+    pub steps: Vec<Arc<StepPlan>>,
+    pub timeout_ms: u64,
+    pub max_steps: usize,
 }
 #[derive(Clone)]
 pub(crate) enum ActionPlan {
+    Assert(ConditionExpr),
+    Group {
+        inputs: Option<Vec<TypedBinding>>,
+        inner_finally: Option<CleanupPlan>,
+        output_types: BTreeMap<String, ValueType>,
+        steps: Vec<Arc<StepPlan>>,
+        outputs: Vec<(FlowOutputSpec, bool)>,
+    },
     Domain {
         reads: Reads,
         writes: Writes,

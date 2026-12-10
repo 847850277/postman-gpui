@@ -1,0 +1,26 @@
+schema_version: 2
+flow:
+  name: Pure collection assertions
+  inputs:
+    - name: payload
+      default: {items: [{id: 7}, null], title: "aé👩‍💻"}
+  steps:
+    - id: source
+      kind: group
+      steps:
+        - id: shape
+          kind: assert
+          condition: {gt: [{len: {get: {value: {input: payload}, path: [items]}}}, {literal: 0}]}
+      exports:
+        - {name: data, value: {input: payload}}
+    - id: invariant
+      kind: assert
+      condition:
+        eq:
+          - {get: {value: {step: source, output: data}, path: [items, 0, id]}}
+          - {literal: 7}
+      finally:
+        steps:
+          - {id: clean, kind: assert, condition: {eq: [{literal: true}, {literal: true}]}}
+  outputs:
+    - {name: count, value: {len: {get: {value: {input: payload}, path: [items]}}}}

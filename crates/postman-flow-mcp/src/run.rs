@@ -8,17 +8,41 @@ use tokio::time::{timeout, Instant};
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunFlowOutput {
     pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub outcomes: Option<kernel::OutcomeReport>,
     pub schema_version: u64,
     pub flow_name: String,
     pub steps: Vec<RunStep>,
     pub outputs: BTreeMap<String, Value>,
     pub redacted_outputs: Vec<String>,
     pub diagnostics: Vec<FlowDiagnostic>,
+    pub cleanup: Vec<RunCleanup>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    groups: Vec<String>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    sources: BTreeMap<String, multi::SourceLocation>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RunStep {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Value>")]
+    pub classification: Option<kernel::StepClassification>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<multi::SourceLocation>,
     pub id: String,
     pub outcome: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunCleanup {
+    pub step_id: String,
+    pub group_path: Vec<String>,
+    pub success: bool,
+    pub failure_count: usize,
 }
 
 impl FlowMcpServer {
@@ -36,9 +60,12 @@ impl FlowMcpServer {
     ) -> Result<RunFlowOutput, String> {
         let policy = self.execution_policy()?;
         let deadline = Instant::now() + Duration::from_millis(policy.budgets.run_timeout_ms);
+        let file = args.source.path.clone();
         let doc = multi::parse_document(&self.source(args.source)?).map_err(|p| details(&p))?;
         let schema_version = doc.schema_version();
-        let compiled = doc.compile(&self.options).map_err(|p| details(&p))?;
+        let compiled = self
+            .compile(doc, file.as_deref())
+            .map_err(|p| details(&p))?;
         let mut session = multi::MultiSession {
             sql: Some(policy.sql.clone()),
             ..Default::default()
@@ -57,12 +84,20 @@ impl FlowMcpServer {
         let transport = PolicyHttpTransport::new(inner, policy.clone());
         let mut out = RunFlowOutput {
             schema_version,
+            outcomes: None,
             flow_name: compiled.name().into(),
             outcome: "failed".into(),
             steps: vec![],
             outputs: BTreeMap::new(),
             redacted_outputs: vec![],
             diagnostics: vec![],
+            cleanup: vec![],
+            groups: vec![],
+            sources: compiled
+                .steps()
+                .iter()
+                .filter_map(|(id, s)| s.source.clone().map(|s| (id.clone(), s)))
+                .collect(),
         };
         let mut stream = multi::execute_document(compiled, transport, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles")?;
@@ -108,10 +143,25 @@ impl FlowMcpServer {
             }
             // Poll finish hooks for transaction rollback. Dropping a still-dirty
             // stream also discards its leases and the pending transport future.
-            let _ = timeout(Duration::from_millis(250), async {
-                while stream.next().await.is_some() {}
-            })
+            let drained = timeout(
+                Duration::from_millis(policy.budgets.cleanup_timeout_ms),
+                async {
+                    while let Some(event) = stream.next().await {
+                        if let Ok(event) = event {
+                            out.observe(event, &stream, policy);
+                        }
+                    }
+                },
+            )
             .await;
+            if drained.is_err() {
+                out.failure(
+                    "HostCleanupTimeout",
+                    None,
+                    "Cleanup exceeded the host budget",
+                    "Inspect cleanup results; synchronous resource guards remain active.",
+                );
+            }
             out.outcome = "timed_out".into();
             out.failure(
                 "RunTimeout",
@@ -137,7 +187,25 @@ impl RunFlowOutput {
         };
         redact(&mut self.flow_name);
         for step in &mut self.steps {
+            if let Some(c) = &mut step.classification {
+                c.redact_labels(redact);
+            }
+            if let Some(source) = &mut step.source {
+                source.redact_labels(redact);
+            }
             redact(&mut step.id);
+            step.group_path.iter_mut().for_each(&redact);
+        }
+        if let Some(outcomes) = &mut self.outcomes {
+            for c in &mut outcomes.steps {
+                c.redact_labels(redact);
+            }
+        }
+        self.sources.clear();
+        self.groups.clear();
+        for cleanup in &mut self.cleanup {
+            redact(&mut cleanup.step_id);
+            cleanup.group_path.iter_mut().for_each(&redact);
         }
         for d in &mut self.diagnostics {
             if let Some(id) = &mut d.location.step_id {
@@ -174,8 +242,11 @@ impl RunFlowOutput {
     }
     fn step(&mut self, id: String, outcome: &str) {
         self.steps.push(RunStep {
+            classification: None,
+            source: self.sources.get(&id).cloned(),
             id,
             outcome: outcome.into(),
+            group_path: self.groups.clone(),
         });
     }
     fn output(&mut self, name: String, value: Value, sensitive: bool) {
@@ -195,6 +266,31 @@ impl RunFlowOutput {
         use kernel::FlowEvent as K;
         use multi::MultiEvent::{Http, Kernel};
         match event {
+            Kernel(K::StepClassified { classification }) => {
+                if let Some(step) = self
+                    .steps
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.id == classification.step_id)
+                {
+                    step.outcome = classification.outcome.as_str().into();
+                    step.classification = Some(*classification);
+                }
+            }
+            Kernel(K::GroupStarted { step_id }) => self.groups.push(step_id),
+            Kernel(K::GroupFinished { .. }) => {
+                self.groups.pop();
+            }
+            Kernel(K::CleanupFinished {
+                step_id,
+                success,
+                failure_count,
+            }) => self.cleanup.push(RunCleanup {
+                step_id,
+                group_path: self.groups.clone(),
+                success,
+                failure_count,
+            }),
             Kernel(K::StepFinished { step_id, success }) => {
                 self.step(step_id, if success { "succeeded" } else { "failed" })
             }
@@ -217,11 +313,13 @@ impl RunFlowOutput {
             Kernel(K::FlowFinished { report }) => {
                 self.outcome = match report.outcome {
                     kernel::RunOutcome::Succeeded => "succeeded",
+                    kernel::RunOutcome::Blocked => "blocked",
                     kernel::RunOutcome::Failed => "failed",
                     kernel::RunOutcome::CompletedWithErrors => "completed_with_errors",
                     kernel::RunOutcome::Cancelled => "cancelled",
                 }
                 .into();
+                self.outcomes = report.outcomes;
                 for f in report.failures {
                     self.failure(
                         &f.code,
