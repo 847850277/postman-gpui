@@ -14,7 +14,7 @@ fn main() {
         source.push_str(&module(name, &format!("execution/{name}.rs")));
     }
     source.push_str("use model::{Run,Status}; use message::Message; use tokio::sync::{mpsc,oneshot};\nmod tests {\nuse super::*; use postman_flow::{multi::MultiSession,parse_flow_yaml,FlowDocument}; use postman_http::{HttpResponse,HttpError}; use std::time::Duration;\n");
-    for name in ["support", "worker", "multi"] {
+    for name in ["support", "worker", "multi", "results"] {
         source.push_str(&module(name, &format!("execution/tests/{name}.rs")));
     }
     source.push_str("use support::*;\n} } }\n");

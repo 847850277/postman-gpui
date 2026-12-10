@@ -2,30 +2,6 @@ use super::*;
 use postman_flow::FlowEvent;
 use std::sync::atomic::Ordering;
 
-fn polling(interval: u64) -> FlowDocument {
-    parse_flow_yaml(&format!(
-        r#"
-schema_version: 1
-flow:
-  name: polling
-  steps:
-    - id: poll
-      kind: repeat_until
-      max_iterations: 2
-      interval_ms: {interval}
-      timeout_ms: 60000
-      until: {{ eq: [{{ literal: false }}, {{ literal: true }}] }}
-      steps:
-        - id: fetch
-          request:
-            kind: http
-            method: GET
-            url: {{ literal: "http://localhost/poll" }}
-"#
-    ))
-    .unwrap()
-}
-
 #[tokio::test]
 async fn cancellation_drops_the_active_request_before_ack_and_prevents_later_steps() {
     let document = document("http://localhost/test");

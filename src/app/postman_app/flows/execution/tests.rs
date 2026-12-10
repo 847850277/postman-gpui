@@ -603,5 +603,6 @@ fn invalid_runtime_json_is_not_a_stale_default_and_does_not_fail_document_check(
 mod support;
 use support::*;
 mod multi;
+mod native_results;
 mod results;
 mod worker;

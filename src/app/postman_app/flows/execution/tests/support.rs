@@ -38,6 +38,30 @@ flow:
     ))
     .unwrap()
 }
+pub(super) fn polling(interval: u64) -> FlowDocument {
+    parse_flow_yaml(&format!(
+        r#"
+schema_version: 1
+flow:
+  name: polling
+  steps:
+    - id: poll
+      kind: repeat_until
+      max_iterations: 2
+      interval_ms: {interval}
+      timeout_ms: 60000
+      until: {{ eq: [{{ literal: false }}, {{ literal: true }}] }}
+      steps:
+        - id: fetch
+          request:
+            kind: http
+            method: GET
+            url: {{ literal: "http://localhost/poll" }}
+"#
+    ))
+    .unwrap()
+}
+
 pub(super) fn plan(document: &FlowDocument) -> CompiledFlow {
     Document::V1(document.clone())
         .compile(&Default::default())
