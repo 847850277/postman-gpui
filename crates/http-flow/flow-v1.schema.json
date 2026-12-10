@@ -27,7 +27,7 @@
     "editor": { "$ref": "#/$defs/editor" }
   },
   "allOf": [{
-    "if": { "not": { "required": ["includes"] } },
+    "if": { "properties": { "includes": { "type": "array", "maxItems": 0 } } },
     "then": { "properties": { "flow": { "required": ["steps"], "properties": { "steps": { "minItems": 1 } } } } }
   }],
   "$defs": {

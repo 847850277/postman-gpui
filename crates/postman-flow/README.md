@@ -374,15 +374,22 @@ Draft 2020-12 `oneOf` editor schema for **both v1 and v2**, selected by `schema_
 The v1 branch preserves the pure HTTP protocol; the v2 branch includes HTTP, SQL,
 datasources, includes and typed expressions such as `get`, `merge`, `filter` and `map`.
 Rust callers can access this union through `postman_flow::VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
+All definitions live at the document root under `v1_` / `v2_` names, and all
+references resolve from that root, including in `yaml-language-server` 1.19.2.
+The branches contain no nested `$schema`, `$id` or `$defs` resources.
 
 `postman_flow::FLOW_DOCUMENT_SCHEMA_JSON` remains the pure v1 HTTP re-export from
 [`http-flow/flow-v1.schema.json`](../http-flow/flow-v1.schema.json).
 `multi_flow_schema_json(DomainSet::ALL)` generates the v2 schema for all compiled domains;
 other domain selections restrict it accordingly. The MCP server's `get_dsl_schema`
-defaults to this dynamic v2 schema and also accepts `schema_version: 1` for pure HTTP v1.
+defaults to this dynamic v2 schema. It accepts `schema_version: 1` for pure HTTP v1
+only when the server enables HTTP and the request selects HTTP alone. For v1,
+omitting `domains` selects HTTP; an explicit selection must be `["http"]`.
+Other selections or a SQL-only server (`--domains sql`) reject the v1 request.
 It does not return the editor union for a version-specific request.
 
-Contract tests compare both embedded branches with their authoritative schemas and
+Contract tests restore each branch's standalone definition names and metadata,
+compare it strictly with its authoritative schema, and
 validate every shipped v1/v2 document. When changing the v2 generator, synchronize
 the v2 branch here too. The checked-in schema uses the 64-bit `usize` maximum for
 `max_items`; a runtime schema uses its host's maximum. The drift test permits only

@@ -48,11 +48,15 @@ an HTTP copy of the loop engine.
 [`flow-v1.schema.json`](flow-v1.schema.json) and `http_flow::FLOW_DOCUMENT_SCHEMA_JSON`
 remain pure HTTP v1 schemas. The facade's existing
 [`postman-flow/flow-v1.schema.json`](../postman-flow/flow-v1.schema.json) URL now serves
-a Draft 2020-12 v1/v2 union for editors; its complete v1 branch is checked against
-this file. The facade still reexports the pure v1 constant under the original name,
+a Draft 2020-12 v1/v2 union for editors; its v1 branch is checked against this file
+after restoring the standalone definition names. The facade still reexports the
+pure v1 constant under the original name,
 and exposes the editor union as `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
 The MCP server defaults to a dynamic v2 schema with the selected domains, while
-`get_dsl_schema(schema_version: 1)` returns this pure v1 schema. V2-only expressions
+`get_dsl_schema(schema_version: 1)` returns this pure v1 schema only if the server
+enables HTTP and the request selects HTTP alone (`domains: ["http"]`, also the v1
+default when omitted). Otherwise the request is rejected, including on a
+`--domains sql` server. V2-only expressions
 and SQL steps remain invalid in v1. See [`postman-flow/README.md`](../postman-flow/README.md)
 for both protocols and examples.
 

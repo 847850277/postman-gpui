@@ -349,7 +349,9 @@ Schema，按 `schema_version` 精确选择 v1 或 v2；两种文档可沿用同�
 规范化 YAML 创建能力。Agent 提交结构化 JSON 文档，服务端编译通过后才写入文件，并将全部文件访问
 限制在配置的工作目录中。执行默认关闭；宿主同时配置 `--enable-run` 与 `--policy` 后可使用
 `run_flow`，HTTP 和 SQL 执行受宿主策略约束。
-`get_dsl_schema` 默认返回按所选领域生成的动态 v2 Schema；传入 `schema_version: 1` 则返回纯 HTTP v1 Schema。
+`get_dsl_schema` 默认返回按所选领域生成的动态 v2 Schema。传入 `schema_version: 1` 时，只有服务端
+启用了 HTTP 域且本次请求仅选择 HTTP，才返回纯 HTTP v1 Schema；v1 请求省略 `domains` 时默认选择
+HTTP，显式指定时须为 `["http"]`。其他领域选择或仅启用 SQL 的服务端（`--domains sql`）都会拒绝 v1 请求。
 
 ```bash
 cargo run --locked -p postman-flow-mcp -- --root /absolute/path/to/flow-project

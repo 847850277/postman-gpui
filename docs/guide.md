@@ -486,7 +486,10 @@ the server compiles them before writing and confines file access to the configur
 Execution is disabled by default. Hosts can enable `run_flow` with both `--enable-run`
 and `--policy`; HTTP and SQL execution then follows the configured host policy.
 `get_dsl_schema` returns a dynamic v2 schema by default, restricted to the selected
-domains; `schema_version: 1` requests the pure HTTP v1 schema.
+domains. `schema_version: 1` returns the pure HTTP v1 schema only when HTTP is
+enabled on the server and the request selects HTTP alone (`domains: ["http"]`,
+also the v1 default when omitted). Other selections and SQL-only servers
+(`--domains sql`) reject the v1 request.
 
 ```bash
 cargo run --locked -p postman-flow-mcp -- --root /absolute/path/to/flow-project
