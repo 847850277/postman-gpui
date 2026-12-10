@@ -239,6 +239,62 @@ async fn target_guards_run_before_each_exchange_and_clamp_request_options() {
 }
 
 #[tokio::test]
+async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(temp.path(), &json!({}));
+    let mut doc = draft(json!([{"id":"state","kind":"iteration_outcome"}]));
+    doc["flow"]["inputs"] = json!([{"name":"private","sensitive":true,"default":{"public":false,"value":"SYNTHETIC_SECRET_289"}}]);
+    doc["flow"]["outputs"] = json!([
+        {"name":"selected","value":{"get":{"value":{"literal":{"items":[null,42]}},"path":["items",1]}}},
+        {"name":"private_field","value":{"get":{"value":{"input":"private"},"path":["public"]}}}
+    ]);
+    let checked = server
+        .validate_flow(Parameters(FlowSource {
+            yaml: Some(doc.to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(checked.valid);
+    let mock = Script::default();
+    let result = server
+        .run_with_transport(
+            args(json!({"yaml":checked.canonical_yaml.unwrap()})),
+            mock.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["selected"], 42);
+    assert_eq!(result.outputs["private_field"], "[REDACTED]");
+    assert!(result.redacted_outputs.contains(&"private_field".into()));
+    assert_eq!(mock.calls(), 0);
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("SYNTHETIC_SECRET_289"));
+    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!([-1]);
+    let invalid = server
+        .validate_flow(Parameters(FlowSource {
+            yaml: Some(doc.to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(!invalid.valid);
+    assert_eq!(invalid.diagnostics[0].code, "InvalidGetPath");
+    assert!(invalid.diagnostics[0]
+        .location
+        .field
+        .ends_with("get.path[0]"));
+    assert!(server
+        .run_with_transport(args(json!({"yaml":doc.to_string()})), mock.clone())
+        .await
+        .unwrap_err()
+        .contains("InvalidGetPath"));
+    assert_eq!(mock.calls(), 0);
+}
+
+#[tokio::test]
 async fn compiled_cross_domain_flow_returns_public_values_and_redacts_echoed_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("private-db.sqlite");

@@ -168,6 +168,50 @@ fn prefix_rewrites_local_references_calc_collect_carry_and_layout_only() {
 }
 
 #[test]
+fn prefix_rewrites_nested_get_sources_and_defaults_without_touching_path_keys_or_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let expr = json!({"get":{
+        "value":{"object":{
+            "step":{"step":"local","output":"failure_count"},
+            "output":{"get":{"value":{"array":[{"step":"local","output":"has_failure"}]},"path":[0]}},
+            "literal":{"literal":{"step":"local","output":"failure_count"}}
+        }},
+        "path":["local.failure_count","step","output","a.b/c","0",0],
+        "default":{"get":{"value":{"step":"local","output":"failures"},"path":[],
+            "default":{"object":{"local":{"step":"local","output":"failure_count"}}}}}
+    }});
+    write(
+        dir.path(),
+        "part.yml",
+        json!({"flow":{"steps":[step("local")],"outputs":[{"name":"result","value":expr}]}}),
+    );
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    let v = value(&merged);
+    let out = &v["flow"]["outputs"][0]["value"]["get"];
+    assert_eq!(out["value"]["object"]["step"]["step"], "p_local");
+    assert_eq!(
+        out["value"]["object"]["output"]["get"]["value"]["array"][0]["step"],
+        "p_local"
+    );
+    assert_eq!(
+        out["value"]["object"]["literal"],
+        expr["get"]["value"]["object"]["literal"]
+    );
+    assert_eq!(out["path"], expr["get"]["path"]);
+    assert_eq!(out["default"]["get"]["value"]["step"], "p_local");
+    assert_eq!(
+        out["default"]["get"]["default"]["object"]["local"]["step"],
+        "p_local"
+    );
+    compile(&merged);
+}
+
+#[test]
 fn nested_prefixes_compose_and_calculations_handle_hyphens_and_backticks() {
     let dir = tempfile::tempdir().unwrap();
     write(

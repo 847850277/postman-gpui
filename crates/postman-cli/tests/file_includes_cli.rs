@@ -99,6 +99,40 @@ fn check_run_and_print_merged_share_compilation_and_redaction() {
 }
 
 #[test]
+fn get_check_and_run_share_schema_errors_types_and_sensitive_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc = json!({"schema_version":2,"flow":{"name":"get fields",
+        "inputs":[{"name":"private","default":{"public":false,"value":"SYNTHETIC_SECRET_289"},"sensitive":true}],
+        "steps":[{"id":"state","kind":"iteration_outcome"}],
+        "outputs":[
+            {"name":"selected","value":{"get":{"value":{"literal":{"items":[null,true,42]}},"path":["items",2]}}},
+            {"name":"private_field","value":{"get":{"value":{"input":"private"},"path":["public"]}}}
+        ]
+    }});
+    write(dir.path(), "get.flow.yml", doc.clone());
+    success(&command(dir.path(), "check", "get.flow.yml", &["--json"]));
+    let result = command(dir.path(), "run", "get.flow.yml", &["--json"]);
+    success(&result);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["files"][0]["report"]["outputs"]["selected"], 42);
+    assert_eq!(
+        report["files"][0]["report"]["outputs"]["private_field"],
+        "[REDACTED]"
+    );
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_289"));
+    doc["flow"]["outputs"][0]["value"]["get"]["path"] = json!([-1]);
+    write(dir.path(), "get.flow.yml", doc);
+    for action in ["check", "run"] {
+        let result = command(dir.path(), action, "get.flow.yml", &["--json"]);
+        assert!(!result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        assert!(text.contains("InvalidGetPath"));
+        assert!(text.contains("get.path[0]"));
+        assert!(!text.contains("SYNTHETIC_SECRET_289"));
+    }
+}
+
+#[test]
 fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());

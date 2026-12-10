@@ -208,6 +208,10 @@ pub(super) fn diagnostic(code: &str, at: &FlowDiagnosticLocation) -> FlowDiagnos
             "Invalid value expression",
             "Use a literal, a valid typed value, an in-scope reference or a supported expression.",
         ),
+        "InvalidGetPath" => (
+            "Invalid get path",
+            "Use a static array of string object keys or nonnegative integer array indices.",
+        ),
         "InvalidCondition" => (
             "Invalid condition",
             "Use a comparison with two expressions or combine conditions with and, or or not.",
@@ -289,6 +293,9 @@ pub(super) fn schema_error(
     // Only extract identifier-shaped field names from serde's known diagnostics.
     let mut at = at.clone();
     let mut code = default;
+    if let Some(path) = error.strip_prefix("invalid get path at ") {
+        return diagnostic("InvalidGetPath", &at.child(&safe_path(path)));
+    }
     for (prefix, category) in [
         ("unknown field `", "UnknownField"),
         ("missing field `", "MissingField"),

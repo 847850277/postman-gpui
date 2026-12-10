@@ -21,7 +21,7 @@ and returns either `Diagnostic { code, location, message, hint }` values or a
 - `Writes`: exported names and sensitivity flags.
 - An immutable, owned `StepExecutor` snapshot, with async execution.
 
-The host validates every AST branch, including unused coalesce/boolean branches,
+The host validates every AST branch, including unused get defaults and coalesce/boolean branches,
 against declared inputs and earlier, in-scope exports. The executor receives only
 declared bindings, iteration failures, its run's typed resource bag, and
 a buffered logging API. Returned keys must exactly match `Writes`. Domain
@@ -37,6 +37,15 @@ lazy catalog-like parameters without adding another expression evaluator.
 in the caller scope, while its inner expression sees only those parameters and
 built-ins. `StepContext::remaining_ms` exposes the enclosing deadline and
 `redact` sanitizes diagnostics with the current scope.
+
+`ValueReference::get(value, path, default)` reads any typed expression through
+static `ValuePathSegment::Key(String)` / `Index(u64)` segments. Empty paths return
+the original value. Missing keys and out-of-bounds indices alone use the optional
+lazy default; type mismatches fail and present nulls remain null. Selection never
+serializes the value, preserving exact native types and monotonic sensitivity,
+including source siblings and unused default branches. Both expressions share
+the existing depth and scope checks. The v2 document facade exposes this as `get`;
+the v1 wire language is unchanged.
 
 `RunHooks::on_inspection_context` receives borrowed, raw lexical bindings before
 domain execution and value events. An authorized host can build its existing

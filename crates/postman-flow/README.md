@@ -90,6 +90,7 @@ For authoring tools, `Document::summary()` reports the version, inputs, ordered 
 | Typed value | `{typed: {sensitive: false, value: {type: decimal, value: {coefficient: '123450', scale: 4}}}}` supplies exact Decimal 12.3450. Input defaults and v2 CLI overrides accept the same wrapper. |
 | Reference | `{input: customer}`, `{step: lookup, output: id}` or `{output: {step: lookup, name: id}}`. The step reference accepts either `name` or `output`. |
 | Composition | `coalesce` selects the first available expression, including a resolved null. `concat` joins an expression list, `string` converts one expression, and `array` and `object` construct typed collections. |
+| Field access (v2) | `{get: {value: {step: cart, output: data}, path: [items, 0, skuId]}}` reads a typed object/array path. An optional `default` expression handles missing keys or out-of-bounds indices. |
 | Calculation | `{calc: "round(window.max_price / window.current_price, 4)"}` uses the kernel's exact Decimal evaluator and default decimal context. Referenced operands must be Int or Decimal. |
 | Condition | `{gt: [{calc: "round(window.max_price / window.current_price, 4)"}, {calc: "1.02"}]}`. Other operators include `eq`, `ne`, `gte`, `lt`, `lte`, `in`, `and`, `or` and `not`. |
 | Iteration failures | `{iteration_failures: true}` returns the current iteration's sanitized failure array. It can be used in output expressions, guards, JSON bodies and SQL assertions. |
@@ -101,6 +102,52 @@ JSONPath assertions compare numeric JSON values with Int or Decimal expectations
 `sql` accepts named or positional parameter expressions, assertions, projections and column types. `sql_transaction` provides explicit begin, commit and rollback actions. A query enlists by naming its transaction. Every document datasource declares a dialect, an optional write policy and sensitivity. Connection details come from the session. [SQL domain reference](../sql-flow/README.md)
 
 `for_each` declares `items`, `as`, optional `index_as`, an explicit iteration bound, child steps and optional collection exports. `repeat_until` declares its bound, interval, timeout and condition, and can carry a child output into the next iteration. Loops can nest three levels. Each step accepts a `when` guard. With `on_error: continue`, later steps can record business progress for an item whose earlier step failed. `iteration_outcome` exposes `has_failure`, `failure_count`, the most recent `failed_step`, `failure_code` and `failure_message`, and the complete `failures` array. The three detail fields are null before a failure. Bind the scalar fields as SQL parameters. The terminal report retains every failure and its zero-based iteration path.
+
+### Reading JSON fields with `get` (v2)
+
+```yaml
+get:
+  value: {input: order_defaults}
+  path: [delivery, addressId]
+  default: {literal: null}
+```
+
+`value` accepts any v2 value expression. `path` is a static array: strings name
+object keys and nonnegative integers (through `u64::MAX`) address array elements
+from zero. `"0"` and `0` are distinct; keys containing `.` or `/` are read verbatim.
+An empty path returns the original value. Selection preserves Int (including
+large integers), Decimal, Bool, Null and compound values without a JSON/text
+conversion. HTTP encoding and SQL parameter constraints still apply at their
+respective boundaries.
+
+A missing key or out-of-bounds index fails unless `default` is supplied. Only
+then is the default evaluated. A present null remains null. A type mismatch
+(including traversing through null) always fails; the default does not catch
+it. A default null must be written as `{literal: null}`. `coalesce` still selects
+the first available value, including null.
+
+The compiler validates both `value` and `default`, including unused branches,
+API parameter scopes and empty loop bodies. Both count toward the existing
+64-level expression nesting limit. Static include prefixes rewrite step
+references inside either expression, preserving object keys, path segments and
+literals. `get` propagates sensitivity conservatively from the source and the
+default, even when a sensitive sibling is not selected or the default is unused.
+Errors identify the read binding, nested expression, static path and expected /
+actual types without printing runtime values. Loop failures retain the input
+iteration index. Failed HTTP body or SQL parameter expressions prevent that
+operation from executing.
+
+This syntax is available throughout the shared **v2** expressions used by CLI,
+MCP and the desktop YAML editor, including API bindings, requests, conditions,
+loop inputs, SQL parameters and flow outputs. The v1 DSL/schema are unchanged
+and do not accept `get`; v1 response exports continue to use JSONPath. Pure
+`map` / `filter` expressions and their shared operation/result-size budgets
+remain part of the separate array-transformation enhancement.
+
+The [cart example](examples/multi_domain/json_get.flow.yaml) reads a cart response
+and constructs an order through API bindings. It uses a fixture hostname;
+[the offline test](tests/get_expression.rs) supplies the response and verifies
+the exact order JSON and two HTTP requests.
 
 ### Reference flows
 

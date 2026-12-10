@@ -121,6 +121,7 @@ fn shared_examples_keep_all_steps_after_http_edits() {
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/api_db_verification.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/binance_price_monitor.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/controlled_batch_renewal.flow.yaml"),
+        include_str!("../../../../../crates/postman-flow/examples/multi_domain/json_get.flow.yaml"),
     ] {
         let mut doc = Snapshot::parse(source).unwrap();
         assert_eq!(doc.rows().len(), doc.summary().unwrap().step_count);

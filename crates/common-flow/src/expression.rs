@@ -5,6 +5,9 @@ use crate::{
 use bigdecimal::BigDecimal;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod get;
+pub use get::ValuePathSegment;
+
 /// Shared typed expression AST. `JsonTemplate` is the migration-friendly alias.
 /// Coalesce selects the first *available* value (including null), as in v1.
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +22,13 @@ pub enum ValueReference {
     String(TextTemplate),
     Array(Vec<ValueReference>),
     Object(BTreeMap<String, ValueReference>),
+    /// Read a static object/array path, preserving the selected value's type.
+    /// The default handles missing keys and indices only, and is evaluated lazily.
+    Get {
+        value: Box<ValueReference>,
+        path: Vec<ValuePathSegment>,
+        default: Option<Box<ValueReference>>,
+    },
     Calc(Expression),
     /// Sanitized failures so far in the current iteration, empty outside a loop.
     IterationFailures,
@@ -51,6 +61,17 @@ impl ValueReference {
     }
     pub fn object<K: Into<String>>(items: impl IntoIterator<Item = (K, Self)>) -> Self {
         Self::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+    pub fn get(
+        value: Self,
+        path: impl IntoIterator<Item = ValuePathSegment>,
+        default: Option<Self>,
+    ) -> Self {
+        Self::Get {
+            value: Box::new(value),
+            path: path.into_iter().collect(),
+            default: default.map(Box::new),
+        }
     }
 
     /// Resolve a valid expression only if it is independent of session inputs,
@@ -209,6 +230,12 @@ impl Analysis {
                 }
             }
             ValueReference::IterationFailures => self.iteration_failures = true,
+            ValueReference::Get { value, default, .. } => {
+                self.value(value, depth + 1)?;
+                if let Some(default) = default {
+                    self.value(default, depth + 1)?;
+                }
+            }
             ValueReference::Calc(expr) => self.calc(expr),
             ValueReference::String(text) => {
                 self.text(text, if self.legacy { 0 } else { depth + 1 })?
@@ -296,6 +323,16 @@ impl ValueReference {
                 context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
             }
             Self::IterationFailures => context.failures(),
+            Self::Get {
+                value,
+                path,
+                default,
+            } => {
+                let value = value
+                    .evaluate(context)
+                    .map_err(|e| format!("get.value: {e}"))?;
+                get::evaluate(&value, path, default.as_deref(), context)?
+            }
             Self::Scope { bindings, value } => value.evaluate(&ScopedResolver {
                 bindings,
                 parent: context,
@@ -311,7 +348,11 @@ impl ValueReference {
                 FlowValueKind::Array(
                     items
                         .iter()
-                        .map(|v| v.evaluate(context))
+                        .enumerate()
+                        .map(|(ix, v)| {
+                            v.evaluate(context)
+                                .map_err(|e| at_expression(context, &format!("array[{ix}]"), e))
+                        })
                         .collect::<Result<_, _>>()?,
                 ),
             ),
@@ -320,7 +361,18 @@ impl ValueReference {
                 FlowValueKind::Object(
                     fields
                         .iter()
-                        .map(|(k, v)| Ok((k.clone(), v.evaluate(context)?)))
+                        .map(|(k, v)| {
+                            Ok((
+                                k.clone(),
+                                v.evaluate(context).map_err(|e| {
+                                    at_expression(
+                                        context,
+                                        &format!("object.{}", get::diagnostic_key(k)),
+                                        e,
+                                    )
+                                })?,
+                            ))
+                        })
                         .collect::<Result<_, String>>()?,
                 ),
             ),
@@ -341,6 +393,13 @@ impl ValueReference {
         } else {
             Ok(value.taint(taint))
         }
+    }
+}
+pub(crate) fn at_expression(context: &dyn Resolver, field: &str, error: String) -> String {
+    if context.legacy() {
+        error
+    } else {
+        format!("{field}: {error}")
     }
 }
 impl TextTemplate {
