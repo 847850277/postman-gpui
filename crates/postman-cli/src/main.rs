@@ -106,7 +106,9 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
                     )?,
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?
+            .collect::<Result<BTreeSet<_>, String>>()?
+            .into_iter()
+            .collect::<Vec<_>>()
     } else {
         discover_files(&arguments.paths)?
     };

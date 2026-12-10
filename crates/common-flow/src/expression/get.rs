@@ -18,6 +18,11 @@ pub(super) fn evaluate(
     let mut sensitive = source.is_sensitive();
     let mut location = String::from("$");
     for (ix, segment) in path.iter().enumerate() {
+        if let Some(budget) = context.budget() {
+            budget
+                .operations(1)
+                .map_err(|e| format!("get.path[{ix}]: {e}"))?;
+        }
         let (next, missing) = match segment {
             ValuePathSegment::Key(key) => {
                 location.push_str(&format!("[\"{}\"]", diagnostic_key(key)));
@@ -68,16 +73,6 @@ pub(super) fn diagnostic_key(key: &str) -> &str {
 }
 
 fn type_error(ix: usize, path: &str, expected: &str, actual: &FlowValueKind) -> String {
-    let actual = match actual {
-        FlowValueKind::Null => "Null",
-        FlowValueKind::Bool(_) => "Bool",
-        FlowValueKind::Int(_) => "Int",
-        FlowValueKind::Decimal(_) => "Decimal",
-        FlowValueKind::String(_) => "String",
-        FlowValueKind::Bytes(_) => "Bytes",
-        FlowValueKind::Array(_) => "Array",
-        FlowValueKind::Object(_) => "Object",
-        FlowValueKind::Timestamp { .. } => "Timestamp",
-    };
+    let actual = super::type_name(actual);
     format!("get.path[{ix}] ({path}): expected {expected}, got {actual}")
 }

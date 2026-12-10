@@ -38,6 +38,7 @@ enum Tagged {
     String(Box<Expr>),
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
+    Merge(Vec<Expr>),
     Get(Get),
     IterationFailures(bool),
 }
@@ -134,6 +135,7 @@ impl Expr {
             Tagged::Calc(v) => ValueReference::Calc(v.expression),
             Tagged::Coalesce(v) => ValueReference::coalesce(v.into_iter().map(Self::into_ref)),
             Tagged::Array(v) => ValueReference::array(v.into_iter().map(Self::into_ref)),
+            Tagged::Merge(v) => ValueReference::merge(v.into_iter().map(Self::into_ref)),
             Tagged::Object(v) => {
                 ValueReference::object(v.into_iter().map(|(k, v)| (k, v.into_ref())))
             }

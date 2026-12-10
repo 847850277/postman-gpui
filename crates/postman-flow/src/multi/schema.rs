@@ -182,6 +182,7 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("string", expr.clone()),
         variant("object", map(expr.clone())),
         variant("array", array(expr.clone())),
+        variant("merge", array(expr.clone())),
         variant(
             "get",
             record(

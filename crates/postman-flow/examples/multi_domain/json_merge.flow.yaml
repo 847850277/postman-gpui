@@ -1,0 +1,47 @@
+schema_version: 2
+apis:
+  place_order:
+    parameters: [defaults, address]
+    request:
+      method: POST
+      url: http://fixture.test/orders
+      body:
+        kind: json
+        value:
+          merge:
+            - {input: defaults}
+            - object:
+                addressId: {get: {value: {input: address}, path: [id]}}
+                couponId: {literal: null}
+                items: {literal: [{skuId: SKU-001, quantity: 2}]}
+                delivery:
+                  merge:
+                    - {get: {value: {input: defaults}, path: [delivery]}}
+                    - {object: {city: {literal: 重庆}}}
+flow:
+  name: Override shared order parameters
+  inputs:
+    - name: order_defaults
+      default:
+        addressId: address-old
+        couponId: coupon-old
+        remark: 示例订单
+        items: [{skuId: SKU-OLD, quantity: 1}]
+        delivery: {city: 成都, zip: '610000'}
+  steps:
+    - id: address
+      kind: http
+      method: GET
+      url: http://fixture.test/address
+      exports: [{name: data, path: '$'}]
+    - id: order
+      kind: http
+      api: place_order
+      bindings:
+        defaults: {merge: [{input: order_defaults}, {literal: {}}]}
+        address: {step: address, output: data}
+  outputs:
+    - name: original_defaults
+      value: {input: order_defaults}
+    - name: address
+      value: {merge: [{step: address, output: data}, {literal: {selected: true}}]}

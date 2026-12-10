@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeSet;
 
 pub(super) fn has_includes(node: &Node) -> bool {
     node.get("includes").is_some()
@@ -44,7 +45,17 @@ pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<No
         version,
         stack: vec![root.origin.file.clone()],
         loads: 1,
+        scanning: true,
+        sources: BTreeMap::new(),
+        inputs: BTreeSet::new(),
+        locals: BTreeSet::new(),
     };
+    // Inputs may be declared in the entry or a later sibling fragment. Discover
+    // all global names before resolving prefixed calc symbols. Cache parsed
+    // sources so both passes see one filesystem snapshot and read each file once.
+    merger.document(root.clone())?;
+    merger.scanning = false;
+    merger.loads = 1;
     merger.document(root)
 }
 struct Merger<'a> {
@@ -52,6 +63,10 @@ struct Merger<'a> {
     version: u64,
     stack: Vec<Arc<str>>,
     loads: usize,
+    scanning: bool,
+    sources: BTreeMap<String, Value>,
+    inputs: BTreeSet<String>,
+    locals: BTreeSet<String>,
 }
 impl Merger<'_> {
     fn include(&mut self, mut spec: Node, key: &str) -> Result<Node, FlowProblem> {
@@ -103,19 +118,29 @@ impl Merger<'_> {
                 "Includes exceed 16 nested files or 64 total file loads",
             ));
         }
-        let source = self.loader.read(&path).map_err(|e| {
-            spec.origin
-                .error("IncludeRead", format!("{}: {e}", origin(&path).file))
-        })?;
         self.loads += 1;
         let at = origin(&path);
-        let tree =
-            multi::yaml::read_fragment(&source, self.version).map_err(|p| attach_file(p, &at))?;
+        let tree = if let Some(tree) = self.sources.get(&path) {
+            tree.clone()
+        } else {
+            let source = self.loader.read(&path).map_err(|e| {
+                spec.origin
+                    .error("IncludeRead", format!("{}: {e}", at.file))
+            })?;
+            let tree = multi::yaml::read_fragment(&source, self.version)
+                .map_err(|p| attach_file(p, &at))?;
+            self.sources.insert(path, tree.clone());
+            tree
+        };
         self.stack.push(at.file.clone());
         let mut node = self.document(Node::new(tree, at))?;
         self.stack.pop();
-        if let Some(prefix) = prefix {
-            prefix::apply(&mut node, &prefix)?;
+        if !self.scanning {
+            if let Some(prefix) = prefix {
+                let mut visible = self.inputs.clone();
+                visible.extend(self.locals.iter().cloned());
+                prefix::apply(&mut node, &prefix, &visible, self.version)?;
+            }
         }
         Ok(node)
     }
@@ -140,6 +165,20 @@ impl Merger<'_> {
                 ));
             }
         }
+        if self.scanning {
+            if let Some(Node {
+                value: Data::Array(inputs),
+                ..
+            }) = own.get("flow").and_then(|flow| flow.get("inputs"))
+            {
+                self.inputs.extend(
+                    inputs
+                        .iter()
+                        .filter_map(|input| input.get("name").and_then(Node::text))
+                        .map(str::to_owned),
+                );
+            }
+        }
         let mut out = own.empty(false);
         if let Some(mut includes) = own.take("includes")? {
             let specs = if includes.text().is_some() {
@@ -148,7 +187,10 @@ impl Merger<'_> {
                 std::mem::take(includes.array()?)
             };
             for spec in specs {
-                merge_document(&mut out, self.include(spec, "path")?, true)?;
+                let fragment = self.include(spec, "path")?;
+                if !self.scanning {
+                    merge_document(&mut out, fragment, true)?;
+                }
             }
         }
         if let Some(mut flow) = own.take("flow")? {
@@ -158,6 +200,9 @@ impl Merger<'_> {
                 flow.object()?.insert("steps".into(), steps);
             }
             own.object()?.insert("flow".into(), flow);
+        }
+        if self.scanning {
+            return Ok(own);
         }
         // Only this file owns its name and schema version. Import metadata cannot override them.
         if let Some(version) = own.take("schema_version")? {
@@ -188,6 +233,9 @@ impl Merger<'_> {
         for mut step in std::mem::take(steps.array()?) {
             if step.get("include").is_some() {
                 let mut fragment = self.include(step, "include")?;
+                if self.scanning {
+                    continue;
+                }
                 if let Some(flow) = fragment.object()?.get_mut("flow") {
                     if let Some(mut children) = flow.take("steps")? {
                         bytes += serialize(&children)?.len();
@@ -200,13 +248,35 @@ impl Merger<'_> {
                     step.get("kind").and_then(Node::text),
                     Some("for_each" | "repeat_until")
                 ) {
+                    let outer = self.locals.clone();
+                    if step.get("kind").and_then(Node::text) == Some("for_each") {
+                        for key in ["as", "index_as"] {
+                            if let Some(name) = step.get(key).and_then(Node::text) {
+                                self.locals.insert(name.to_owned());
+                            }
+                        }
+                    } else if let Some(Node {
+                        value: Data::Array(carry),
+                        ..
+                    }) = step.get("carry")
+                    {
+                        self.locals.extend(
+                            carry
+                                .iter()
+                                .filter_map(|c| c.get("name").and_then(Node::text))
+                                .map(str::to_owned),
+                        );
+                    }
                     if let Some(mut children) = step.take("steps")? {
                         self.steps(&mut children, definitions)?;
                         step.object()?.insert("steps".into(), children);
                     }
+                    self.locals = outer;
                 }
-                bytes += serialize(&step)?.len();
-                expanded.push(step);
+                if !self.scanning {
+                    bytes += serialize(&step)?.len();
+                    expanded.push(step);
+                }
             }
             if bytes > LIMIT {
                 return Err(steps
@@ -249,6 +319,13 @@ fn merge_map(to: &mut Node, mut from: Node) -> Result<(), FlowProblem> {
     Ok(())
 }
 fn merge_named(to: &mut Node, mut from: Node) -> Result<(), FlowProblem> {
+    let target = to.array()?;
+    let mut indices = BTreeMap::new();
+    for (ix, value) in target.iter().enumerate() {
+        if let Some(name) = value.get("name").and_then(Node::text) {
+            indices.entry(name.to_owned()).or_insert(ix);
+        }
+    }
     for value in std::mem::take(from.array()?) {
         let name = value.get("name").and_then(Node::text).ok_or_else(|| {
             value
@@ -256,16 +333,14 @@ fn merge_named(to: &mut Node, mut from: Node) -> Result<(), FlowProblem> {
                 .child("name")
                 .error("IncludeShape", "Expected a definition name")
         })?;
-        if let Some(previous) = to
-            .array()?
-            .iter()
-            .find(|v| v.get("name").and_then(Node::text) == Some(name))
-        {
+        if let Some(ix) = indices.get(name) {
+            let previous = &target[*ix];
             if !previous.same(&value) {
                 return Err(conflict(previous, &value));
             }
         } else {
-            to.array()?.push(value);
+            indices.insert(name.to_owned(), target.len());
+            target.push(value);
         }
     }
     Ok(())

@@ -5,7 +5,10 @@ use crate::{
 use bigdecimal::BigDecimal;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod budget;
 mod get;
+mod merge;
+use budget::{Budget, BudgetedResolver};
 pub use get::ValuePathSegment;
 
 /// Shared typed expression AST. `JsonTemplate` is the migration-friendly alias.
@@ -22,6 +25,8 @@ pub enum ValueReference {
     String(TextTemplate),
     Array(Vec<ValueReference>),
     Object(BTreeMap<String, ValueReference>),
+    /// Shallow, left-to-right object merge. Empty input produces an empty object.
+    Merge(Vec<ValueReference>),
     /// Read a static object/array path, preserving the selected value's type.
     /// The default handles missing keys and indices only, and is evaluated lazily.
     Get {
@@ -61,6 +66,9 @@ impl ValueReference {
     }
     pub fn object<K: Into<String>>(items: impl IntoIterator<Item = (K, Self)>) -> Self {
         Self::Object(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    }
+    pub fn merge(items: impl IntoIterator<Item = Self>) -> Self {
+        Self::Merge(items.into_iter().collect())
     }
     pub fn get(
         value: Self,
@@ -148,6 +156,7 @@ pub(crate) struct Analysis {
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
     pub(crate) iteration_failures: bool,
+    pub(crate) transforms: bool,
 }
 impl Analysis {
     fn calc(&mut self, expr: &Expression) {
@@ -211,6 +220,7 @@ impl Analysis {
                 self.scope_depth -= 1;
                 self.sensitive |= inner.sensitive;
                 self.iteration_failures |= inner.iteration_failures;
+                self.transforms |= inner.transforms;
                 for reference in inner.references {
                     match &reference {
                         Reference::Input(name) | Reference::Symbol(name)
@@ -240,7 +250,10 @@ impl Analysis {
             ValueReference::String(text) => {
                 self.text(text, if self.legacy { 0 } else { depth + 1 })?
             }
-            ValueReference::Array(items) | ValueReference::Coalesce(items) => {
+            ValueReference::Array(items)
+            | ValueReference::Coalesce(items)
+            | ValueReference::Merge(items) => {
+                self.transforms |= matches!(value, ValueReference::Merge(_));
                 if matches!(value, ValueReference::Coalesce(_)) && items.is_empty() {
                     return Err("coalesce requires at least one candidate".into());
                 }
@@ -284,6 +297,9 @@ pub(crate) fn calc_reference(name: &str) -> Reference {
     Reference::Symbol(name.into())
 }
 pub(crate) trait Resolver {
+    fn budget(&self) -> Option<&Budget> {
+        None
+    }
     fn legacy(&self) -> bool {
         false
     }
@@ -314,8 +330,14 @@ impl ValueReference {
         } else {
             let mut analysis = Analysis::default();
             analysis.value(self, 0)?;
+            if analysis.transforms && context.budget().is_none() {
+                return self.evaluate(&BudgetedResolver::new(context));
+            }
             analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r))
         };
+        if let Some(budget) = context.budget() {
+            budget.operations(1)?;
+        }
         let value = match self {
             Self::Literal(v) => v.clone(),
             Self::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
@@ -323,6 +345,7 @@ impl ValueReference {
                 context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
             }
             Self::IterationFailures => context.failures(),
+            Self::Merge(items) => merge::evaluate(items, context)?,
             Self::Get {
                 value,
                 path,
@@ -337,10 +360,11 @@ impl ValueReference {
                 bindings,
                 parent: context,
             })?,
-            Self::Coalesce(items) => items
-                .iter()
-                .find_map(|v| v.evaluate(context).ok())
-                .ok_or("none of the coalesce candidates were available at runtime")?,
+            Self::Coalesce(items) => first_available(
+                items.iter().map(|v| v.evaluate(context)),
+                context,
+                "none of the coalesce candidates were available at runtime",
+            )?,
             Self::String(text) => text.evaluate(context)?,
             Self::Calc(expr) => evaluate_calc(expr, context)?,
             Self::Array(items) => make_value(
@@ -377,6 +401,9 @@ impl ValueReference {
                 ),
             ),
         };
+        if let Some(budget) = context.budget() {
+            budget.result(&value)?;
+        }
         if context.legacy() {
             let mut analysis = Analysis {
                 legacy: true,
@@ -395,6 +422,20 @@ impl ValueReference {
         }
     }
 }
+fn first_available(
+    values: impl IntoIterator<Item = Result<FlowValue, String>>,
+    context: &dyn Resolver,
+    unavailable: &str,
+) -> Result<FlowValue, String> {
+    for value in values {
+        match value {
+            Ok(value) => return Ok(value),
+            Err(error) if context.budget().is_some_and(Budget::exhausted) => return Err(error),
+            Err(_) => (),
+        }
+    }
+    Err(unavailable.into())
+}
 pub(crate) fn at_expression(context: &dyn Resolver, field: &str, error: String) -> String {
     if context.legacy() {
         error
@@ -407,20 +448,24 @@ impl TextTemplate {
         let mut result = String::new();
         let mut sensitive = false;
         for part in &self.parts {
+            if let Some(budget) = context.budget() {
+                budget.operations(1)?;
+            }
             let value = match part {
                 TemplatePart::Literal(v) => FlowValue::from(v.clone()),
                 TemplatePart::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
                 TemplatePart::StepOutput { step_id, name } => {
                     context.resolve(&Reference::Output(step_id.clone(), name.clone()))?
                 }
-                TemplatePart::Coalesce(items) => items
-                    .iter()
-                    .find_map(|v| v.evaluate(context).ok())
-                    .ok_or(if context.legacy() {
+                TemplatePart::Coalesce(items) => first_available(
+                    items.iter().map(|v| v.evaluate(context)),
+                    context,
+                    if context.legacy() {
                         "none of the coalesce candidates were available at runtime"
                     } else {
                         "no available text candidate"
-                    })?,
+                    },
+                )?,
                 TemplatePart::Calc(expr) if expr.mode() == ArithmeticMode::LegacyF64 => {
                     let value = legacy_calc(expr, context)?;
                     let text = if value.fract() == 0.0 && value.abs() < 1e15 {
@@ -468,7 +513,9 @@ fn legacy_calc(expr: &Expression, context: &dyn Resolver) -> Result<f64, String>
         }
     })
     .map_err(|error| {
-        if context.legacy() {
+        if let Some(error) = context.budget().and_then(Budget::error) {
+            error.into()
+        } else if context.legacy() {
             error.to_string()
         } else {
             "legacy calculation failed".into()
@@ -511,12 +558,22 @@ fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue,
                 FlowValueKind::Decimal(v) => Ok(v.clone()),
                 _ => Err("Decimal calc requires Int or Decimal; strings require explicit domain conversion".into()),
             }
-        }).map_err(|_| "decimal calculation failed")?),
+        }).map_err(|_| context.budget().and_then(Budget::error).unwrap_or("decimal calculation failed"))?),
     };
     Ok(result.taint(sensitive))
 }
 impl ConditionExpr {
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<bool, String> {
+        if !context.legacy() && context.budget().is_none() {
+            let mut analysis = Analysis::default();
+            analysis.condition(self, 0)?;
+            if analysis.transforms {
+                return self.evaluate(&BudgetedResolver::new(context));
+            }
+        }
+        if let Some(budget) = context.budget() {
+            budget.operations(1)?;
+        }
         Ok(match self {
             Self::And(items) => {
                 for item in items {
@@ -674,6 +731,9 @@ struct ScopedResolver<'a> {
     parent: &'a dyn Resolver,
 }
 impl Resolver for ScopedResolver<'_> {
+    fn budget(&self) -> Option<&Budget> {
+        self.parent.budget()
+    }
     fn legacy(&self) -> bool {
         self.parent.legacy()
     }
@@ -724,5 +784,19 @@ impl Resolver for ScopedResolver<'_> {
     }
     fn failures(&self) -> FlowValue {
         self.parent.failures()
+    }
+}
+
+fn type_name(value: &FlowValueKind) -> &'static str {
+    match value {
+        FlowValueKind::Null => "Null",
+        FlowValueKind::Bool(_) => "Bool",
+        FlowValueKind::Int(_) => "Int",
+        FlowValueKind::Decimal(_) => "Decimal",
+        FlowValueKind::String(_) => "String",
+        FlowValueKind::Bytes(_) => "Bytes",
+        FlowValueKind::Array(_) => "Array",
+        FlowValueKind::Object(_) => "Object",
+        FlowValueKind::Timestamp { .. } => "Timestamp",
     }
 }
