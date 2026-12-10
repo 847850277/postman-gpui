@@ -37,6 +37,9 @@ pub struct FlowMcpServer {
 fn details(problem: &FlowProblem) -> String {
     serde_json::to_string(&problem.diagnostics()).expect("serializable flow diagnostics")
 }
+fn source_details(source: &postman_flow::files::MergedDocument, problem: &FlowProblem) -> String {
+    serde_json::to_string(&source.diagnostics(problem)).expect("serializable flow diagnostics")
+}
 
 impl FlowMcpServer {
     pub fn new(root: impl AsRef<Path>, max_steps: Option<usize>) -> Result<Self, String> {
@@ -90,15 +93,23 @@ impl FlowMcpServer {
         })
     }
 
-    fn source(&self, source: FlowSource) -> Result<String, String> {
+    fn source(&self, source: FlowSource) -> Result<(String, String), String> {
         match (source.path, source.document, source.yaml) {
-            (Some(path), None, None) => self.workspace.read(&path),
-            (None, Some(doc), None) => {
-                serde_json::to_string(&doc).map_err(|_| "invalid JSON document".into())
-            }
-            (None, None, Some(yaml)) => Ok(yaml),
+            (Some(path), None, None) => self.workspace.read(&path).map(|yaml| (yaml, path)),
+            (None, Some(doc), None) => serde_json::to_string(&doc)
+                .map(|yaml| (yaml, "<draft>".into()))
+                .map_err(|_| "invalid JSON document".into()),
+            (None, None, Some(yaml)) => Ok((yaml, "<draft>".into())),
             _ => Err("provide exactly one of path, document or yaml".into()),
         }
+    }
+
+    fn resolved(&self, args: FlowSource) -> Result<postman_flow::files::MergedDocument, String> {
+        let (yaml, name) = self.source(args)?;
+        self.workspace
+            .loader
+            .merge(&yaml, &name)
+            .map_err(|p| details(&p))
     }
 
     fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
@@ -202,9 +213,22 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<ValidateFlowOutput>, String> {
-        let source = self.source(args)?;
-        let (schema_version, doc) = multi::parse_versioned_document(&source);
-        let result = match doc.and_then(|d| self.canonical(d)) {
+        let (source, name) = self.source(args)?;
+        let (schema_version, result) = match self.workspace.loader.merge(&source, &name) {
+            Ok(merged) => {
+                let (version, doc) = multi::parse_versioned_document(&merged.yaml);
+                (
+                    version,
+                    doc.and_then(|d| self.canonical(d))
+                        .map_err(|p| merged.diagnostics(&p)),
+                )
+            }
+            Err(problem) => (
+                multi::parse_versioned_document(&source).0,
+                Err(problem.diagnostics()),
+            ),
+        };
+        let result = match result {
             Ok((summary, yaml)) => ValidateFlowOutput {
                 valid: true,
                 schema_version,
@@ -217,7 +241,7 @@ impl FlowMcpServer {
                 schema_version,
                 summary: None,
                 canonical_yaml: None,
-                diagnostics: problem.diagnostics(),
+                diagnostics: problem,
             },
         };
         Ok(Json(result))
@@ -230,9 +254,11 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<FlowSummary>, String> {
-        let doc = multi::parse_document(&self.source(args)?).map_err(|p| details(&p))?;
+        let source = self.resolved(args)?;
+        let doc = multi::parse_document(&source.yaml).map_err(|p| source_details(&source, &p))?;
         let summary = doc.summary();
-        doc.compile(&self.options).map_err(|p| details(&p))?;
+        doc.compile(&self.options)
+            .map_err(|p| source_details(&source, &p))?;
         Ok(Json(summary))
     }
     #[tool(
@@ -243,13 +269,13 @@ impl FlowMcpServer {
         &self,
         Parameters(args): Parameters<CreateFlowArguments>,
     ) -> Result<Json<CreateFlowOutput>, String> {
-        let source = self.source(FlowSource {
+        let source = self.resolved(FlowSource {
             document: Some(args.document),
             ..Default::default()
         })?;
-        let (summary, canonical_yaml) = multi::parse_document(&source)
+        let (summary, canonical_yaml) = multi::parse_document(&source.yaml)
             .and_then(|d| self.canonical(d))
-            .map_err(|p| details(&p))?;
+            .map_err(|p| source_details(&source, &p))?;
         self.workspace
             .write(&args.path, &canonical_yaml, args.overwrite)?;
         Ok(Json(CreateFlowOutput {

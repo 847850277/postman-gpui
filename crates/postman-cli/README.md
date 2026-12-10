@@ -1,5 +1,12 @@
 # postman-cli
 
+YAML flows support static [local file composition](../postman-flow/README.md#local-file-composition-v1-and-v2).
+Use `postman-g check entry.flow.yml --root ./flows --print-merged` to validate and
+export one standard merged YAML document. This explicit source export includes
+authored literal values, so store it like the source files. `run` uses the same
+merge and compiler. `--root` requires explicit relative file paths and protects
+both entries and imports; without it, each entry's parent is its import root.
+
 `postman-g` runs plain HTTP files, HTTP v1 documents and multi-domain v2 flows. All domain compilation and execution use the shared flow library. [Multi-domain DSL and reference flows](../postman-flow/README.md)
 
 ## Installation

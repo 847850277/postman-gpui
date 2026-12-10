@@ -27,6 +27,9 @@ yaml_serde = "0.10.7"
 libyaml-rs = "0.3"
 url = "2"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 bigdecimal = "0.4.10"
 uuid = { version = "1", features = ["v4"] }

@@ -1,5 +1,5 @@
 //! Versioned authoring, static domain selection and caller-polled execution.
-mod diagnostic;
+pub(crate) mod diagnostic;
 mod document;
 mod expr;
 #[cfg(feature = "http")]
@@ -9,7 +9,7 @@ mod runtime;
 mod schema;
 #[cfg(feature = "sql")]
 mod sql;
-mod yaml;
+pub(crate) mod yaml;
 
 pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
 pub use document::summary::{FlowSummary, InputSummary, StepSummary};

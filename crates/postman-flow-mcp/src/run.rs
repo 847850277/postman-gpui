@@ -36,9 +36,12 @@ impl FlowMcpServer {
     ) -> Result<RunFlowOutput, String> {
         let policy = self.execution_policy()?;
         let deadline = Instant::now() + Duration::from_millis(policy.budgets.run_timeout_ms);
-        let doc = multi::parse_document(&self.source(args.source)?).map_err(|p| details(&p))?;
+        let source = self.resolved(args.source)?;
+        let doc = multi::parse_document(&source.yaml).map_err(|p| source_details(&source, &p))?;
         let schema_version = doc.schema_version();
-        let compiled = doc.compile(&self.options).map_err(|p| details(&p))?;
+        let compiled = doc
+            .compile(&self.options)
+            .map_err(|p| source_details(&source, &p))?;
         let mut session = multi::MultiSession {
             sql: Some(policy.sql.clone()),
             ..Default::default()

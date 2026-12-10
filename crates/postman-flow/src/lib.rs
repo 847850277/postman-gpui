@@ -8,5 +8,6 @@ pub use http_flow::*;
 #[cfg(feature = "sql")]
 pub use sql_flow as sql;
 
+pub mod files;
 pub mod multi;
 pub use multi::{multi_flow_schema_json, DomainSet};

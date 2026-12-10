@@ -7,6 +7,18 @@
   "required": ["schema_version", "flow"],
   "properties": {
     "schema_version": { "const": 1 },
+    "includes": {
+      "oneOf": [
+        { "$ref": "#/$defs/include_path" },
+        { "type": "array", "items": { "oneOf": [
+          { "$ref": "#/$defs/include_path" },
+          { "type": "object", "additionalProperties": false, "required": ["path"], "properties": {
+            "path": { "$ref": "#/$defs/include_path" },
+            "prefix": { "$ref": "#/$defs/include_prefix" }
+          } }
+        ] } }
+      ]
+    },
     "flow": { "$ref": "#/$defs/flow" },
     "apis": {
       "type": "object",
@@ -14,7 +26,20 @@
     },
     "editor": { "$ref": "#/$defs/editor" }
   },
+  "allOf": [{
+    "if": { "not": { "required": ["includes"] } },
+    "then": { "properties": { "flow": { "required": ["steps"], "properties": { "steps": { "minItems": 1 } } } } }
+  }],
   "$defs": {
+    "include_path": { "type": "string", "minLength": 1, "pattern": "\\.ya?ml$" },
+    "include_prefix": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+    "include": {
+      "type": "object", "additionalProperties": false, "required": ["include"],
+      "properties": {
+        "include": { "$ref": "#/$defs/include_path" },
+        "prefix": { "$ref": "#/$defs/include_prefix" }
+      }
+    },
     "name": {
       "type": "string",
       "minLength": 1,
@@ -23,7 +48,7 @@
     "flow": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["name", "steps"],
+      "required": ["name"],
       "properties": {
         "name": { "$ref": "#/$defs/name" },
         "inputs": {
@@ -33,7 +58,7 @@
         },
         "steps": {
           "type": "array",
-          "minItems": 1,
+          "minItems": 0,
           "items": { "$ref": "#/$defs/step" }
         },
         "outputs": {
@@ -55,6 +80,7 @@
     },
     "step": {
       "oneOf": [
+        { "$ref": "#/$defs/include" },
         { "$ref": "#/$defs/http_step" },
         { "$ref": "#/$defs/for_each_step" },
         { "$ref": "#/$defs/repeat_until_step" }

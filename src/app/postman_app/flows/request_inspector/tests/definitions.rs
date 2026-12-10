@@ -193,7 +193,14 @@ fn exports_retain_invalid_rows_sensitivity_and_refresh_cached_hints(cx: &mut Tes
     assert_eq!(row_value(cx, "flow-export-name", b), "draft");
     press(cx, "secondary-z");
     assert_eq!(row_value(cx, "flow-export-name", b), "second");
-    press(cx, "secondary-shift-z");
+    press(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-y"
+        },
+    );
     assert_eq!(row_value(cx, "flow-export-name", b), "draft");
     assert_eq!(row_value(cx, "flow-export-path", b), "$.items[*]");
     row_replace(cx, "flow-export-path", b, "$");
