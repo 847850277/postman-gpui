@@ -1,0 +1,59 @@
+schema_version: 2
+apis:
+  place_order:
+    parameters: [defaults, cart, address]
+    request:
+      method: POST
+      url: http://fixture.test/orders
+      body:
+        kind: json
+        value:
+          merge:
+            - {input: defaults}
+            - object:
+                addressId: {get: {value: {input: address}, path: [id]}}
+                items:
+                  map:
+                    items:
+                      filter:
+                        items: {get: {value: {input: cart}, path: [items]}}
+                        as: candidate
+                        max_items: 1000
+                        where:
+                          eq:
+                            - {get: {value: {input: candidate}, path: [selected]}}
+                            - {literal: true}
+                    as: item
+                    max_items: 1000
+                    value:
+                      object:
+                        skuId: {get: {value: {input: item}, path: [skuId]}}
+                        quantity: {get: {value: {input: item}, path: [quantity]}}
+flow:
+  name: Filter a cart and map order items
+  inputs:
+    - name: order_defaults
+      default: {addressId: address-old, remark: 示例订单, items: []}
+  steps:
+    - id: cart
+      kind: http
+      method: GET
+      url: http://fixture.test/cart
+      exports: [{name: data, path: '$'}]
+    - id: address
+      kind: http
+      method: GET
+      url: http://fixture.test/address
+      exports: [{name: data, path: '$'}]
+    - id: order
+      kind: http
+      api: place_order
+      bindings:
+        defaults: {input: order_defaults}
+        cart: {step: cart, output: data}
+        address: {step: address, output: data}
+  outputs:
+    - name: original_defaults
+      value: {input: order_defaults}
+    - name: original_cart
+      value: {step: cart, output: data}

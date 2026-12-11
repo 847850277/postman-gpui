@@ -20,7 +20,7 @@ pub(super) fn evaluate(
     for (ix, segment) in path.iter().enumerate() {
         if let Some(budget) = context.budget() {
             budget
-                .operations(1)
+                .evaluation_operations(1)
                 .map_err(|e| format!("get.path[{ix}]: {e}"))?;
         }
         let (next, missing) = match segment {

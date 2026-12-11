@@ -184,6 +184,22 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
         variant("array", array(expr.clone())),
         variant("merge", array(expr.clone())),
         variant(
+            "map",
+            record(
+                &["items", "as", "max_items", "value"],
+                json!({"items":expr, "as":name, "index_as":name,
+                "max_items":{"type":"integer","minimum":1,"maximum":usize::MAX}, "value":expr}),
+            ),
+        ),
+        variant(
+            "filter",
+            record(
+                &["items", "as", "max_items", "where"],
+                json!({"items":expr, "as":name,
+                "max_items":{"type":"integer","minimum":1,"maximum":usize::MAX}, "where":reference("condition")}),
+            ),
+        ),
+        variant(
             "get",
             record(
                 &["value", "path"],
@@ -301,11 +317,20 @@ pub fn multi_flow_schema_json(_domains: DomainSet) -> Value {
     props["flow"]["properties"]["steps"]["minItems"] = json!(0);
     defs.insert("step".into(), json!({"oneOf":kinds}));
     let mut schema = record(&["schema_version", "flow"], props);
+    // `properties` also matches when includes is absent. An empty include list
+    // cannot supply steps, so both cases require a nonempty local step list.
     schema["allOf"] = json!([{
-        "if":{"not":{"required":["includes"]}},
+        "if":{"properties":{"includes":{"type":"array","maxItems":0}}},
         "then":{"properties":{"flow":{"required":["steps"],"properties":{"steps":{"minItems":1}}}}}
     }]);
     schema["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+    // Each standalone domain selection has its own schema identity.
+    schema["$id"] = json!(format!(
+        "urn:postman-flow:schema:v2:http:{}:sql:{}",
+        _domains.http && cfg!(feature = "http"),
+        _domains.sql && cfg!(feature = "sql")
+    ));
+    schema["title"] = json!("postman-flow document v2");
     schema["$defs"] = Value::Object(defs);
     schema
 }

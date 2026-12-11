@@ -7,6 +7,39 @@ async fn legacy(flow: &FlowDefinition) -> (Vec<FlowEvent>, RunReport) {
     (events, stream.report().unwrap().clone())
 }
 
+#[tokio::test]
+async fn legacy_large_calculations_compile_and_run_without_typed_analysis_limits() {
+    let source = std::iter::repeat_n("1", 2000)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let expr = calc::Expression::parse(&source).unwrap();
+    let body = ValueReference::object(
+        (0..26).map(|i| (format!("field{i}"), ValueReference::Calc(expr.clone()))),
+    );
+    let mut flow = definition(vec![echo("body", body)]);
+    output(
+        &mut flow,
+        "result",
+        ValueReference::step_output("body", "value"),
+    );
+    let (_, report) = legacy(&flow).await;
+    let result = report.outputs["result"].to_legacy_json();
+    assert_eq!(result.as_object().unwrap().len(), 26);
+    assert!(result
+        .as_object()
+        .unwrap()
+        .values()
+        .all(|value| value.as_f64() == Some(2000.0)));
+
+    // The same AST on the typed path must still obey the aggregate budget.
+    let errors = compile_flow(&flow, &CompileEnvironment::default())
+        .err()
+        .expect("typed compilation must enforce its analysis budget");
+    assert!(errors
+        .iter()
+        .any(|error| error.message.contains("expression operation budget")));
+}
+
 #[test]
 fn legacy_json_preserves_numeric_spelling_and_native_projection_stays_tagged() {
     let raw =

@@ -101,6 +101,10 @@ impl Expression {
             })
     }
 
+    pub(crate) fn instruction_count(&self) -> usize {
+        self.instructions.len()
+    }
+
     /// Explicit v1 JSON projection for domain adapters. This intentionally emits
     /// a JSON f64 number, unlike FlowValue's fidelity-preserving Decimal tag.
     pub fn evaluate_legacy_json(

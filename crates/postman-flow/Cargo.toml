@@ -21,7 +21,8 @@ postman-http = { path = "../postman-http", optional = true }
 sql-flow = { path = "../sql-flow", optional = true }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# MultiDocument's public Deserialize must retain exact numeric limits until validation.
+serde_json = { version = "1", features = ["raw_value"] }
 serde_path_to_error = "0.1"
 yaml_serde = "0.10.7"
 libyaml-rs = "0.3"

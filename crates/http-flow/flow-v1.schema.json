@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json",
+  "$id": "https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/http-flow/flow-v1.schema.json",
   "title": "postman-flow document v1",
   "type": "object",
   "additionalProperties": false,
@@ -27,7 +27,7 @@
     "editor": { "$ref": "#/$defs/editor" }
   },
   "allOf": [{
-    "if": { "not": { "required": ["includes"] } },
+    "if": { "properties": { "includes": { "type": "array", "maxItems": 0 } } },
     "then": { "properties": { "flow": { "required": ["steps"], "properties": { "steps": { "minItems": 1 } } } } }
   }],
   "$defs": {

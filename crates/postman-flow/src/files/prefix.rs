@@ -210,6 +210,28 @@ fn references(
                 if fields.contains_key("literal") || fields.contains_key("typed") {
                     return Ok(());
                 }
+                for kind in ["map", "filter"] {
+                    if let Some(Node {
+                        value: Data::Object(transform),
+                        ..
+                    }) = fields.get_mut(kind)
+                    {
+                        let mut locals = inputs.clone();
+                        for key in ["as", "index_as"] {
+                            if let Some(name) = transform.get(key).and_then(Node::text) {
+                                locals.insert(name.to_owned());
+                            }
+                        }
+                        if let Some(items) = transform.get_mut("items") {
+                            references(items, ids, inputs, prefix, mode, budget)?;
+                        }
+                        let body = if kind == "map" { "value" } else { "where" };
+                        if let Some(value) = transform.get_mut(body) {
+                            references(value, ids, &locals, prefix, mode, budget)?;
+                        }
+                        return Ok(());
+                    }
+                }
                 if let Some(Node {
                     value: Data::Scalar(serde_json::Value::String(calc)),
                     origin,
@@ -287,6 +309,12 @@ fn calculation(
     for (range, name) in identifiers {
         if inputs.contains(&name) || !name.split_once('.').is_some_and(|(id, _)| ids.contains(id)) {
             continue;
+        }
+        if inputs.contains(&format!("{prefix}_{name}")) {
+            return Err(at.error(
+                "IncludeConflict",
+                "Prefixed calculation reference conflicts with an input or local binding; rename the binding or use a different prefix",
+            ));
         }
         budget.charge()?;
         result.push_str(&source[copied..range.start]);

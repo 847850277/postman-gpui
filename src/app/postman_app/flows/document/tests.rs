@@ -117,20 +117,36 @@ fn anchored_http_uses_readonly_fallback_and_defaults_resolve_shared_aliases() {
 
 #[test]
 fn shared_examples_keep_all_steps_after_http_edits() {
+    const TRANSFORM: &str = include_str!(
+        "../../../../../crates/postman-flow/examples/multi_domain/json_transform.flow.yaml"
+    );
     for source in [
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/api_db_verification.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/binance_price_monitor.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/controlled_batch_renewal.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/json_get.flow.yaml"),
         include_str!("../../../../../crates/postman-flow/examples/multi_domain/json_merge.flow.yaml"),
+        TRANSFORM,
     ] {
         let mut doc = Snapshot::parse(source).unwrap();
         assert_eq!(doc.rows().len(), doc.summary().unwrap().step_count);
         assert_eq!(doc.yaml().unwrap(), source);
+        let before: serde_json::Value = yaml_serde::from_str(source).unwrap();
         if let Some(step) = doc.http.flow.steps.first() {
             doc.edit_raw(&step.id.clone(), &StepEdit::Name("Edited HTTP".into())).unwrap();
         }
         doc.compile(&Default::default()).unwrap();
+        let saved = doc.yaml().unwrap();
+        let after: serde_json::Value = yaml_serde::from_str(&saved).unwrap();
+        if source == TRANSFORM {
+            let body = before.pointer("/apis/place_order/request/body/value").unwrap();
+            // The entire merge includes the nested map/filter and their bindings,
+            // predicates, limits and projections. Compilation alone would also
+            // accept a silently replaced literal or an empty items expression.
+            assert!(body.pointer("/merge/1/object/items/map/items/filter").is_some());
+            assert_eq!(after.pointer("/apis/place_order/request/body/value"), Some(body));
+            assert!(saved.contains("Edited HTTP"));
+        }
     }
 }
 

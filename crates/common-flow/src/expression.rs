@@ -4,10 +4,12 @@ use crate::{
 };
 use bigdecimal::BigDecimal;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 mod budget;
 mod get;
 mod merge;
+mod transform;
 use budget::{Budget, BudgetedResolver};
 pub use get::ValuePathSegment;
 
@@ -27,6 +29,10 @@ pub enum ValueReference {
     Object(BTreeMap<String, ValueReference>),
     /// Shallow, left-to-right object merge. Empty input produces an empty object.
     Merge(Vec<ValueReference>),
+    /// Ordered array mapping with lexical item/index bindings in `value` only.
+    Map(Box<MapExpression>),
+    /// Ordered array filtering. A failed predicate fails the whole expression.
+    Filter(Box<FilterExpression>),
     /// Read a static object/array path, preserving the selected value's type.
     /// The default handles missing keys and indices only, and is evaluated lazily.
     Get {
@@ -44,6 +50,26 @@ pub enum ValueReference {
         value: Box<ValueReference>,
     },
 }
+
+/// Array mapping configuration, boxed to keep ordinary expressions and plans compact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapExpression {
+    pub items: ValueReference,
+    pub item_name: String,
+    pub index_name: Option<String>,
+    pub max_items: usize,
+    pub value: ValueReference,
+}
+
+/// Array filtering configuration with a lexical item binding in the predicate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterExpression {
+    pub items: ValueReference,
+    pub item_name: String,
+    pub max_items: usize,
+    pub condition: ConditionExpr,
+}
+
 pub type JsonTemplate = ValueReference;
 impl ValueReference {
     pub fn input(name: impl Into<String>) -> Self {
@@ -70,6 +96,34 @@ impl ValueReference {
     pub fn merge(items: impl IntoIterator<Item = Self>) -> Self {
         Self::Merge(items.into_iter().collect())
     }
+    pub fn map(
+        items: Self,
+        item_name: impl Into<String>,
+        index_name: Option<String>,
+        max_items: usize,
+        value: Self,
+    ) -> Self {
+        Self::Map(Box::new(MapExpression {
+            items,
+            item_name: item_name.into(),
+            index_name,
+            max_items,
+            value,
+        }))
+    }
+    pub fn filter(
+        items: Self,
+        item_name: impl Into<String>,
+        max_items: usize,
+        condition: ConditionExpr,
+    ) -> Self {
+        Self::Filter(Box::new(FilterExpression {
+            items,
+            item_name: item_name.into(),
+            max_items,
+            condition,
+        }))
+    }
     pub fn get(
         value: Self,
         path: impl IntoIterator<Item = ValuePathSegment>,
@@ -91,7 +145,9 @@ impl ValueReference {
         if !analysis.references.is_empty() || analysis.iteration_failures {
             return None;
         }
-        self.evaluate(&ConstantResolver).ok()
+        BudgetedResolver::with_budget(&ConstantResolver, analysis.budget)
+            .value(self)
+            .ok()
     }
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -157,10 +213,80 @@ pub(crate) struct Analysis {
     pub sensitive: bool,
     pub(crate) iteration_failures: bool,
     pub(crate) transforms: bool,
+    pub(crate) budget: Rc<Budget>,
+}
+
+// Only structural facts are cached. Resolving their sensitivity must still use
+// the current lexical bindings, which can differ on every array iteration.
+struct AnalyzedValue {
+    references: BTreeSet<Reference>,
+    sensitive: bool,
+    iteration_failures: bool,
+    transforms: bool,
+}
+impl AnalyzedValue {
+    fn sensitive(&self, context: &dyn Resolver) -> Result<bool, String> {
+        if self.sensitive {
+            return Ok(true);
+        }
+        for reference in &self.references {
+            if let Some(budget) = context.budget() {
+                budget.operations(1)?;
+            }
+            let sensitive = context.sensitive(reference);
+            if let Some(budget) = context.budget() {
+                budget.operations(0)?;
+            }
+            if sensitive {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 impl Analysis {
-    fn calc(&mut self, expr: &Expression) {
-        self.references.extend(expr.variables().map(calc_reference));
+    // V1 retains its original per-expression depth/token limits. The aggregate
+    // analysis budgets belong to typed expressions, including unused branches.
+    fn account(&self, work: impl FnOnce(&Budget) -> Result<(), String>) -> Result<(), String> {
+        if self.legacy {
+            Ok(())
+        } else {
+            work(&self.budget)
+        }
+    }
+    fn child(&self) -> Self {
+        Self {
+            legacy: self.legacy,
+            scope_depth: self.scope_depth,
+            budget: self.budget.clone(),
+            references: BTreeSet::new(),
+            sensitive: false,
+            iteration_failures: false,
+            transforms: false,
+        }
+    }
+    fn reference(&mut self, reference: Reference) -> Result<(), String> {
+        self.account(|budget| budget.reference(&reference))?;
+        self.references.insert(reference);
+        Ok(())
+    }
+    fn include(&mut self, facts: &AnalyzedValue) -> Result<(), String> {
+        self.sensitive |= facts.sensitive;
+        self.iteration_failures |= facts.iteration_failures;
+        self.transforms |= facts.transforms;
+        for reference in &facts.references {
+            self.account(|budget| budget.reference(reference))?;
+            self.references.insert(reference.clone());
+        }
+        Ok(())
+    }
+    fn calc(&mut self, expr: &Expression) -> Result<(), String> {
+        self.account(|budget| budget.operations(expr.instruction_count()))?;
+        for name in expr.variables() {
+            self.account(|budget| budget.analysis_bytes(name.len()))?;
+            self.reference(calc_reference(name))?;
+        }
+        Ok(())
     }
     fn depth(depth: usize) -> Result<(), String> {
         if depth > 64 {
@@ -171,17 +297,22 @@ impl Analysis {
     }
     fn text(&mut self, text: &TextTemplate, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        self.account(Budget::analysis_node)?;
         for part in &text.parts {
+            self.account(Budget::analysis_node)?;
             match part {
                 TemplatePart::Literal(_) => {}
                 TemplatePart::Input(name) => {
-                    self.references.insert(Reference::Input(name.clone()));
+                    self.account(|budget| budget.analysis_bytes(name.len()))?;
+                    self.reference(Reference::Input(name.clone()))?;
                 }
                 TemplatePart::StepOutput { step_id, name } => {
-                    self.references
-                        .insert(Reference::Output(step_id.clone(), name.clone()));
+                    self.account(|budget| {
+                        budget.analysis_bytes(step_id.len().saturating_add(name.len()))
+                    })?;
+                    self.reference(Reference::Output(step_id.clone(), name.clone()))?;
                 }
-                TemplatePart::Calc(expr) => self.calc(expr),
+                TemplatePart::Calc(expr) => self.calc(expr)?,
                 TemplatePart::Coalesce(items) => {
                     if items.is_empty() {
                         return Err("coalesce requires at least one candidate".into());
@@ -196,14 +327,39 @@ impl Analysis {
     }
     pub(crate) fn value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        if self.legacy {
+            return self.visit_value(value, depth);
+        }
+        let cached = self.budget.cached_value(value);
+        let facts = if let Some(facts) = cached {
+            facts
+        } else {
+            self.account(Budget::analysis_node)?;
+            let mut node = self.child();
+            node.visit_value(value, depth)?;
+            let facts = Rc::new(AnalyzedValue {
+                references: node.references,
+                sensitive: node.sensitive,
+                iteration_failures: node.iteration_failures,
+                transforms: node.transforms,
+            });
+            self.budget.cache_value(value, facts.clone());
+            facts
+        };
+        self.include(&facts)
+    }
+    fn visit_value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
         match value {
             ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
             ValueReference::Input(name) => {
-                self.references.insert(Reference::Input(name.clone()));
+                self.account(|budget| budget.analysis_bytes(name.len()))?;
+                self.reference(Reference::Input(name.clone()))?;
             }
             ValueReference::StepOutput { step_id, name } => {
-                self.references
-                    .insert(Reference::Output(step_id.clone(), name.clone()));
+                self.account(|budget| {
+                    budget.analysis_bytes(step_id.len().saturating_add(name.len()))
+                })?;
+                self.reference(Reference::Output(step_id.clone(), name.clone()))?;
             }
             ValueReference::Scope { bindings, value } => {
                 Self::depth(self.scope_depth + 1)?;
@@ -211,24 +367,21 @@ impl Analysis {
                 for binding in bindings.values() {
                     self.value(binding, 0)?;
                 }
-                let mut inner = Analysis {
-                    legacy: self.legacy,
-                    scope_depth: self.scope_depth,
-                    ..Default::default()
-                };
+                let mut inner = self.child();
                 inner.value(value, depth)?;
                 self.scope_depth -= 1;
                 self.sensitive |= inner.sensitive;
                 self.iteration_failures |= inner.iteration_failures;
                 self.transforms |= inner.transforms;
                 for reference in inner.references {
+                    self.account(|budget| budget.operations(1))?;
                     match &reference {
                         Reference::Input(name) | Reference::Symbol(name)
                             if bindings.contains_key(name) => {}
                         Reference::Input(name) | Reference::Symbol(name)
                             if crate::is_builtin_variable(name) =>
                         {
-                            self.references.insert(reference);
+                            self.reference(reference)?;
                         }
                         _ => {
                             return Err(
@@ -240,13 +393,41 @@ impl Analysis {
                 }
             }
             ValueReference::IterationFailures => self.iteration_failures = true,
+            ValueReference::Map(map) => {
+                self.transform(
+                    &map.items,
+                    (&map.item_name, map.index_name.as_deref()),
+                    map.max_items,
+                    depth,
+                    |inner| {
+                        inner
+                            .value(&map.value, depth + 1)
+                            .map_err(|e| format!("value: {e}"))
+                    },
+                )
+                .map_err(|e| format!("map.{e}"))?;
+            }
+            ValueReference::Filter(filter) => {
+                self.transform(
+                    &filter.items,
+                    (&filter.item_name, None),
+                    filter.max_items,
+                    depth,
+                    |inner| {
+                        inner
+                            .condition(&filter.condition, depth + 1)
+                            .map_err(|e| format!("where: {e}"))
+                    },
+                )
+                .map_err(|e| format!("filter.{e}"))?;
+            }
             ValueReference::Get { value, default, .. } => {
                 self.value(value, depth + 1)?;
                 if let Some(default) = default {
                     self.value(default, depth + 1)?;
                 }
             }
-            ValueReference::Calc(expr) => self.calc(expr),
+            ValueReference::Calc(expr) => self.calc(expr)?,
             ValueReference::String(text) => {
                 self.text(text, if self.legacy { 0 } else { depth + 1 })?
             }
@@ -263,6 +444,7 @@ impl Analysis {
             }
             ValueReference::Object(fields) => {
                 for (key, value) in fields {
+                    self.account(|budget| budget.analysis_bytes(key.len()))?;
                     self.sensitive |= crate::inspection::sensitive_name(key);
                     self.value(value, depth + 1)?;
                 }
@@ -270,8 +452,52 @@ impl Analysis {
         }
         Ok(())
     }
+    fn transform(
+        &mut self,
+        items: &ValueReference,
+        names: (&str, Option<&str>),
+        max_items: usize,
+        depth: usize,
+        body: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.legacy {
+            return Err("array transforms require typed expressions".into());
+        }
+        if max_items == 0 {
+            return Err("max_items must be positive".into());
+        }
+        for (field, name) in [("as", Some(names.0)), ("index_as", names.1)] {
+            self.account(|budget| budget.analysis_bytes(name.map_or(0, str::len)))?;
+            if name.is_some_and(|name| name.trim().is_empty() || crate::is_builtin_variable(name)) {
+                return Err(format!(
+                    "{field}: binding must be nonempty and cannot shadow a built-in"
+                ));
+            }
+        }
+        if names.1 == Some(names.0) {
+            return Err("index_as: item and index bindings must be distinct".into());
+        }
+        self.transforms = true;
+        // Items resolve in the enclosing scope; only the body sees the bindings.
+        self.value(items, depth + 1)
+            .map_err(|e| format!("items: {e}"))?;
+        let mut inner = self.child();
+        body(&mut inner)?;
+        self.sensitive |= inner.sensitive;
+        self.iteration_failures |= inner.iteration_failures;
+        for reference in inner.references {
+            self.account(|budget| budget.operations(1))?;
+            if !matches!(&reference, Reference::Input(name) | Reference::Symbol(name)
+                if name == names.0 || Some(name.as_str()) == names.1)
+            {
+                self.reference(reference)?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
+        self.account(Budget::analysis_node)?;
         match expr {
             ConditionExpr::Eq(a, b)
             | ConditionExpr::Ne(a, b)
@@ -290,6 +516,9 @@ impl Analysis {
             }
             ConditionExpr::Not(inner) => self.condition(inner, depth + 1)?,
         }
+        if !self.legacy {
+            self.budget.cache_condition(expr);
+        }
         Ok(())
     }
 }
@@ -297,7 +526,7 @@ pub(crate) fn calc_reference(name: &str) -> Reference {
     Reference::Symbol(name.into())
 }
 pub(crate) trait Resolver {
-    fn budget(&self) -> Option<&Budget> {
+    fn budget(&self) -> Option<&Rc<Budget>> {
         None
     }
     fn legacy(&self) -> bool {
@@ -328,15 +557,13 @@ impl ValueReference {
         let taint = if context.legacy() {
             false
         } else {
-            let mut analysis = Analysis::default();
-            analysis.value(self, 0)?;
-            if analysis.transforms && context.budget().is_none() {
-                return self.evaluate(&BudgetedResolver::new(context));
-            }
-            analysis.sensitive || analysis.references.iter().any(|r| context.sensitive(r))
+            let Some(budget) = context.budget() else {
+                return BudgetedResolver::new(context).value(self);
+            };
+            budget.analyze(self)?.sensitive(context)?
         };
         if let Some(budget) = context.budget() {
-            budget.operations(1)?;
+            budget.evaluation_operations(1)?;
         }
         let value = match self {
             Self::Literal(v) => v.clone(),
@@ -346,6 +573,20 @@ impl ValueReference {
             }
             Self::IterationFailures => context.failures(),
             Self::Merge(items) => merge::evaluate(items, context)?,
+            Self::Map(map) => transform::evaluate(
+                &map.items,
+                (&map.item_name, map.index_name.as_deref()),
+                map.max_items,
+                transform::Body::Map(&map.value),
+                context,
+            )?,
+            Self::Filter(filter) => transform::evaluate(
+                &filter.items,
+                (&filter.item_name, None),
+                filter.max_items,
+                transform::Body::Filter(&filter.condition),
+                context,
+            )?,
             Self::Get {
                 value,
                 path,
@@ -430,7 +671,9 @@ fn first_available(
     for value in values {
         match value {
             Ok(value) => return Ok(value),
-            Err(error) if context.budget().is_some_and(Budget::exhausted) => return Err(error),
+            Err(error) if context.budget().is_some_and(|budget| budget.exhausted()) => {
+                return Err(error)
+            }
             Err(_) => (),
         }
     }
@@ -449,7 +692,7 @@ impl TextTemplate {
         let mut sensitive = false;
         for part in &self.parts {
             if let Some(budget) = context.budget() {
-                budget.operations(1)?;
+                budget.evaluation_operations(1)?;
             }
             let value = match part {
                 TemplatePart::Literal(v) => FlowValue::from(v.clone()),
@@ -467,6 +710,9 @@ impl TextTemplate {
                     },
                 )?,
                 TemplatePart::Calc(expr) if expr.mode() == ArithmeticMode::LegacyF64 => {
+                    if let Some(budget) = context.budget() {
+                        budget.evaluation_operations(expr.instruction_count())?;
+                    }
                     let value = legacy_calc(expr, context)?;
                     let text = if value.fract() == 0.0 && value.abs() < 1e15 {
                         (value as i64).to_string()
@@ -474,12 +720,19 @@ impl TextTemplate {
                         value.to_string()
                     };
                     FlowValue::from(text).taint(
-                        expr.variables()
-                            .any(|n| context.sensitive(&calc_reference(n))),
+                        context.legacy()
+                            && expr
+                                .variables()
+                                .any(|n| context.sensitive(&calc_reference(n))),
                     )
                 }
                 TemplatePart::Calc(expr) => evaluate_calc(expr, context)?,
             };
+            if let Some(budget) = context.budget() {
+                // Bound intermediate parts before appending repeated parameters
+                // or locals to the growing string, not only the final string.
+                budget.result(&value)?;
+            }
             sensitive |= if context.legacy() {
                 value.is_legacy_sensitive()
             } else {
@@ -513,7 +766,7 @@ fn legacy_calc(expr: &Expression, context: &dyn Resolver) -> Result<f64, String>
         }
     })
     .map_err(|error| {
-        if let Some(error) = context.budget().and_then(Budget::error) {
+        if let Some(error) = context.budget().and_then(|budget| budget.error()) {
             error.into()
         } else if context.legacy() {
             error.to_string()
@@ -538,10 +791,16 @@ fn legacy_number(value: &FlowValue) -> Result<f64, String> {
     }
 }
 fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue, String> {
+    if let Some(budget) = context.budget() {
+        budget.evaluation_operations(expr.instruction_count())?;
+    }
     let lookup = |name: &str| context.resolve(&calc_reference(name));
-    let sensitive = expr
-        .variables()
-        .any(|n| context.sensitive(&calc_reference(n)));
+    // Typed values/text already use cached conservative dependency analysis.
+    // Do not rescan the arithmetic AST for sensitivity on every array element.
+    let sensitive = context.legacy()
+        && expr
+            .variables()
+            .any(|n| context.sensitive(&calc_reference(n)));
     let result = match expr.mode() {
         ArithmeticMode::LegacyF64 if context.legacy() => FlowValue::from_legacy_json(
             expr.evaluate_legacy_json(|name| legacy_number(&context.resolve(&calc_reference(name))?))
@@ -558,21 +817,20 @@ fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue,
                 FlowValueKind::Decimal(v) => Ok(v.clone()),
                 _ => Err("Decimal calc requires Int or Decimal; strings require explicit domain conversion".into()),
             }
-        }).map_err(|_| context.budget().and_then(Budget::error).unwrap_or("decimal calculation failed"))?),
+        }).map_err(|_| context.budget().and_then(|budget| budget.error()).unwrap_or("decimal calculation failed"))?),
     };
     Ok(result.taint(sensitive))
 }
 impl ConditionExpr {
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<bool, String> {
-        if !context.legacy() && context.budget().is_none() {
-            let mut analysis = Analysis::default();
-            analysis.condition(self, 0)?;
-            if analysis.transforms {
-                return self.evaluate(&BudgetedResolver::new(context));
-            }
+        if !context.legacy() {
+            let Some(budget) = context.budget() else {
+                return BudgetedResolver::new(context).condition(self);
+            };
+            budget.analyze_condition(self)?;
         }
         if let Some(budget) = context.budget() {
-            budget.operations(1)?;
+            budget.evaluation_operations(1)?;
         }
         Ok(match self {
             Self::And(items) => {
@@ -731,7 +989,7 @@ struct ScopedResolver<'a> {
     parent: &'a dyn Resolver,
 }
 impl Resolver for ScopedResolver<'_> {
-    fn budget(&self) -> Option<&Budget> {
+    fn budget(&self) -> Option<&Rc<Budget>> {
         self.parent.budget()
     }
     fn legacy(&self) -> bool {
@@ -757,9 +1015,17 @@ impl Resolver for ScopedResolver<'_> {
         match reference {
             Reference::Input(name) | Reference::Symbol(name) => {
                 self.bindings.get(name).is_some_and(|value| {
+                    if let Some(budget) = self.budget() {
+                        // The budget records failures. Taint conservatively until
+                        // evaluation propagates the sticky error, never a value.
+                        return budget
+                            .analyze(value)
+                            .and_then(|facts| facts.sensitive(self.parent))
+                            .unwrap_or(true);
+                    }
                     let mut analysis = Analysis::default();
-                    let _ = analysis.value(value, 0);
-                    analysis.sensitive
+                    analysis.value(value, 0).is_err()
+                        || analysis.sensitive
                         || analysis.references.iter().any(|r| self.parent.sensitive(r))
                 })
             }

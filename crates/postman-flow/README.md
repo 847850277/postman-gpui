@@ -46,7 +46,8 @@ Exact `calc` input names take precedence over step references, including dotted
 names declared in later fragments, loop locals and API parameters in their scope.
 Prefix rewriting uses the calculation parser's lexer and its 64 KiB / 4096-token
 limits, so scientific notation, subtraction and escaped backticks retain their
-original meaning.
+original meaning. If a rewritten step symbol would become an exact input/local
+name, expansion reports `IncludeConflict`; use a different binding name or prefix.
 
 Paths must be workspace-root-relative `.yml` / `.yaml` files. Absolute paths, dot
 components, platform prefixes and symlinks are rejected. Unix reads walk each
@@ -187,9 +188,13 @@ literal data and object keys. Runtime errors identify `merge[index]` and expecte
 / actual types without printing values; loop failures also retain their index.
 
 The shared 64-level expression depth limit applies. Each expression or condition
-containing `merge` shares a cumulative budget across its nested expressions and
+containing `merge`, `map` or `filter` shares a cumulative budget across its nested expressions and
 scope bindings: 100,000 operations, 1,000,000 result nodes and 16 MiB of result
-payload, including intermediate/overwritten results. See the
+payload, including intermediate/overwritten results. The operation budget also
+counts analysis of unused branches and dependency/sensitivity work. Structural
+analysis is cached per evaluation, shared by all elements and nested transforms,
+and has separate limits of 1,000,000 analysis nodes/reference entries and 16 MiB
+of accounted storage. See the
 [kernel budget accounting](../common-flow/README.md) for the precise units.
 Exhaustion fails the whole expression and cannot be hidden by `coalesce`.
 HTTP body or SQL parameter failures prevent the corresponding operation.
@@ -201,6 +206,79 @@ YAML editor. The v1 DSL/schema do not accept it. The
 overrides and explicit nested merging; its [offline test](tests/merge_expression.rs)
 checks the exact request JSON, unchanged defaults and exactly two requests
 (address lookup and order creation), with none added by data transformation.
+
+### Array filtering and mapping (v2)
+
+Use `filter` to select array elements with existing conditions, and `map` to
+construct a value for each element:
+
+```yaml
+map:
+  items:
+    filter:
+      items: {step: cart, output: items}
+      as: candidate
+      max_items: 1000
+      where:
+        and:
+          - eq:
+              - {get: {value: {input: candidate}, path: [selected]}}
+              - {literal: true}
+          - gte:
+              - {get: {value: {input: candidate}, path: [stock]}}
+              - {get: {value: {input: candidate}, path: [quantity]}}
+  as: item
+  index_as: item_index
+  max_items: 1000
+  value:
+    object:
+      skuId: {get: {value: {input: item}, path: [skuId]}}
+      quantity: {get: {value: {input: item}, path: [quantity]}}
+```
+
+Both sources must evaluate to arrays. Filtering preserves order, duplicates and
+the original elements; mapping preserves order and length, including `null`
+results. A map body can return any value, including an array, object or scalar.
+Empty sources and filters with no matches return `[]`. No implicit sorting,
+deduplication, string conversion or domain execution occurs. Conditions retain
+their existing comparison semantics.
+
+Each transform requires a positive integer `max_items`, checked against its
+input length **before** filtering. Exceeding it fails rather than truncating.
+`as` is required; `index_as` is optional and supported by `map` only, producing
+a zero-based Int. These bindings follow `for_each` scope rules: names must be
+nonempty, distinct within a transform and cannot shadow built-ins. They may
+shadow enclosing inputs or transform locals. `items` uses the enclosing scope;
+only `where` / `value` sees the new bindings. Outer locals remain visible in
+nested transforms, and no binding leaks into sibling or outer expressions.
+API expressions still see only declared parameters and built-ins, plus their
+own transform locals. Static checks visit all bodies and branches, even when
+an array is empty or a condition/default is never evaluated.
+
+`max_items` accepts exact positive integer numbers, including `1.0` and `1e2`,
+up to the host's `usize::MAX`. Both document parsing and public JSON
+deserialization validate the original spelling without floating-point rounding;
+fractions, nonpositive numbers, overflow, strings, booleans and null are invalid.
+The JSON Schema describes the same integer range; validators must preserve
+numeric precision when checking values near the range or integer boundaries.
+
+The shared transform budget above applies across nested transforms, iterations,
+conditions and parameter bindings. Any element error fails the entire transform;
+errors include `map.value[index]` or `filter.where[index]`, nested indices, and
+the inner field/path or expected/actual type, without element values. A failed
+HTTP body or SQL parameter prevents that operation. Sensitive sources or body
+dependencies taint the result even when a map drops sensitive fields, returns
+`null`, or the final array is empty.
+
+These expressions work in all v2 value slots, including API bindings, request
+bodies, conditions, SQL parameters and flow outputs, through CLI, MCP and the
+desktop YAML editor. Include prefixes rewrite source/body step references while
+preserving local names, object keys and literals. The v1 DSL/schema do not accept
+`map` or `filter`; existing v1 behavior is unchanged.
+The [shopping-cart example](examples/multi_domain/json_transform.flow.yaml)
+combines `filter`, `map`, `get` and `merge`. Its [offline test](tests/array_transform.rs)
+checks the exact order JSON, retained duplicates, unchanged defaults, two source
+reads and exactly one order request; predicate or mapping failures send no order.
 
 ### Reference flows
 
@@ -230,7 +308,7 @@ done
 
 ## HTTP v1 compatibility
 
-The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML and legacy f64 calculations. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
+The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
 
 Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
 GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an
@@ -291,13 +369,34 @@ without invoking external state changes or billing effects.
 
 ## YAML v1 Specification
 
-[flow-v1.schema.json](flow-v1.schema.json) is the Draft 2020-12 JSON Schema for the
-JSON representation of executable `.http.yml` documents. Editors and other tools can use it
-for structural validation. Rust consumers can access the same file through
-`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON`; the MCP server also uses this single source.
+[flow-v1.schema.json](flow-v1.schema.json) retains its established URL and is now a
+Draft 2020-12 `oneOf` editor schema for **both v1 and v2**, selected by `schema_version`.
+The v1 branch preserves the pure HTTP protocol; the v2 branch includes HTTP, SQL,
+datasources, includes and typed expressions such as `get`, `merge`, `filter` and `map`.
+Rust callers can access this union through `postman_flow::VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
+All definitions live at the document root under `v1_` / `v2_` names, and all
+references resolve from that root, including in `yaml-language-server` 1.19.2.
+The branches contain no nested `$schema`, `$id` or `$defs` resources.
+
+`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON` remains the pure v1 HTTP re-export from
+[`http-flow/flow-v1.schema.json`](../http-flow/flow-v1.schema.json).
+`multi_flow_schema_json(DomainSet::ALL)` generates the v2 schema for all compiled domains;
+other domain selections restrict it accordingly. The MCP server's `get_dsl_schema`
+defaults to this dynamic v2 schema. It accepts `schema_version: 1` for pure HTTP v1
+only when the server enables HTTP and the request selects HTTP alone. For v1,
+omitting `domains` selects HTTP; an explicit selection must be `["http"]`.
+Other selections or a SQL-only server (`--domains sql`) reject the v1 request.
+It does not return the editor union for a version-specific request.
+
+Contract tests restore each branch's standalone definition names and metadata,
+compare it strictly with its authoritative schema, and
+validate every shipped v1/v2 document. When changing the v2 generator, synchronize
+the v2 branch here too. The checked-in schema uses the 64-bit `usize` maximum for
+`max_items`; a runtime schema uses its host's maximum. The drift test permits only
+those two platform-dependent bounds to differ on a 32-bit build.
 
 For editors supporting YAML language-server schema comments, add this line at the top of
-your `.http.yml` file:
+your v1 or v2 YAML flow file:
 
 ```yaml
 # yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json
@@ -307,7 +406,8 @@ This URL follows `main`. For reproducible validation, replace `main` with the co
 tag matching your Flow version, or configure your editor to use a local copy of the schema.
 
 The Schema checks fields, types, required properties and variants. References and lexical scopes
-still require `compile_flow`. Some editable drafts accepted by the parser (such as empty steps)
+still require `Document::compile` for versioned documents or `compile_flow` for the HTTP v1 API.
+Some editable drafts accepted by the parser (such as empty steps)
 intentionally fail the executable-document Schema. Runtime inputs and HTTP results are not validated
 by this document Schema. The runtime does not load a JSON Schema validator on each execution.
 

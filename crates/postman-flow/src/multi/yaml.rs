@@ -22,6 +22,11 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
             )
             .into());
     }
+    // JSON is also a supported document format. In particular, JSON surrogate
+    // pairs must be decoded by serde_json, rather than libyaml's string reader.
+    if serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok() {
+        return read_json(source, version);
+    }
     // Value's mapping visitor rejects duplicates before a map can overwrite them.
     let root: Yaml = yaml_serde::from_str(source).map_err(|e| {
         let mut at = at.clone();
@@ -111,5 +116,7 @@ fn json(node: Yaml, depth: usize, at: &Location) -> Result<Value, FlowProblem> {
 }
 
 mod get_paths;
+mod json;
+pub(crate) use json::{read as read_json, read_value};
 #[allow(unsafe_code)]
 mod tags;

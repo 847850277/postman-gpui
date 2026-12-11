@@ -20,7 +20,7 @@ pub(super) fn evaluate(
         sensitive |= source.is_sensitive();
         if let Some(budget) = context.budget() {
             budget
-                .operations(fields.len())
+                .evaluation_operations(fields.len())
                 .map_err(|e| format!("merge[{ix}]: {e}"))?;
         }
         merged.extend(

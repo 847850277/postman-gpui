@@ -13,6 +13,9 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[path = "../../postman-flow/tests/support/versioned_schema.rs"]
+mod versioned_schema;
+
 struct Pending {
     polled: Arc<AtomicBool>,
     dropped: Arc<AtomicBool>,
@@ -118,11 +121,13 @@ async fn dropping_an_inflight_stream_synchronously_drops_the_borrowed_transport_
     assert!(dropped.load(Ordering::SeqCst));
 }
 #[test]
-fn facade_schema_stays_byte_for_byte_identical() {
-    assert_eq!(
-        FLOW_DOCUMENT_SCHEMA_JSON,
-        include_str!("../../postman-flow/flow-v1.schema.json")
-    );
+fn facade_union_preserves_the_complete_http_v1_schema() {
+    let v1: serde_json::Value = serde_json::from_str(FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
+    let union: serde_json::Value =
+        serde_json::from_str(include_str!("../../postman-flow/flow-v1.schema.json")).unwrap();
+    let mut restored = versioned_schema::standalone(&union, 1);
+    restored["$id"] = v1["$id"].clone();
+    assert_eq!(v1, restored);
 }
 
 #[test]

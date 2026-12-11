@@ -450,6 +450,9 @@ Unhandled transport, assertion, or loop failures produce a non-zero exit code.
 Flow v1 supports ordered HTTP steps, typed inputs and outputs, JSONPath extraction, assertions,
 conditional steps, bounded `for_each` / `repeat_until` loops, and reusable API definitions.
 Reports preserve JSON types and redact outputs marked sensitive.
+Flow v2 adds SQL steps and datasources, typed expressions (including `get`, `merge`,
+`filter` and `map`), and mixed HTTP/SQL workflows. Select the protocol explicitly
+with `schema_version: 1` or `schema_version: 2`; v1 continues to reject v2-only syntax.
 
 Try the bundled API-catalog example from the repository root:
 
@@ -468,21 +471,31 @@ With the standalone binary installed, use `postman-g run <file-or-directory>`.
 `--input` and `--var` are aliases. Directories are discovered recursively and run in sorted path
 order; files in one invocation share a Cookie session.
 
-See the [CLI reference](../crates/postman-cli/README.md), [Flow v1 specification](../crates/postman-flow/README.md),
-[JSON Schema](../crates/postman-flow/flow-v1.schema.json), and [example flows](../crates/postman-flow/examples/flows).
+See the [CLI reference](../crates/postman-cli/README.md), [Flow v1/v2 reference](../crates/postman-flow/README.md),
+[v1 examples](../crates/postman-flow/examples/flows), and [v2 examples](../crates/postman-flow/examples/multi_domain).
+The existing [flow-v1.schema.json](../crates/postman-flow/flow-v1.schema.json) URL now
+serves a Draft 2020-12 union that selects v1 or v2 by `schema_version`, so editors can
+use the same schema URL for both. The [HTTP adapter schema](../crates/http-flow/flow-v1.schema.json)
+remains pure v1.
 
 ## MCP server for Agent-generated flows
 
-`postman-flow-mcp` exposes the Flow v1 schema, reference, validated examples, compiler diagnostics,
+`postman-flow-mcp` exposes the Flow v1/v2 schemas, reference, validated examples, compiler diagnostics,
 inspection, and canonical YAML creation over MCP stdio. Agents submit structured JSON documents;
 the server compiles them before writing and confines file access to the configured workspace root.
-It does not execute network requests.
+Execution is disabled by default. Hosts can enable `run_flow` with both `--enable-run`
+and `--policy`; HTTP and SQL execution then follows the configured host policy.
+`get_dsl_schema` returns a dynamic v2 schema by default, restricted to the selected
+domains. `schema_version: 1` returns the pure HTTP v1 schema only when HTTP is
+enabled on the server and the request selects HTTP alone (`domains: ["http"]`,
+also the v1 default when omitted). Other selections and SQL-only servers
+(`--domains sql`) reject the v1 request.
 
 ```bash
 cargo run --locked -p postman-flow-mcp -- --root /absolute/path/to/flow-project
 ```
 
-See the [MCP server reference](../crates/postman-flow-mcp/README.md) for its six tools and client
+See the [MCP server reference](../crates/postman-flow-mcp/README.md) for its tools and client
 configuration.
 
 ## HTML UI prototype

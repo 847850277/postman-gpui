@@ -99,6 +99,11 @@ fn embedded_schema_and_examples_are_available() {
         .unwrap()
         .0;
     assert_eq!(schema.schema_version, 1);
+    assert_eq!(
+        schema.schema,
+        serde_json::from_str::<serde_json::Value>(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap()
+    );
+    assert!(schema.schema.get("oneOf").is_none());
     assert_eq!(schema.schema["properties"]["schema_version"]["const"], 1);
     assert_eq!(
         schema.schema["$defs"]["for_each_step"]["properties"]["kind"]["const"],
