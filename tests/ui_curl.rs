@@ -259,6 +259,33 @@ fn imported_delete_sends_exact_query_duplicate_headers_auth_and_body(cx: &mut Te
         "http://{}/echo?tag=%2f&tag=two",
         listener.local_addr().unwrap()
     );
+    let model = cx.new(|_| WorkspaceViewModel::new());
+    let observed = model.clone();
+    let (_, cx) = cx.add_window_view(move |w, cx| {
+        ui::shell(w, cx, |w, cx| PostmanApp::with_view_model(observed, w, cx))
+    });
+    ui::open_http(cx);
+    cx.run_until_parked();
+    ui::click(cx, "rail-import").unwrap();
+    let command = format!("curl -X DELETE '{url}' -H 'X-Tag: one' -H 'X-Tag: two' -H 'Authorization: Bearer first' -H 'Authorization: Bearer second' -H 'Content-Type: text/plain' --data-raw '用户 & body'");
+    cx.simulate_input(&command);
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "previewing a cURL command must not send a request"
+    );
+    ui::click(cx, "curl-submit").unwrap();
+    ui::click(cx, "show-code").unwrap();
+    ui::click(cx, "curl-copy").unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "importing and copying a cURL command must not send a request"
+    );
+    ui::click(cx, "curl-close").unwrap();
+
+    // Bound the wait for Send, not the preceding UI setup and import/copy interactions.
+    // Keep the listener bound above so unwanted connections are still observable before Send.
     let (received, rx) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -304,22 +331,6 @@ fn imported_delete_sends_exact_query_duplicate_headers_auth_and_body(cx: &mut Te
             .unwrap();
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").unwrap();
     });
-    let model = cx.new(|_| WorkspaceViewModel::new());
-    let observed = model.clone();
-    let (_, cx) = cx.add_window_view(move |w, cx| {
-        ui::shell(w, cx, |w, cx| PostmanApp::with_view_model(observed, w, cx))
-    });
-    ui::open_http(cx);
-    cx.run_until_parked();
-    ui::click(cx, "rail-import").unwrap();
-    let command = format!("curl -X DELETE '{url}' -H 'X-Tag: one' -H 'X-Tag: two' -H 'Authorization: Bearer first' -H 'Authorization: Bearer second' -H 'Content-Type: text/plain' --data-raw '用户 & body'");
-    cx.simulate_input(&command);
-    assert!(rx.try_recv().is_err());
-    ui::click(cx, "curl-submit").unwrap();
-    ui::click(cx, "show-code").unwrap();
-    ui::click(cx, "curl-copy").unwrap();
-    assert!(rx.try_recv().is_err());
-    ui::click(cx, "curl-close").unwrap();
     ui::click(cx, "send-button").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while model.read_with(cx, |m, _| m.history_len()) == 0 {
