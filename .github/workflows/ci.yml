@@ -35,7 +35,8 @@ jobs:
 
   request-scenarios:
     name: Request Scenario Contract
-    runs-on: macos-latest
+    # Keep core checks off the capacity-constrained macOS arm64 runner pool.
+    runs-on: macos-15-intel
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
@@ -61,7 +62,7 @@ jobs:
       uses: actions/cache@v6
       with:
         path: target
-        key: ${{ runner.os }}-cargo-build-scenarios-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-scenarios-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Run request scenario contract
       run: cargo test --locked --test request_scenarios --verbose
@@ -102,7 +103,8 @@ jobs:
 
   build-and-test:
     name: Build and Test
-    runs-on: macos-latest
+    # Keep core checks off the capacity-constrained macOS arm64 runner pool.
+    runs-on: macos-15-intel
 
     steps:
     - name: Checkout code
@@ -130,7 +132,7 @@ jobs:
       uses: actions/cache@v6
       with:
         path: target
-        key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
     - name: Check code formatting
       run: cargo fmt -- --check
