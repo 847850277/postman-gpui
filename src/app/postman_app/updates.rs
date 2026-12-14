@@ -5,7 +5,7 @@ mod view;
 use crate::updater::{self, InstallPlan, Prepared, Progress, Release};
 use anyhow::{Context as _, Result};
 use futures::{channel::mpsc, StreamExt};
-use gpui_kit::{component::WindowExt, Context, EventEmitter, Window};
+use gpui_kit::{component::WindowExt, Context, EventEmitter, ParentElement, Window};
 use std::{future::Future, path::PathBuf, time::Instant};
 
 pub(super) struct Restart;
