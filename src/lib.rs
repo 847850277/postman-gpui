@@ -6,4 +6,5 @@ pub mod http;
 pub mod models;
 pub mod persistence;
 pub mod ui;
+pub mod updater;
 pub mod utils;
