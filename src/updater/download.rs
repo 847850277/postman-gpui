@@ -13,6 +13,7 @@ use tempfile::TempDir;
 pub enum Progress {
     Downloading { received: u64, total: Option<u64> },
     Verifying,
+    Preparing,
 }
 
 /// Only a successful digest comparison can construct this value. Until handed
@@ -21,7 +22,6 @@ pub enum Progress {
 pub struct VerifiedPackage {
     pub(super) directory: TempDir,
     pub(super) path: PathBuf,
-    pub(super) kind: Package,
     pub(super) digest: String,
 }
 
@@ -101,7 +101,6 @@ impl Release {
         Ok(VerifiedPackage {
             directory,
             path,
-            kind,
             digest,
         })
     }

@@ -1,9 +1,13 @@
 //! Desktop releases use a separate HTTP client, independent of workspace cookies,
 //! authorization, history and request settings.
+#[cfg(unix)]
+mod appimage;
 mod download;
+mod install;
 mod package;
 
 pub use download::{Progress, VerifiedPackage};
+pub(crate) use install::{InstallPlan, Prepared};
 pub use package::Package;
 
 use anyhow::{ensure, Context, Result};
