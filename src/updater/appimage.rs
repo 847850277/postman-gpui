@@ -65,7 +65,9 @@ impl AppImage {
     ) -> io::Result<()> {
         let original = metadata(&self.path)?;
         if (original.dev(), original.ino()) != self.identity {
-            return Err(io::Error::other("AppImage changed. Check for updates again."));
+            return Err(io::Error::other(
+                "AppImage changed. Check for updates again.",
+            ));
         }
         metadata(package)?;
         fs::set_permissions(package, fs::Permissions::from_mode(original.mode() & 0o777))?;

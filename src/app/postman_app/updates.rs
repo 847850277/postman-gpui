@@ -217,8 +217,8 @@ mod tests {
     use super::*;
     use crate::app::{PostmanApp, WorkspaceViewModel};
     use gpui_kit::{
-        test::TestWindowExt, AnyWindowHandle, AppContext, Entity, TestAppContext, VisualTestContext,
-        WindowOptions,
+        test::TestWindowExt, AnyWindowHandle, AppContext, Entity, TestAppContext,
+        VisualTestContext, WindowOptions,
     };
 
     fn host(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Updates>) {

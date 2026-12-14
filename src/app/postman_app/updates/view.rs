@@ -249,11 +249,13 @@ impl Render for Updates {
                     .child(
                         Button::new("update-later")
                             .debug_selector(|| "update-later".into())
-                            .label(if matches!(self.phase, Phase::Available | Phase::Ready(_)) {
-                                "Remind me later"
-                            } else {
-                                "Close"
-                            })
+                            .label(
+                                if matches!(self.phase, Phase::Available | Phase::Ready(_)) {
+                                    "Remind me later"
+                                } else {
+                                    "Close"
+                                },
+                            )
                             .small()
                             .on_click(|_, w, cx| w.close_dialog(cx)),
                     )

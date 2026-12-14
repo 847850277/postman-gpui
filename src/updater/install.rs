@@ -267,7 +267,10 @@ mod tests {
                 .status()
                 .unwrap();
             assert_eq!(status.success(), open == "true");
-            assert_eq!(fs::read_to_string(target.join("version")).unwrap(), expected);
+            assert_eq!(
+                fs::read_to_string(target.join("version")).unwrap(),
+                expected
+            );
             assert!(!work.exists());
         }
     }

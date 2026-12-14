@@ -31,7 +31,9 @@ impl Package {
         match self {
             Self::MacApp => {
                 name.ends_with(".app.zip")
-                    && !product.split('-').any(|part| matches!(part, "x64" | "amd64"))
+                    && !product
+                        .split('-')
+                        .any(|part| matches!(part, "x64" | "amd64"))
             }
             Self::Windows => name.ends_with(".exe"),
             Self::AppImage => name.ends_with(".appimage"),

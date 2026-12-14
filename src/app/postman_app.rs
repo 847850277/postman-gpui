@@ -69,8 +69,9 @@ pub struct PostmanApp {
 impl PostmanApp {
     /// Only the desktop host opts in. Embedded views and test hosts stay offline.
     pub fn start_update_checks(&self, cx: &mut Context<Self>) {
-        self.updates
-            .update(cx, |updates, cx| updates.start(crate::updater::ENDPOINT, cx));
+        self.updates.update(cx, |updates, cx| {
+            updates.start(crate::updater::ENDPOINT, cx)
+        });
     }
 
     /// Native menu/window hosts use the same asynchronous unsaved-document decision flow.
@@ -203,9 +204,13 @@ impl PostmanApp {
         flows.update(cx, |view, cx| view.configure_files(flow_index, cx));
         let subscriptions = vec![
             cx.observe(&updates, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&updates, window, |this, _, _: &updates::Restart, window, cx| {
-                this.begin_quit(true, window, cx);
-            }),
+            cx.subscribe_in(
+                &updates,
+                window,
+                |this, _, _: &updates::Restart, window, cx| {
+                    this.begin_quit(true, window, cx);
+                },
+            ),
             cx.subscribe_in(
                 &environments,
                 window,
@@ -273,7 +278,9 @@ impl PostmanApp {
                         if this.quit_snapshot != current {
                             this.begin_quit(this.install_on_quit, window, cx);
                         } else if !std::mem::take(&mut this.install_on_quit)
-                            || this.updates.update(cx, |panel, cx| panel.install(window, cx))
+                            || this
+                                .updates
+                                .update(cx, |panel, cx| panel.install(window, cx))
                         {
                             cx.quit();
                         }
