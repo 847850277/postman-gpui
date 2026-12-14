@@ -25,6 +25,7 @@ mod navigation;
 mod request_finder;
 mod request_workspace;
 mod shortcuts;
+mod updates;
 
 use flows::FlowsView;
 use gpui_kit::component::WindowExt;
@@ -46,6 +47,8 @@ pub struct PostmanApp {
     saved_requests: Entity<SavedRequests>,
     route: AppRoute,
     quit_snapshot: Vec<(crate::app::RequestTabId, u64)>,
+    updates: Entity<updates::Updates>,
+    install_on_quit: bool,
     flows: Entity<FlowsView>,
     home_scroll: gpui_kit::ScrollHandle,
     active_tool: Option<ToolDialog>,
@@ -64,11 +67,23 @@ pub struct PostmanApp {
 }
 
 impl PostmanApp {
+    /// Only the desktop host opts in. Embedded views and test hosts stay offline.
+    pub fn start_update_checks(&self, cx: &mut Context<Self>) {
+        self.updates
+            .update(cx, |updates, cx| updates.start(crate::updater::ENDPOINT, cx));
+    }
+
     /// Native menu/window hosts use the same asynchronous unsaved-document decision flow.
     pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.flows.read(cx).file_operation_pending() {
+        self.begin_quit(false, window, cx);
+    }
+
+    fn begin_quit(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || self.flows.read(cx).file_operation_pending() {
             return;
         }
+        // A normal quit after cancelling a save prompt must never trigger a restart.
+        self.install_on_quit = install;
         self.saved_requests.update(cx, |saved, cx| {
             saved.request_close(CloseIntent::Quit, window, cx)
         });
@@ -169,6 +184,10 @@ impl PostmanApp {
         let flow_index = environment_path
             .as_ref()
             .map(|p| p.with_file_name("recent-flows.json"));
+        let preference = environment_path
+            .as_ref()
+            .map(|p| p.with_file_name("skipped-version"));
+        let updates = cx.new(|_| updates::Updates::new(preference));
         let environments = cx.new(|cx| Environments::new(environment_path, window, cx));
         let request_workspace = cx
             .new(|cx| RequestWorkspace::new(view_model.clone(), environments.clone(), window, cx));
@@ -183,6 +202,10 @@ impl PostmanApp {
         let flows = cx.new(|cx| FlowsView::new(environments.clone(), flow_executor, window, cx));
         flows.update(cx, |view, cx| view.configure_files(flow_index, cx));
         let subscriptions = vec![
+            cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&updates, window, |this, _, _: &updates::Restart, window, cx| {
+                this.begin_quit(true, window, cx);
+            }),
             cx.subscribe_in(
                 &environments,
                 window,
@@ -247,10 +270,12 @@ impl PostmanApp {
                             .iter()
                             .map(|r| (r.tab_id(), r.draft_revision()))
                             .collect();
-                        if this.quit_snapshot == current {
+                        if this.quit_snapshot != current {
+                            this.begin_quit(this.install_on_quit, window, cx);
+                        } else if !std::mem::take(&mut this.install_on_quit)
+                            || this.updates.update(cx, |panel, cx| panel.install(window, cx))
+                        {
                             cx.quit();
-                        } else {
-                            this.request_quit(window, cx);
                         }
                     }
                     flows::FlowsEvent::RequestAdded => {
@@ -266,6 +291,8 @@ impl PostmanApp {
             saved_requests,
             route: AppRoute::Home,
             quit_snapshot: Vec::new(),
+            updates,
+            install_on_quit: false,
             flows,
             home_scroll: gpui_kit::ScrollHandle::new(),
             active_tool: None,

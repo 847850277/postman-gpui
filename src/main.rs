@@ -91,6 +91,9 @@ fn main() {
         })
         .expect("failed to open window");
         register_quit_handler(window_handle, view.downgrade(), cx);
+        if !cfg!(test) && std::env::var_os("POSTMAN_GPUI_DISABLE_UPDATES").is_none() {
+            view.update(cx, |app, cx| app.start_update_checks(cx));
+        }
     });
 }
 

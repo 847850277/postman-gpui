@@ -47,6 +47,18 @@ Release 同时提供 macOS、Windows 和 Linux 的独立 `postman-g` CLI 压缩�
 CLI 安装方式、各平台依赖、预发布未签名提示和 Linux 运行库见[安装指南](installation.md)。
 下载后使用对应 Release 的 `SHA256SUMS` 校验文件。
 
+### 桌面端更新
+
+桌面端启动时会在后台检查 GitHub 正式版。点击状态栏的 **Check for updates**（检查更新）
+或 **Update available**（有新版本）可查看发布说明。**Skip this version** 只跳过该版本的
+启动提醒，仍可手动检查并安装。启动前设置 `POSTMAN_GPUI_DISABLE_UPDATES=1` 可禁用更新请求。
+
+点击 **Update now** 下载安装包，应用会使用同一 Release 的 `SHA256SUMS` 校验文件。
+通过校验后，点击 **Install and restart** 并处理未保存的修改。macOS 应用包和 Linux
+AppImage 需要所在目录可写，Windows 会运行当前用户的 NSIS 安装程序。若在 macOS 应用包外
+运行，请将下载的压缩包解压到“应用程序”。Linux 非 AppImage 用户可用系统包管理器安装
+下载的 `.deb`，也可点击 **Open release** 查看其他安装包。
+
 ## 从源码运行
 
 仓库通过 `rust-toolchain.toml` 固定 Rust 版本：
