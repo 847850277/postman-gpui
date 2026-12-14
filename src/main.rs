@@ -94,6 +94,16 @@ fn main() {
         if !cfg!(test) && std::env::var_os("POSTMAN_GPUI_DISABLE_UPDATES").is_none() {
             view.update(cx, |app, cx| app.start_update_checks(cx));
         }
+        // open_window has drawn the first frame. Confirm from the running event
+        // loop so a late instance can also quit cleanly after a rollback on Linux.
+        #[cfg(unix)]
+        cx.spawn(async |cx| {
+            if let Err(error) = postman_gpui::updater::confirm_startup() {
+                tracing::error!("Could not confirm update startup: {error:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
 

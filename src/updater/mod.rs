@@ -7,6 +7,8 @@ mod install;
 mod package;
 
 pub use download::{Progress, VerifiedPackage};
+#[cfg(unix)]
+pub use install::confirm_startup;
 pub(crate) use install::{InstallPlan, Prepared};
 pub use package::Package;
 
@@ -17,6 +19,7 @@ use serde::Deserialize;
 use std::{fs, io::Write, path::Path, time::Duration};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const STAGING_PREFIX: &str = "postman-gpui-update-";
 pub const ENDPOINT: &str = "https://api.github.com/repos/847850277/postman-gpui/releases/latest";
 pub const RELEASES: &str = "https://github.com/847850277/postman-gpui/releases";
 

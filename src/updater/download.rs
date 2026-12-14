@@ -57,7 +57,7 @@ impl Release {
         let digest = checksum_for(&sums, &package.name).map_err(anyhow::Error::msg)?;
 
         let directory = tempfile::Builder::new()
-            .prefix("postman-gpui-update-")
+            .prefix(super::STAGING_PREFIX)
             .tempdir_in(parent)
             .context("Cannot create the update directory. Check write permissions")?;
         #[cfg(unix)]

@@ -71,6 +71,9 @@ impl Updates {
             Phase::Ready(Prepared::Downloaded(path)) => {
                 format!("Verified download saved to {}", path.display())
             }
+            Phase::Ready(_) if self.flow_busy => {
+                "You can install and restart when the current Flow file operation finishes.".into()
+            }
             Phase::Ready(_) => "Verified and ready to restart.".into(),
             Phase::Failed(error) => error.clone(),
         }
@@ -120,6 +123,7 @@ impl Updates {
                         .on_click(move |_, _, cx| cx.reveal_path(&path)),
                 )
             }
+            Phase::Ready(_) if self.flow_busy => None,
             Phase::Ready(_) => {
                 let restart = button("update-restart", "Install and restart");
                 Some(restart.on_click(cx.listener(|_, _, window, cx| {

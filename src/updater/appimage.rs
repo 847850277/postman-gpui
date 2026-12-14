@@ -1,11 +1,10 @@
 //! Stage beside the running AppImage so rename is atomic even when /tmp is
-//! mounted on another device. Keep a hard link until the new process starts.
+//! mounted on another device. The helper keeps a hard link until startup is confirmed.
 use std::{
     fs::{self, File, Metadata},
     io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Debug)]
@@ -48,17 +47,7 @@ impl AppImage {
         })
     }
 
-    pub fn restart(&self, package: &Path) -> io::Result<()> {
-        self.replace(package, |path| {
-            let mut command = Command::new(path);
-            for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "LD_LIBRARY_PATH"] {
-                command.env_remove(key);
-            }
-            command.spawn().map(|_| ())
-        })
-    }
-
-    fn replace(
+    pub(super) fn replace(
         &self,
         package: &Path,
         launch: impl FnOnce(&Path) -> io::Result<()>,

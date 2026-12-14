@@ -16,6 +16,7 @@ pub(super) struct Updates {
     release: Option<Release>,
     plan: InstallPlan,
     phase: Phase,
+    flow_busy: bool,
 }
 
 impl EventEmitter<Restart> for Updates {}
@@ -41,13 +42,21 @@ fn run<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
 }
 
 impl Updates {
-    pub(super) fn new(preference: Option<PathBuf>) -> Self {
+    pub(super) fn new(preference: Option<PathBuf>, flow_busy: bool) -> Self {
         Self {
             endpoint: None,
             preference,
             release: None,
             plan: InstallPlan::Unsupported,
             phase: Phase::Idle,
+            flow_busy,
+        }
+    }
+
+    pub(super) fn set_flow_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        if self.flow_busy != busy {
+            self.flow_busy = busy;
+            cx.notify();
         }
     }
 
@@ -104,7 +113,7 @@ impl Updates {
         cx.notify();
     }
 
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
         }
@@ -239,8 +248,7 @@ mod tests {
         })
     }
 
-    #[gpui_kit::test]
-    fn cancelling_the_save_prompt_keeps_the_update_ready(cx: &mut TestAppContext) {
+    fn ready_host(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Updates>) {
         let (handle, updates) = host(cx);
         let dir = tempfile::tempdir().unwrap();
         let command = std::process::Command::new(dir.path().join("never-launched"));
@@ -248,6 +256,60 @@ mod tests {
             u.phase = Phase::Ready(Prepared::Helper(Box::new(command), dir));
             cx.notify();
         });
+        (handle, updates)
+    }
+
+    #[gpui_kit::test]
+    fn pending_flow_save_keeps_the_update_dialog_open_until_restart_is_available(
+        cx: &mut TestAppContext,
+    ) {
+        let (handle, updates) = ready_host(cx);
+        let mut win = VisualTestContext::from_window(handle, cx);
+        win.run_until_parked();
+        win.update(|w, cx| {
+            w.click("nav-flows", cx);
+            w.click("new-flow", cx);
+            w.input("Pending save", cx);
+            w.click("flow-create-submit", cx);
+        });
+        win.run_until_parked();
+        win.update(|w, cx| w.click("flow-save", cx));
+        assert!(win.did_prompt_for_new_path());
+        win.update(|w, cx| w.click("check-updates", cx));
+        win.run_until_parked();
+        assert!(win.debug_bounds("update-dialog").is_some());
+        assert!(win.debug_bounds("update-restart").is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        win.simulate_new_path_selection(|_| Some(dir.path().join("saved.http.yml")));
+        win.run_until_parked();
+        assert!(dir.path().join("saved.http.yml").is_file());
+        assert!(win.debug_bounds("update-restart").is_some());
+        assert!(win.update(|_, cx| matches!(updates.read(cx).phase, Phase::Ready(_))));
+    }
+
+    #[gpui_kit::test]
+    fn deferred_restart_reopens_the_dialog_if_a_flow_operation_started(cx: &mut TestAppContext) {
+        let (handle, updates) = ready_host(cx);
+        let mut win = VisualTestContext::from_window(handle, cx);
+        win.run_until_parked();
+        win.update(|w, cx| {
+            w.click("nav-flows", cx);
+            w.click("flow-open", cx);
+            // Restart arrives after the update dialog has already closed.
+            updates.update(cx, |_, cx| cx.emit(Restart));
+        });
+        win.run_until_parked();
+        assert!(win.debug_bounds("update-dialog").is_some());
+        assert!(win.debug_bounds("update-restart").is_none());
+        win.simulate_path_prompt_response(|_| None);
+        win.run_until_parked();
+        assert!(win.debug_bounds("update-restart").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn cancelling_the_save_prompt_keeps_the_update_ready(cx: &mut TestAppContext) {
+        let (handle, updates) = ready_host(cx);
         let mut win = VisualTestContext::from_window(handle, cx);
         win.run_until_parked();
         win.update(|w, cx| w.click("check-updates", cx));

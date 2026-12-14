@@ -130,7 +130,14 @@ impl Prepared {
             }
             #[cfg(unix)]
             Self::AppImage(image, package) => {
-                if let Err(error) = image.restart(package.path()) {
+                let result = image.replace(package.path(), |target| {
+                    let mut helper = unix_helper("appimage", target, package.directory.path());
+                    for key in ["APPIMAGE", "APPDIR", "ARGV0", "OWD", "LD_LIBRARY_PATH"] {
+                        helper.env_remove(key);
+                    }
+                    helper.spawn().map(|_| ())
+                });
+                if let Err(error) = result {
                     // A failed rollback must not drop the last copy of the original.
                     let backup = super::appimage::backup(package.path());
                     if !package.path.exists() && backup.exists() {
@@ -139,6 +146,7 @@ impl Prepared {
                     }
                     return Err(error.into());
                 }
+                let _ = package.directory.keep();
             }
         }
         Ok(())
@@ -202,14 +210,56 @@ fn mac_helper(target: &Path, package: &VerifiedPackage) -> Result<Command> {
     ensure!(apps.len() == 1, "Expected one application in the archive");
     let staged = &apps[0];
     validate_bundle(staged)?;
+    let mut command = unix_helper("macos", target, work);
+    command.arg(staged);
+    Ok(command)
+}
+
+fn unix_helper(kind: &str, target: &Path, work: &Path) -> Command {
     let mut command = Command::new("/bin/sh");
     command
-        .args(["-c", include_str!("macos.sh"), "postman-gpui-update"])
+        .args(["-c", include_str!("unix.sh"), "postman-gpui-update", kind])
         .arg(process::id().to_string())
         .arg(target)
-        .arg(staged)
         .arg(work);
-    Ok(command)
+    command
+}
+
+/// Only the replacement launched by the Unix helper receives a staging name.
+/// Resolve it next to this installation, never accept an arbitrary path.
+#[cfg(unix)]
+pub fn confirm_startup() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    if !args
+        .next()
+        .is_some_and(|arg| arg == "--postman-update-startup")
+    {
+        return Ok(());
+    }
+    let name = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .context("Missing staging name")?;
+    let target = match InstallPlan::detect() {
+        InstallPlan::Mac(path) => path,
+        InstallPlan::AppImage(image) => image.path,
+        _ => bail!("Cannot confirm startup outside an installed application"),
+    };
+    acknowledge(&target, &name)
+}
+
+#[cfg(unix)]
+fn acknowledge(target: &Path, name: &str) -> Result<()> {
+    ensure!(
+        name.strip_prefix(super::STAGING_PREFIX)
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())),
+        "Invalid staging name"
+    );
+    let work = parent_of(target)?.join(name);
+    ensure!(!work.is_symlink(), "Unexpected staging symlink");
+    // The helper removes 'pending' on timeout, so exactly one side can claim it.
+    fs::rename(work.join("pending"), work.join("ready"))?;
+    Ok(())
 }
 
 fn windows_helper(package: &VerifiedPackage) -> Result<Command> {
@@ -246,48 +296,123 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn mac_helper_handles_spaces_and_quotes_and_rolls_back_a_failed_open() {
-        for (open, expected) in [("true", "new"), ("false", "old")] {
-            let dir = tempfile::tempdir().unwrap();
-            let target = dir.path().join("User's app $(false).app");
-            let work = dir.path().join("private stage");
-            let staged = work.join("Postman GPUI.app");
-            for (path, content) in [(&target, "old"), (&staged, "new")] {
-                fs::create_dir_all(path).unwrap();
-                fs::write(path.join("version"), content).unwrap();
-            }
-            let script = include_str!("macos.sh")
-                .replace("/usr/bin/open", open)
-                .replace("/usr/bin/osascript", "true");
-            let status = Command::new("/bin/sh")
-                .args(["-c", &script, "test", "99999999"])
-                .arg(&target)
-                .arg(staged)
-                .arg(&work)
-                .status()
-                .unwrap();
-            assert_eq!(status.success(), open == "true");
-            assert_eq!(
-                fs::read_to_string(target.join("version")).unwrap(),
-                expected
-            );
-            assert!(!work.exists());
+    fn startup_can_only_claim_a_pending_update_next_to_the_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("Postman GPUI.app");
+        let name = "postman-gpui-update-A1B2C3";
+        let work = dir.path().join(name);
+        fs::create_dir(&work).unwrap();
+        assert!(acknowledge(&target, name).is_err()); // Timeout already claimed pending.
+        fs::write(work.join("pending"), []).unwrap();
+        assert!(acknowledge(&target, "postman-gpui-update-A1B2C3/.").is_err());
+        assert!(acknowledge(&target, work.to_str().unwrap()).is_err());
+        acknowledge(&target, name).unwrap();
+        assert!(work.join("ready").exists());
+        assert!(acknowledge(&target, name).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mac_helper_waits_for_startup_and_rolls_back_failed_open_or_crash() {
+        for outcome in ["ready", "open-failed", "crash"] {
+            run_unix_helper("macos", outcome);
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn windows_waits_for_exit_then_verifies_installs_and_restarts() {
+    fn appimage_helper_keeps_backup_until_ready_and_restores_on_exit_or_timeout() {
+        for outcome in ["ready", "crash", "timeout"] {
+            run_unix_helper("appimage", outcome);
+        }
+    }
+
+    #[cfg(unix)]
+    fn run_unix_helper(kind: &str, outcome: &str) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("User's app $(false).app");
+        let work = dir.path().join("postman-gpui-update-A1B2C3");
+        let staged = work.join("Postman GPUI.app");
+        fs::create_dir(&work).unwrap();
+        let old = "#!/bin/sh\necho old > reopened\n";
+        let new = r#"#!/bin/sh
+            [ "$1" = --postman-update-startup ] && [ -f "$2/pending" ] || exit 2
+            [ -e "$2/previous.app" ] || [ -e "$2/previous.AppImage" ] || exit 3
+            echo started > launched
+            case "$OUTCOME" in
+                ready) mv "$2/pending" "$2/ready" ;;
+                crash) exit 1 ;;
+                timeout) while [ -e "$2/pending" ]; do sleep 1; done ;;
+            esac
+        "#;
+        let executable = |path: &Path, body| {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let installed = if kind == "macos" {
+            fs::create_dir(&target).unwrap();
+            fs::create_dir(&staged).unwrap();
+            executable(&target.join("app"), old);
+            executable(&staged.join("app"), new);
+            target.join("app")
+        } else {
+            executable(&work.join("previous.AppImage"), old);
+            executable(&target, new);
+            target.clone()
+        };
+        // Like Launch Services, open succeeds even if the application then crashes.
+        let open = r#"open_app() {
+            if [ "$#" = 2 ]; then "$2/app"; return; fi
+            [ "$OUTCOME" != open-failed ] || return 1
+            "$2/app" "$4" "$5" &
+        }
+        "#;
+        let script = include_str!("unix.sh")
+            .replace("/usr/bin/open", "open_app")
+            .replace("/usr/bin/osascript", "true")
+            .replace("remaining=60", "remaining=2");
+        let output = Command::new("/bin/sh")
+            .current_dir(dir.path())
+            .env("OUTCOME", outcome)
+            .args(["-c", &format!("{open}{script}"), "test", kind, "99999999"])
+            .arg(&target)
+            .arg(&work)
+            .arg(staged)
+            .output()
+            .unwrap();
+        let success = outcome == "ready";
+        assert_eq!(output.status.success(), success, "{outcome}: {output:?}");
+        assert_eq!(
+            dir.path().join("launched").exists(),
+            outcome != "open-failed"
+        );
+        assert_eq!(dir.path().join("reopened").exists(), !success);
+        assert_eq!(
+            fs::read_to_string(installed).unwrap(),
+            if success { new } else { old }
+        );
+        assert!(!work.exists());
+    }
+
+    #[test]
+    fn windows_checks_all_instances_before_silent_install_and_uses_installer_restart() {
         let script = include_str!("windows.ps1");
         let mut rest = script;
         for step in [
-            "WaitForExit()",
+            "$parent.WaitForExit()",
             "Get-FileHash -Algorithm SHA256 -LiteralPath $installer",
-            "Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru",
+            "GetProcessesByName('postman-gpui').Length -gt 0",
+            "throw 'Another Postman GPUI instance",
+            "Start-Process -FilePath $installer -ArgumentList '/S', '/R' -PassThru",
+            "$process.WaitForExit()",
             "$process.ExitCode -ne 0",
-            r"Postman GPUI\postman-gpui.exe",
-            "Start-Process -FilePath $application",
         ] {
             rest = rest.split_once(step).expect(step).1;
         }
+        assert!(!script.contains("LOCALAPPDATA"));
+        assert!(!script.contains("Stop-Process"));
+        assert_eq!(script.matches("Start-Process -FilePath").count(), 1);
     }
 }

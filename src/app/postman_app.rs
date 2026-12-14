@@ -80,7 +80,14 @@ impl PostmanApp {
     }
 
     fn begin_quit(&mut self, install: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) || self.flows.read(cx).file_operation_pending() {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        if self.flows.read(cx).file_operation_pending() {
+            // A file operation can start between the click and the deferred Restart.
+            if install {
+                self.updates.update(cx, |panel, cx| panel.open(window, cx));
+            }
             return;
         }
         // A normal quit after cancelling a save prompt must never trigger a restart.
@@ -188,7 +195,6 @@ impl PostmanApp {
         let preference = environment_path
             .as_ref()
             .map(|p| p.with_file_name("skipped-version"));
-        let updates = cx.new(|_| updates::Updates::new(preference));
         let environments = cx.new(|cx| Environments::new(environment_path, window, cx));
         let request_workspace = cx
             .new(|cx| RequestWorkspace::new(view_model.clone(), environments.clone(), window, cx));
@@ -202,6 +208,8 @@ impl PostmanApp {
         let flow_executor = request_runner.read(cx).executor();
         let flows = cx.new(|cx| FlowsView::new(environments.clone(), flow_executor, window, cx));
         flows.update(cx, |view, cx| view.configure_files(flow_index, cx));
+        let updates =
+            cx.new(|cx| updates::Updates::new(preference, flows.read(cx).file_operation_pending()));
         let subscriptions = vec![
             cx.observe(&updates, |_, _, cx| cx.notify()),
             cx.subscribe_in(
@@ -249,7 +257,12 @@ impl PostmanApp {
             cx.subscribe_in(&cookie_pane, window, Self::on_cookie_pane_event),
             cx.subscribe_in(&global_search, window, Self::on_finder_event),
             cx.observe(&view_model, |_, _, cx| cx.notify()),
-            cx.observe(&flows, |_, _, cx| cx.notify()),
+            cx.observe(&flows, |this, flows, cx| {
+                let busy = flows.read(cx).file_operation_pending();
+                this.updates
+                    .update(cx, |panel, cx| panel.set_flow_busy(busy, cx));
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &flows,
                 window,
