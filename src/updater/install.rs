@@ -313,8 +313,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn mac_helper_waits_for_startup_and_rolls_back_failed_open_or_crash() {
-        for outcome in ["ready", "open-failed", "crash"] {
+    fn mac_helper_waits_for_startup_and_stops_unconfirmed_app_before_rollback() {
+        for outcome in ["ready", "open-failed", "crash", "timeout", "stubborn"] {
             run_unix_helper("macos", outcome);
         }
     }
@@ -322,9 +322,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn appimage_helper_keeps_backup_until_ready_and_restores_on_exit_or_timeout() {
-        for outcome in ["ready", "crash", "timeout"] {
+        for outcome in ["ready", "crash", "timeout", "stubborn"] {
             run_unix_helper("appimage", outcome);
         }
+        #[cfg(target_os = "linux")]
+        run_unix_helper("appimage", "fork");
     }
 
     #[cfg(unix)]
@@ -333,10 +335,19 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("User's app $(false).app");
-        let work = dir.path().join("postman-gpui-update-A1B2C3");
+        let work = tempfile::Builder::new()
+            .prefix(super::super::STAGING_PREFIX)
+            .tempdir_in(dir.path())
+            .unwrap()
+            .keep();
         let staged = work.join("Postman GPUI.app");
-        fs::create_dir(&work).unwrap();
-        let old = "#!/bin/sh\necho old > reopened\n";
+        let old = r#"#!/bin/sh
+            if [ -f hung ]; then
+                state=$(/bin/ps -p "$(cat hung)" -o stat=)
+                case "$state" in ''|Z*) ;; *) echo running > overlap ;; esac
+            fi
+            echo old > reopened
+        "#;
         let new = r#"#!/bin/sh
             [ "$1" = --postman-update-startup ] && [ -f "$2/pending" ] || exit 2
             [ -e "$2/previous.app" ] || [ -e "$2/previous.AppImage" ] || exit 3
@@ -344,7 +355,24 @@ mod tests {
             case "$OUTCOME" in
                 ready) mv "$2/pending" "$2/ready" ;;
                 crash) exit 1 ;;
-                timeout) while [ -e "$2/pending" ]; do sleep 1; done ;;
+                timeout|stubborn|fork)
+                    if [ "$OUTCOME" = fork ] && [ -z "$3" ]; then
+                        # Runtime exits, leaving a worker without the startup argument suffix.
+                        "$0" "$@" worker &
+                        exit 0
+                    fi
+                    echo $$ > hung
+                    trap '
+                        if [ -e "$2/previous.app" ] || [ -e "$2/previous.AppImage" ]; then
+                            echo TERM > terminated
+                        fi
+                        if [ "$OUTCOME" = timeout ]; then exit 0; fi
+                    ' TERM
+                    # Ignore pending. Bound a broken helper test without masking a missed kill.
+                    n=100
+                    while [ "$n" -gt 0 ]; do sleep 0.1; n=$((n - 1)); done
+                    echo missed > survived
+                    ;;
             esac
         "#;
         let executable = |path: &Path, body| {
@@ -354,9 +382,9 @@ mod tests {
         let installed = if kind == "macos" {
             fs::create_dir(&target).unwrap();
             fs::create_dir(&staged).unwrap();
-            executable(&target.join("app"), old);
-            executable(&staged.join("app"), new);
-            target.join("app")
+            executable(&target.join("postman-gpui"), old);
+            executable(&staged.join("postman-gpui"), new);
+            target.join("postman-gpui")
         } else {
             executable(&work.join("previous.AppImage"), old);
             executable(&target, new);
@@ -364,15 +392,28 @@ mod tests {
         };
         // Like Launch Services, open succeeds even if the application then crashes.
         let open = r#"open_app() {
-            if [ "$#" = 2 ]; then "$2/app"; return; fi
+            if [ "$#" = 2 ]; then "$2/postman-gpui"; return; fi
             [ "$OUTCOME" != open-failed ] || return 1
-            "$2/app" "$4" "$5" &
+            "$2/postman-gpui" "$4" "$5" &
         }
         "#;
         let script = include_str!("unix.sh")
             .replace("/usr/bin/open", "open_app")
             .replace("/usr/bin/osascript", "true")
-            .replace("remaining=60", "remaining=2");
+            .replace("remaining=60", "remaining=3")
+            .replace("sleep 1", "sleep 0.2");
+        // Even a process with the same startup arguments is not our application.
+        let mut unrelated = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read line || exit 0",
+                "unrelated",
+                "--postman-update-startup",
+            ])
+            .arg(work.file_name().unwrap())
+            .stdin(process::Stdio::piped())
+            .spawn()
+            .unwrap();
         let output = Command::new("/bin/sh")
             .current_dir(dir.path())
             .env("OUTCOME", outcome)
@@ -382,6 +423,7 @@ mod tests {
             .arg(staged)
             .output()
             .unwrap();
+        assert!(unrelated.wait().unwrap().success()); // wait closes the pipe
         let success = outcome == "ready";
         assert_eq!(output.status.success(), success, "{outcome}: {output:?}");
         assert_eq!(
@@ -389,6 +431,14 @@ mod tests {
             outcome != "open-failed"
         );
         assert_eq!(dir.path().join("reopened").exists(), !success);
+        if matches!(outcome, "timeout" | "stubborn" | "fork") {
+            assert!(
+                dir.path().join("terminated").exists(),
+                "{outcome}: {output:?}"
+            );
+            assert!(!dir.path().join("overlap").exists(), "{outcome}");
+            assert!(!dir.path().join("survived").exists(), "{outcome}");
+        }
         assert_eq!(
             fs::read_to_string(installed).unwrap(),
             if success { new } else { old }
