@@ -334,7 +334,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("User's app $(false).app");
+        // macOS can terminate a standalone script with a .app bundle suffix.
+        let target = dir.path().join(if kind == "macos" {
+            "User's app $(false).app"
+        } else {
+            "User's app $(false).AppImage"
+        });
         let work = tempfile::Builder::new()
             .prefix(super::super::STAGING_PREFIX)
             .tempdir_in(dir.path())
