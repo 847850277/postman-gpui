@@ -5,6 +5,37 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- Combine HTTP requests, SQL queries and transactions in Flow v2. Run workflows with
+  SQLite or MySQL datasource profiles in the CLI and desktop Flow Studio. Existing HTTP
+  flows can keep `schema_version: 1`. Refs #274–#277, #279.
+- Read nested JSON fields with `get`, combine objects with `merge`, and transform arrays
+  with `filter` and `map` in Flow v2. Refs #292–#294.
+- Split flows across local YAML files. The CLI and MCP server resolve includes within
+  the configured root. Preview the combined file with `postman-g check --print-merged`.
+  Refs #287, #293.
+- Get domain-specific schemas and compiler diagnostics from the Flow MCP server.
+  Execution stays disabled unless the host supplies both `--enable-run` and `--policy`.
+  Refs #278.
+- Check for stable desktop updates at startup or from the status bar. Review release notes,
+  skip a version or verify and install a download. Set `POSTMAN_GPUI_DISABLE_UPDATES=1`
+  to disable update requests. Refs #265, #296.
+
+### Fixed
+
+- Match the filenames in `SHA256SUMS` to the GitHub downloads, including the macOS DMG.
+
+### Known limitations
+
+- Flow Studio shows SQL and transaction steps as read-only YAML. Use the CLI or MCP
+  server to check or run files that use includes.
+- In-place replacement requires a writable macOS app bundle or Linux AppImage. Windows
+  uses the installer. See [desktop updates](docs/guide.md#desktop-updates) for other formats.
+- Full clean-install and native input checks across all supported desktops remain pending.
+
 ## [0.1.4] - 2026-11-24
 
 ### Fixed
