@@ -8,7 +8,7 @@ Flow DSL for repeatable HTTP workflows. Use the desktop app for interactive requ
 
 [Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [中文](README-zh.md)
 
-![Postman GPUI showing a product search with five query parameters and a formatted 200 OK JSON response](assets/readme/screenshot.png)
+![Postman GPUI Home with shortcuts to the HTTP and Flows editors, saved requests, and a two-column Continue editing section](assets/readme/screenshot.png)
 
 <details>
 <summary>Animated interface tour with sample data</summary>

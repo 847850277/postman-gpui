@@ -7,7 +7,7 @@ HTTP 流程的 Flow DSL。桌面应用用于交互式请求调试，`postman-g` 
 
 [下载 macOS、Windows 与 Linux 版本](https://github.com/847850277/postman-gpui/releases) · [安装说明](docs/installation.md) · [English](README.md)
 
-![Postman GPUI 展示商品查询的五个请求参数、200 OK 状态及格式化的 JSON 响应](assets/readme/screenshot.png)
+![Postman GPUI 首页，展示 HTTP 请求和 Flows 两个编辑入口、已保存的请求，以及可继续编辑的请求和流程草稿](assets/readme/screenshot.png)
 
 <details>
 <summary>界面动画导览（使用示例数据）</summary>
