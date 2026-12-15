@@ -405,7 +405,9 @@ mod tests {
         let script = include_str!("unix.sh")
             .replace("/usr/bin/open", "open_app")
             .replace("/usr/bin/osascript", "true")
-            .replace("remaining=60", "remaining=3")
+            // Allow three seconds for the fixture to start under load, well
+            // below the ten-second lifetime of a deliberately hung process.
+            .replace("remaining=60", "remaining=15")
             .replace("sleep 1", "sleep 0.2");
         // Even a process with the same startup arguments is not our application.
         let mut unrelated = Command::new("/bin/sh")
