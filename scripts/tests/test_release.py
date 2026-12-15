@@ -169,6 +169,27 @@ class ReleaseConfigurationTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
 class ReleasePublicationTests(unittest.TestCase):
+    def test_download_names_are_normalized_before_checksums_without_overwriting(self) -> None:
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        before_checksums = workflow.split("      - name: Generate SHA-256 checksums\n", 1)[0]
+        step = before_checksums.split("      - name: Normalize download names\n", 1)[1]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as temporary:
+            dist = Path(temporary) / "dist"
+            dist.mkdir()
+            dmg = dist / "Postman GPUI_0.2.0_universal.dmg"
+            download = dist / "Postman.GPUI_0.2.0_universal.dmg"
+            dmg.write_bytes(b"original")
+            command = ["bash", "-ec", script]
+            subprocess.run(command, cwd=temporary, check=True)
+            self.assertFalse(dmg.exists())
+            self.assertEqual(download.read_bytes(), b"original")
+            dmg.write_bytes(b"collision")
+            result = subprocess.run(command, cwd=temporary, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(download.read_bytes(), b"original")
+            self.assertEqual(dmg.read_bytes(), b"collision")
+
     def run_publication(self, state: str, prerelease: bool = False, windows_metadata: bytes = b"signed=false\n"):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
         step = workflow.split("      - name: Publish new release or resume an unpublished draft\n", 1)[1]

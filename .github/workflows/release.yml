@@ -400,6 +400,21 @@ jobs:
             test -f "dist/CLI-SMOKE-${platform}.json"
           done
 
+      - name: Normalize download names
+        shell: bash
+        run: |
+          # GitHub replaces spaces with dots on upload. Hash the final filenames.
+          cd dist
+          shopt -s nullglob
+          for asset in *" "*; do
+            target=${asset// /.}
+            if [[ -e "$target" ]]; then
+              echo "Duplicate download name: $target" >&2
+              exit 1
+            fi
+            mv -- "$asset" "$target"
+          done
+
       - name: Generate SHA-256 checksums
         shell: bash
         run: |
