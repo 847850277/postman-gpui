@@ -312,5 +312,6 @@ impl PostmanApp {
             .when(self.route == AppRoute::Http, |bar| {
                 bar.child("⌘/Ctrl ↵  Send request")
             })
+            .child(super::updates::Updates::button(&self.updates, cx))
     }
 }

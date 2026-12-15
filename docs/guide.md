@@ -51,6 +51,21 @@ See [Installation](installation.md) for CLI installation, platform requirements,
 unsigned prerelease warnings, and Linux runtime packages. Verify downloads with the release's
 `SHA256SUMS` file.
 
+### Desktop updates
+
+The desktop app checks GitHub for a stable release in the background at startup.
+Select **Check for updates** or **Update available** in the status bar to read
+release notes. **Skip this version** hides the startup reminder for that version.
+You can still install it with a manual check. Set `POSTMAN_GPUI_DISABLE_UPDATES=1`
+before launching to disable update requests.
+
+**Update now** downloads the desktop package and checks it against the release's
+`SHA256SUMS`. Choose **Install and restart** and respond to any unsaved changes
+prompts. The app updates a writable macOS app bundle or Linux AppImage in place.
+Windows runs the per-user NSIS installer. Outside a macOS bundle, unzip the
+verified download into Applications. On Linux outside an AppImage, open the
+downloaded `.deb` with your package manager or use **Open release** for other formats.
+
 ## Build from source
 
 The repository pins Rust in `rust-toolchain.toml`.
