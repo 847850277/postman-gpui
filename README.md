@@ -8,19 +8,12 @@ Flow DSL for repeatable HTTP workflows. Use the desktop app for interactive requ
 
 [Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [中文](README-zh.md)
 
-![Postman GPUI Home with shortcuts to the HTTP and Flows editors, saved requests, and a two-column Continue editing section](assets/readme/screenshot.png)
-
-<details>
-<summary>Animated interface tour with sample data</summary>
-
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-en-static.svg">
   <img src="assets/readme/tour-en.svg" alt="Interface tour: Home, HTTP, Body, History, Search, Environments, cURL, Save, Cookies, Shortcuts, layouts and Flows">
 </picture>
 
-</details>
-
-Current source supports Flow files, Check/YAML, Run/Cancel and detailed results.
+Illustrated with sample data. Current source supports Flow files, Check/YAML, Run/Cancel and detailed results.
 Published builds can lag behind these capabilities; check the selected release's tag, notes and build metadata.
 See the [release runbook](docs/releasing.md) for candidate verification.
 
