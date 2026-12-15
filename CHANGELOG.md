@@ -5,7 +5,7 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-15
+## [0.1.5] - 2026-12-15
 
 ### Added
 
