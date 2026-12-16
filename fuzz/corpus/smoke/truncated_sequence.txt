@@ -1,0 +1,4 @@
+schema_version: 2
+flow:
+  name: Truncated sequence
+  steps: [{id: read, kind: http}

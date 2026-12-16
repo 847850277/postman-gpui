@@ -11,6 +11,7 @@ members = [
     "crates/postman-request",
     "crates/sql-flow"
 ]
+exclude = ["fuzz"]
 resolver = "2"
 
 [workspace.package]
