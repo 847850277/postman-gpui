@@ -1,0 +1,16 @@
+schema_version: 2
+datasources:
+  db: {dialect: sqlite}
+flow:
+  name: Echo a query result
+  steps:
+    - id: query
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      sql: SELECT 1
+    - id: echo
+      kind: http
+      method: POST
+      url: http://fixture.test/echo
+      body: {kind: json, value: {step: query, output: scalar}}

@@ -1,0 +1,11 @@
+{
+  "schema_version": 2,
+  "flow": {
+    "name": "Unicode path",
+    "steps": [{"id": "state", "kind": "iteration_outcome"}],
+    "outputs": [{
+      "name": "item",
+      "value": {"get": {"value": {"literal": {"茶": ["\uD83C\uDF75"]}}, "path": ["茶", 0]}}
+    }]
+  }
+}
