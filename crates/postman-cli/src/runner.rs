@@ -417,6 +417,30 @@ Authorization: Bearer {{secret}}
     }
 
     #[tokio::test]
+    async fn trailing_comment_and_directive_after_headers_send_no_body() {
+        let file = parse_http_file(
+            "POST https://example.test/send\nX-Demo: 1\n// local note\n# @assert status == 200\n",
+        )
+        .expect("a request ending in a comment and a directive should parse");
+        let transport = FakeTransport::new([Ok(HttpResponse::new(200, Vec::new(), String::new()))]);
+
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&file, &BTreeMap::new())
+            .await
+            .expect("the request should compile");
+
+        assert!(report.success, "{report:#?}");
+        assert_eq!(report.requests[0].assertions.len(), 1);
+        let sent = transport.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].body, RequestBody::None);
+        assert!(sent[0]
+            .headers
+            .iter()
+            .any(|(name, value)| name == "X-Demo" && value == "1"));
+    }
+
+    #[tokio::test]
     async fn unexpected_error_kind_fails_and_stops_the_flow() {
         let file = parse_http_file("# @assert error == timeout\nGET https://example.com/failure\n")
             .expect("expected-error flow should parse");
