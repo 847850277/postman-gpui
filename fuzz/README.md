@@ -6,9 +6,11 @@ errors. Panics and resource failures reach libFuzzer. No flow is executed.
 
 ## Setup
 
-Run these commands from the repository root. The standalone `fuzz/` workspace
-uses its own manifest, lockfile and build outputs. Commit fuzz dependency
-updates in `fuzz/Cargo.lock`. The main workspace stays on Rust 1.97.0.
+Run these commands from the repository root. The main workspace uses the
+stable toolchain pinned in [rust-toolchain.toml](../rust-toolchain.toml).
+The `+nightly` override applies only to the commands that specify it.
+The standalone `fuzz/` workspace uses its own manifest, lockfile and build
+outputs. Commit fuzz dependency updates in `fuzz/Cargo.lock`.
 
 ```sh
 rustup toolchain install nightly
@@ -18,28 +20,25 @@ cargo +nightly fuzz list
 
 ## Bounded runs
 
+libFuzzer writes new inputs to the first corpus directory. Both examples
+put the ignored `fuzz/target/corpus/smoke/` directory first and read the
+checked-in seeds from `fuzz/corpus/smoke/` without writing to it.
+
 ```sh
-cargo +nightly fuzz run smoke -- -runs=1000
-cargo +nightly fuzz run smoke -- -dict=fuzz/dict/flow.dict -max_total_time=60 \
+mkdir -p fuzz/target/corpus/smoke
+cargo +nightly fuzz run smoke fuzz/target/corpus/smoke fuzz/corpus/smoke -- \
+  -runs=1000
+cargo +nightly fuzz run smoke fuzz/target/corpus/smoke fuzz/corpus/smoke -- \
+  -dict=fuzz/dict/flow.dict -max_total_time=60 \
   -max_len=65536 -timeout=5 -rss_limit_mb=2048
 ```
 
 The second run budgets 60 seconds overall, 64 KiB per input, 5 seconds per
 input and 2 GiB of resident memory. Adjust these limits to suit the machine.
 
-The default corpus in `fuzz/corpus/smoke/` includes two HTTPBingo v1 examples
+The checked-in corpus includes two HTTPBingo v1 examples
 from `crates/postman-flow/examples/flows/`, a mixed HTTP/SQL v2 document, a
 Unicode `get` expression and a deliberately truncated YAML sequence.
-
-libFuzzer writes new inputs to its first corpus directory. The following
-command keeps generated inputs under the ignored `fuzz/target/` directory and
-reads the checked-in seeds from the second directory.
-
-```sh
-mkdir -p fuzz/target/corpus/smoke
-cargo +nightly fuzz run smoke fuzz/target/corpus/smoke fuzz/corpus/smoke -- \
-  -dict=fuzz/dict/flow.dict -max_total_time=60
-```
 
 Review `git status --short --untracked-files=all fuzz/` before staging.
 Commit only small, named seeds that exercise distinct cases. Leave generated
