@@ -140,12 +140,9 @@ impl HttpResponse {
             .lines()
             .skip(1)
             .filter_map(|line| {
-                let mut parts = line.splitn(2, ": ");
-                if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-                    Some((key.to_string(), value.to_string()))
-                } else {
-                    None
-                }
+                let (key, value) = line.split_once(':')?;
+                let value = value.trim_matches([' ', '\t']);
+                Some((key.to_string(), value.to_string()))
             })
             .collect();
 
@@ -199,5 +196,47 @@ mod tests {
         .expect("body delimiters should not invalidate the response");
 
         assert_eq!(response.body, "first\r\n\r\nsecond");
+    }
+
+    #[test]
+    fn raw_response_parser_preserves_headers_with_optional_whitespace_and_colons() {
+        let raw = "HTTP/1.1 200 OK\r\nX-Trace:a:b\r\nX-Trace:\tb\t\r\nX-Empty:\r\n\r\nok";
+        let response = HttpResponse::from_raw_response(raw)
+            .expect("raw response with optional header whitespace should parse");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.headers(),
+            &[
+                ("X-Trace".to_owned(), "a:b".to_owned()),
+                ("X-Trace".to_owned(), "b".to_owned()),
+                ("X-Empty".to_owned(), String::new()),
+            ]
+        );
+        assert_eq!(response.body, "ok");
+    }
+
+    #[test]
+    fn raw_response_parser_trims_only_surrounding_ascii_spaces_and_tabs() {
+        let raw = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "X-Note:   a  b \t\r\n",
+            "X-Non-Ows: \u{00a0}v\x0b\t\r\n",
+            "line-without-colon\r\n",
+            "Content-Type: application/json\r\n",
+            "\r\n",
+            "{}"
+        );
+        let response =
+            HttpResponse::from_raw_response(raw).expect("padded header values should parse");
+
+        assert_eq!(
+            response.headers(),
+            &[
+                ("X-Note".to_owned(), "a  b".to_owned()),
+                ("X-Non-Ows".to_owned(), "\u{00a0}v\x0b".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ]
+        );
     }
 }
