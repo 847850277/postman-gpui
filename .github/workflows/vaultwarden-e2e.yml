@@ -27,7 +27,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: '1'
-  RUST_TOOLCHAIN: '1.97.0'
+  RUST_TOOLCHAIN: '1.100.0'
 
 jobs:
   vaultwarden-e2e:

@@ -21,7 +21,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_PACKAGER_VERSION: "0.11.8"
-  RUST_TOOLCHAIN: "1.97.0"
+  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
   validate:

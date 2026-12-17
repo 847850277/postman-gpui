@@ -11,7 +11,6 @@ publish = false
 
 [dependencies]
 postman-flow = { path = "../postman-flow" }
-postman-cli = { path = "../postman-cli" }
 postman-http = { path = "../postman-http" }
 postman-request = { path = "../postman-request" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "net"] }
@@ -21,3 +20,5 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 reqwest = { version = "0.12", default-features = false }
 
+[dev-dependencies]
+postman-cli = { path = "../postman-cli" }

@@ -606,7 +606,7 @@ def verify_release_platform_features() -> None:
             [
                 "cargo", "tree", "--locked", "--manifest-path", str(MANIFEST_PATH),
                 "--package", APP_BINARY, "--target", target, "--edges", "normal,build",
-                "--invert", "gpui-pre-platform", "--depth", "0", "--prefix", "none",
+                "--invert", "gpui_platform", "--depth", "0", "--prefix", "none",
                 "--format", "{f}",
             ],
             check=True,
@@ -617,7 +617,7 @@ def verify_release_platform_features() -> None:
         missing = sorted(required_platform_features.difference(configured_features))
         if missing:
             raise ReleaseError(
-                f"gpui-pre-platform for {target} is missing release features: "
+                f"gpui_platform for {target} is missing release features: "
                 + ", ".join(missing)
             )
 

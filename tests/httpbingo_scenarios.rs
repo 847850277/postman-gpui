@@ -3458,12 +3458,8 @@ fn assert_headers_editor_contract(
         return Ok(());
     }
 
-    for selector in ["headers-enabled-count"] {
-        if cx.debug_bounds(selector).is_none() {
-            return Err(format!(
-                "Headers contract element `{selector}` is not rendered"
-            ));
-        }
+    if cx.debug_bounds("headers-enabled-count").is_none() {
+        return Err("Headers contract element `headers-enabled-count` is not rendered".into());
     }
 
     for (index, _) in headers.iter().enumerate() {
