@@ -140,12 +140,11 @@ impl HttpResponse {
             .lines()
             .skip(1)
             .filter_map(|line| {
-                let mut parts = line.splitn(2, ": ");
-                if let (Some(key), Some(value)) = (parts.next(), parts.next()) {
-                    Some((key.to_string(), value.to_string()))
-                } else {
-                    None
-                }
+                // A field value may follow the colon with no space, with tabs, or be empty, and
+                // may itself contain colons (RFC 9110, section 5.5).
+                let (key, value) = line.split_once(':')?;
+                let value = value.trim_matches(|c| c == ' ' || c == '\t');
+                Some((key.to_string(), value.to_string()))
             })
             .collect();
 
@@ -187,6 +186,49 @@ mod tests {
     #[test]
     fn raw_response_parser_returns_http_error_for_malformed_input() {
         let error = HttpResponse::from_raw_response("not an HTTP response").unwrap_err();
+
+        assert!(matches!(error, HttpError::InvalidResponse(_)));
+    }
+
+    #[test]
+    fn raw_response_headers_split_at_the_first_colon_with_optional_whitespace() {
+        let response = HttpResponse::from_raw_response(
+            "HTTP/1.1 200 OK\r\nX-Trace:a:b\r\nX-Trace:\tb\t\r\nX-Empty:\r\n\r\nok",
+        )
+        .expect("headers without a space after the colon should parse");
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "ok");
+        assert_eq!(
+            response.headers,
+            vec![
+                ("X-Trace".to_owned(), "a:b".to_owned()),
+                ("X-Trace".to_owned(), "b".to_owned()),
+                ("X-Empty".to_owned(), String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_response_header_values_trim_only_surrounding_spaces_and_tabs() {
+        let response = HttpResponse::from_raw_response(
+            "HTTP/1.1 200 OK\r\nX-Note:   a  b \t\r\nContent-Type: application/json\r\nno colon here\r\n\r\n{}",
+        )
+        .expect("padded header values should parse");
+
+        assert_eq!(
+            response.headers,
+            vec![
+                ("X-Note".to_owned(), "a  b".to_owned()),
+                ("Content-Type".to_owned(), "application/json".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_response_without_a_header_body_separator_is_still_invalid() {
+        let error =
+            HttpResponse::from_raw_response("HTTP/1.1 200 OK\r\nX-Empty:\r\nok").unwrap_err();
 
         assert!(matches!(error, HttpError::InvalidResponse(_)));
     }
