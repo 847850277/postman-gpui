@@ -89,9 +89,11 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
   and check that it and Description notes stay local.
 - [ ] Send all seven methods with None, empty Raw, Unicode text and binary files including an
   empty file. Compare bytes. Try JSON, URL encoded and multipart with the native file picker.
-- [ ] Inspect status, duplicate headers, cookies and Pretty/Raw selection and copy. Test decoding
-  against a compressed fixture. Try `/status/500`, a closed port and timeout or Cancel on
-  `/delay?seconds=2`. Verify the editor remains usable.
+- [ ] Inspect status, headers and Pretty/Raw selection and copy on the loopback server; try
+  `/status/500`, a closed port and timeout or Cancel on `/delay?seconds=2` and verify the editor
+  remains usable. Use a compatible server (such as `https://httpbingo.org` endpoints
+  `/response-headers`, `/cookies/set` and `/gzip`, or a local fixture that emits them) to verify
+  duplicate response headers, cookies and compressed-response decoding.
 - [ ] Import a literal cURL command. Preview and Code must send nothing. Copy the command,
   then send the imported tab. Check both hops of `/redirect/301/echo` and repeat for 302,
   303, 307 and 308. Reject incompatible `--location`, missing body-retention flags and

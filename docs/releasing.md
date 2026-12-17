@@ -61,6 +61,7 @@ and verifies the installer signature. Unsigned builds may trigger SmartScreen.
 
    ```bash
    release_tag="v$(PYTHONPATH=scripts python3 -c 'import release; print(release.load_manifest()["version"])')"
+   # For a prerelease, append the suffix before verifying, e.g. release_tag="${release_tag}-rc.1"
    python3 -m unittest discover -s scripts/tests -v
    python3 scripts/release.py verify --tag "$release_tag"
    ```
