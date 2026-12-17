@@ -10,12 +10,57 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+common-flow = { path = "../crates/common-flow" }
+http-flow = { path = "../crates/http-flow" }
 libfuzzer-sys = "0.4"
 postman-flow = { path = "../crates/postman-flow", features = ["http", "sql"] }
+serde_json = "1"
 
 [[bin]]
 name = "smoke"
 path = "fuzz_targets/smoke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calc"
+path = "fuzz_targets/calc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typed_expression"
+path = "fuzz_targets/typed_expression.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_condition"
+path = "fuzz_targets/http_condition.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_body"
+path = "fuzz_targets/http_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_text"
+path = "fuzz_targets/http_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_path"
+path = "fuzz_targets/json_path.rs"
 test = false
 doc = false
 bench = false

@@ -16,7 +16,8 @@ hex = "0.4"
 
 futures = "0.3"
 postman-http = { path = "../postman-http" }
-serde_json = "1"
+# Field edits must preserve the same f64 when JSON is written and parsed again.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 serde = { version = "1", features = ["derive"] }
 serde_path_to_error = "0.1"
 yaml_serde = "0.10.7"

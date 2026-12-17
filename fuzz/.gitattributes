@@ -1,0 +1,2 @@
+# Preserve the exact bytes of each seed across checkouts.
+corpus/** -text

@@ -878,8 +878,11 @@ dependencies = [
 name = "postman-flow-fuzz"
 version = "0.0.0"
 dependencies = [
+ "common-flow",
+ "http-flow",
  "libfuzzer-sys",
  "postman-flow",
+ "serde_json",
 ]
 
 [[package]]

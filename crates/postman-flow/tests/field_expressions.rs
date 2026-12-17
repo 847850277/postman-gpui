@@ -83,6 +83,33 @@ fn field_codec_matches_document_codec_without_resolving_or_stringifying() {
 }
 
 #[test]
+fn body_round_trip_preserves_small_float_literals() {
+    let body = parse_body_expression(r#"{"kind":"json","value":{"literal":1e-50}}"#).unwrap();
+    let encoded = write_body_expression(&body).unwrap();
+    assert_eq!(parse_body_expression(&encoded).unwrap(), body);
+    assert_eq!(
+        body,
+        BodyTemplate::JsonValue(JsonTemplate::literal(1e-50_f64))
+    );
+}
+
+#[test]
+fn condition_round_trip_preserves_small_float_literals() {
+    let condition = parse_condition_expression(r#"{"eq":[{"literal":1e-50},{"input":"x"}]}"#)
+        .unwrap()
+        .unwrap();
+    let encoded = write_condition_expression(&condition).unwrap();
+    assert_eq!(
+        parse_condition_expression(&encoded).unwrap().unwrap(),
+        condition
+    );
+    assert_eq!(
+        condition,
+        ConditionExpr::eq(JsonTemplate::literal(1e-50_f64), JsonTemplate::input("x"))
+    );
+}
+
+#[test]
 fn malformed_shapes_and_unknown_fields_are_errors_not_empty_values() {
     for source in [
         "{",
