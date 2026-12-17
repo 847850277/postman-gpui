@@ -1,6 +1,6 @@
 use super::*;
 use crate::ui::theme::{metrics as m, ACCENT, LINE, MUTED};
-use gpui_kit::base::{Tab, Tabs};
+use gpui_kit::base::Tab;
 use gpui_kit::{
     actions, AnyElement, InteractiveElement, IntoElement, KeyBinding, ParentElement,
     StatefulInteractiveElement, Styled,
@@ -28,7 +28,7 @@ impl RequestInspector {
         cx.notify();
     }
     pub(super) fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        Tabs::new("flow-inspector-tabs")
+        crate::ui::components::kit_controls::auto_select_tab_list("flow-inspector-tabs")
             .aria_label("Step configuration")
             .flex_none()
             .mx_4()

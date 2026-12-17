@@ -232,8 +232,7 @@ flow:
             w.find(id.clone()).label(),
             Some("Request unavailable · Earlier run")
         );
-        // Kit 0.7.3 does not expose Button's disabled accessibility flag;
-        // prove the actual pointer behavior and the reason announced instead.
+        // Verify the announced reason and that clicks cannot reopen an earlier run.
         w.click(id, cx);
     });
     console.read_with(cx, |v, _| assert_eq!(v.current().unwrap().view, View::Logs));

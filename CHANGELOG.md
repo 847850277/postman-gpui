@@ -5,6 +5,12 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Changed
+
+- Upgraded the desktop app to GPUI Kit 1.0.0 and official GPUI 0.3.0. Pasting into a
+  single-line field now replaces line breaks with spaces. Desktop builds require
+  Rust 1.100 or newer. Refs #305.
+
 ## [0.1.5] - 2026-12-15
 
 ### Added

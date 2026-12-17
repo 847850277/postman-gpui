@@ -68,7 +68,8 @@ downloaded `.deb` with your package manager or use **Open release** for other fo
 
 ## Build from source
 
-The repository pins Rust in `rust-toolchain.toml`.
+The desktop application requires Rust 1.100 or newer. The repository and CI pin 1.100.0
+in `rust-toolchain.toml` and the workflow files.
 
 ```bash
 git clone https://github.com/847850277/postman-gpui.git
@@ -90,11 +91,18 @@ The shell defaults to light appearance; the rail's theme button switches it manu
 and restores that choice on restart. Home cards stack at compact window widths;
 the native minimum is 768 × 600.
 
-GPUI Kit migration happens directly in the application opened by `cargo run --locked`.
-The application and native tests depend only on GPUI Kit **0.7.3** for UI APIs.
-Kit owns the matching **gpui-pre 0.3.9** snapshot and platform features; use
-`gpui_kit` imports and enable its `test-support` feature for native tests.
-When upgrading Kit, update both dependency declarations and regenerate `Cargo.lock`.
+The application and native tests use **GPUI Kit 1.0.0** as their only direct UI dependency.
+Kit's default `gpui-pre` feature selects the official `gpui` and `gpui_platform` **0.3.0**
+crates. Keep the default features, import through `gpui_kit`, and enable `test-support` only
+in dev dependencies. When upgrading Kit, update both pins and `Cargo.lock`. Check
+`cargo tree --locked -d` for incompatible runtimes and run the release metadata checks
+to verify production platform features independently of tests.
+
+Kit opens windows asynchronously and supplies the Root. Keep the opening task alive
+until it returns the window and view. The application registers its quit handler and
+starts update checks after the first draw. Run `cargo run --locked -- --verify-runtime-assets`
+to check embedded fonts separately. The `ui_kit` tests verify default and product icons.
+
 History, global search, and keyboard help now use Kit modal dialogs. History groups real
 SQLite records by local date, filters method/name/URL/headers/body, and replays the stored
 request and response without sending. Each row's trash button deletes only that history entry

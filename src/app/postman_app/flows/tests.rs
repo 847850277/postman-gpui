@@ -13,21 +13,17 @@ pub(super) fn setup(cx: &mut TestAppContext) -> (Entity<PostmanApp>, &mut Visual
         cx.set_reduce_motion(true);
     });
     let model = cx.new(|_| WorkspaceViewModel::new());
-    let (handle, app) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(1440.), px(960.)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |w, cx| cx.new(|cx| PostmanApp::with_view_model(model, w, cx)),
-            )
-        })
-        .unwrap();
+    let (handle, app) = crate::ui::kit::open_test_window(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(1440.), px(960.)),
+            ))),
+            ..Default::default()
+        },
+        move |w, cx| cx.new(|cx| PostmanApp::with_view_model(model, w, cx)),
+    );
     (app, VisualTestContext::from_window(handle, cx).into_mut())
 }
 pub(super) fn click(cx: &mut VisualTestContext, id: &'static str) {

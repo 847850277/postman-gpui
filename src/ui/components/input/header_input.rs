@@ -183,18 +183,15 @@ mod tests {
 
     fn open_input(cx: &mut TestAppContext, masked: bool) -> (AnyWindowHandle, Entity<HeaderInput>) {
         cx.update(crate::ui::kit::init);
-        cx.update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    if masked {
-                        HeaderInput::new_masked("Secret", window, cx)
-                    } else {
-                        HeaderInput::new("Value", window, cx)
-                    }
-                })
+        crate::ui::kit::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| {
+                if masked {
+                    HeaderInput::new_masked("Secret", window, cx)
+                } else {
+                    HeaderInput::new("Value", window, cx)
+                }
             })
         })
-        .unwrap()
     }
 
     #[gpui_kit::test]

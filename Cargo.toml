@@ -22,7 +22,6 @@ authors = ["847850277"]
 description = "A native, cross-platform HTTP client built with Rust and GPUI"
 license = "MIT"
 repository = "https://github.com/847850277/postman-gpui"
-homepage = "https://github.com/847850277/postman-gpui"
 readme = "README.md"
 keywords = ["http", "api", "client", "gpui"]
 categories = ["development-tools"]
@@ -31,24 +30,26 @@ categories = ["development-tools"]
 name = "postman-gpui"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.100"
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
+description.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 postman-http = { path = "crates/postman-http" }
 postman-request = { path = "crates/postman-request" }
 postman-flow = { path = "crates/postman-flow" }
 futures = "0.3"
-# Kit owns the matching GPUI snapshot, platform backends, and controls.
-gpui-kit = "=0.7.3"
+# Kit owns the matching GPUI runtime, platform backends, and controls.
+gpui-kit = "=1.0.0"
 anyhow = "1.0.75"
 base64 = "0.22"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["brotli", "cookies", "deflate", "gzip", "json", "multipart"] }
-unicode-segmentation = "1.10"
 serde_json = "1.0"
 chrono = "0.4"
 directories = "6.0"
@@ -71,6 +72,6 @@ embed-resource = "3.0"
 [dev-dependencies]
 brotli = "8"
 flate2 = "1"
-gpui-kit = { version = "=0.7.3", features = ["test-support"] }
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
 mockito = "1"
 tokio = { version = "1", features = ["full"] }
