@@ -66,6 +66,14 @@ fn decimal_and_legacy_seeds_have_distinct_expected_outcomes() {
 }
 
 #[test]
+fn typed_rows_accept_crlf_and_preserve_literal_carriage_returns() {
+    let expected = json!(["1:茶", "2:a\rb", "3:"]);
+    for source in ["index+1\n茶\na\rb\n", "index+1\r\n茶\r\na\rb\r\n"] {
+        assert_eq!(render_rows(source).unwrap().to_json(), expected);
+    }
+}
+
+#[test]
 fn typed_rows_bind_locals_and_share_an_evaluation_budget() {
     let rows = include_str!("../corpus/typed_expression/rows.txt");
     assert_eq!(

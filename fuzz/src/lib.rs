@@ -75,6 +75,9 @@ pub fn calc(data: &[u8]) {
 // over the remaining lines, sharing the evaluator's operation budget.
 fn render_rows(source: &str) -> Option<FlowValue> {
     const ROWS: usize = 32;
+    // Normalize line separators only. A standalone CR is part of the literal row.
+    let normalized = source.contains('\r').then(|| source.replace("\r\n", "\n"));
+    let source = normalized.as_deref().unwrap_or(source);
     let (formula, rows) = source.split_once('\n').unwrap_or(("index", source));
     let calc = Expression::parse(formula).ok()?;
     let parts = TextTemplate::parts([
