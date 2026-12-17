@@ -1,47 +1,38 @@
 # Installation
 
-Postman GPUI supports macOS, Windows, and Linux. Download artifacts from
-[GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+Download the desktop package or standalone CLI and `SHA256SUMS` from the same
+[GitHub release](https://github.com/847850277/postman-gpui/releases).
+[Verify the download](#verify-a-download) before opening it. Final releases and prereleases
+can both be unsigned. Check the release notes and build information for signing status.
 
-Both final releases and release candidates may be unsigned. Their release notes state that
-explicitly; do not bypass an operating-system security warning unless the artifact and its
-SHA-256 checksum came from this repository's release page.
-
-Inter and JetBrains Mono are embedded for consistent cross-platform text rendering. Inter includes
-static Regular, Medium, SemiBold, and Bold weights. Their SIL Open Font License notices are
-installed in the package's `licenses` directory.
+The app bundles Inter and JetBrains Mono. Font license notices are in the package's
+`licenses` directory. For in-app upgrades, see [desktop updates](guide.md#desktop-updates).
 
 ## macOS
 
-Supported: macOS 10.15.7 or later on Intel and Apple silicon.
+The universal build supports Intel and Apple silicon on macOS 10.15.7 or later.
 
-1. Download the universal `.dmg`.
-2. Open it and drag **Postman GPUI** to Applications.
-3. Start Postman GPUI from Applications.
+1. Open the `.dmg` and drag **Postman GPUI** to Applications, or unzip the `.app.zip` there.
+2. Launch Postman GPUI from Applications.
 
-The zipped `.app` is also published for users who do not want the DMG layout. Signing and
-notarization are optional and recorded separately in the release notes and build information.
-A notarized build should pass `spctl --assess --type execute` after installation. An unsigned or
-unnotarized build can trigger Gatekeeper, including when its version has no prerelease suffix.
-Verify the download's origin and checksum before using the OS's application-opening controls.
+Signing and notarization are reported separately. Gatekeeper may warn about unsigned or
+unnotarized apps. Verify the source, checksum and release notes before proceeding.
 
 ## Windows
 
-Supported: Windows 10 or later, x86_64.
-
-1. Download the NSIS installer ending in `-setup.exe`.
-2. Run the installer. The default current-user installation does not require administrator access.
-3. Start Postman GPUI from the Start menu.
-
-When the release is not Authenticode-signed, Windows SmartScreen can show an unknown-publisher
-warning. Check the release notes and SHA-256 checksum before continuing.
+On Windows 10 or later (x86_64), download the NSIS installer ending in `-setup.exe`.
+Run it as the current user, then open Postman GPUI from the Start menu. The default
+installation needs no administrator access. Unsigned installers can trigger SmartScreen.
+Check the publisher and the release's signing status.
 
 ## Linux
 
-Supported release baseline: x86_64 distributions compatible with Ubuntu 22.04 libraries. A Vulkan
-1.3-capable GPU/driver and either a Wayland or X11 desktop session are required.
+Use an x86_64 system compatible with Ubuntu 22.04 libraries, a Vulkan 1.3-capable GPU
+and driver, and a Wayland or X11 desktop. Choose one of the packages below.
 
 ### AppImage
+
+From a directory containing one downloaded AppImage, make it executable and launch it.
 
 ```bash
 chmod +x ./postman-gpui_*.AppImage
@@ -54,25 +45,24 @@ chmod +x ./postman-gpui_*.AppImage
 sudo apt install ./postman-gpui*.deb
 ```
 
-The Debian package declares these runtime libraries: ALSA, Fontconfig, Vulkan loader, Wayland
-client, XCB, and XKB Common/X11. Native Open, Save as and Export dialogs require a running
-user D-Bus session, `xdg-desktop-portal`, and a file chooser backend for your desktop
-(for example `xdg-desktop-portal-gtk` on GTK desktops or `xdg-desktop-portal-kde` on KDE):
+The Debian package declares ALSA, Fontconfig, the Vulkan loader, Wayland client, XCB and
+XKB Common/X11 runtime dependencies. To install the libraries and desktop portal manually, run
 
 ```bash
 sudo apt install libasound2 libfontconfig1 libvulkan1 libwayland-client0 \
   libxcb1 libxkbcommon0 libxkbcommon-x11-0 xdg-desktop-portal
 ```
 
-A `ZBus` connection error mentioning `/run/user/<uid>/bus` means the desktop session bus is
-missing or its address is stale. Launch the app from a logged-in graphical desktop session;
-check that `DBUS_SESSION_BUS_ADDRESS` belongs to that session. Install/enable the matching
-portal backend if the bus works but the file chooser is unavailable. A bare SSH/container/Xvfb
-session does not supply these services just by displaying a window; `dbus-run-session` alone
-also does not install a portal backend. Failed or cancelled pickers retain the in-memory Flow.
-For headless execution, use `postman-g` with a Flow YAML file instead of the desktop dialogs.
+### File dialogs and source builds
 
-To build on Debian/Ubuntu, install the development packages used by GPUI:
+Open, Save as and Export need a user D-Bus session, `xdg-desktop-portal` and a file chooser
+backend such as `xdg-desktop-portal-gtk` or `xdg-desktop-portal-kde`. If ZBus reports an error
+at `/run/user/<uid>/bus`, launch from a logged-in desktop and check `DBUS_SESSION_BUS_ADDRESS`.
+If the bus works, check the portal backend. SSH, Xvfb or `dbus-run-session` alone may lack
+these services. A failed picker leaves Flow drafts intact. For headless runs, use `postman-g`.
+
+Building the [desktop app from source](guide.md#build-from-source) requires Rust 1.100+.
+On Debian/Ubuntu, install the GPUI dependencies below.
 
 ```bash
 sudo apt update
@@ -82,7 +72,8 @@ sudo apt install build-essential clang cmake libasound2-dev libfontconfig1-dev \
 
 ## Postman CLI (`postman-g`)
 
-`postman-g` is the headless CLI runner for `.http` requests and `.http.yml` workflows.
+Use [postman-g](../crates/postman-cli/README.md) to check and run `.http` requests and YAML
+workflows without a desktop session.
 
 ### One-line installer (macOS & Linux)
 
@@ -90,82 +81,73 @@ sudo apt install build-essential clang cmake libasound2-dev libfontconfig1-dev \
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
 ```
 
-Set `POSTMAN_VERSION` to an exact release tag (`vX.Y.Z` or `vX.Y.Z-prerelease`)
-and `POSTMAN_INSTALL_DIR` to the directory that should contain `postman-g`:
+To pin a tag and choose the directory containing `postman-g`, pass the variables to `bash`
+or export them before running the pipeline.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh \
-  | POSTMAN_VERSION=v0.1.3 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
+  | POSTMAN_VERSION=v0.1.4 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
 ```
 
-These variables must be passed to `bash`, as shown, or exported before running the pipeline.
-Without `POSTMAN_VERSION`, the installer resolves GitHub's latest release to one concrete tag
-once. It uses that tag for all archive/checksum downloads and any source build. Without
-`POSTMAN_INSTALL_DIR`, it chooses writable `/usr/local/bin`, otherwise an existing
-`$HOME/.cargo/bin`, otherwise `$HOME/.local/bin`. Both paths install exactly
-`<install-directory>/postman-g`; spaces and relative directories are supported. The success
-message reports the selected release tag and installed path, with a PATH hint when needed.
-
-The installer requires Bash and either curl or wget. A prebuilt archive also requires `tar`
-and either `sha256sum` or `shasum`. It downloads `SHA256SUMS` from the same release and checks
-the archive before extracting it. Missing, malformed, duplicate or mismatched checksum entries
-stop installation without source fallback or changes to an existing executable.
-
-Only an unavailable prebuilt asset (HTTP 404) or an unsupported prebuilt platform/architecture
-triggers a Cargo build. The release must first exist. Cargo uses `--tag <selected-tag> --locked`
-and a temporary `--root`; the resulting `bin/postman-g` is then installed in the same requested
-directory. Rust/Cargo and the platform's build dependencies are required for this fallback.
-An invalid/missing release, other download errors, invalid archives, or build/install failures
-produce a nonzero exit and preserve an existing executable. A completed build or verified
-binary is staged in the destination directory before atomically replacing `postman-g`.
+- `POSTMAN_VERSION` accepts `vX.Y.Z` or `vX.Y.Z-prerelease`. By default the script resolves
+  the latest release once and uses that tag for every download or source build.
+- `POSTMAN_INSTALL_DIR` accepts relative paths and spaces. The default is writable
+  `/usr/local/bin`, then an existing `$HOME/.cargo/bin`, then `$HOME/.local/bin`.
+  The installer prints the tag, final path and any needed PATH adjustment.
+- The script needs Bash and curl or wget. Prebuilt installs also need `tar` and `sha256sum`
+  or `shasum`. The archive must match exactly one valid checksum before extraction.
+- Only a missing archive (HTTP 404) or unsupported platform/architecture triggers a Cargo
+  build of the same existing tag with `--locked`. This requires Rust and build dependencies.
+  Checksum, download, extraction or build errors stop installation. The verified or built
+  binary is staged in the destination directory before replacing the existing executable.
 
 ### Install with Cargo
 
+Choose a release tag or install from a local checkout. Direct Cargo commands use Cargo's
+installation root and ignore the installer variables above.
+
 ```bash
-# Install a specific release directly with Cargo
-cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.3 \
+cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.4 \
   postman-cli --bin postman-g --locked
 
-# Or build from local checkout
-cargo install --path crates/postman-cli --bin postman-g
+cargo install --path crates/postman-cli --bin postman-g --locked
 ```
-
-Direct Cargo commands use Cargo's own installation root and do not read `POSTMAN_VERSION`
-or `POSTMAN_INSTALL_DIR`. Use the installer above for the common version/directory contract.
 
 ### Download prebuilt binary
 
-Download standalone prebuilt binaries from [GitHub Releases](https://github.com/847850277/postman-gpui/releases):
+| Platform | Archive |
+| --- | --- |
+| macOS universal | `postman-g-macos-universal.tar.gz` |
+| Linux x86_64 | `postman-g-linux-x86_64.tar.gz` |
+| Windows x86_64 | `postman-g-windows-x86_64.zip` |
 
-- macOS (universal): `postman-g-macos-universal.tar.gz`
-- Linux (x86_64): `postman-g-linux-x86_64.tar.gz`
-- Windows (x86_64): `postman-g-windows-x86_64.zip`
-
-Extract and place `postman-g` in your system `PATH` (such as `~/.cargo/bin` or `/usr/local/bin`).
+Verify the archive, extract it and put `postman-g` or `postman-g.exe` on your `PATH`.
 
 ## Verify a download
 
-Use one candidate's complete artifact set. Each `BUILD-INFO-<platform>.txt` records its tag,
-full source commit, target, signing/notarization status and workflow run/attempt. The metadata
-and packages are covered by `SHA256SUMS`; keep their identity with your smoke-test results.
-A successful runtime-assets check verifies embedded fonts, not interactive platform acceptance.
-Older candidates (including rc.4) do not include the later native Flow work described by current
-source documentation. See the selected release's notes before comparing capabilities.
+Compare the SHA-256 for your file with the exact filename in `SHA256SUMS`. Replace `FILE`
+with the downloaded path. Stop if the entry is missing, duplicated or mismatched.
 
-Each release publishes `SHA256SUMS`. From the directory containing the downloads:
+| System | Command |
+| --- | --- |
+| macOS | `shasum -a 256 FILE` |
+| Windows PowerShell | `Get-FileHash -Algorithm SHA256 FILE` |
+| Linux | `sha256sum FILE` |
 
-```bash
-sha256sum --check SHA256SUMS
-```
-
-On macOS, use `shasum -a 256 <artifact>` and compare it with the matching entry.
+With the complete set in one directory, run `sha256sum --check SHA256SUMS` on Linux.
+The manifest covers the desktop packages, CLI archives and `BUILD-INFO-<platform>.txt` files.
+Each record lists the tag, full commit, target, workflow attempt, signing and notarization status.
+CLI smoke reports are available only in GitHub Actions artifacts for 14 days. They are excluded
+from release downloads and `SHA256SUMS`.
 
 ## Local application data
 
-The app stores `postman-gpui/request-history.sqlite3` below the OS local-data directory:
+The desktop app stores [saved requests](saved-requests.md), History, environment settings
+and recent Flow paths under `postman-gpui` in the OS local data directory.
 
-- macOS: `~/Library/Application Support/postman-gpui/`
-- Windows: `%LOCALAPPDATA%\postman-gpui\`
-- Linux: `${XDG_DATA_HOME:-~/.local/share}/postman-gpui/`
+- macOS uses `~/Library/Application Support/postman-gpui/`.
+- Windows uses `%LOCALAPPDATA%\postman-gpui\`.
+- Linux uses `$XDG_DATA_HOME/postman-gpui/` or `~/.local/share/postman-gpui/` by default.
 
-Uninstalling the application does not automatically remove request history.
+Uninstalling does not automatically remove History. See [local data and privacy](guide.md#local-data-and-privacy)
+before sharing or backing up these files.

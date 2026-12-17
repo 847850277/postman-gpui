@@ -30,7 +30,6 @@ jobs:
     outputs:
       prerelease: ${{ steps.metadata.outputs.prerelease }}
       tag: ${{ steps.metadata.outputs.tag }}
-      version: ${{ steps.metadata.outputs.version }}
       commit: ${{ steps.metadata.outputs.commit }}
     steps:
       - name: Checkout release ref
@@ -433,7 +432,9 @@ jobs:
           RELEASE_TAG: ${{ needs.validate.outputs.tag }}
         shell: bash
         run: |
-          notes="Native desktop packages and standalone postman-g CLI for Postman GPUI ${RELEASE_TAG}. Source commit: ${{ needs.validate.outputs.commit }}. Verify downloads with SHA256SUMS and BUILD-INFO files. See [current limitations](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/guide.md#current-limitations)."
+          notes="Native desktop packages and standalone postman-g CLI for Postman GPUI ${RELEASE_TAG}. Source commit: ${{ needs.validate.outputs.commit }}."
+          notes+=" [Verify downloads](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/installation.md#verify-a-download) with SHA256SUMS and BUILD-INFO files."
+          notes+=" See [current limitations](https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/docs/guide.md#current-limitations)."
           if ! grep -q '^signed=true$' dist/BUILD-INFO-macos.txt; then
             notes+=$'\n\nThe macOS package is unsigned and not notarized; Gatekeeper may block opening it.'
           elif ! grep -q '^notarized=true$' dist/BUILD-INFO-macos.txt; then
