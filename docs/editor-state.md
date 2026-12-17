@@ -8,6 +8,11 @@ in [saved requests](saved-requests.md).
 
 - User edits update the active `RequestViewModel` in `WorkspaceViewModel` through change events.
   Typing, deletion, cut/paste, and undo/redo must not require Enter, Tab, blur, Add, or Send to commit.
+- GPUI Kit 1.0 handles grapheme boundaries and normalizes pasted line breaks to spaces in
+  single-line inputs. Multiline fields retain line breaks. Request editors forward
+  `InputEvent::Change` once per changed value. Subscribing to Kit's detailed edit events as
+  well would double-count edits. Switching a field to read-only or disabled clears Kit's
+  undo and redo history.
 - Send validates the current draft and builds the request from the model. It must not read focused
   controls to recover edits that were never synchronized.
 - Switching tabs or request panes restores each draft, including blank and disabled rows and
