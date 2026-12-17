@@ -2,8 +2,8 @@
 
 [![下载量](https://img.shields.io/github/downloads/847850277/postman-gpui/total?v=08dc9a261f6d48efbf347e101b3f9707)](https://github.com/847850277/postman-gpui/releases)
 
-Postman GPUI 使用 Rust 和 GPUI 构建原生跨平台 HTTP 客户端，并提供用于编排可重复执行的
-HTTP 流程的 Flow DSL。桌面应用用于交互式请求调试，`postman-g` 用于在命令行检查和执行请求文件与流程。
+Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
+也是 **Git 原生、AI 友好的 HTTP + SQL 端到端（E2E）Flow 工具链**。
 
 [下载 macOS、Windows 与 Linux 版本](https://github.com/847850277/postman-gpui/releases) · [安装说明](docs/installation.md) · [English](README.md)
 
@@ -12,7 +12,52 @@ HTTP 流程的 Flow DSL。桌面应用用于交互式请求调试，`postman-g` 
   <img src="assets/readme/tour-zh.svg" alt="界面导览：首页、HTTP、Body、历史、搜索、环境、cURL、保存、Cookie、快捷键、分屏与 Flows">
 </picture>
 
-画面为界面示意，使用示例数据。当前源码已支持 Flow 文件、Check/YAML、真实 Run/Cancel 和详细运行结果。
-发布包可能尚未包含这些功能，请以所选版本的标签、发布说明和构建信息为准。候选包验证见[发布流程](docs/releasing.md)。
+*导览使用示例数据。发布包可能尚未包含[最新源码](https://github.com/847850277/postman-gpui)中的功能。
+请以所用版本的发布说明和构建信息为准。另见[发布流程](docs/releasing.md)。*
+
+- **原生 GPUI 桌面端** — 交互式调试 HTTP 请求，操作流畅，无 Electron 运行时开销。
+  在可视化编辑器中编排并运行 Flow，查看每一步的耗时和响应。
+- **Git 原生的 HTTP + SQL E2E 测试** — 用 [Flow DSL](crates/postman-flow/README.md) 串联 HTTP 请求与 SQL 断言。
+  在 PR 中直接审阅纯文本 `.http` 请求和 `.flow.yaml` 流程，
+  用无头 CLI `postman-g` 在 CI 中跑回归测试。
+- **为 AI 协作而设计** — AI 编程智能体可通过 `postman-flow-mcp`
+  按[统一的 JSON Schema](crates/postman-flow/flow-v1.schema.json) 生成并校验 E2E 流程。
+  执行功能默认关闭，宿主须同时提供 `--enable-run` 和 `--policy` 才能启用。
+
+## 20 行串起 HTTP → SQL → HTTP
+
+从结账响应中提取 `order_id`，在 SQLite 中断言该订单恰好有一张发票，
+再用查到的发票号（`scalar`）通过 HTTP 获取发票详情。
+
+```yaml
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Verify checkout
+  steps:
+    - {id: checkout, kind: http, method: POST,
+       url: "https://shop.example/checkout",
+       checks: [{kind: status, equals: 201}],
+       exports: [{name: order_id, path: $.order_id}]}
+    - id: invoice
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      sql: SELECT number FROM invoices WHERE order_id = :id
+      params: {id: {step: checkout, output: order_id}}
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+    - {id: fetch, kind: http, method: GET,
+       url: {concat: ["https://shop.example/invoices/", {step: invoice, output: scalar}]},
+       checks: [{kind: status, equals: 200}]}
+```
+
+保存为 `checkout.flow.yaml`，用以下命令校验这三个步骤。校验期间不会发送请求或连接数据库。
+
+```sh
+postman-g check checkout.flow.yaml
+```
+
+---
 
 [使用与开发指南](docs/guide-zh.md) · [Flow CLI](crates/postman-cli/README.md) · [MCP](crates/postman-flow-mcp/README.md) · [参与贡献](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [MIT 许可](LICENSE)
