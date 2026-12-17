@@ -17,4 +17,4 @@ Illustrated with sample data. Current source supports Flow files, Check/YAML, Ru
 Published builds can lag behind these capabilities; check the selected release's tag, notes and build metadata.
 See the [release runbook](docs/releasing.md) for candidate verification.
 
-[User & development guide](docs/guide.md) · [Flow CLI](crates/postman-cli/README.md) · [MCP](crates/postman-flow-mcp/README.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+[User & development guide](docs/guide.md) · [Flow CLI](crates/postman-cli/README.md) · [MCP](crates/postman-flow-mcp/README.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)

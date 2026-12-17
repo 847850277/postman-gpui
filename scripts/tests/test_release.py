@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -15,6 +16,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote, urlsplit
 
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "release.py"
@@ -22,6 +24,58 @@ SPEC = importlib.util.spec_from_file_location("postman_gpui_release", SCRIPT_PAT
 assert SPEC is not None and SPEC.loader is not None
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
+
+
+def markdown_lines(path: Path):
+    """Skip fenced examples, including shell comments that resemble headings."""
+    fenced = False
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            yield number, line
+
+
+def heading_slugs(path: Path) -> set[str]:
+    """GitHub slugs for the plain ATX headings used by the documentation."""
+    slugs = set()
+    for _, line in markdown_lines(path):
+        if heading := re.match(r"^#{1,6}\s+(.+)", line):
+            # Removing '&' leaves two spaces in "macOS & Linux". Keep both hyphens.
+            title = re.sub(r"[^\w -]", "", heading[1].strip().lower())
+            slugs.add(title.replace(" ", "-"))
+    return slugs
+
+
+class ReleaseDocumentationTests(unittest.TestCase):
+    def test_documentation_links(self) -> None:
+        root = release.ROOT
+        docs = root / "docs"
+        contributing = root / "CONTRIBUTING.md"
+        workflow = root / ".github/workflows/release.yml"
+        sources = [
+            root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
+            *root.glob("crates/*/README.md"), *docs.glob("*.md"),
+        ]
+        for source in sources:
+            for number, line in markdown_lines(source):
+                if source == workflow:
+                    line = line.replace("https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/", "../../")
+                for href in re.findall(r"\]\(([^)\s]+)\)", line):
+                    url = urlsplit(href)
+                    if url.scheme or url.netloc:
+                        continue
+                    target = (source.parent / unquote(url.path)).resolve() if url.path else source
+                    if (
+                        source.parent != docs
+                        and not target.is_relative_to(docs)
+                        and contributing not in (source, target)
+                    ):
+                        continue
+                    with self.subTest(source=str(source.relative_to(root)), line=number, href=href):
+                        self.assertTrue(target.exists(), f"Missing link target: {target}")
+                        if url.fragment:
+                            self.assertIn(unquote(url.fragment), heading_slugs(target))
 
 
 class ReleaseConfigurationTests(unittest.TestCase):
@@ -245,6 +299,9 @@ class ReleasePublicationTests(unittest.TestCase):
                 self.assertIn("--draft", create)
                 self.assertEqual("--prerelease" in create, prerelease)
                 notes = create[create.index("--notes") + 1]
+                docs = "https://github.com/example/project/blob/v0.1.0/docs/"
+                self.assertIn(docs + "installation.md#verify-a-download", notes)
+                self.assertIn(docs + "guide.md#current-limitations", notes)
                 self.assertIn("macOS package is unsigned", notes)
                 self.assertIn("Windows installer is unsigned", notes)
                 self.assertIn("draft=false", calls[-1])

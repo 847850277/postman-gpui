@@ -1,155 +1,128 @@
 # Release runbook
 
-This runbook covers versioned prereleases and final releases. Platform acceptance is tracked in
-[#148](https://github.com/847850277/postman-gpui/issues/148).
+Use the [Release workflow](../.github/workflows/release.yml) for final releases and
+prereleases. Keep the [smoke checklist](release-smoke-test.md) with the candidate's evidence.
+To check documentation links and anchors independently, run
+`python3 -m unittest discover -s scripts/tests -p test_release.py -k documentation_links -v`.
 
 ## Release invariants
 
-- `Cargo.toml` is the source of truth for the base version.
-- A tag must be `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-PRERELEASE` and its base version must
-  exactly match `Cargo.toml`.
-- `cargo-packager` is pinned to `0.11.8` in CI and local commands.
-- GPUI Kit supplies the application's GPUI and platform dependencies. Metadata validation checks
-  the resolved production dependency graph for every release target, including transitive
-  `font-kit`, `wayland`, and `x11` features. Development-only features cannot satisfy this check.
-- Linux AppImages are built through `scripts/release.py package`. It verifies the upstream
-  AppRun download, fixes its cached permissions to `0755`, and packages with umask `0022`.
-  This works around cargo-packager 0.11.8's owner-only executable launcher permissions.
-- After packaging, `unsquashfs` extracts the embedded filesystem with its original permissions;
-  the launcher, main binary, and parent directories are checked for access by all users.
-  Do not use `--appimage-extract` to inspect directory permissions: type2-runtime creates
-  directories with mode `0700`. Release CI uses the verified extraction and executes its
-  root-owned AppRun as a separate unprivileged user before upload.
-- All macOS, Windows, and Linux jobs must finish before a GitHub Release is created. A failed job
-  cannot publish a partial release.
-- A tag with a suffix such as `-rc.1` is a GitHub prerelease. A tag without a suffix is a final release.
-- Pin all packaging jobs to the source SHA resolved during validation. `BUILD-INFO-*.txt` binds
-  each platform's tag, SHA, target, workflow attempt and actual signing status to `SHA256SUMS`.
-- Published release assets are immutable. A new source revision or rebuilt published artifact
-  needs a new release tag. Only an unpublished draft can replace uploads; an empty, manually
-  created release can receive its first artifact set without overwriting any assets.
-- Document current limitations in the changelog and release notes; issue closure alone does not
-  establish that a feature is available in a shipped package.
+- `[workspace.package].version` in `Cargo.toml` determines the base version. Use
+  `vMAJOR.MINOR.PATCH` for a final release or append `-PRERELEASE` for a prerelease.
+  Signing status is independent of release kind.
+- Validation checks the tag, [changelog](../CHANGELOG.md), release files, embedded fonts
+  and production GPUI platform features. For each checked target, `gpui_platform` must enable
+  `font-kit`, `wayland` and `x11` through normal or build dependencies. Dev features cannot satisfy this.
+- All jobs package the commit resolved from the tag. Publication waits for macOS universal,
+  Windows x86_64 and Linux x86_64. Use artifacts from a single workflow attempt.
+- Published assets are immutable. A different build or source revision needs a new tag.
+  Only an unpublished draft permits replacing uploaded files.
 
 ## Repository secrets
 
-Signing and notarization are optional for both final releases and prereleases. With no signing
-credentials, the workflow produces unsigned packages and marks that in build metadata and release
-notes. Configured signing must still pass verification; incomplete credentials fail validation.
-Configure these Actions secrets when signed packages are required.
+Signing and notarization are optional. Leave unused groups unset. When configured,
+credentials must be complete and the resulting package must pass verification.
+Release notes must disclose unsigned builds and distinguish macOS signing from notarization.
 
 ### macOS signing and notarization
 
-| Secret | Value |
+| Actions secret | Value |
 | --- | --- |
-| `APPLE_SIGNING_IDENTITY` | `Developer ID Application: NAME (TEAM_ID)` |
-| `APPLE_CERTIFICATE` | Base64-encoded Developer ID `.p12` certificate |
-| `APPLE_CERTIFICATE_PASSWORD` | Password used when exporting the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | Developer ID Application identity with team ID |
+| `APPLE_CERTIFICATE` | Base64-encoded Developer ID `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | Certificate export password |
 | `APPLE_ID` | Apple developer account email |
 | `APPLE_PASSWORD` | App-specific password |
 | `APPLE_TEAM_ID` | Apple Developer team ID |
 
-`cargo-packager` imports the certificate into a temporary keychain, signs the `.app` and `.dmg`,
-submits the application to Apple's notary service, and removes the temporary keychain.
+The certificate and password require a signing identity. Provide all three Apple account
+values together for notarization. CI verifies configured signatures on the app and DMG
+and checks the stapled ticket when notarization is configured.
 
 ### Windows Authenticode signing
 
-| Secret | Value |
+| Actions secret | Value |
 | --- | --- |
-| `WINDOWS_CERTIFICATE` | Base64-encoded code-signing `.pfx` certificate |
-| `WINDOWS_CERTIFICATE_PASSWORD` | Password for the `.pfx` |
-| `WINDOWS_CERTIFICATE_THUMBPRINT` | SHA-1 certificate thumbprint used by SignTool |
+| `WINDOWS_CERTIFICATE` | Base64-encoded code-signing `.pfx` |
+| `WINDOWS_CERTIFICATE_PASSWORD` | Certificate password |
+| `WINDOWS_CERTIFICATE_THUMBPRINT` | SHA-1 certificate thumbprint for SignTool |
 
-The workflow imports the certificate into the current user's certificate store immediately before
-packaging. Without these secrets, the NSIS installer is still produced but release notes must warn
-about SmartScreen.
+Provide all three together. CI imports the certificate into the current user's store
+and verifies the installer signature. Unsigned builds may trigger SmartScreen.
 
 ## Publish a release
 
-The workflow uses the existing `scripts/release.py` directly. Push a version tag, or run the
-`Release` workflow manually with an **existing tag**. A tag such as `v0.1.0` publishes a final
-GitHub Release; a suffix such as `v0.1.0-rc.5` marks it as a prerelease. A prior RC is not required
-by the workflow. There is no separate candidate-artifact job, source-ref input or publish toggle.
-
-1. Confirm CI and the release's agreed smoke checks pass on the selected source commit. Review
-   [editor-state checks](editor-state.md#regression-checks), current limitations and the changelog.
-2. Choose an unused version. Set `[workspace.package].version` in `Cargo.toml`, refresh the
-   workspace packages in `Cargo.lock` with `cargo update --offline --workspace`, and add a dated
-   `## [VERSION]` entry to `CHANGELOG.md`. Review the lockfile diff to confirm external dependencies
-   are unchanged. Validate the matching tag before pushing it:
+1. Choose an unused version, update `Cargo.toml` and add a dated `## [VERSION]` section
+   to the changelog. Run `cargo update --offline --workspace` and review `Cargo.lock` for
+   unrelated changes. Review [current limitations](guide.md#current-limitations) and
+   [editor regression checks](editor-state.md#regression-checks).
+2. From the repository root, use Python 3.11+ and the pinned Rust 1.100.0 toolchain. Derive the
+   tag from Cargo metadata. For a prerelease, append the chosen suffix before verification.
 
    ```bash
-   release_tag='v0.1.1'
-   python3 -m unittest discover -s scripts/tests
+   release_tag="v$(PYTHONPATH=scripts python3 -c 'import release; print(release.load_manifest()["version"])')"
+   # For a prerelease, append the suffix before verifying, e.g. release_tag="${release_tag}-rc.1"
+   python3 -m unittest discover -s scripts/tests -v
    python3 scripts/release.py verify --tag "$release_tag"
    ```
 
-3. Commit all required files before tagging. A local untracked file is not included in CI.
-   Create and push the annotated tag:
+3. Confirm all required files are tracked and CI and agreed smoke checks pass on the
+   intended commit. Pushing a version tag starts publication. To dispatch **Release**
+   manually, supply an existing tag. To create a new annotated tag on the verified commit, run
 
    ```bash
    git tag -a "$release_tag" -m "Postman GPUI $release_tag"
    git push origin "$release_tag"
    ```
 
-4. Validation resolves the tag's exact source SHA. All platform jobs use that SHA and verify
-   their native packages. Signing/notarization checks run when their credentials are configured.
-5. After all platforms finish, the publish job checks the complete GUI/CLI artifact set,
-   generates and verifies `SHA256SUMS`, uploads a draft, then publishes it. Each platform's
-   `BUILD-INFO` records the source SHA, workflow attempt and signing/notarization status.
-6. Verify the downloaded release assets and checksums. Record installed-app evidence in #148 / #249
-   using [the smoke checklist](release-smoke-test.md#candidate-evidence-249). A successful packaging
-   job does not by itself establish native input or installation acceptance on every platform.
+4. Check the validation SHA and each platform job. CI tests the native packages and
+   exercises each packaged CLI against [controlled fixtures](release-smoke-test.md#repeatable-controlled-checks).
+   Each platform uploads its packages, `BUILD-INFO-<platform>.txt` and `CLI-SMOKE-<platform>.json`
+   to a GitHub Actions artifact retained for 14 days.
+5. The publish job checks the package set and requires exactly one smoke report per platform.
+   It removes the reports before normalizing filenames and generating `SHA256SUMS` for packages
+   and build records. The reports stay in Actions artifacts only, outside the release downloads
+   and checksum manifest. Review the source, limitations and signing disclosures.
+6. [Verify the downloads](installation.md#verify-a-download) and complete the
+   [candidate evidence record](release-smoke-test.md#candidate-evidence-record).
+   Record installed-app, native IME and clean-account results separately from CI checks.
 
 ## Retry a failed publication
 
-For a transient failure on an unchanged tag, use **Re-run all jobs**, or manually run `Release`
-with that tag. Workflow runs for a tag are serialized, and attempt-specific artifact names keep
-packages from earlier attempts out of the release. Only an unpublished draft can replace uploads.
-A published release with no assets can receive its first set without `--clobber`; its existing
-changelog is preserved and signing disclosures are appended. A published release that already
-has assets is rejected before any upload or edit.
+For a transient failure, use **Re-run all jobs** or dispatch **Release** with the same tag.
+Runs for a tag are serialized. Attempt-specific artifact names prevent mixing packages.
 
-Source fixes must be included in the tag being built. Pushing a fix to `main` and rerunning an
-old tag still checks out the old source. For a workflow-only fix, manually run the corrected
-workflow from `main` with the existing tag; application sources still come from that tag.
-Application source fixes need a new version/tag; retargeting an unpublished tag requires an
-explicit maintainer decision. Never overwrite a published release to carry a fix.
-Record rebuilt package checksums and repeat affected installed checks against those exact bytes.
+| Existing release | Behavior |
+| --- | --- |
+| None | Create a draft, upload the complete set, then publish. |
+| Unpublished draft | Resume uploads with replacement allowed. |
+| Published without assets | Upload the first set without replacement. Preserve the changelog and append package disclosures. |
+| Published with assets | Stop before editing or uploading. Use a new tag for changes. |
 
-Unsigned final releases remain final releases. Their notes must clearly identify macOS
-Gatekeeper / Windows SmartScreen limitations, and macOS signing must not imply notarization.
+Rerunning an old tag still uses its source. For a workflow-only fix, dispatch the corrected
+workflow from `main` with the existing tag. Application fixes need a new version and tag.
+Record new hashes after a rebuild and repeat affected checks on the new bytes.
 
 ## Local package commands
 
+Install `cargo-packager` at the CI version. On Linux, install `squashfs-tools` for AppImage
+verification and packaging tests. On macOS, `brew install squashfs` enables the fixture tests.
+
 ```bash
 cargo install cargo-packager --version 0.11.8 --locked
-
-# Current native platform
-python3 scripts/release.py package
-
-# Universal macOS
-python3 scripts/release.py package --universal-macos
-
-# Print resolved metadata without building
 python3 scripts/release.py config --platform linux --target x86_64-unknown-linux-gnu
-
-# Verify that the native text backend loads all embedded fonts (no window or History database)
 cargo run --locked --release --example verify_runtime_assets
-
-# Recheck the entry point permissions of a built/downloaded AppImage (Linux, no FUSE needed)
-sudo apt-get install --yes squashfs-tools
-python3 scripts/release.py verify-appimage dist/postman-gpui_0.1.0_x86_64.AppImage
+python3 scripts/release.py package
 ```
 
-Use `verify-appimage <file.AppImage> --extract-to <new-directory>` to retain the verified
-filesystem for a smoke test. The release-tooling tests build actual SquashFS fixtures, including
-bad permissions; install `squashfs-tools` on Linux or `brew install squashfs` on macOS to run
-these tests. CI installs the tools explicitly.
+On macOS, use `python3 scripts/release.py package --universal-macos` for both architectures.
+The runtime-assets example loads fonts without opening a desktop window or History database.
 
-The permission workaround is applied on both fresh and existing packager caches. A launcher
-checksum mismatch stops packaging; investigate the cached file or upstream release rather than
-silently trusting new bytes. Revisit the workaround and pinned launcher checksums when upgrading
-cargo-packager. The runtime-assets check does not open a window; complete the X11 and Wayland
-smoke checks separately. Publish a new release candidate to deliver the fix to users;
-changing this script does not repair AppImages already attached to an older release.
+On Linux, the packaging helper verifies the cached AppRun checksum, sets mode `0755` and
+uses umask `0022`. Investigate any mismatch before updating pinned launcher hashes. Recheck
+the resulting AppImage with `python3 scripts/release.py verify-appimage dist/postman-gpui_*.AppImage`
+when there is one matching file. Add `--extract-to <new-directory>` to retain the extracted files.
+
+The helper uses `unsquashfs` to inspect the original launcher, executable and directory modes.
+`--appimage-extract` can change directory permissions. CI also runs the root-owned extracted
+AppRun as another user. Complete [Wayland and X11 checks](release-smoke-test.md#linux) separately.

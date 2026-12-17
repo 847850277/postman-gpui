@@ -638,6 +638,7 @@ def verify_release(tag: str) -> dict[str, str]:
         ROOT / "examples/verify_runtime_assets.rs",
         ROOT / ".github/workflows/release.yml",
         ROOT / "CHANGELOG.md",
+        ROOT / "docs/guide.md",
         ROOT / "docs/installation.md",
         ROOT / "docs/editor-state.md",
         ROOT / "docs/releasing.md",

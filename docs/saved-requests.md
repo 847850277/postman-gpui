@@ -1,100 +1,65 @@
 # Saved requests
 
-In the HTTP editor, **Save** or **Cmd+S** (macOS) / **Ctrl+S** (Windows/Linux)
-commits the current request to local storage. First save asks for a name; the
-pencil button renames an existing document. Later saves update the same identity.
-No valid URL or complete JSON body is required to save an unfinished draft.
+In **HTTP**, choose **Save** or press Cmd+S on macOS or Ctrl+S on Windows/Linux.
+On first save, enter a nonblank name of up to 120 characters without control characters.
+Use the pencil button to rename it. Later saves update the same document. You can save
+an unfinished URL or incomplete JSON.
 
-**Home → Saved requests** shows a preview of saved documents. **Browse…** and global
-search list saved documents separately from open tabs and execution history.
-Closing a tab does not delete its saved document. After restarting, reopen it
-from Home or search; reopening an already-open document focuses that tab. The
-application starts on Home and does not automatically reopen all previous tabs.
+Reopen a request from **Home → Saved requests**, **Browse…** or global search (Cmd/Ctrl+K).
+Search lists saved documents separately from open tabs and History. Opening an existing
+tab focuses it. Closing a tab leaves its saved document on disk. The app starts on Home
+after a restart and lets you choose which requests to reopen.
 
 ## What is retained
 
-Documents preserve method, raw URL, ordered parameter/header rows (including
-notes, duplicates, disabled and unfinished rows), each body mode's retained draft,
-raw-body format, automatic/manual managed-header choices, authorization fields,
-timeout/redirect options, and pre-request/test scripts. No sending, script
-execution, or file upload occurs during Save or Open.
+| Part | Saved content |
+| --- | --- |
+| Request | Method, raw URL and ordered parameter/header rows, including duplicates, notes, disabled and unfinished rows |
+| Body | Current and inactive body drafts, raw format, form fields and file references |
+| Settings | Automatic or manual managed headers, authorization fields, timeout and redirect options |
+| Scripts and Tests | Pre-request and response test source |
 
-Shared environment settings remain separate. Opening a saved request preserves
-its saved URL, even when another environment is selected. A later explicit
-environment change rebases matching open drafts under the existing rules and
-marks affected documents unsaved until saved again.
+Save and Open never send requests, run scripts or upload files. Responses, generated runtime
+values and the session cookie jar stay out of the document.
 
-File fields store references, not file contents. Nonempty relative references
-are made absolute against the working directory when saved, without opening the
-files. Empty references remain editable. Files must still exist and be readable
-when a request is sent; replacing or deleting a referenced file affects a later
-send. Cached file-size hints are not persisted.
+**Files** are stored by reference. Save resolves nonempty relative paths against the process
+working directory without opening the files. Empty references stay editable. Cached sizes are
+omitted. Replacing a file changes the next upload. Missing or unreadable files can prevent Send.
+
+**Environments** are separate. Open preserves the saved URL even if a different environment
+is active. Later [environment changes](guide.md#environments) can rebase matching open drafts
+and mark them unsaved.
 
 ## Local storage and sensitive values
 
-Request documents use `requests.sqlite3` in the platform's local data directory
-under `postman-gpui`, alongside `environments.json` and the independent history
-database. On macOS this is normally `~/Library/Application Support/postman-gpui`.
-The schema and each document are versioned. SQLite transactions and optimistic
-revisions protect the previous version from failed or stale writes.
+**Saved requests and History are unencrypted.** Keep both databases private. They live in
+the [local application data directory](installation.md#local-application-data).
 
-Explicit Save retains **all entered request values**, including passwords,
-tokens, Authorization/Cookie headers, query values and body content. This is
-local, unencrypted storage, disclosed in the save dialog. New database files are
-owner-readable/writable on Unix. Saving does not copy the runtime cookie jar,
-script-produced values, responses, or transient transport state into a document.
-History independently records completed sends, including their explicit request credentials,
-without requiring Save. It restores the sent request; a saved document also retains disabled and
-unfinished editor rows and later unsent edits. Historical response previews remain sanitized.
-Do not put either database in a public/shared directory if it contains secrets.
+- `requests.sqlite3` stores all explicitly saved values, including passwords, tokens,
+  Authorization and Cookie headers, query values and body content. New files are readable
+  and writable only by their owner on Unix.
+- `request-history.sqlite3` automatically stores completed HTTP sends, including explicit
+  credentials, even without Save. History restores the sent snapshot and a limited,
+  sanitized response preview where available. Later edits never change that snapshot.
 
-If a database is unavailable or incompatible, restore access or a compatible
-backup and use **Home → Saved requests → Reload**. Malformed individual records
-are skipped with a visible warning and left unchanged; valid records remain
-accessible. A conflicting external revision is not overwritten: preserve the
-current draft and resolve the saved version before retrying.
+SQLite transactions and revision checks protect the last saved version. A conflicting or
+unreadable revision blocks overwriting. Preserve your edits separately and reopen the saved
+version in a new session before retrying. If the database is inaccessible or incompatible,
+restore access or a compatible backup and choose **Home → Saved requests → Reload**.
+Malformed records are skipped with a warning and left intact. Valid records remain available.
 
 ## Unsaved changes and closing
 
-A tab's dot means its editable content differs from its last committed document.
-Sending a request never saves it. cURL imports and history replays contain unsaved
-work; replay opens another tab when necessary to preserve an existing draft.
-Edits made during a save remain unsaved after that save finishes.
+A dot indicates unsaved editable content. Sending never saves it. [cURL imports](curl.md)
+and History replays start unsaved. Replay opens another tab when needed to protect a draft.
 
-Closing a modified tab, closing the application window, or using the app's Quit
-command offers **Save / Discard changes / Cancel**. Save waits for the commit;
-a failure keeps the draft and dialog available for retry. Discard keeps the last
-saved version on disk. Cancel leaves tabs open. Quit processes modified requests
-in order, and cancelling a later decision keeps the remaining session open.
-An untouched empty tab closes without a prompt.
+Closing a modified tab, closing the window or using Quit offers three choices.
 
-This is explicit saving, not autosave or crash recovery. Force termination,
-crashes, and OS shutdown paths that bypass normal window/app commands cannot
-recover unsaved drafts. The pinned GPUI runtime's final `on_app_quit` callback
-cannot veto shutdown; confirmation happens before normal Quit/close commands.
+- **Save** waits for the write. A failure keeps the draft available for retry. Changes made
+  during the write remain unsaved.
+- **Discard changes** leaves the last saved document untouched.
+- **Cancel** stops closing. Quit handles modified requests in turn. Cancelling a later
+  decision leaves the remaining session open.
 
-## Design adaptations and verification
-
-The reference is the HTML prototype at
-[`00fd1df`](https://github.com/847850277/postman-gpui/blob/00fd1df9ced8eb36a273a03733c4ee863d2a35fc/prototypes/request-workspace.html).
-The HTTP Save affordance, tab dot and status feedback follow that design. Its
-browser Save only acknowledges the preview session. Native additions are a
-compact Kit naming/close dialog, a rename action, and a Saved requests section
-using the existing Home and Kit search-list surfaces. No Collections or workspace
-hierarchy is added. Light remains the default; dialogs and toolbar actions adapt
-to compact windows and dark mode.
-
-Automated validation:
-
-```sh
-cargo test --locked --lib
-cargo test --locked --test ui_saved_requests
-cargo test --locked --test ui_workspace --test ui_keyboard --test ui_shell
-```
-
-Coverage includes all body/authorization/editor-intent round trips, restart and
-reopen, duplicates, stale writes, malformed/unsupported data, write rollback,
-input-focused keyboard Save, naming validation, modal command ownership,
-Save/Discard/Cancel, multi-document Quit cancellation, and light/dark geometry
-at 1440×960 and 960×640. Use HTTPBingo for runnable examples; network verification
-uses deterministic local fixtures.
+An untouched empty tab closes without prompting. Saving is explicit. Crashes, force quits
+and shutdowns that bypass normal close or Quit can lose unsaved drafts.
