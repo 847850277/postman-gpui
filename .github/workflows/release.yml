@@ -399,6 +399,8 @@ jobs:
           for platform in macos windows linux; do
             test -f "dist/CLI-SMOKE-${platform}.json"
           done
+          # Keep reports in the Actions artifacts only. The remaining files go into SHA256SUMS and the release.
+          rm -- dist/CLI-SMOKE-*.json
 
       - name: Normalize download names
         shell: bash

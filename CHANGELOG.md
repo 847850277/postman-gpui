@@ -10,6 +10,8 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 - Upgraded the desktop app to GPUI Kit 1.0.0 and official GPUI 0.3.0. Pasting into a
   single-line field now replaces line breaks with spaces. Desktop builds require
   Rust 1.100 or newer. Refs #305.
+- CLI smoke reports are now available in GitHub Actions artifacts only. Release downloads
+  still include the installers, CLI archives, build metadata and checksums.
 
 ## [0.1.5] - 2026-12-15
 

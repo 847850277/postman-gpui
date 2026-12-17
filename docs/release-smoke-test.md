@@ -230,12 +230,13 @@ archive; mismatches fail before CLI execution. Custom archive names remain suppo
 `--build-info`, and neither that mode nor `--binary` claims verified build identity.
 The report retains package/binary hashes, source/tag/workflow
 metadata when supplied, fixture identities and observed requests. A standalone CLI pass is not
-evidence for the desktop editor, file picker, composition, signing or installation. Release CI
-publishes `CLI-SMOKE-<platform>.json` alongside BUILD-INFO, covered by the final SHA256SUMS;
-regular three-platform CI also runs the controlled CLI checks.
+evidence for the desktop editor, file picker, composition, signing or installation.
+Release CI retains `CLI-SMOKE-<platform>.json` in each platform's GitHub Actions artifact
+for 14 days. The publish job checks that all three reports are present, then excludes them
+from the release downloads and `SHA256SUMS`. Regular three-platform CI also runs the
+controlled CLI checks.
 Malformed CLI reports (including non-object JSON) and temporary-directory cleanup errors replace
-any prior success report with `success=false` and a diagnostic, and exit nonzero. The release
-publication gate requires exactly one smoke report for each of the three platforms.
+any prior success report with `success=false` and a diagnostic, and exit nonzero.
 
 ### #260 Body and cURL acceptance
 

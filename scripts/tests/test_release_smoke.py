@@ -359,7 +359,7 @@ class RealCliProxyTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
 class PublicationTests(unittest.TestCase):
-    def test_publish_requires_the_three_platform_smoke_reports(self):
+    def test_publish_requires_three_platform_smoke_reports_but_excludes_them_from_assets(self):
         workflow = (smoke.ROOT / ".github/workflows/release.yml").read_text()
         step = workflow.split("      - name: Reject partial release output\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
@@ -367,10 +367,13 @@ class PublicationTests(unittest.TestCase):
             root = Path(temporary)
             dist = root / "dist"
             dist.mkdir()
-            for name in ("app.dmg", "app.app.zip", "app.exe", "app.AppImage", "app.deb",
-                         "postman-g-macos-universal.tar.gz", "postman-g-linux-x86_64.tar.gz",
-                         "postman-g-windows-x86_64.zip", "BUILD-INFO-macos.txt",
-                         "BUILD-INFO-linux.txt", "BUILD-INFO-windows.txt"):
+            public_assets = {
+                "app.dmg", "app.app.zip", "app.exe", "app.AppImage", "app.deb",
+                "postman-g-macos-universal.tar.gz", "postman-g-linux-x86_64.tar.gz",
+                "postman-g-windows-x86_64.zip", "BUILD-INFO-macos.txt",
+                "BUILD-INFO-linux.txt", "BUILD-INFO-windows.txt",
+            }
+            for name in public_assets:
                 (dist / name).touch()
             for platforms, passed in (([], False), (["macos", "linux"], False),
                                       (["macos", "linux", "windows"], True),
@@ -384,6 +387,8 @@ class PublicationTests(unittest.TestCase):
                     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root,
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode == 0, passed, result.stderr)
+                    if passed:
+                        self.assertEqual({path.name for path in dist.iterdir()}, public_assets)
 
 
 if __name__ == "__main__":
