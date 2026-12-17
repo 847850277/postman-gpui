@@ -519,6 +519,9 @@ fn parse_section(
     let (source_line, request_line) = section.lines[request_index];
     let (method, url) = parse_request_line(request_line.trim(), source_line)?;
     let mut headers = Vec::new();
+    // Headers, comments and directives are all consumed here, so the body starts only after a
+    // blank separator or at the first line that is none of them. A section that ends right after
+    // a comment or directive has no body.
     let mut body_start = section.lines.len();
     let mut cursor = request_index + 1;
 
@@ -541,7 +544,6 @@ fn parse_section(
         if let Some((name, value)) = parse_header(trimmed) {
             headers.push((name.to_owned(), value.to_owned()));
             cursor += 1;
-            body_start = cursor;
             continue;
         }
         body_start = cursor;
@@ -977,6 +979,50 @@ Accept: application/json
         assert_eq!(file.requests[1].name, "Read it");
         assert_eq!(file.requests[1].method, HttpMethod::GET);
         assert_eq!(file.requests[1].body, RequestBody::None);
+    }
+
+    #[test]
+    fn trailing_comments_and_directives_after_headers_are_not_sent_as_a_body() {
+        let file = parse_http_file(
+            "POST https://example.test/send\nX-Demo: 1\n// local note\n# @assert status == 200\n",
+        )
+        .expect("a request ending in a comment and a directive should parse");
+
+        assert_eq!(file.requests.len(), 1);
+        let request = &file.requests[0];
+        assert_eq!(request.headers, vec![("X-Demo".to_owned(), "1".to_owned())]);
+        assert_eq!(request.assertions, vec![Assertion::StatusEquals(200)]);
+        assert_eq!(request.body, RequestBody::None);
+    }
+
+    #[test]
+    fn a_trailing_comment_before_the_next_section_is_not_sent_as_a_body() {
+        let file = parse_http_file(
+            "### first\nPOST https://example.test/one\nX-Demo: 1\n// local note\n### second\nPOST https://example.test/two\nX-Demo: 2\n# @assert status == 201\n### third\nPOST https://example.test/three\nContent-Type: text/plain\n\n# literal\n// still text\n",
+        )
+        .expect("three sections should parse");
+
+        assert_eq!(file.requests.len(), 3);
+        assert_eq!(file.requests[0].body, RequestBody::None);
+        assert!(file.requests[0].assertions.is_empty());
+        assert_eq!(
+            file.requests[0].headers,
+            vec![("X-Demo".to_owned(), "1".to_owned())]
+        );
+        assert_eq!(file.requests[1].body, RequestBody::None);
+        assert_eq!(
+            file.requests[1].assertions,
+            vec![Assertion::StatusEquals(201)]
+        );
+        assert_eq!(
+            file.requests[1].headers,
+            vec![("X-Demo".to_owned(), "2".to_owned())]
+        );
+        assert_eq!(
+            file.requests[2].body,
+            RequestBody::Raw("# literal\n// still text".to_owned())
+        );
+        assert!(file.requests[2].assertions.is_empty());
     }
 
     #[test]
