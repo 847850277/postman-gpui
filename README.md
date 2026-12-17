@@ -2,9 +2,8 @@
 
 [![Downloads](https://img.shields.io/github/downloads/847850277/postman-gpui/total?v=08dc9a261f6d48efbf347e101b3f9707)](https://github.com/847850277/postman-gpui/releases)
 
-Postman GPUI combines a native, cross-platform HTTP client built with Rust and GPUI with a
-Flow DSL for repeatable HTTP workflows. Use the desktop app for interactive requests, or
-`postman-g` to check and execute request files and flows from the command line.
+Postman GPUI pairs a **native, cross-platform API client built with Rust + GPUI**
+with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) tests**.
 
 [Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [中文](README-zh.md)
 
@@ -13,8 +12,52 @@ Flow DSL for repeatable HTTP workflows. Use the desktop app for interactive requ
   <img src="assets/readme/tour-en.svg" alt="Interface tour: Home, HTTP, Body, History, Search, Environments, cURL, Save, Cookies, Shortcuts, layouts and Flows">
 </picture>
 
-Illustrated with sample data. Current source supports Flow files, Check/YAML, Run/Cancel and detailed results.
-Published builds can lag behind these capabilities; check the selected release's tag, notes and build metadata.
-See the [release runbook](docs/releasing.md) for candidate verification.
+*The tour uses sample data. Published builds may lag behind [the source](https://github.com/847850277/postman-gpui).
+Check your version’s release notes and build metadata. See the [release runbook](docs/releasing.md).*
+
+- **Native GPUI desktop** — Get fast, interactive HTTP debugging without Electron overhead.
+  Build and run Flows in the visual editor, then inspect each step’s timing and response.
+- **Git-native HTTP + SQL E2E** — Combine HTTP calls and SQL assertions with the [Flow DSL](crates/postman-flow/README.md).
+  Review plain-text `.http` requests and `.flow.yaml` workflows in pull requests.
+  Run regression suites in CI with the headless `postman-g` CLI.
+- **AI-friendly by design** — `postman-flow-mcp` lets AI coding agents generate and validate
+  E2E flows against the [shared JSON Schema](crates/postman-flow/flow-v1.schema.json).
+  Execution is off by default. The host must supply both `--enable-run` and `--policy`.
+
+## HTTP → SQL → HTTP in 20 lines
+
+Take `order_id` from the checkout response, assert that SQLite has exactly one invoice
+for that order, then reuse the invoice number (`scalar`) to fetch it over HTTP.
+
+```yaml
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Verify checkout
+  steps:
+    - {id: checkout, kind: http, method: POST,
+       url: "https://shop.example/checkout",
+       checks: [{kind: status, equals: 201}],
+       exports: [{name: order_id, path: $.order_id}]}
+    - id: invoice
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      sql: SELECT number FROM invoices WHERE order_id = :id
+      params: {id: {step: checkout, output: order_id}}
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+    - {id: fetch, kind: http, method: GET,
+       url: {concat: ["https://shop.example/invoices/", {step: invoice, output: scalar}]},
+       checks: [{kind: status, equals: 200}]}
+```
+
+Save as `checkout.flow.yaml` and check all three steps without sending requests or opening a database.
+
+```sh
+postman-g check checkout.flow.yaml
+```
+
+---
 
 [User & development guide](docs/guide.md) · [Flow CLI](crates/postman-cli/README.md) · [MCP](crates/postman-flow-mcp/README.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
