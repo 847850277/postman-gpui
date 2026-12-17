@@ -330,7 +330,7 @@ fn empty_response_body_does_not_render_the_quick_copy_action(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn form_cell_right_click_menu_preserves_single_line_values(cx: &mut TestAppContext) {
+fn form_cell_paste_turns_each_line_break_into_one_form_encoded_space(cx: &mut TestAppContext) {
     let workspace = cx.new(|_| WorkspaceViewModel::new());
     let observed = workspace.clone();
     let (_app, cx) = cx.add_window_view(move |window, cx| {
@@ -358,7 +358,7 @@ fn form_cell_right_click_menu_preserves_single_line_values(cx: &mut TestAppConte
             .unwrap()
             .body()
             .to_string()),
-        "menukey=menuvalue"
+        "menu+key=menu+value"
     );
 }
 

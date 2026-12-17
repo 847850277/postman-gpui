@@ -308,9 +308,10 @@ fn scroll(
     position: gpui_kit::Point<gpui_kit::Pixels>,
     delta: gpui_kit::Pixels,
 ) {
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position,
         delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), delta)),
+        source: gpui_kit::ScrollSource::Pointer,
         touch_phase: gpui_kit::TouchPhase::Moved,
         modifiers: Modifiers::none(),
     });

@@ -8,20 +8,17 @@ use std::{cell::RefCell, rc::Rc};
 
 fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<MultilineInput>) {
     cx.update(crate::ui::kit::init);
-    cx.update(|cx| {
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(0.), px(0.)),
-                    size(px(500.), px(240.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| MultilineInput::new("Request text", "", window, cx)),
-        )
-    })
-    .unwrap()
+    crate::ui::kit::open_test_window(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(500.), px(240.)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| MultilineInput::new("Request text", "", window, cx)),
+    )
 }
 
 #[gpui_kit::test]
@@ -70,6 +67,34 @@ fn kit_ime_commits_one_undo_unit_and_projection_is_silent_even_when_equal(cx: &m
     })
     .unwrap();
     assert!(values.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn deleting_one_grapheme_forwards_one_edit_and_undo_restores_it(cx: &mut TestAppContext) {
+    let (handle, input) = open(cx);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let observed = events.clone();
+    let _subscription = cx.update(|cx| {
+        cx.subscribe(&input, move |_, event, _| {
+            let MultilineInputEvent::ValueChanged(value) = event;
+            observed.borrow_mut().push(value.clone());
+        })
+    });
+    let text = "保留👩‍💻";
+    cx.update_window(handle, |_, window, cx| {
+        input.update(cx, |input, cx| input.project_content(text, window, cx));
+        input.read(cx).input.clone().update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(text.len()..text.len(), cx);
+        });
+        window.render_frame(cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    assert_eq!(events.borrow().as_slice(), ["保留"]);
+    cx.update_window(handle, |_, window, cx| window.press("ctrl-z", cx))
+        .unwrap();
+    assert_eq!(events.borrow().as_slice(), ["保留", text]);
 }
 
 #[gpui_kit::test]

@@ -10,10 +10,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     point, prelude::FluentBuilder, px, App, BoxShadow, ElementId, Entity, Focusable,
-    InteractiveElement, ParentElement, SharedString, Styled, Window,
+    InteractiveElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
 pub type MethodState = SelectState<SearchableVec<&'static str>>;
+
+/// These lists select on arrow keys and retain caller-owned focus handles.
+/// Kit's Tabs installs its own focus handles and waits for Enter to select.
+pub(crate) fn auto_select_tab_list(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    gpui_kit::div()
+        .id(id)
+        .role(gpui_kit::Role::TabList)
+        .aria_orientation(gpui_kit::Orientation::Horizontal)
+}
 
 pub fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'static str) -> Button {
     Button::new(id)

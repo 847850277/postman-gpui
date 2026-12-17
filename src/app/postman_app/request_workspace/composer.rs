@@ -500,13 +500,10 @@ mod tests {
         cx.update(crate::ui::kit::init);
         let model = cx.new(|_| WorkspaceViewModel::new());
         let observed = model.clone();
-        let (handle, app) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| PostmanApp::with_view_model(observed, window, cx))
-                })
-            })
-            .unwrap();
+        let (handle, app) =
+            crate::ui::kit::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+                cx.new(|cx| PostmanApp::with_view_model(observed, window, cx))
+            });
         cx.update_window(handle, |_, window, cx| {
             window.click("home-open-http", cx);
             window.click("request-url-input", cx);
@@ -554,13 +551,10 @@ mod tests {
             cx.set_reduce_motion(true);
         });
         let model = cx.new(|_| WorkspaceViewModel::new());
-        let (handle, app) = cx
-            .update(|cx| {
-                gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                    cx.new(|cx| PostmanApp::with_view_model(model, w, cx))
-                })
-            })
-            .unwrap();
+        let (handle, app) =
+            crate::ui::kit::open_test_window(cx, WindowOptions::default(), move |w, cx| {
+                cx.new(|cx| PostmanApp::with_view_model(model, w, cx))
+            });
         cx.update_window(handle, |_, w, cx| {
             w.click("home-open-http", cx);
             w.click("request-url-input", cx);

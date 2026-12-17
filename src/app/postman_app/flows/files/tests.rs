@@ -288,17 +288,18 @@ fn external_conflict_and_failed_save_keep_last_baseline(cx: &mut TestAppContext)
 }
 
 fn edit_source(cx: &mut VisualTestContext, id: &'static str, text: &str) {
-    use gpui_kit::{point, px, Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase};
+    use gpui_kit::{point, px, Modifiers, ScrollDelta, ScrollEvent, TouchPhase};
     for _ in 0..6 {
         let panel = cx.debug_bounds("flow-inspector-scroll").unwrap();
         let field = cx.debug_bounds(id).unwrap();
         if field.top() >= panel.top() && field.bottom() <= panel.bottom() {
             break;
         }
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: panel.origin + point(px(16.), px(4.)),
             delta: ScrollDelta::Pixels(point(px(0.), panel.center().y - field.center().y)),
             modifiers: Modifiers::none(),
+            source: gpui_kit::ScrollSource::Pointer,
             touch_phase: TouchPhase::Moved,
         });
         settle(cx);

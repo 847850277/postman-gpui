@@ -18,7 +18,7 @@ use gpui_kit::{
     Subscription, Window,
 };
 
-use gpui_kit::base::{Radio, RadioGroup};
+use gpui_kit::base::Radio;
 
 actions!(
     redirect_policy,
@@ -239,8 +239,6 @@ impl OptionsPane {
         let focus = self.redirect_policy_focus_handles[index].clone();
         let on_change =
             cx.listener(move |this, _: &bool, _, cx| this.set_redirect_policy(policy, cx));
-        // Kit 0.7.3 RadioGroup supplies semantics but not arrow-key navigation.
-        // Retain only that group navigation; Kit Radio owns pointer/Enter/Space activation.
         Radio::new(selector)
             .debug_selector(move || selector.into())
             .track_focus(&focus)
@@ -401,8 +399,12 @@ impl Render for OptionsPane {
                             ),
                     )
                     .child(
-                        RadioGroup::new("redirect-policy-group")
-                            .axis(gpui_kit::Axis::Horizontal)
+                        // Both policies are Tab stops. Kit's RadioGroup would skip the
+                        // unchecked choice and take over our arrow-key bindings.
+                        div()
+                            .id("redirect-policy-group")
+                            .role(gpui_kit::Role::RadioGroup)
+                            .aria_orientation(gpui_kit::Orientation::Horizontal)
                             .aria_label("Redirect policy")
                             .flex()
                             .items_center()

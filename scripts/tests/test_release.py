@@ -123,27 +123,27 @@ class ReleaseConfigurationTests(unittest.TestCase):
                     [dependencies]
                     gpui-kit = { path = "kit" }
                     [dev-dependencies]
-                    gpui-pre-platform = { path = "platform", features = ["font-kit", "wayland", "x11"] }
+                    gpui_platform = { path = "platform", features = ["font-kit", "wayland", "x11"] }
                     '''))
                 for directory in (root, root / "kit", root / "platform"):
                     (directory / "src").mkdir(parents=True)
                     (directory / "src/lib.rs").write_text("")
                 (root / "platform/Cargo.toml").write_text(textwrap.dedent('''\
                     [package]
-                    name = "gpui-pre-platform"
-                    version = "0.3.9"
+                    name = "gpui_platform"
+                    version = "0.3.0"
                     edition = "2021"
                     [features]
                     font-kit = []
                     wayland = []
                     x11 = []
                     '''))
-                kit_manifest = '[package]\nname = "gpui-kit"\nversion = "0.7.3"\nedition = "2021"\n'
+                kit_manifest = '[package]\nname = "gpui-kit"\nversion = "1.0.0"\nedition = "2021"\n'
                 for platform_name in release.DEFAULT_TARGETS:
                     features = [f for f in required if (platform_name, f) != (missing_platform, missing_feature)]
                     kit_manifest += (
                         f'\n[target.\'cfg(target_os = "{platform_name}")\'.dependencies]\n'
-                        f'gpui_platform = {{ package = "gpui-pre-platform", path = "../platform", features = {json.dumps(features)} }}\n'
+                        f'gpui_platform = {{ path = "../platform", features = {json.dumps(features)} }}\n'
                     )
                 (root / "kit/Cargo.toml").write_text(kit_manifest)
                 manifest = root / "Cargo.toml"

@@ -86,18 +86,26 @@ fn main() {
             ..gpui_kit::component::TitleBar::window_options()
         };
 
-        let (window_handle, view) = gpui_kit::open_window(option, cx, |window, cx| {
+        let opening = gpui_kit::open_window(option, cx, |window, cx| {
             cx.new(|cx| PostmanApp::new(window, cx))
-        })
-        .expect("failed to open window");
-        register_quit_handler(window_handle, view.downgrade(), cx);
-        if !cfg!(test) && std::env::var_os("POSTMAN_GPUI_DISABLE_UPDATES").is_none() {
-            view.update(cx, |app, cx| app.start_update_checks(cx));
-        }
-        // open_window has drawn the first frame. Confirm from the running event
-        // loop so a late instance can also quit cleanly after a rollback on Linux.
-        #[cfg(unix)]
-        cx.spawn(async |cx| {
+        });
+        cx.spawn(async move |cx| {
+            let (window_handle, view) = match opening.await {
+                Ok(window) => window,
+                Err(error) => {
+                    tracing::error!("Failed to open window: {error:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            cx.update(|cx| {
+                register_quit_handler(window_handle, view.downgrade(), cx);
+                if !cfg!(test) && std::env::var_os("POSTMAN_GPUI_DISABLE_UPDATES").is_none() {
+                    view.update(cx, |app, cx| app.start_update_checks(cx));
+                }
+            });
+            // Kit resolves the task after the first draw. Only then acknowledge the update.
+            #[cfg(unix)]
             if let Err(error) = postman_gpui::updater::confirm_startup() {
                 tracing::error!("Could not confirm update startup: {error:#}");
                 cx.update(|cx| cx.quit());
@@ -133,18 +141,17 @@ mod tests {
 
     #[gpui_kit::test]
     fn menu_quit_after_opening_another_flow_from_a_focused_editor(cx: &mut TestAppContext) {
-        let handle = cx.update(|cx| {
+        let opening = cx.update(|cx| {
             load_embedded_fonts(cx).unwrap();
             postman_gpui::ui::kit::init(cx);
             cx.set_reduce_motion(true);
             let model = cx.new(|_| WorkspaceViewModel::new());
-            let (handle, view) = gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |w, cx| {
                 cx.new(|cx| PostmanApp::with_view_model(model, w, cx))
             })
-            .unwrap();
-            register_quit_handler(handle, view.downgrade(), cx);
-            handle
         });
+        let (handle, view) = cx.foreground_executor().block_test(opening).unwrap();
+        cx.update(|cx| register_quit_handler(handle, view.downgrade(), cx));
         let mut win = VisualTestContext::from_window(handle, cx);
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flows");
         win.run_until_parked();

@@ -327,7 +327,7 @@ fn rejected_rust_source_preserves_pending_edits_and_recents_then_yaml_recovers(
 
 #[gpui_kit::test]
 fn long_open_diagnostic_keeps_compact_document_and_console_reachable(cx: &mut TestAppContext) {
-    use gpui_kit::{point, px, size, Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase};
+    use gpui_kit::{point, px, size, Modifiers, ScrollDelta, ScrollEvent, TouchPhase};
     let dir = tempfile::tempdir().unwrap();
     let broken = dir.path().join("broken.yaml");
     // A parser error can contain an arbitrarily long invalid enum value.
@@ -362,10 +362,11 @@ fn long_open_diagnostic_keeps_compact_document_and_console_reachable(cx: &mut Te
         }
         let text = cx.debug_bounds("flow-file-error-text").unwrap();
         let command = cx.debug_bounds("console-command").unwrap();
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: error.center(),
             delta: ScrollDelta::Pixels(point(px(0.), px(-160.))),
             modifiers: Modifiers::none(),
+            source: gpui_kit::ScrollSource::Pointer,
             touch_phase: TouchPhase::Moved,
         });
         settle(cx);
@@ -377,10 +378,11 @@ fn long_open_diagnostic_keeps_compact_document_and_console_reachable(cx: &mut Te
     settle(cx);
     choose_open(cx, &broken);
     let canvas = cx.debug_bounds("flow-canvas").unwrap();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: canvas.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-400.))),
         modifiers: Modifiers::none(),
+        source: gpui_kit::ScrollSource::Pointer,
         touch_phase: TouchPhase::Moved,
     });
     settle(cx);
