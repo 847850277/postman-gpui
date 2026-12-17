@@ -40,6 +40,25 @@ enum FileKind {
     Flow,
 }
 
+/// Every file name suffix `postman-g` accepts, with the kind of file it names. Path errors list
+/// them from here, so the messages cannot drift from what `classify_file` accepts.
+const SUPPORTED_SUFFIXES: [(&str, FileKind); 5] = [
+    (".http", FileKind::Http),
+    (".http.yml", FileKind::Flow),
+    (".http.yaml", FileKind::Flow),
+    (".flow.yml", FileKind::Flow),
+    (".flow.yaml", FileKind::Flow),
+];
+
+/// The supported suffixes as prose: `.http, .http.yml, … or .flow.yaml`.
+fn supported_suffix_list() -> String {
+    let suffixes = SUPPORTED_SUFFIXES.map(|(suffix, _)| suffix);
+    let (last, rest) = suffixes
+        .split_last()
+        .expect("at least one suffix is supported");
+    format!("{} or {last}", rest.join(", "))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct DiscoveredFile {
     path: PathBuf,
@@ -101,9 +120,12 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             .map(|path| {
                 Ok(DiscoveredFile {
                     path: path.clone(),
-                    kind: classify_file(path).ok_or(
-                        "--root requires explicit .http, .http.yml or .flow.yml file paths",
-                    )?,
+                    kind: classify_file(path).ok_or_else(|| {
+                        format!(
+                            "--root requires explicit {} file paths",
+                            supported_suffix_list()
+                        )
+                    })?,
                 })
             })
             .collect::<Result<BTreeSet<_>, String>>()?
@@ -393,7 +415,8 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
 
     if paths.is_empty() {
         return Err(format!(
-            "missing .http or .http.yml file or directory path\n{USAGE}"
+            "missing {} file or directory path\n{USAGE}",
+            supported_suffix_list()
         ));
     }
 
@@ -417,17 +440,10 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
 
 fn classify_file(path: &Path) -> Option<FileKind> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name.ends_with(".http.yml")
-        || name.ends_with(".http.yaml")
-        || name.ends_with(".flow.yml")
-        || name.ends_with(".flow.yaml")
-    {
-        Some(FileKind::Flow)
-    } else if name.ends_with(".http") {
-        Some(FileKind::Http)
-    } else {
-        None
-    }
+    SUPPORTED_SUFFIXES
+        .iter()
+        .find(|(suffix, _)| name.ends_with(suffix))
+        .map(|(_, kind)| *kind)
 }
 
 fn discover_files(paths: &[PathBuf]) -> Result<Vec<DiscoveredFile>, String> {
@@ -436,7 +452,10 @@ fn discover_files(paths: &[PathBuf]) -> Result<Vec<DiscoveredFile>, String> {
         collect_files(path, &mut files)?;
     }
     if files.is_empty() {
-        return Err("no .http or .http.yml files were found in the supplied paths".to_owned());
+        return Err(format!(
+            "no {} files were found in the supplied paths",
+            supported_suffix_list()
+        ));
     }
     Ok(files.into_iter().collect())
 }
@@ -445,8 +464,13 @@ fn collect_files(path: &Path, files: &mut BTreeSet<DiscoveredFile>) -> Result<()
     let metadata = fs::metadata(path)
         .map_err(|error| format!("cannot inspect {}: {error}", path.display()))?;
     if metadata.is_file() {
-        let kind = classify_file(path)
-            .ok_or_else(|| format!("{} is not a .http or .http.yml file", path.display()))?;
+        let kind = classify_file(path).ok_or_else(|| {
+            format!(
+                "{} is not a {} file",
+                path.display(),
+                supported_suffix_list()
+            )
+        })?;
         files.insert(DiscoveredFile {
             path: path.to_path_buf(),
             kind,
@@ -624,5 +648,113 @@ fn print_human_report(report: &SuiteReport) {
             if report.success { "PASS" } else { "FAIL" },
             report.files.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_SUFFIXES: [&str; 5] = [
+        ".http",
+        ".http.yml",
+        ".http.yaml",
+        ".flow.yml",
+        ".flow.yaml",
+    ];
+
+    /// The suffixes a message names, each as a whole entry, so `.http.yaml` does not also count
+    /// as `.http`.
+    fn listed_suffixes(message: &str) -> BTreeSet<&str> {
+        message
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')')
+            .filter(|token| token.starts_with('.'))
+            .collect()
+    }
+
+    fn assert_lists_every_suffix(message: &str) {
+        let listed = listed_suffixes(message);
+        for suffix in ALL_SUFFIXES {
+            assert!(
+                listed.contains(suffix),
+                "`{suffix}` is missing from: {message}"
+            );
+        }
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn suffix_matching_counts_only_whole_entries() {
+        assert!(!listed_suffixes("a .http.yaml file").contains(".http"));
+        assert!(listed_suffixes("a .http, .http.yml or .flow.yaml file").contains(".http"));
+    }
+
+    #[test]
+    fn missing_path_lists_every_suffix_and_keeps_the_usage() {
+        let Err(error) = parse_arguments(args(&["check"])) else {
+            panic!("a check without paths should fail");
+        };
+
+        assert_lists_every_suffix(&error);
+        assert!(error.contains(USAGE), "{error}");
+    }
+
+    #[test]
+    fn directory_without_matching_files_lists_every_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("README.md"), "notes").unwrap();
+
+        let error = discover_files(&[directory.path().to_path_buf()]).unwrap_err();
+
+        assert!(error.contains("no "), "{error}");
+        assert_lists_every_suffix(&error);
+    }
+
+    #[test]
+    fn unsupported_file_lists_every_suffix_and_names_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("README.md");
+        fs::write(&file, "notes").unwrap();
+
+        let error = discover_files(std::slice::from_ref(&file)).unwrap_err();
+
+        assert!(error.contains(&file.display().to_string()), "{error}");
+        assert_lists_every_suffix(&error);
+    }
+
+    #[tokio::test]
+    async fn unsupported_explicit_path_with_root_lists_every_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("README.md");
+        fs::write(&file, "notes").unwrap();
+        let root = directory.path().display().to_string();
+        let file = file.display().to_string();
+
+        let error = execute(args(&["check", &file, "--root", &root]))
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("--root requires explicit"), "{error}");
+        assert_lists_every_suffix(&error);
+    }
+
+    #[test]
+    fn every_supported_suffix_keeps_its_kind() {
+        let cases = [
+            ("a.http", Some(FileKind::Http)),
+            ("a.http.yml", Some(FileKind::Flow)),
+            ("a.http.yaml", Some(FileKind::Flow)),
+            ("a.flow.yml", Some(FileKind::Flow)),
+            ("a.flow.yaml", Some(FileKind::Flow)),
+            ("a.yml", None),
+            ("a.yaml", None),
+            ("README.md", None),
+        ];
+        for (name, kind) in cases {
+            assert_eq!(classify_file(Path::new(name)), kind, "{name}");
+        }
     }
 }
