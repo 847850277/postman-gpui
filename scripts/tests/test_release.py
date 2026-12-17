@@ -51,9 +51,10 @@ class ReleaseDocumentationTests(unittest.TestCase):
     def test_documentation_links(self) -> None:
         root = release.ROOT
         docs = root / "docs"
+        contributing = root / "CONTRIBUTING.md"
         workflow = root / ".github/workflows/release.yml"
         sources = [
-            root / "README.md", root / "README-zh.md", root / "CHANGELOG.md", workflow,
+            root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
             *root.glob("crates/*/README.md"), *docs.glob("*.md"),
         ]
         for source in sources:
@@ -65,7 +66,11 @@ class ReleaseDocumentationTests(unittest.TestCase):
                     if url.scheme or url.netloc:
                         continue
                     target = (source.parent / unquote(url.path)).resolve() if url.path else source
-                    if source.parent != docs and not target.is_relative_to(docs):
+                    if (
+                        source.parent != docs
+                        and not target.is_relative_to(docs)
+                        and contributing not in (source, target)
+                    ):
                         continue
                     with self.subTest(source=str(source.relative_to(root)), line=number, href=href):
                         self.assertTrue(target.exists(), f"Missing link target: {target}")
