@@ -2,7 +2,7 @@
 
 use gpui_kit::{
     point, px, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, ScrollDelta,
-    ScrollWheelEvent, VisualTestContext,
+    ScrollEvent, VisualTestContext,
 };
 
 pub fn click(cx: &mut VisualTestContext, selector: &'static str) -> Result<(), String> {
@@ -97,7 +97,7 @@ pub fn scroll_down(
     let bounds = cx
         .debug_bounds(selector)
         .ok_or_else(|| format!("application scroll area `{selector}` is not rendered"))?;
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(-pixels))),
         ..Default::default()
@@ -114,7 +114,7 @@ pub fn scroll_up(
     let bounds = cx
         .debug_bounds(selector)
         .ok_or_else(|| format!("application scroll area `{selector}` is not rendered"))?;
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: bounds.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(pixels))),
         ..Default::default()

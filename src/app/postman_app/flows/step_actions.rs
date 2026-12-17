@@ -212,6 +212,10 @@ impl FlowsView {
         let id = id.to_owned();
         let owner = cx.weak_entity();
         self.remove_step_focus.focus(window, cx);
+        // Focus the warning first. Kit otherwise focuses the first button, so a
+        // repeated Enter could dismiss the dialog before the user chooses.
+        let warning = cx.focus_handle();
+        let initial_focus = warning.clone();
         window.open_dialog(cx, move |dialog, window, cx| {
             let submit = owner.clone();
             let id = id.clone();
@@ -223,7 +227,7 @@ impl FlowsView {
                     cx.propagate();
                     false
                 })
-                .child(div().debug_selector(|| "flow-remove-dialog".into()).flex().flex_col().gap_3()
+                .child(div().track_focus(&warning).debug_selector(|| "flow-remove-dialog".into()).flex().flex_col().gap_3()
                     .child(div().text_size(m::BODY).font_weight(m::SEMIBOLD).child(name.clone()))
                     .child(div().font_family(FONT_MONO).text_size(m::LABEL).text_color(MUTED.resolve(cx)).child(id.clone()))
                     .child(div().text_size(m::LABEL).child(if nested {
@@ -240,6 +244,7 @@ impl FlowsView {
                         })))
 
         });
+        initial_focus.focus(window, cx);
     }
 }
 

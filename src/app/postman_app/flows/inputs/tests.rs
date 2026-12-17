@@ -5,8 +5,8 @@ use super::super::{
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    point, px, ClipboardItem, Modifiers, ScrollDelta, ScrollWheelEvent, SharedString,
-    TestAppContext, TouchPhase, VisualTestContext,
+    point, px, ClipboardItem, Modifiers, ScrollDelta, ScrollEvent, SharedString, TestAppContext,
+    TouchPhase, VisualTestContext,
 };
 use postman_flow::{parse_flow_yaml, write_flow_yaml, FlowDocument};
 use serde_json::json;
@@ -50,10 +50,11 @@ fn reveal(
         if bounds.top() >= panel.top() && bounds.bottom() <= panel.bottom() {
             return bounds;
         }
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: panel.origin + point(px(16.), px(4.)),
             delta: ScrollDelta::Pixels(point(px(0.), panel.center().y - bounds.center().y)),
             modifiers: Modifiers::none(),
+            source: gpui_kit::ScrollSource::Pointer,
             touch_phase: TouchPhase::Moved,
         });
         settle(cx);

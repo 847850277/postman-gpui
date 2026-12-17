@@ -4,7 +4,7 @@ use crate::ui::theme::{
 };
 use gpui_kit::{
     assets::IconName,
-    base::{Tab, Tabs},
+    base::Tab,
     component::{
         button::{Button, ButtonVariants},
         input::Input,
@@ -21,7 +21,7 @@ use gpui_kit::{
 impl FlowConsole {
     fn heading(&self, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.current().map_or(View::Logs, |s| s.view);
-        let tabs = Tabs::new("console-tabs")
+        let tabs = crate::ui::components::kit_controls::auto_select_tab_list("console-tabs")
             .flex()
             .h_full()
             .gap_4()

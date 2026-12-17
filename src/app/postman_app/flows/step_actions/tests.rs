@@ -44,6 +44,12 @@ fn kit_step_actions_keep_editors_and_confirm_removal(cx: &mut TestAppContext) {
     });
     click(cx, "flow-remove-step");
     let before = flows.read_with(cx, |v, _| v.library.active().unwrap().revision());
+    cx.update(|w, cx| {
+        assert!(w.has_active_dialog(cx));
+        for button in ["flow-remove-cancel", "flow-remove-confirm"] {
+            assert_ne!(w.find(button).focused(), Some(true));
+        }
+    });
     press(cx, "enter"); // A stray Enter on the dialog itself must not remove anything.
     cx.update(|w, cx| assert!(w.has_active_dialog(cx)));
     press(cx, "escape");

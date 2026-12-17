@@ -151,7 +151,7 @@ fn response_scrollbars_stay_at_viewport_edges_after_scrolling_and_resizing(
         }
         let before_horizontal = cx.debug_bounds(first_item).unwrap();
         let position = cx.debug_bounds(viewport).unwrap().center();
-        cx.simulate_event(gpui_kit::ScrollWheelEvent {
+        cx.simulate_event(gpui_kit::ScrollEvent {
             position,
             delta: gpui_kit::ScrollDelta::Pixels(point(px(-80.), px(0.))),
             ..Default::default()

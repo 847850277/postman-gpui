@@ -27,3 +27,17 @@ pub fn init(cx: &mut App) {
     }
     super::theme::apply(ThemeMode::Light, cx);
 }
+
+/// Drive Kit's async window task with the test scheduler outside the App borrow.
+#[cfg(test)]
+#[track_caller]
+pub(crate) fn open_test_window<V: gpui_kit::Render>(
+    cx: &mut gpui_kit::TestAppContext,
+    options: gpui_kit::WindowOptions,
+    build: impl FnOnce(&mut gpui_kit::Window, &mut App) -> gpui_kit::Entity<V> + 'static,
+) -> (gpui_kit::AnyWindowHandle, gpui_kit::Entity<V>) {
+    let opening = cx.update(|cx| gpui_kit::open_window(options, cx, build));
+    cx.foreground_executor()
+        .block_test(opening)
+        .expect("failed to open test window")
+}

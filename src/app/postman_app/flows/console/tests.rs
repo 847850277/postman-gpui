@@ -14,7 +14,7 @@ fn text(console: &Entity<FlowConsole>, cx: &mut VisualTestContext) -> String {
 
 #[gpui_kit::test]
 fn short_console_empty_message_starts_inside_its_scroll_view(cx: &mut TestAppContext) {
-    use gpui_kit::{point, px, size, Modifiers, ScrollDelta, ScrollWheelEvent, TouchPhase};
+    use gpui_kit::{point, px, size, Modifiers, ScrollDelta, ScrollEvent, TouchPhase};
     let (_, cx) = setup(cx);
     click(cx, "nav-flows");
     create(cx, "Small window");
@@ -29,10 +29,11 @@ fn short_console_empty_message_starts_inside_its_scroll_view(cx: &mut TestAppCon
     );
     assert!(title.bottom() <= content.bottom());
     let command = cx.debug_bounds("console-command").unwrap();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: content.center(),
         delta: ScrollDelta::Pixels(point(px(0.), px(-100.))),
         modifiers: Modifiers::none(),
+        source: gpui_kit::ScrollSource::Pointer,
         touch_phase: TouchPhase::Moved,
     });
     settle(cx);
@@ -276,7 +277,7 @@ fn virtual_logs_follow_pause_and_step_links_restore_canvas(cx: &mut TestAppConte
         assert!(v.scroll.is_following_tail());
     });
     let bounds = cx.debug_bounds("console-content").unwrap();
-    cx.simulate_event(gpui_kit::ScrollWheelEvent {
+    cx.simulate_event(gpui_kit::ScrollEvent {
         position: bounds.center(),
         delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(150.))),
         ..Default::default()

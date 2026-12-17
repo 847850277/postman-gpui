@@ -231,21 +231,21 @@ mod tests {
     };
 
     fn host(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Updates>) {
-        cx.update(|cx| {
+        let model = cx.update(|cx| {
             crate::assets::fonts::load_embedded_fonts(cx).unwrap();
             crate::ui::kit::init(cx);
             cx.set_reduce_motion(true);
-            let model = cx.new(|_| {
+            cx.new(|_| {
                 let mut model = WorkspaceViewModel::new();
                 model.active_request_mut().unwrap().set_url("unsaved");
                 model
-            });
-            let (handle, app) = gpui_kit::open_window(WindowOptions::default(), cx, |w, cx| {
-                cx.new(|cx| PostmanApp::with_view_model(model, w, cx))
             })
-            .unwrap();
-            (handle, app.read(cx).updates.clone())
-        })
+        });
+        let (handle, app) =
+            crate::ui::kit::open_test_window(cx, WindowOptions::default(), move |w, cx| {
+                cx.new(|cx| PostmanApp::with_view_model(model, w, cx))
+            });
+        (handle, app.read_with(cx, |app, _| app.updates.clone()))
     }
 
     fn ready_host(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<Updates>) {

@@ -351,13 +351,11 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         cx.update(crate::ui::kit::init);
-        let (handle, body) = cx
-            .update(|cx| {
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    cx.new(|cx| ResponseBody::new(window, cx))
-                })
-            })
-            .unwrap();
+        let (handle, body) = crate::ui::kit::open_test_window(
+            cx,
+            gpui_kit::WindowOptions::default(),
+            move |window, cx| cx.new(|cx| ResponseBody::new(window, cx)),
+        );
         let original = Arc::new(ResponseState::Success {
             status: 200,
             body: r#"{"message":"中😀","n":1}"#.into(),

@@ -40,21 +40,17 @@ fn open_response(
         crate::ui::kit::init(cx);
         cx.bind_keys(setup_response_viewer_key_bindings());
     });
-    let (handle, viewer) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.), px(0.)),
-                        size(px(600.), px(440.)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| ResponseViewer::new(observed, window, cx)),
-            )
-        })
-        .unwrap();
+    let (handle, viewer) = crate::ui::kit::open_test_window(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(600.), px(440.)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| ResponseViewer::new(observed, window, cx)),
+    );
     cx.run_until_parked();
     (handle, viewer, model)
 }
@@ -333,12 +329,14 @@ fn kit_response_scrollbars_stay_in_viewport_and_raw_wraps_without_horizontal_ove
         window.render_frame(cx);
         let state = editor(&viewer, cx);
         let id = ("input", state.entity_id());
-        window.scroll(id, ScrollDelta::Pixels(point(px(-400.), px(-100.))), cx);
+        // Kit routes nested scrolls by the dominant axis. Exercise both independently.
+        window.scroll(id, ScrollDelta::Pixels(point(px(-400.), px(0.))), cx);
         assert_eq!(
             state.read(cx).scroll_offset().x,
             px(0.),
             "Raw wraps like the prototype"
         );
+        window.scroll(id, ScrollDelta::Pixels(point(px(0.), px(-100.))), cx);
         assert!(state.read(cx).scroll_offset().y < px(0.));
         assert_eq!(
             state.read(cx).value().as_ref(),
