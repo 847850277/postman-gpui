@@ -1,0 +1,17 @@
+entry.yml
+--- file entry.yml
+schema_version: 1
+includes: [{path: part.yml, prefix: p}]
+flow: {name: catalog}
+--- file part.yml
+apis:
+  status:
+    parameters: [fetch.n]
+    request: {method: GET, url: {concat: [{literal: 'https://example.test/'}, {calc: fetch.n}]}}
+flow:
+  steps:
+    - id: fetch
+      request: {kind: http, method: GET, url: {literal: 'https://example.test/'}}
+      exports: [{name: n, path: $.n}]
+    - id: call
+      request: {kind: api, api: status, bindings: {fetch.n: {calc: 1e2-fetch.n}}}

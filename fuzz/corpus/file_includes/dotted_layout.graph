@@ -1,0 +1,11 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [{path: part.yml, prefix: p}]
+flow: {name: layout}
+editor:
+  nodes: {p_a.x: {x: 1, y: 2}}
+--- file part.yml
+flow: {steps: [{id: a, kind: iteration_outcome}]}
+editor:
+  nodes: {a: {x: invalid, y: 2}}

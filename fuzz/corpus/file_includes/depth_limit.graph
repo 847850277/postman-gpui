@@ -1,0 +1,38 @@
+f0.yml
+--- file f0.yml
+schema_version: 2
+includes: f1.yml
+flow: {name: chain}
+
+--- file f1.yml
+includes: f2.yml
+--- file f2.yml
+includes: f3.yml
+--- file f3.yml
+includes: f4.yml
+--- file f4.yml
+includes: f5.yml
+--- file f5.yml
+includes: f6.yml
+--- file f6.yml
+includes: f7.yml
+--- file f7.yml
+includes: f8.yml
+--- file f8.yml
+includes: f9.yml
+--- file f9.yml
+includes: f10.yml
+--- file f10.yml
+includes: f11.yml
+--- file f11.yml
+includes: f12.yml
+--- file f12.yml
+includes: f13.yml
+--- file f13.yml
+includes: f14.yml
+--- file f14.yml
+includes: f15.yml
+--- file f15.yml
+includes: f16.yml
+--- file f16.yml
+flow: {steps: [{id: last, kind: iteration_outcome}]}

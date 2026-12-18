@@ -149,14 +149,19 @@ pub(crate) fn safe_id(s: &str) -> Option<String> {
     .then(|| s.into())
 }
 pub(crate) fn safe_path(s: &str) -> String {
-    if s.len() <= 512
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-[]$".contains(&c))
-    {
-        s.to_owned()
-    } else {
-        "$".into()
+    if s.len() > 512 {
+        return "$".into();
     }
+    let mut bytes = s.bytes();
+    while let Some(c) = bytes.next() {
+        if c == b'\\' && matches!(bytes.next(), Some(b'.' | b'[' | b']' | b'$')) {
+            continue;
+        }
+        if !c.is_ascii_alphanumeric() && !b"._-[]$".contains(&c) {
+            return "$".into();
+        }
+    }
+    s.to_owned()
 }
 
 pub(super) fn from_core(d: &core::Diagnostic) -> FlowDiagnostic {
@@ -333,16 +338,44 @@ pub(super) fn schema_error(
     diagnostic(code, &at)
 }
 
+pub(super) fn serde_field(path: &serde_path_to_error::Path) -> String {
+    let field = core::field_path::from_segments(path.iter().map(|segment| match segment {
+        serde_path_to_error::Segment::Seq { index } => core::ValuePathSegment::Index(*index as u64),
+        _ => core::ValuePathSegment::Key(segment.to_string()),
+    }));
+    safe_path(&field)
+}
+
 pub(super) fn decode<T: serde::de::DeserializeOwned>(
     value: serde_json::Value,
     at: &FlowDiagnosticLocation,
 ) -> Result<T, FlowProblem> {
     serde_path_to_error::deserialize(value).map_err(|e| {
-        let field = safe_path(&e.path().to_string());
+        let field = serde_field(e.path());
         let mut location = at.child(&field);
         if let Some(path) = location.field.strip_prefix("apis.") {
             location.api_id = path.split('.').next().and_then(safe_id);
         }
         schema_error(&location, &e.inner().to_string(), "Schema").into()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_path;
+
+    #[test]
+    fn only_path_delimiters_can_be_escaped_in_reported_fields() {
+        let path = r"editor.nodes.a\.b\[0\].x";
+        assert_eq!(safe_path(path), path);
+        for invalid in [
+            r"nodes.a\other",
+            r"nodes.a\\b",
+            "nodes.a\\",
+            r"nodes.a\.b/secret",
+        ] {
+            assert_eq!(safe_path(invalid), "$");
+        }
+        assert_eq!(safe_path(&"a".repeat(513)), "$");
+    }
 }

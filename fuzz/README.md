@@ -2,7 +2,8 @@
 
 The `smoke` target parses versioned documents with HTTP and SQL enabled.
 `versioned_document` also checks canonical YAML, static compilation and
-editor schemas. The expression targets work directly on individual fields.
+editor schemas. `file_includes` composes a virtual workspace before parsing
+and compiling the result. The expression targets work directly on individual fields.
 No target executes a flow, opens files referenced by a body, sends requests
 or connects to a database. Invalid UTF-8 is skipped. Ordinary parse and
 evaluation errors are expected. Panics and failed assertions reach libFuzzer.
@@ -114,6 +115,61 @@ The byte cap admits the first byte beyond 2 MiB. Larger inputs are skipped
 intact. The run allows 60 seconds overall, 10 seconds per input and 2 GiB
 of resident memory. Stable tests generate the full-size boundary cases
 and check the 96-level nesting limit, including expansion during writing.
+
+### File includes
+
+`file_includes` takes a UTF-8 graph. The first line selects the entry by
+name. Each `--- file <name>` line starts a file whose contents extend up to
+the newline before the next header or the end of the input. File order is
+independent of include order. For example, this graph produces step `p_check`.
+
+```text
+entry.yml
+--- file part.yml
+flow: {steps: [{id: check, kind: iteration_outcome}]}
+--- file entry.yml
+schema_version: 2
+flow: {name: demo, steps: [{include: part.yml, prefix: p}]}
+```
+
+The framing belongs only to the fuzz target. Without a file header the
+entire input becomes `entry.yml`. Adjacent headers represent an empty
+file. Each header ends with LF or CRLF, including the last header.
+The target accepts up to 64 unique files, 512 bytes per name and
+2 MiB plus 64 KiB for the whole input. The extra space allows framing
+and over-limit sources. The target skips malformed headers, control
+characters in names, duplicate keys and oversized inputs. Paths reach
+`FileLoader::from_memory` unchanged, so the production path checks run
+before any lookup.
+
+The target uses the regular loader, versioned parser and static compiler.
+It checks the reported file and field against the original location of
+the parser or compiler path. For compiler-only subfields it checks the
+nearest recorded parent and preserves the remaining path. A compiled merge
+must load unchanged without access to the original fragments. Stable tests
+exercise both sides of the 16-file depth, 64-load and 2 MiB source limits.
+They generate large inputs in memory to check the 2 MiB merge limit,
+inline expansion and prefix growth.
+
+The [graph corpus](corpus/file_includes/) includes `diamond.graph` from
+the [split example](../crates/postman-flow/examples/includes/), nested
+prefixes, loop bindings and v1 API templates. Error cases cover cycles,
+invalid paths, schema conflicts, name collisions and diagnostics inside
+prefixed steps. The `dotted_layout.graph` regression checks that adding a
+node named `p_a.x` preserves the original file and field for the invalid
+x coordinate of `p_a`. Replay the fixed graphs first, then use an ignored output
+directory for mutations.
+
+```sh
+cargo test --locked --manifest-path fuzz/Cargo.toml --lib includes::
+cargo test --locked -p postman-flow --all-features --test file_includes
+cargo +nightly fuzz run file_includes fuzz/corpus/file_includes/*.graph -- \
+  -dict=fuzz/dict/flow.dict -runs=1 -max_len=2162688 -timeout=10 -rss_limit_mb=2048
+mkdir -p fuzz/target/corpus/file_includes
+cargo +nightly fuzz run file_includes fuzz/target/corpus/file_includes \
+  fuzz/corpus/file_includes -- -dict=fuzz/dict/flow.dict -seed=301 \
+  -runs=1000 -max_total_time=60 -max_len=2162688 -timeout=10 -rss_limit_mb=2048
+```
 
 ### Parser smoke test
 

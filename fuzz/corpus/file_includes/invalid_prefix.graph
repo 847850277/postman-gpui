@@ -1,0 +1,6 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+flow: {name: invalid, steps: [{include: part.yml, prefix: x-y}]}
+--- file part.yml
+flow: {steps: [{id: child, kind: iteration_outcome}]}

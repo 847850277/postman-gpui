@@ -47,6 +47,66 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn virtual_snapshot_and_workspace_compose_the_same_example() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/includes");
+    let workspace = FileLoader::new(&root).unwrap();
+    let names = [
+        "entry.flow.yml",
+        "a.yml",
+        "b.yml",
+        "common.yml",
+        "steps.yml",
+    ];
+    let files = names
+        .into_iter()
+        .map(|name| (name.to_owned(), workspace.read(name).unwrap()))
+        .collect();
+    let memory = FileLoader::from_memory(files);
+    let merged = memory.load("entry.flow.yml").unwrap();
+    assert_eq!(merged.yaml, workspace.load("entry.flow.yml").unwrap().yaml);
+    assert_eq!(compile(&merged).step_count(), 4);
+    assert!(FileLoader::from_memory(Default::default())
+        .read("Cargo.toml")
+        .is_err());
+}
+
+#[test]
+fn virtual_paths_are_validated_even_when_the_exact_key_exists() {
+    for name in [
+        "",
+        ".",
+        "/part.yml",
+        "./part.yml",
+        "../part.yml",
+        "sub/../part.yml",
+        "sub/./part.yml",
+        "sub//part.yml",
+        "part.yml/",
+        "C:/part.yml",
+        "C:part.yml",
+        "sub\\part.yml",
+        "sub/\0part.yml",
+    ] {
+        let loader = FileLoader::from_memory([(name.into(), "{}".into())].into());
+        let reason = loader.read(name).unwrap_err();
+        assert!(reason.starts_with("path must"), "{name:?}: {reason}");
+        let error = loader.load(name).err().unwrap().diagnostics().remove(0);
+        assert_eq!(error.code, "IncludeRead");
+        assert_eq!(error.message, reason);
+
+        let source = json!({"schema_version":2,"includes":name}).to_string();
+        let problem = loader.merge(&source, "entry.yml").err().unwrap();
+        let diagnostic = &problem.diagnostics()[0];
+        if name.ends_with(".yml") {
+            assert_eq!(diagnostic.code, "IncludeRead", "{name:?}");
+            assert_eq!(diagnostic.message, reason);
+        } else {
+            assert_eq!(diagnostic.code, "IncludePath", "{name:?}");
+        }
+    }
+}
+
+#[test]
 fn included_get_paths_are_checked_before_merge_can_round_numeric_scalars() {
     let dir = tempfile::tempdir().unwrap();
     write(
@@ -129,8 +189,107 @@ fn inline_expansion_preserves_before_and_after_positions_in_both_loop_kinds() {
     assert_eq!(v["flow"]["steps"][2]["id"], "after");
     assert_eq!(v["flow"]["steps"][3]["steps"][1]["id"], "loop_inside");
     assert_eq!(v["flow"]["steps"][4]["steps"][0]["id"], "poll_inside");
+    for path in [
+        "flow.steps[1].id",
+        "flow.steps[3].steps[1].id",
+        "flow.steps[4].steps[0].id",
+    ] {
+        assert_eq!(
+            merged.field_origin(path),
+            Some(("part.yml", "flow.steps[0].id"))
+        );
+    }
+    assert_eq!(merged.field_origin("flow.steps[1].missing"), None);
     assert_eq!(v["flow"]["inputs"].as_array().unwrap().len(), 1);
     assert_eq!(compile(&merged).step_count(), 5);
+}
+
+#[test]
+fn prefixed_coordinates_and_dotted_node_ids_have_distinct_origins() {
+    for version in [2, 1] {
+        if version == 1 && !cfg!(feature = "http") {
+            continue;
+        }
+        for (x, other, file, field) in [
+            (
+                json!("bad"),
+                json!({"x":1,"y":2}),
+                "part.yml",
+                "editor.nodes.a.x",
+            ),
+            (json!(1), json!("bad"), "entry.yml", r"editor.nodes.p_a\.x"),
+            (
+                json!(1),
+                json!({"x":1,"y":"bad"}),
+                "entry.yml",
+                r"editor.nodes.p_a\.x.y",
+            ),
+        ] {
+            let entry = json!({
+                "schema_version":version, "includes":[{"path":"part.yml","prefix":"p"}],
+                "flow":{"name":"layout"}, "editor":{"nodes":{"p_a.x":other}}
+            });
+            let child = if version == 1 {
+                json!({"id":"a","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}})
+            } else {
+                step("a")
+            };
+            let part = json!({
+                "flow":{"steps":[child]}, "editor":{"nodes":{"a":{"x":x,"y":2}}}
+            });
+            let loader = FileLoader::from_memory(
+                [
+                    ("entry.yml".into(), entry.to_string()),
+                    ("part.yml".into(), part.to_string()),
+                ]
+                .into(),
+            );
+            let merged = loader.load("entry.yml").unwrap();
+            let problem = multi::parse_document(&merged.yaml).err().unwrap();
+            let d = &merged.diagnostics(&problem)[0];
+            assert_eq!(d.location.file.as_deref(), Some(file), "v{version} {d:?}");
+            assert_eq!(d.location.field, field, "v{version} {d:?}");
+            assert_eq!(
+                merged.field_origin("editor.nodes.p_a.x"),
+                Some(("part.yml", "editor.nodes.a.x"))
+            );
+            assert_eq!(
+                merged.field_origin(r"editor.nodes.p_a\.x"),
+                Some(("entry.yml", r"editor.nodes.p_a\.x"))
+            );
+        }
+    }
+}
+
+#[test]
+fn batch_diagnostics_keep_each_original_step_index() {
+    let steps = vec![step("same"); 1_000];
+    let loader = FileLoader::from_memory(
+        [
+            (
+                "entry.yml".into(),
+                entry(json!([step("same"), {"include":"part.yml"}])).to_string(),
+            ),
+            (
+                "part.yml".into(),
+                json!({"flow":{"steps":steps}}).to_string(),
+            ),
+        ]
+        .into(),
+    );
+    let merged = loader.load("entry.yml").unwrap();
+    let problem = multi::parse_document(&merged.yaml)
+        .unwrap()
+        .compile(&CompileOptions::default())
+        .err()
+        .unwrap();
+    let diagnostics = merged.diagnostics(&problem);
+    assert_eq!(diagnostics.len(), steps.len());
+    for (i, d) in diagnostics.iter().enumerate() {
+        assert_eq!(d.code, "DuplicateName");
+        assert_eq!(d.location.file.as_deref(), Some("part.yml"));
+        assert_eq!(d.location.field, format!("flow.steps[{i}].id"));
+    }
 }
 
 #[test]

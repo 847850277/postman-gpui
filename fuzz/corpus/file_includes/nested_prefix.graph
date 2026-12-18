@@ -1,0 +1,31 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+flow:
+  name: parent
+  steps:
+    - {id: call-er, kind: iteration_outcome}
+    - {include: dir/middle.yaml, prefix: outer}
+    - {id: last, kind: iteration_outcome}
+--- file dir/middle.yaml
+includes: [{path: leaf.yml, prefix: inner}]
+--- file leaf.yml
+flow:
+  name: ignored
+  inputs:
+    - {name: n, default: {step: local-id, output: failure_count}}
+  steps:
+    - {id: local-id, kind: iteration_outcome}
+    - id: check
+      kind: iteration_outcome
+      when: {eq: [{calc: '`local-id.failure_count` + local-id.failure_count + `call\-er.failure_count`'}, {literal: 0}]}
+  outputs:
+    - name: result
+      value:
+        object:
+          local: {output: {step: local-id, name: failure_count}}
+          external: {step: call-er, output: failure_count}
+          data: {literal: {step: local-id, output: failure_count}}
+          text: {literal: {calc: local-id.failure_count}}
+editor:
+  nodes: {local-id: {x: 1, y: 2}, call-er: {x: 3, y: 4}}

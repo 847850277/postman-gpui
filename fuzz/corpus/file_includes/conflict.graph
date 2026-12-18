@@ -1,0 +1,9 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [a.yml, b.yml]
+flow: {name: definitions}
+--- file a.yml
+datasources: {accounts: {dialect: sqlite}}
+--- file b.yml
+datasources: {accounts: {dialect: mysql}}

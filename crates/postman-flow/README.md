@@ -7,8 +7,16 @@
 `files::FileLoader::new(root)?.load("entry.flow.yml")` performs a static file merge.
 Pass its `yaml` to the existing `multi::parse_document` → `compile` → execute pipeline.
 Use `merged.diagnostics(&problem)` to map compiler fields back to their source files.
+Field paths escape literal dots and brackets in map keys. For example,
+`editor.nodes.a.x` addresses the x coordinate of node `a`, while
+`editor.nodes.a\.x` addresses the node named `a.x`. This notation also
+applies to exact lookups with `merged.field_origin(path)`.
 No import syntax or file reads reach the runtime. Single files without imports retain
 their original source bytes.
+
+For an in-memory workspace, pass a `BTreeMap<String, String>` of relative paths
+and UTF-8 sources to `files::FileLoader::from_memory(files)`. It applies the same
+path checks and composition limits. Missing names never fall back to disk.
 
 ```yaml
 # entry.flow.yml (all paths below are relative to the workspace root)

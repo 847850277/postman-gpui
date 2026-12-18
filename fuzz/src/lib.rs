@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 mod document;
+mod includes;
 pub use document::versioned_document;
+pub use includes::file_includes;
 
 use common_flow::{
     calc::{identifier_spans, DecimalContext, Expression},
