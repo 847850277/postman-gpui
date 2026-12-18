@@ -441,6 +441,28 @@ impl Bindings {
         a.sensitive || a.references.iter().any(|r| self.sensitive(r))
     }
 }
+
+/// Protect echoes of sensitive sibling values in an offline output snapshot.
+/// Apply profile, binding and export sensitivity before calling this helper.
+/// The live runner also remembers secrets from other steps in the same run.
+pub fn protect_output_aliases(outputs: FlowOutputs) -> FlowOutputs {
+    if outputs.values().all(FlowValue::is_sensitive) {
+        return outputs;
+    }
+    let mut redactor = Redactor::default();
+    // An alias can sort before the export that marks its value sensitive.
+    for value in outputs.values() {
+        redactor.remember(value);
+    }
+    if redactor.secrets.is_empty() && !redactor.exhausted {
+        return outputs;
+    }
+    outputs
+        .into_iter()
+        .map(|(name, value)| (name, redactor.protect(value)))
+        .collect()
+}
+
 #[derive(Default)]
 struct Redactor {
     secrets: Vec<String>,
@@ -616,6 +638,10 @@ async fn drive(
                     );
                 }
                 Err(message) => {
+                    // A failed expression has no result value to carry runtime taint.
+                    let private = *sensitive
+                        || (!runner.context.legacy
+                            && runner.context.value_sensitive(&output.value));
                     runner.failure(
                         FailureOrigin::FlowOutput,
                         "$outputs",
@@ -627,7 +653,7 @@ async fn drive(
                                 format!("outputs.{}: {message}", output.name)
                             },
                         ),
-                        *sensitive,
+                        private,
                     );
                     outcome = RunOutcome::Failed;
                 }

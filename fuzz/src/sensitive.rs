@@ -154,9 +154,7 @@ fn output_events(secret: &FlowValue, fail: bool, declared: bool) {
                 if fail {
                     assert_eq!(report.outcome, RunOutcome::Failed);
                     assert_eq!(report.failures[0].code, "UnavailableOutput");
-                    if declared {
-                        assert_eq!(report.failures[0].message, MASK);
-                    }
+                    assert_eq!(report.failures[0].message, MASK);
                     assert!(!report.outputs.contains_key("last"));
                 } else {
                     assert_eq!(report.outcome, RunOutcome::Succeeded);

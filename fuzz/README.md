@@ -92,12 +92,16 @@ of step and catalog policies and a second statement appended to each write.
 Stable tests pin diagnostic codes for the named seeds.
 
 `sensitive_values` takes up to 512 UTF-8 bytes. Its optional first line selects
-an SQL result case (`public`, `profile`, `expectation`, `empty`, `missing`,
+an SQL result case (`public`, `alias`, `profile`, `expectation`, `empty`, `missing`,
 `projection`, `assert`) or forces a partial kernel report (`partial`).
 The payload varies a synthetic canary, up to six expression transformations,
 input sensitivity sources, parameter style, dialect and projection. Unrecognized
 labels still exercise the default sensitive binding. In-memory rows pass
-through SQL assertions and exports. The fixed v2 flow uses only the kernel's
+through SQL assertions and exports. The `alias` case marks only a scalar export
+as sensitive and checks that projections containing the same value are masked
+while counts stay visible. The `public` case checks that every projection stays
+visible. Both cases verify the full set of outputs and their raw values.
+The fixed v2 flow uses only the kernel's
 `iteration_outcome` step and an HTTP transport that panics on use.
 
 The canary must stay out of diagnostics, inspection snapshots, debug text

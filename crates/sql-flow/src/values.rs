@@ -49,6 +49,7 @@ pub(crate) fn protect_result(
 
 impl SqlStep {
     /// Apply this step's assertions and exports to already decoded, in-memory rows.
+    /// Sensitive exports also protect the other projections that echo their values.
     /// Supply the resolved values of the compiled contract's reads. This preview
     /// uses catalog metadata only and cannot detect runtime credentials.
     pub fn project_result(
@@ -88,7 +89,7 @@ impl SqlStep {
             }
             .outputs(&self.definition, &inputs)
         };
-        protect_result(project(), sensitive, |_| false)
+        protect_result(project(), sensitive, |_| false).map(common_flow::protect_output_aliases)
     }
 }
 
@@ -318,6 +319,53 @@ mod tests {
             expected: SqlValueRef::literal("ok"),
         });
         SqlStep::new(d, catalog.into())
+    }
+
+    #[test]
+    fn projection_redacts_sensitive_export_aliases_but_preserves_raw_values_and_counts() {
+        let mut step = preview();
+        step.definition =
+            SqlStepDefinition::new("demo", SqlDialect::Sqlite, "SELECT item, label FROM Items");
+        for (name, sensitive) in [("alias", false), ("protected", true)] {
+            step.definition.exports.insert(
+                name.into(),
+                SqlExport {
+                    projection: Projection::Scalar,
+                    sensitive,
+                },
+            );
+        }
+        step.definition.exports.insert(
+            "label".into(),
+            SqlExport {
+                projection: Projection::Cell {
+                    row: 0,
+                    column: "label".into(),
+                },
+                sensitive: false,
+            },
+        );
+        let cell = "synthetic-\"quoted\"\nvalue";
+        let outputs = step
+            .project_result(
+                &FlowInputs::new(),
+                vec!["item".into(), "label".into()],
+                vec![vec![FlowValue::from(cell), FlowValue::from("visible")]],
+                0,
+            )
+            .unwrap();
+        for name in ["alias", "protected", "scalar", "first_row", "rows"] {
+            assert_eq!(outputs[name].inspection(), "[REDACTED]", "{name}");
+        }
+        assert_eq!(outputs["scalar"].to_json(), cell);
+        assert_eq!(outputs["rows"].to_json()[0]["item"], cell);
+        assert_eq!(outputs["label"].inspection(), "visible");
+        assert_eq!(outputs["row_count"].inspection(), 1);
+        assert_eq!(outputs["affected_rows"].inspection(), 0);
+        assert!(!serde_json::to_string(&outputs)
+            .unwrap()
+            .contains("synthetic"));
+        assert!(!format!("{outputs:?}").contains("synthetic"));
     }
 
     #[test]

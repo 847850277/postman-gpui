@@ -1,6 +1,7 @@
 use super::*;
 use crate::sql::{compile, step};
-use common_flow::{FlowInputs, StepError};
+use common_flow::{FlowInputs, FlowOutputs, StepError};
+use serde_json::Value;
 use sql_flow::*;
 
 fn diagnostic(secret: &FlowValue, dialect: SqlDialect) {
@@ -39,6 +40,63 @@ fn failure(error: StepError, code: &str) {
     sanitized(&format!("{error:?} {error}"));
 }
 
+pub(super) fn check_outputs(
+    outputs: &FlowOutputs,
+    case: &str,
+    cell: &Value,
+    projection: &Projection,
+) {
+    sanitized(&format!("{outputs:?}"));
+    sanitized(&serde_json::to_string(outputs).unwrap());
+
+    let empty = case == "empty";
+    let scalar = if empty { Value::Null } else { cell.clone() };
+    let row = if empty {
+        Value::Null
+    } else {
+        json!({"item": cell})
+    };
+    let rows = if empty { json!([]) } else { json!([row]) };
+    let count = json!(u8::from(!empty));
+    // A private binding/profile protects even counts. A private scalar export
+    // protects only the projections that echo it.
+    let private_cell = case != "public";
+    let private_count = !matches!(case, "public" | "alias");
+    let (derived, private_derived) = match projection {
+        Projection::Column { .. } => (if empty { json!([]) } else { json!([cell]) }, private_cell),
+        Projection::Row { .. } => (row.clone(), private_cell),
+        Projection::Cell { .. } => (scalar.clone(), private_cell),
+        Projection::RowCount => (count.clone(), private_count),
+        _ => unreachable!("unexpected fixture projection"),
+    };
+    let expected = [
+        ("scalar", scalar.clone(), private_cell),
+        ("first_row", row, private_cell),
+        ("rows", rows, private_cell),
+        ("row_count", count, private_count),
+        ("affected_rows", json!(0), private_count),
+        ("protected", scalar, private_cell),
+        ("derived", derived, private_derived),
+    ];
+    for (name, raw, sensitive) in &expected {
+        let value = outputs
+            .get(*name)
+            .unwrap_or_else(|| panic!("missing SQL output {name}"));
+        assert_eq!(value.to_json(), *raw, "wrong raw SQL output {name}");
+        if *sensitive {
+            private(value);
+        } else {
+            assert!(
+                !value.is_sensitive(),
+                "unexpectedly private SQL output {name}"
+            );
+            assert_eq!(value.inspection(), *raw);
+            assert_eq!(serde_json::to_value(value).unwrap(), *raw);
+        }
+    }
+    assert_eq!(outputs.len(), expected.len());
+}
+
 pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     let flags = data.first().copied().unwrap_or(0);
     let dialect = if flags & 1 == 0 {
@@ -53,7 +111,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         sensitive: case == "profile",
         write_policy: Default::default(),
     };
-    let binding = if matches!(case, "profile" | "public" | "expectation") {
+    let binding = if matches!(case, "profile" | "public" | "expectation" | "alias") {
         &visible
     } else {
         secret
@@ -63,11 +121,14 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     });
     let (sql, params) = if flags & 2 == 0 {
         (
-            "SELECT :item AS item",
+            "SELECT item FROM Items WHERE label = :item",
             SqlParams::Named([("item".into(), arg)].into()),
         )
     } else {
-        ("SELECT ? AS item", SqlParams::Positional(vec![arg]))
+        (
+            "SELECT item FROM Items WHERE label = ?",
+            SqlParams::Positional(vec![arg]),
+        )
     };
     let mut d = SqlStepDefinition::new("demo", dialect, sql);
     d.params = params;
@@ -101,7 +162,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     d.exports.insert(
         "derived".into(),
         SqlExport {
-            projection,
+            projection: projection.clone(),
             sensitive: false,
         },
     );
@@ -109,12 +170,12 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         "protected".into(),
         SqlExport {
             projection: Projection::Scalar,
-            sensitive: true,
+            sensitive: case != "public",
         },
     );
     let query = step(d, profile);
     let contract = compile(&query).unwrap();
-    assert!(contract.writes["protected"].sensitive);
+    assert_eq!(contract.writes["protected"].sensitive, case != "public");
     assert_eq!(contract.writes["derived"].sensitive, case == "profile");
     sanitized(&format!("{:?}", contract.reads));
     let mut reads: FlowInputs = contract
@@ -123,11 +184,13 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         .map(|(key, expr)| (key.clone(), expr.constant_value().unwrap()))
         .collect();
     assert_eq!(&reads["param_0"], binding);
+    // In the alias case only the explicit export marks this cell private.
+    let cell = if case == "alias" { secret } else { binding }.to_json();
     let rows = if case == "empty" {
         vec![]
     } else {
         // Decoded database cells do not carry the original parameter's taint.
-        vec![vec![FlowValue::from_json(reads["param_0"].to_json())]]
+        vec![vec![FlowValue::from_json(cell.clone())]]
     };
     if case == "missing" {
         // The sensitive assertion binding resolves before the missing parameter.
@@ -138,26 +201,6 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         "assert" => failure(result.unwrap_err(), "SqlAssertion"),
         "missing" => failure(result.unwrap_err(), "UnavailableInput"),
         "projection" => failure(result.unwrap_err(), "SqlProjection"),
-        _ => {
-            let outputs = result.unwrap();
-            sanitized(&format!("{outputs:?}"));
-            sanitized(&serde_json::to_string(&outputs).unwrap());
-            private(&outputs["protected"]);
-            if case == "empty" {
-                assert!(outputs["scalar"].to_json().is_null());
-                assert_eq!(outputs["row_count"].to_json(), 0);
-            } else {
-                assert_eq!(outputs["scalar"].to_json(), binding.to_json());
-                assert_eq!(outputs["row_count"].to_json(), 1);
-            }
-            if case == "public" {
-                public(&outputs["scalar"]);
-                assert!(!outputs["row_count"].is_sensitive());
-            } else {
-                for value in outputs.values() {
-                    private(value);
-                }
-            }
-        }
+        _ => check_outputs(&result.unwrap(), case, &cell, &projection),
     }
 }
