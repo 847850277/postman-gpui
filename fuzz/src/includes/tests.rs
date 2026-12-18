@@ -55,6 +55,35 @@ fn framing_selects_the_entry_and_rejects_ambiguous_or_oversized_maps() {
 }
 
 #[test]
+fn empty_files_can_precede_another_header_with_lf_or_crlf() {
+    for newline in ["\n", "\r\n"] {
+        let document = [
+            "schema_version: 2",
+            "flow: {name: demo, steps: [{id: a, kind: iteration_outcome}]}",
+        ]
+        .join(newline);
+        let graph = [
+            "entry.yml",
+            "--- file first.yml",
+            "--- file entry.yml",
+            &document,
+            "--- file middle.yml",
+            "--- file last.yml",
+            "",
+        ]
+        .join(newline);
+        let (entry, files) = split(graph.as_bytes()).unwrap();
+        assert_eq!(files.len(), 4);
+        for name in ["first.yml", "middle.yml", "last.yml"] {
+            assert_eq!(files[name], "");
+        }
+        assert_eq!(compose(entry, files).unwrap().yaml, document);
+        let with_include = graph.replace("flow:", &format!("includes: middle.yml{newline}flow:"));
+        check_error(&with_include, "IncludeShape", "middle.yml", "$");
+    }
+}
+
+#[test]
 fn diamond_deduplicates_definitions_and_keeps_step_order() {
     let doc = valid(graph!("diamond"));
     let flow = &doc["flow"];
@@ -149,6 +178,44 @@ fn check_error(source: &str, code: &str, file: &str, field: &str) -> FlowDiagnos
     assert_eq!(d.location.file.as_deref(), Some(file), "{d:?}");
     assert_eq!(d.location.field, field, "{d:?}");
     d
+}
+
+fn check_tampered_diagnostic(source: &str, tamper: impl FnOnce(&mut FlowDiagnostic)) {
+    let (entry, files) = split(source.as_bytes()).unwrap();
+    let names = files.keys().cloned().collect();
+    let merged = FileLoader::from_memory(files).load(entry).unwrap();
+    let problem = multi::parse_document(&merged.yaml)
+        .and_then(|doc| doc.compile(&CompileOptions::default()))
+        .err()
+        .unwrap();
+    let mut diagnostics = merged.diagnostics(&problem);
+    check_diagnostics(&names, &merged, &problem, &diagnostics);
+    tamper(&mut diagnostics[0]);
+    check_diagnostics(&names, &merged, &problem, &diagnostics);
+}
+
+#[test]
+#[should_panic(expected = "wrong diagnostic file")]
+fn rejects_a_prefixed_step_diagnostic_attributed_to_an_existing_caller() {
+    check_tampered_diagnostic(graph!("invalid_step"), |d| {
+        d.location.file = Some("entry.yml".into());
+    });
+}
+
+#[test]
+#[should_panic(expected = "wrong diagnostic field")]
+fn rejects_a_merged_step_index_in_the_original_fragment() {
+    check_tampered_diagnostic(graph!("invalid_step"), |d| {
+        d.location.field = "flow.steps[1].kind".into();
+    });
+}
+
+#[test]
+#[should_panic(expected = "wrong diagnostic field")]
+fn rejects_a_wrong_v1_binding_subfield() {
+    check_tampered_diagnostic(graph!("binding_error_v1"), |d| {
+        d.location.field = "flow.steps[0].request.bindings.url.parts[1]".into();
+    });
 }
 
 #[test]

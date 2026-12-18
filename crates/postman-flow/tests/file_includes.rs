@@ -189,6 +189,17 @@ fn inline_expansion_preserves_before_and_after_positions_in_both_loop_kinds() {
     assert_eq!(v["flow"]["steps"][2]["id"], "after");
     assert_eq!(v["flow"]["steps"][3]["steps"][1]["id"], "loop_inside");
     assert_eq!(v["flow"]["steps"][4]["steps"][0]["id"], "poll_inside");
+    for path in [
+        "flow.steps[1].id",
+        "flow.steps[3].steps[1].id",
+        "flow.steps[4].steps[0].id",
+    ] {
+        assert_eq!(
+            merged.field_origin(path),
+            Some(("part.yml", "flow.steps[0].id"))
+        );
+    }
+    assert_eq!(merged.field_origin("flow.steps[1].missing"), None);
     assert_eq!(v["flow"]["inputs"].as_array().unwrap().len(), 1);
     assert_eq!(compile(&merged).step_count(), 5);
 }

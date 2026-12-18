@@ -22,6 +22,13 @@ pub struct MergedDocument {
 }
 
 impl MergedDocument {
+    /// Return the original file and field for an exact path in the merged YAML.
+    /// Compiler-only subfields have no entry of their own.
+    pub fn field_origin(&self, field: &str) -> Option<(&str, &str)> {
+        let origin = self.origins.get(field)?;
+        Some((&origin.file, &origin.field))
+    }
+
     /// Attribute existing parser/compiler diagnostics to their original file and field.
     pub fn diagnostics(&self, problem: &FlowProblem) -> Vec<FlowDiagnostic> {
         let diagnostics = problem.diagnostics();

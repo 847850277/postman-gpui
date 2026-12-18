@@ -1,6 +1,6 @@
 use postman_flow::{
     files::{FileLoader, MergedDocument},
-    multi::{self, CompileOptions, FlowDiagnostic},
+    multi::{self, CompileOptions, FlowDiagnostic, FlowProblem},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,17 +30,60 @@ fn split(data: &[u8]) -> Option<(&str, Files)> {
     let mut files = Files::new();
     let mut records = records.split(HEADER).peekable();
     while let Some(record) = records.next() {
-        let (name, body) = record.split_once('\n')?;
-        let body = if records.peek().is_some() {
-            body.strip_suffix('\r').unwrap_or(body)
-        } else {
-            body
+        // For adjacent headers the separator consumes the first header's
+        // newline. A final header still needs a terminating newline.
+        let (name, body) = match (record.split_once('\n'), records.peek()) {
+            (Some((name, body)), Some(_)) => (name, body.strip_suffix('\r').unwrap_or(body)),
+            (Some(pair), None) => pair,
+            (None, Some(_)) => (record, ""),
+            (None, None) => return None,
         };
         if files.len() == MAX_FILES || files.insert(header(name)?.into(), body.into()).is_some() {
             return None;
         }
     }
     Some((entry, files))
+}
+
+fn check_diagnostics(
+    names: &BTreeSet<String>,
+    merged: &MergedDocument,
+    problem: &FlowProblem,
+    diagnostics: &[FlowDiagnostic],
+) {
+    // V1 compiler paths can contain quoted keys. Resolve those against the
+    // flat document to get normalized paths without fragment remapping.
+    let raw = if matches!(problem, FlowProblem::LegacyCompile(_)) {
+        FileLoader::from_memory(Files::new())
+            .merge(&merged.yaml, "flat.yml")
+            .expect("parsed v1 document must stand alone")
+            .diagnostics(problem)
+    } else {
+        problem.diagnostics()
+    };
+    assert!(!diagnostics.is_empty());
+    assert_eq!(diagnostics.len(), raw.len());
+    for (d, original) in diagnostics.iter().zip(raw) {
+        let file = d.location.file.as_ref().expect("missing source file");
+        assert!(names.contains(file), "diagnostic outside the virtual graph");
+        // Walk up from the parser/compiler path, never from the reported
+        // source path. Synthetic suffixes such as .parts[0] must survive.
+        let field = original.location.field.as_str();
+        let mut path = field;
+        let (owner, expected) = loop {
+            if let Some((owner, source)) = merged.field_origin(path) {
+                break (owner, format!("{source}{}", &field[path.len()..]));
+            }
+            let Some(end) = path.rfind(['.', '[']) else {
+                // A missing top-level field belongs to the entry document.
+                let (entry, _) = merged.field_origin("$").expect("missing root origin");
+                break (entry, field.to_owned());
+            };
+            path = &path[..end];
+        };
+        assert_eq!(file, owner, "wrong diagnostic file");
+        assert_eq!(d.location.field, expected, "wrong diagnostic field");
+    }
 }
 
 fn compose(entry: &str, files: Files) -> Result<MergedDocument, Vec<FlowDiagnostic>> {
@@ -57,11 +100,7 @@ fn compose(entry: &str, files: Files) -> Result<MergedDocument, Vec<FlowDiagnost
     });
     if let Err(problem) = result {
         let diagnostics = merged.diagnostics(&problem);
-        assert!(!diagnostics.is_empty());
-        for d in &diagnostics {
-            let file = d.location.file.as_ref().expect("missing source file");
-            assert!(names.contains(file), "diagnostic outside the virtual graph");
-        }
+        check_diagnostics(&names, &merged, &problem, &diagnostics);
         return Err(diagnostics);
     }
 

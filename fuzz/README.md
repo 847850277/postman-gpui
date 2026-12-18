@@ -133,19 +133,23 @@ flow: {name: demo, steps: [{include: part.yml, prefix: p}]}
 ```
 
 The framing belongs only to the fuzz target. Without a file header the
-entire input becomes `entry.yml`. The target accepts LF and CRLF, up to
-64 unique files, 512 bytes per name and 2 MiB plus 64 KiB for the whole
-input. The extra space allows framing and over-limit sources. Malformed
-headers, control characters in names, duplicate keys and oversized inputs
-are skipped. Paths reach `FileLoader::from_memory` unchanged, so the
-production path checks run before any lookup.
+entire input becomes `entry.yml`. Adjacent headers represent an empty
+file. Each header ends with LF or CRLF, including the last header.
+The target accepts up to 64 unique files, 512 bytes per name and
+2 MiB plus 64 KiB for the whole input. The extra space allows framing
+and over-limit sources. The target skips malformed headers, control
+characters in names, duplicate keys and oversized inputs. Paths reach
+`FileLoader::from_memory` unchanged, so the production path checks run
+before any lookup.
 
 The target uses the regular loader, versioned parser and static compiler.
-It checks that diagnostics map to virtual files and that a compiled merge
-loads unchanged without access to the original fragments. Stable tests
-verify the original fields and exercise both sides of the 16-file depth,
-64-load and 2 MiB source limits. They generate large inputs in memory to
-check the 2 MiB merge limit, inline expansion and prefix growth.
+It checks the reported file and field against the original location of
+the parser or compiler path. For compiler-only subfields it checks the
+nearest recorded parent and preserves the remaining path. A compiled merge
+must load unchanged without access to the original fragments. Stable tests
+exercise both sides of the 16-file depth, 64-load and 2 MiB source limits.
+They generate large inputs in memory to check the 2 MiB merge limit,
+inline expansion and prefix growth.
 
 The [graph corpus](corpus/file_includes/) includes `diamond.graph` from
 the [split example](../crates/postman-flow/examples/includes/), nested
