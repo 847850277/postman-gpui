@@ -109,4 +109,102 @@ mod tests {
             assert_eq!(request.headers, headers);
         }
     }
+
+    const OLD: &str = "https://example.test/old";
+    const NEW: &str = "https://example.test/new";
+
+    /// A fresh request with a nonempty raw body, mixed-case payload headers, the given length or
+    /// encoding header, and two unrelated `X-Tag` entries around them.
+    fn payload_request(method: HttpMethod, framing: (&str, &str)) -> Request {
+        let mut request = Request::new(method, OLD);
+        request.add_header("X-Tag", "first");
+        request.add_header("cOnTeNt-TyPe", "text/plain");
+        request.add_header(framing.0, framing.1);
+        request.add_header("Content-ENCODING", "identity");
+        request.add_header("X-Tag", "second");
+        request.set_body("payload");
+        request
+    }
+
+    #[test]
+    fn same_origin_redirects_drop_or_keep_the_payload_and_its_headers_together() {
+        let framings = [("CONTENT-LENGTH", "7"), ("transfer-Encoding", "chunked")];
+        let rows = [
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                HttpMethod::POST,
+                HttpMethod::GET,
+                false,
+            ),
+            (StatusCode::FOUND, HttpMethod::POST, HttpMethod::GET, false),
+            (
+                StatusCode::MOVED_PERMANENTLY,
+                HttpMethod::PUT,
+                HttpMethod::PUT,
+                true,
+            ),
+            (
+                StatusCode::FOUND,
+                HttpMethod::PATCH,
+                HttpMethod::PATCH,
+                true,
+            ),
+            (
+                StatusCode::SEE_OTHER,
+                HttpMethod::GET,
+                HttpMethod::GET,
+                false,
+            ),
+            (
+                StatusCode::SEE_OTHER,
+                HttpMethod::HEAD,
+                HttpMethod::HEAD,
+                true,
+            ),
+            (
+                StatusCode::TEMPORARY_REDIRECT,
+                HttpMethod::POST,
+                HttpMethod::POST,
+                true,
+            ),
+            (
+                StatusCode::PERMANENT_REDIRECT,
+                HttpMethod::POST,
+                HttpMethod::POST,
+                true,
+            ),
+        ];
+
+        for framing in framings {
+            for (status, method, expected_method, keeps_payload) in rows {
+                let case = format!("{method:?} after {status} with {}", framing.0);
+                let original = payload_request(method, framing);
+                let mut request = original.clone();
+
+                apply_redirect_semantics(
+                    &mut request,
+                    status,
+                    &Url::parse(OLD).unwrap(),
+                    Url::parse(NEW).unwrap(),
+                );
+
+                assert_eq!(request.method, expected_method, "{case}");
+                assert_eq!(request.url, NEW, "{case}");
+                if keeps_payload {
+                    assert_eq!(request.body, original.body, "{case}");
+                    assert_eq!(request.headers, original.headers, "{case}");
+                } else {
+                    assert_eq!(request.body, RequestBody::None, "{case}");
+                    assert_eq!(
+                        request.headers,
+                        [
+                            ("X-Tag".to_owned(), "first".to_owned()),
+                            ("X-Tag".to_owned(), "second".to_owned()),
+                        ],
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
 }
