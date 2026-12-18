@@ -1,0 +1,2 @@
+schema_version: 2
+flow: {name: !<tag:example.test,2026:private> sample, steps: []}

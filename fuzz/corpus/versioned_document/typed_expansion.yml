@@ -1,0 +1,7 @@
+schema_version: 2
+flow:
+  name: Typed expansion
+  inputs:
+    - name: data
+      default: [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[9007199254740993]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+  steps: [{id: state, kind: iteration_outcome}]

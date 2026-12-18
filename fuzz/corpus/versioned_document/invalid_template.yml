@@ -1,0 +1,9 @@
+schema_version: 2
+flow:
+  name: Incomplete JSON template
+  steps:
+    - id: send
+      kind: http
+      method: POST
+      url: https://example.test/
+      body: {kind: json_template, value: {concat: ['{', 'broken']}}

@@ -6,6 +6,7 @@ fn inputs_are_never_truncated_or_decoded_lossily() {
     assert_eq!(text("茶".as_bytes(), 2), None);
     assert_eq!(text(b"1+\xff", 3), None);
     for check in [
+        versioned_document,
         calc,
         typed_expression,
         http_condition,

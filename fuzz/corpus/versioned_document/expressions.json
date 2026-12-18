@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "flow": {
+    "name": "Unicode \uD83C\uDF75",
+    "steps": [{"id":"state","kind":"iteration_outcome"}],
+    "outputs": [
+      {"name":"result","value":{"map":{
+        "items":{"filter":{"items":{"literal":["茶","水"]},"as":"item","max_items":1e2,"where":{"eq":[{"input":"item"},"茶"]}}},
+        "as":"item","index_as":"index","max_items":1.0,
+        "value":{"merge":[{"object":{"name":{"input":"item"}}},{"object":{"n":{"calc":"index+1"}}}]}
+      }}},
+      {"name":"exact","value":{"get":{"value":{"literal":[]},"path":[9007199254740993.0],"default":"none"}}}
+    ]
+  }
+}

@@ -1,0 +1,6 @@
+schema_version: 2
+flow:
+  name: Repeated identity
+  steps:
+    - &step {id: state, kind: iteration_outcome}
+    - *step

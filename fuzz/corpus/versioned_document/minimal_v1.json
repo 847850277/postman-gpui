@@ -1,0 +1,1 @@
+{"schema_version":1,"flow":{"name":"read","steps":[{"id":"send","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}}]}}

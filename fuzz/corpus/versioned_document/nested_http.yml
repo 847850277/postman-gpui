@@ -1,0 +1,24 @@
+schema_version: 2
+flow:
+  name: Poll each entry
+  steps:
+    - id: each
+      kind: for_each
+      items: {literal: [one, two]}
+      as: item
+      max_iterations: 2
+      steps:
+        - id: poll
+          kind: repeat_until
+          interval_ms: 1
+          timeout_ms: 100
+          max_iterations: 3
+          until: {eq: [{step: check, output: status}, {literal: 200}]}
+          steps:
+            - id: check
+              kind: http
+              method: GET
+              url: {concat: ['https://example.test/', {input: item}]}
+              exports: [{name: status, path: $.status}]
+editor:
+  nodes: {each: {x: -12.5, y: 0}, check: {x: 420, y: 150}}

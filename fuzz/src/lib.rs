@@ -1,5 +1,8 @@
-//! In-memory expression checks shared by the standalone targets and their regression tests.
+//! In-memory checks shared by the standalone targets and their regression tests.
 #![forbid(unsafe_code)]
+
+mod document;
+pub use document::versioned_document;
 
 use common_flow::{
     calc::{identifier_spans, DecimalContext, Expression},

@@ -1,8 +1,8 @@
 # Flow parser fuzzing
 
-The `smoke` target calls `postman_flow::multi::parse_versioned_document`
-with HTTP and SQL enabled. The expression targets below work directly on
-individual fields in memory.
+The `smoke` target parses versioned documents with HTTP and SQL enabled.
+`versioned_document` also checks canonical YAML, static compilation and
+editor schemas. The expression targets work directly on individual fields.
 No target executes a flow, opens files referenced by a body, sends requests
 or connects to a database. Invalid UTF-8 is skipped. Ordinary parse and
 evaluation errors are expected. Panics and failed assertions reach libFuzzer.
@@ -73,6 +73,46 @@ generated inputs and the second supplies the checked-in examples.
 ```
 
 ## Bounded document runs
+
+### Versioned documents
+
+`versioned_document` reads a complete UTF-8 YAML or JSON document. It writes
+even unfinished drafts and re-parses every successful write. It compares
+schema versions, ordered nested steps, typed values and editor layout.
+It compiles both forms under `ALL`, `HTTP`, `SQL` and `NONE`, comparing
+success or failure and the public plan metadata. SQL metadata comes from
+credential-free document declarations. The target never expands includes.
+
+The target checks canonical documents against the HTTP v1 schema or the
+selected v2 schemas from `multi_flow_schema_json`. It compares all-domain
+validation with the checked-in editor union, following
+[`versioned_schema.rs`](../crates/postman-flow/tests/versioned_schema.rs).
+Validators are cached, with file and network resolution disabled.
+
+An empty step list or numeric URL can be saved as a draft but fails
+structural validation. Missing inputs, invalid constant JSON templates
+and writes denied by SQL policy can pass structural validation and still
+fail compilation. Once a document compiles with all domains, the restricted
+schemas and compiler must agree on which domain selections support it.
+
+```sh
+cargo test --manifest-path fuzz/Cargo.toml --locked --lib
+mkdir -p fuzz/target/corpus/versioned_document
+cargo +nightly fuzz run versioned_document fuzz/target/corpus/versioned_document \
+  fuzz/corpus/versioned_document fuzz/corpus/smoke -- \
+  -dict=fuzz/dict/flow.dict -runs=100 -max_total_time=60 \
+  -max_len=2097153 -timeout=10 -rss_limit_mb=2048
+```
+
+The first directory collects generated inputs. The next two supply the
+HTTPBingo examples, the mixed API/SQL verification flow and smaller fixtures
+for loops, expressions, YAML tags, aliases, duplicates and numeric limits.
+The byte cap admits the first byte beyond 2 MiB. Larger inputs are skipped
+intact. The run allows 60 seconds overall, 10 seconds per input and 2 GiB
+of resident memory. Stable tests generate the full-size boundary cases
+and check the 96-level nesting limit, including expansion during writing.
+
+### Parser smoke test
 
 libFuzzer writes new inputs to the first corpus directory. Both examples
 put the ignored `fuzz/target/corpus/smoke/` directory first and read the

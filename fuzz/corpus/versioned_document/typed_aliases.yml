@@ -1,0 +1,21 @@
+schema_version: 2
+flow:
+  name: !!str 123
+  inputs:
+    - name: amount
+      default: &price {typed: {sensitive: false, value: {type: decimal, value: {coefficient: '-123400', scale: 4}}}}
+    - name: payload
+      default: {literal: {typed: text}}
+  steps: [{id: state, kind: iteration_outcome}]
+  outputs:
+    - name: price
+      value: *price
+    - name: record
+      value:
+        typed:
+          sensitive: true
+          value:
+            type: object
+            value:
+              count: {sensitive: false, value: {type: int, value: '-170141183460469231731687303715884105728'}}
+              data: {sensitive: true, value: {type: bytes, value: [0, 255]}}

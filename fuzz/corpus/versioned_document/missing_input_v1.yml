@@ -1,0 +1,6 @@
+schema_version: 1
+flow:
+  name: Missing input
+  steps:
+    - id: read
+      request: {kind: http, method: GET, url: {input: missing}}
