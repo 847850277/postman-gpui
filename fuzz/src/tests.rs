@@ -8,6 +8,8 @@ fn inputs_are_never_truncated_or_decoded_lossily() {
     for check in [
         versioned_document,
         file_includes,
+        sql_policy,
+        sensitive_values,
         calc,
         typed_expression,
         http_condition,

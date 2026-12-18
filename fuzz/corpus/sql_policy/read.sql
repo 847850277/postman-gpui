@@ -1,0 +1,1 @@
+SELECT id FROM Items WHERE n > 0

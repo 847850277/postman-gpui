@@ -42,6 +42,13 @@ assert_eq!(contract.reads.len(), 1);
 assert!(contract.writes.contains_key("rows"));
 ```
 
+`SqlStep::project_result` previews assertions and exports with already decoded
+in-memory rows. Supply the resolved values keyed by `StepContract::reads`,
+unique column names, matching row widths and the affected row count. It
+compiles the definition, checks the 10,000-row limit and applies sensitivity
+from the catalog, bindings and exports. It performs no SQL or driver I/O.
+Only the live runtime can also check values against its credentials.
+
 `SqlValueRef::Native` accepts every common-flow `ValueReference`, including array,
 object, text, coalesce and calc expressions. The SQL executor asks the kernel to
 resolve each declared parameter and assertion expectation once per step, after

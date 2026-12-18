@@ -11,11 +11,14 @@ cargo-fuzz = true
 
 [dependencies]
 common-flow = { path = "../crates/common-flow" }
+futures = "0.3"
 http-flow = { path = "../crates/http-flow" }
 jsonschema = { version = "0.33", default-features = false }
 libfuzzer-sys = "0.4"
 postman-flow = { path = "../crates/postman-flow", features = ["http", "sql"] }
+postman-http = { path = "../crates/postman-http" }
 serde_json = "1"
+sql-flow = { path = "../crates/sql-flow" }
 yaml_serde = "0.10.7"
 
 [[bin]]
@@ -35,6 +38,20 @@ bench = false
 [[bin]]
 name = "file_includes"
 path = "fuzz_targets/file_includes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql_policy"
+path = "fuzz_targets/sql_policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sensitive_values"
+path = "fuzz_targets/sensitive_values.rs"
 test = false
 doc = false
 bench = false

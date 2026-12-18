@@ -4,8 +4,10 @@ The `smoke` target parses versioned documents with HTTP and SQL enabled.
 `versioned_document` also checks canonical YAML, static compilation and
 editor schemas. `file_includes` composes a virtual workspace before parsing
 and compiling the result. The expression targets work directly on individual fields.
-No target executes a flow, opens files referenced by a body, sends requests
-or connects to a database. Invalid UTF-8 is skipped. Ordinary parse and
+`sql_policy` compiles SQL against metadata. `sensitive_values` runs a fixed
+in-memory kernel fixture to inspect sanitized outputs and events. No target
+executes SQL, opens files referenced by a body, sends requests or connects
+to a database. Invalid UTF-8 is skipped. Ordinary parse and
 evaluation errors are expected. Panics and failed assertions reach libFuzzer.
 
 ## Setup
@@ -69,6 +71,57 @@ generated inputs and the second supplies the checked-in examples.
     mkdir -p "fuzz/target/corpus/$target"
     cargo +nightly fuzz run "$target" "fuzz/target/corpus/$target" "fuzz/corpus/$target" -- \
       -runs=100 -max_len="$limit" -timeout=5 -rss_limit_mb=2048
+  done
+)
+```
+
+## SQL policy and sensitive values
+
+`sql_policy` takes up to 256 UTF-8 bytes of SQL. The optional first line
+`-- named`, `-- one` or `-- two` supplies a named `id` or one or two positional
+bindings. Each input goes through both SQLite and MySQL compilation. A
+rejection is normal. Tightening the catalog or step policy must never admit
+a previously denied operation. Read-only mode and default-deny write mode
+must agree on query acceptance.
+
+The first byte also selects a known write, quoting style, qualification,
+identifier case and predicate. A checksum selects permissions on `Items`
+and `App.Items`. The expected result follows from those choices before the
+SQL is rendered. Checks include upserts, missing predicates, the intersection
+of step and catalog policies and a second statement appended to each write.
+Stable tests pin diagnostic codes for the named seeds.
+
+`sensitive_values` takes up to 512 UTF-8 bytes. Its optional first line selects
+an SQL result case (`public`, `profile`, `expectation`, `empty`, `missing`,
+`projection`, `assert`) or forces a partial kernel report (`partial`).
+The payload varies a synthetic canary, up to six expression transformations,
+input sensitivity sources, parameter style, dialect and projection. Unrecognized
+labels still exercise the default sensitive binding. In-memory rows pass
+through SQL assertions and exports. The fixed v2 flow uses only the kernel's
+`iteration_outcome` step and an HTTP transport that panics on use.
+
+The canary must stay out of diagnostics, inspection snapshots, debug text
+and sanitized event and output JSON. A public label must stay visible. The
+explicit raw accessors `to_json()` and `to_typed_json()` confirm the underlying
+value survived. A fallback can retain sensitivity even when its raw text is
+public. Use synthetic data only.
+
+```sh
+(
+  set -e
+  cargo test --locked --manifest-path fuzz/Cargo.toml --lib
+  cargo test --locked -p sql-flow --lib -- compiler::tests values::tests
+  for target in sql_policy sensitive_values; do
+    case "$target" in
+      sql_policy) limit=256; dict=sql ;;
+      sensitive_values) limit=512; dict=sensitive ;;
+    esac
+    mkdir -p "fuzz/target/corpus/$target"
+    cargo +nightly fuzz run "$target" "fuzz/corpus/$target/"* -- \
+      -dict="fuzz/dict/$dict.dict" -runs=1 -max_len="$limit" -timeout=10 -rss_limit_mb=2048
+    cargo +nightly fuzz run "$target" "fuzz/target/corpus/$target" "fuzz/corpus/$target" -- \
+      -dict="fuzz/dict/$dict.dict" -seed=302 -runs=1000 -max_total_time=60 \
+      -max_len="$limit" -timeout=10 -rss_limit_mb=2048
   done
 )
 ```

@@ -1081,11 +1081,14 @@ name = "postman-flow-fuzz"
 version = "0.0.0"
 dependencies = [
  "common-flow",
+ "futures",
  "http-flow",
  "jsonschema",
  "libfuzzer-sys",
  "postman-flow",
+ "postman-http",
  "serde_json",
+ "sql-flow",
  "yaml_serde",
 ]
 
