@@ -74,7 +74,10 @@ fn check_diagnostics(
             if let Some((owner, source)) = merged.field_origin(path) {
                 break (owner, format!("{source}{}", &field[path.len()..]));
             }
-            let Some(end) = path.rfind(['.', '[']) else {
+            let Some((end, _)) = path
+                .rmatch_indices(['.', '['])
+                .find(|(i, _)| !path[..*i].ends_with('\\'))
+            else {
                 // A missing top-level field belongs to the entry document.
                 let (entry, _) = merged.field_origin("$").expect("missing root origin");
                 break (entry, field.to_owned());

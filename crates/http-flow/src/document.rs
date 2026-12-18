@@ -139,7 +139,14 @@ pub fn parse_flow_yaml(source: &str) -> Result<FlowDocument, DocumentError> {
     let document: wire::Document = serde_path_to_error::deserialize(json).map_err(|error| {
         DocumentError::new(
             DocumentErrorCode::Schema,
-            error.path().to_string(),
+            common_flow::field_path::from_segments(error.path().iter().map(
+                |segment| match segment {
+                    serde_path_to_error::Segment::Seq { index } => {
+                        common_flow::ValuePathSegment::Index(*index as u64)
+                    }
+                    _ => common_flow::ValuePathSegment::Key(segment.to_string()),
+                },
+            )),
             error.inner().to_string(),
         )
     })?;

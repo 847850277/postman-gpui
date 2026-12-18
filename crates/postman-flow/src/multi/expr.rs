@@ -139,7 +139,7 @@ impl<'de> Deserialize<'de> for Expr {
         .map_err(|error| {
             let message = error.inner().to_string();
             if message == "invalid get path" || message.starts_with("invalid get path at ") {
-                let mut path = super::diagnostic::safe_path(&error.path().to_string());
+                let mut path = super::diagnostic::serde_field(error.path());
                 if let Some(tail) = message.strip_prefix("invalid get path at ") {
                     if !tail.starts_with('[') {
                         path.push('.');

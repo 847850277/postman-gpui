@@ -7,6 +7,7 @@ mod reader;
 use crate::multi::{
     self, diagnostic::safe_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
 };
+use common_flow::field_path;
 pub use reader::FileLoader;
 use serde::Serialize;
 use serde_json::Value;
@@ -23,6 +24,7 @@ pub struct MergedDocument {
 
 impl MergedDocument {
     /// Return the original file and field for an exact path in the merged YAML.
+    /// Escape punctuation inside map keys, e.g. `editor.nodes.a\.b.x`.
     /// Compiler-only subfields have no entry of their own.
     pub fn field_origin(&self, field: &str) -> Option<(&str, &str)> {
         let origin = self.origins.get(field)?;
@@ -48,27 +50,16 @@ impl MergedDocument {
             .into_iter()
             .map(|mut d| {
                 let field = &d.location.field;
-                if let Some((path, origin)) = self
-                    .origins
-                    .iter()
-                    .filter(|(p, _)| {
-                        p.as_str() == "$"
-                            || field == *p
-                            || field
-                                .strip_prefix(p.as_str())
-                                .is_some_and(|s| s.starts_with(['.', '[']))
-                    })
-                    .max_by_key(|(p, _)| p.len())
-                {
+                if let Some((len, origin)) = lookup_origin(field, |path| self.origins.get(path)) {
                     d.location.file = Some(origin.file.to_string());
-                    if path != "$" {
-                        d.location.field = format!("{}{}", origin.field, &field[path.len()..]);
-                    }
-                    if self.expanded {
-                        // Serialized merged YAML line numbers do not describe the source file.
-                        d.location.line = None;
-                        d.location.column = None;
-                    }
+                    d.location.field = format!("{}{}", origin.field, &field[len..]);
+                } else {
+                    d.location.file = Some(self.origins["$"].file.to_string());
+                }
+                if self.expanded {
+                    // Serialized merged YAML line numbers do not describe the source file.
+                    d.location.line = None;
+                    d.location.column = None;
                 }
                 d
             })
@@ -82,6 +73,21 @@ impl MergedDocument {
             .collect::<Vec<_>>()
             .join("\n")
     }
+}
+
+// Compiler-only suffixes such as .parts[0] may not exist in the YAML.
+// Probe the exact path and its parents, independent of the origin map's size.
+fn lookup_origin<'a>(
+    field: &str,
+    mut get: impl FnMut(&str) -> Option<&'a Origin>,
+) -> Option<(usize, &'a Origin)> {
+    let parents = field
+        .rmatch_indices(['.', '['])
+        .map(|(i, _)| &field[..i])
+        .filter(|parent| !parent.ends_with('\\'));
+    std::iter::once(field)
+        .chain(parents)
+        .find_map(|path| get(path).map(|origin| (path.len(), origin)))
 }
 
 #[cfg(feature = "http")]
@@ -166,7 +172,7 @@ impl Node {
                 fields
                     .into_iter()
                     .map(|(k, v)| {
-                        let n = Self::new(v, origin.child(&k));
+                        let n = Self::new(v, origin.child(&field_path::key(&k)));
                         (k, n)
                     })
                     .collect(),
@@ -230,9 +236,10 @@ impl Node {
         match &self.value {
             Data::Object(fields) => {
                 for (key, node) in fields {
+                    let key = field_path::key(key);
                     node.origins(
                         &if field == "$" {
-                            key.clone()
+                            key.into_owned()
                         } else {
                             format!("{field}.{key}")
                         },
@@ -309,4 +316,43 @@ fn attach_file(problem: FlowProblem, at: &Origin) -> FlowProblem {
     let mut d = problem.diagnostics().remove(0);
     d.location.file = Some(at.file.to_string());
     d.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_lookup_probes_only_real_ancestors_and_stops_at_the_first_match() {
+        let source = origin("part.yml");
+        let mut probes = Vec::new();
+        let field = r"apis.a\.b.request.parts[0]";
+        let (len, _) = lookup_origin(field, |path| {
+            probes.push(path.to_owned());
+            (path == "apis").then_some(&source)
+        })
+        .unwrap();
+        assert_eq!(
+            probes,
+            [
+                field,
+                r"apis.a\.b.request.parts",
+                r"apis.a\.b.request",
+                r"apis.a\.b",
+                "apis"
+            ]
+        );
+        assert_eq!(&field[len..], r".a\.b.request.parts[0]");
+
+        let mut count = 0;
+        for i in 0..1_000 {
+            let field = format!("flow.steps[{i}].id");
+            lookup_origin(&field, |_| {
+                count += 1;
+                Some(&source)
+            })
+            .unwrap();
+        }
+        assert_eq!(count, 1_000);
+    }
 }

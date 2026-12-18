@@ -155,7 +155,9 @@ The [graph corpus](corpus/file_includes/) includes `diamond.graph` from
 the [split example](../crates/postman-flow/examples/includes/), nested
 prefixes, loop bindings and v1 API templates. Error cases cover cycles,
 invalid paths, schema conflicts, name collisions and diagnostics inside
-prefixed steps. Replay the fixed graphs first, then use an ignored output
+prefixed steps. The `dotted_layout.graph` regression checks that adding a
+node named `p_a.x` preserves the original file and field for the invalid
+x coordinate of `p_a`. Replay the fixed graphs first, then use an ignored output
 directory for mutations.
 
 ```sh

@@ -219,6 +219,16 @@ fn rejects_a_wrong_v1_binding_subfield() {
 }
 
 #[test]
+fn a_dotted_sibling_cannot_capture_a_prefixed_coordinate_error() {
+    let graph = graph!("dotted_layout");
+    // Use the known source, independent of the merged document's origin map.
+    let baseline = failure(&graph.replace("p_a.x:", "other:"));
+    assert_eq!(baseline.location.file.as_deref(), Some("part.yml"));
+    assert_eq!(baseline.location.field, "editor.nodes.a.x");
+    assert_eq!(failure(graph), baseline);
+}
+
+#[test]
 fn diagnostics_follow_prefixed_steps_back_to_the_original_field() {
     let step = check_error(
         graph!("invalid_step"),

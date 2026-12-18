@@ -205,6 +205,94 @@ fn inline_expansion_preserves_before_and_after_positions_in_both_loop_kinds() {
 }
 
 #[test]
+fn prefixed_coordinates_and_dotted_node_ids_have_distinct_origins() {
+    for version in [2, 1] {
+        if version == 1 && !cfg!(feature = "http") {
+            continue;
+        }
+        for (x, other, file, field) in [
+            (
+                json!("bad"),
+                json!({"x":1,"y":2}),
+                "part.yml",
+                "editor.nodes.a.x",
+            ),
+            (json!(1), json!("bad"), "entry.yml", r"editor.nodes.p_a\.x"),
+            (
+                json!(1),
+                json!({"x":1,"y":"bad"}),
+                "entry.yml",
+                r"editor.nodes.p_a\.x.y",
+            ),
+        ] {
+            let entry = json!({
+                "schema_version":version, "includes":[{"path":"part.yml","prefix":"p"}],
+                "flow":{"name":"layout"}, "editor":{"nodes":{"p_a.x":other}}
+            });
+            let child = if version == 1 {
+                json!({"id":"a","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}})
+            } else {
+                step("a")
+            };
+            let part = json!({
+                "flow":{"steps":[child]}, "editor":{"nodes":{"a":{"x":x,"y":2}}}
+            });
+            let loader = FileLoader::from_memory(
+                [
+                    ("entry.yml".into(), entry.to_string()),
+                    ("part.yml".into(), part.to_string()),
+                ]
+                .into(),
+            );
+            let merged = loader.load("entry.yml").unwrap();
+            let problem = multi::parse_document(&merged.yaml).err().unwrap();
+            let d = &merged.diagnostics(&problem)[0];
+            assert_eq!(d.location.file.as_deref(), Some(file), "v{version} {d:?}");
+            assert_eq!(d.location.field, field, "v{version} {d:?}");
+            assert_eq!(
+                merged.field_origin("editor.nodes.p_a.x"),
+                Some(("part.yml", "editor.nodes.a.x"))
+            );
+            assert_eq!(
+                merged.field_origin(r"editor.nodes.p_a\.x"),
+                Some(("entry.yml", r"editor.nodes.p_a\.x"))
+            );
+        }
+    }
+}
+
+#[test]
+fn batch_diagnostics_keep_each_original_step_index() {
+    let steps = vec![step("same"); 1_000];
+    let loader = FileLoader::from_memory(
+        [
+            (
+                "entry.yml".into(),
+                entry(json!([step("same"), {"include":"part.yml"}])).to_string(),
+            ),
+            (
+                "part.yml".into(),
+                json!({"flow":{"steps":steps}}).to_string(),
+            ),
+        ]
+        .into(),
+    );
+    let merged = loader.load("entry.yml").unwrap();
+    let problem = multi::parse_document(&merged.yaml)
+        .unwrap()
+        .compile(&CompileOptions::default())
+        .err()
+        .unwrap();
+    let diagnostics = merged.diagnostics(&problem);
+    assert_eq!(diagnostics.len(), steps.len());
+    for (i, d) in diagnostics.iter().enumerate() {
+        assert_eq!(d.code, "DuplicateName");
+        assert_eq!(d.location.file.as_deref(), Some("part.yml"));
+        assert_eq!(d.location.field, format!("flow.steps[{i}].id"));
+    }
+}
+
+#[test]
 fn default_never_renames_or_deduplicates_steps_and_compiler_reports_the_source() {
     let dir = tempfile::tempdir().unwrap();
     write(

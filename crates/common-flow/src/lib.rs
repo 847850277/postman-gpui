@@ -6,6 +6,7 @@
 pub mod calc;
 mod compiler;
 mod expression;
+pub mod field_path;
 mod inspection;
 mod legacy_json;
 mod model;
