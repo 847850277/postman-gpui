@@ -40,6 +40,14 @@ fn failure(error: StepError, code: &str) {
     sanitized(&format!("{error:?} {error}"));
 }
 
+fn scalar_export(case: &str) -> &'static str {
+    if case == "credential" {
+        "access_token"
+    } else {
+        "protected"
+    }
+}
+
 pub(super) fn check_outputs(
     outputs: &FlowOutputs,
     case: &str,
@@ -61,7 +69,7 @@ pub(super) fn check_outputs(
     // A private binding/profile protects even counts. A private scalar export
     // protects only the projections that echo it.
     let private_cell = case != "public";
-    let private_count = !matches!(case, "public" | "alias");
+    let private_count = !matches!(case, "public" | "alias" | "credential");
     let (derived, private_derived) = match projection {
         Projection::Column { .. } => (if empty { json!([]) } else { json!([cell]) }, private_cell),
         Projection::Row { .. } => (row.clone(), private_cell),
@@ -75,7 +83,7 @@ pub(super) fn check_outputs(
         ("rows", rows, private_cell),
         ("row_count", count, private_count),
         ("affected_rows", json!(0), private_count),
-        ("protected", scalar, private_cell),
+        (scalar_export(case), scalar, private_cell),
         ("derived", derived, private_derived),
     ];
     for (name, raw, sensitive) in &expected {
@@ -111,7 +119,9 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         sensitive: case == "profile",
         write_policy: Default::default(),
     };
-    let binding = if matches!(case, "profile" | "public" | "expectation" | "alias") {
+    // Isolate export sensitivity from private reads and profile metadata.
+    let export_only = matches!(case, "alias" | "credential" | "export_assert");
+    let binding = if export_only || matches!(case, "profile" | "public" | "expectation") {
         &visible
     } else {
         secret
@@ -133,7 +143,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     let mut d = SqlStepDefinition::new("demo", dialect, sql);
     d.params = params;
     let (actual, expected) = match case {
-        "assert" => (Projection::Scalar, visible.clone()),
+        "assert" | "export_assert" => (Projection::Scalar, visible.clone()),
         "empty" => (Projection::Scalar, FlowValue::null()),
         "expectation" => (Projection::Scalar, visible.clone().sensitive()),
         "missing" => (Projection::Scalar, secret.clone()),
@@ -166,16 +176,22 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
             sensitive: false,
         },
     );
+    let declared_private = matches!(case, "alias" | "export_assert");
     d.exports.insert(
-        "protected".into(),
+        scalar_export(case).into(),
         SqlExport {
             projection: Projection::Scalar,
-            sensitive: case != "public",
+            sensitive: declared_private,
         },
     );
     let query = step(d, profile);
     let contract = compile(&query).unwrap();
-    assert_eq!(contract.writes["protected"].sensitive, case != "public");
+    // The raw domain contract carries explicit flags. The preview must also
+    // apply the host's name policy before exposing the projected values.
+    assert_eq!(
+        contract.writes[scalar_export(case)].sensitive,
+        declared_private || case == "profile"
+    );
     assert_eq!(contract.writes["derived"].sensitive, case == "profile");
     sanitized(&format!("{:?}", contract.reads));
     let mut reads: FlowInputs = contract
@@ -184,8 +200,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
         .map(|(key, expr)| (key.clone(), expr.constant_value().unwrap()))
         .collect();
     assert_eq!(&reads["param_0"], binding);
-    // In the alias case only the explicit export marks this cell private.
-    let cell = if case == "alias" { secret } else { binding }.to_json();
+    let cell = if export_only { secret } else { binding }.to_json();
     let rows = if case == "empty" {
         vec![]
     } else {
@@ -198,7 +213,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     }
     let result = query.project_result(&reads, vec!["item".into()], rows, 0);
     match case {
-        "assert" => failure(result.unwrap_err(), "SqlAssertion"),
+        "assert" | "export_assert" => failure(result.unwrap_err(), "SqlAssertion"),
         "missing" => failure(result.unwrap_err(), "UnavailableInput"),
         "projection" => failure(result.unwrap_err(), "SqlProjection"),
         _ => check_outputs(&result.unwrap(), case, &cell, &projection),

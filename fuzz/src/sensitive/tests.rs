@@ -4,6 +4,8 @@ use super::*;
 fn synthetic_cases() {
     for case in [
         "alias",
+        "credential",
+        "export_assert",
         "public",
         "profile",
         "expectation",
@@ -29,6 +31,8 @@ fn replay_sensitive_seeds() {
     }
     for data in [
         seed!("alias"),
+        seed!("credential"),
+        seed!("export_assert"),
         seed!("assert"),
         seed!("empty"),
         seed!("expectation"),

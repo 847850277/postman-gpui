@@ -511,8 +511,30 @@ impl Redactor {
     fn contains(&self, text: &str) -> bool {
         self.exhausted || self.secrets.iter().any(|s| text.contains(s))
     }
+    fn contains_unescaped_text(&self, value: &FlowValue) -> bool {
+        match value.value() {
+            FlowValueKind::String(text) => self.contains(text),
+            FlowValueKind::Array(items) => items.iter().any(|v| self.contains_unescaped_text(v)),
+            FlowValueKind::Object(fields) => fields
+                .iter()
+                .any(|(key, v)| self.contains(key) || self.contains_unescaped_text(v)),
+            _ => false,
+        }
+    }
     fn protect(&self, value: FlowValue) -> FlowValue {
-        let sensitive = self.contains(&value.as_text());
+        if self.exhausted || self.secrets.is_empty() {
+            return value.taint(self.exhausted);
+        }
+        // Keep whole-value matches. JSON escaping can split a secret embedded
+        // in a longer string, so also check the original strings in that case.
+        let sensitive = match value.value() {
+            FlowValueKind::String(text) => self.contains(text),
+            _ => {
+                let text = value.as_text();
+                self.contains(&text)
+                    || (text.contains('\\') && self.contains_unescaped_text(&value))
+            }
+        };
         value.taint(sensitive)
     }
     fn text(&self, text: &str) -> String {

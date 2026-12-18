@@ -343,7 +343,7 @@ impl StepExecutor for CompiledQuery {
             }
             let mut sensitive = self.spec.sensitive || profile.spec.sensitive;
             let result = self.query(cx, &profile, is_query, &mut sensitive).await;
-            protect_result(result, sensitive, |value| {
+            protect_result(result, sensitive, |_, value| {
                 profile.pool.contains_secret(value)
             })
         })

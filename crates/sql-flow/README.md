@@ -46,10 +46,12 @@ assert!(contract.writes.contains_key("rows"));
 in-memory rows. Supply the resolved values keyed by `StepContract::reads`,
 unique column names, matching row widths and the affected row count. It
 compiles the definition, checks the 10,000-row limit and applies sensitivity
-from the catalog, bindings and exports. When a sensitive export contains a
-value also present in other projections, the preview masks those echoes in
-inspection, debug output and serialized JSON. Explicit raw accessors retain
-the original values. The preview performs no SQL or driver I/O.
+from the catalog, bindings and exports. The preview uses the same credential
+name rules as the flow compiler, so an export named `access_token` is sensitive
+even when its flag is unset. A sensitive export masks step failure messages.
+On success, the preview masks that export and its echoes in inspection, debug
+output and serialized JSON. Unrelated projections remain visible. Explicit raw
+accessors retain the original values. The preview performs no SQL or driver I/O.
 Only the live runtime can also check values against its credentials.
 
 `SqlValueRef::Native` accepts every common-flow `ValueReference`, including array,

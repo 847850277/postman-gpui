@@ -75,6 +75,21 @@ fn transformations(secret: &FlowValue, data: &[u8]) {
 
 fn inspection(secret: &FlowValue) {
     let raw = secret.to_json();
+    // A column can contain an embedded echo whose JSON spelling differs
+    // from both the original secret and its complete quoted representation.
+    let column = json!([format!("prefix-{}-suffix", raw.as_str().unwrap())]);
+    let outputs = common_flow::protect_output_aliases(
+        [
+            ("column".into(), FlowValue::from_json(column.clone())),
+            ("label".into(), FlowValue::from(PUBLIC)),
+            ("private".into(), secret.clone()),
+        ]
+        .into(),
+    );
+    private(&outputs["column"]);
+    assert_eq!(outputs["column"].to_json(), column);
+    public(&outputs["label"]);
+
     let mut inspector = HttpInspector::default();
     let snapshot = inspector.inspect_value("value", &raw, true);
     assert_eq!(snapshot.kind(), "redacted");

@@ -30,7 +30,7 @@ pub(crate) fn resolve_bindings<'a>(
 pub(crate) fn protect_result(
     result: Result<FlowOutputs, StepError>,
     sensitive: bool,
-    contains_secret: impl Fn(&FlowValue) -> bool,
+    private_output: impl Fn(&str, &FlowValue) -> bool,
 ) -> Result<FlowOutputs, StepError> {
     let outputs = result.map_err(|mut e| {
         if sensitive {
@@ -41,7 +41,7 @@ pub(crate) fn protect_result(
     Ok(outputs
         .into_iter()
         .map(|(name, value)| {
-            let private = sensitive || contains_secret(&value);
+            let private = sensitive || private_output(&name, &value);
             (name, if private { value.sensitive() } else { value })
         })
         .collect())
@@ -49,7 +49,8 @@ pub(crate) fn protect_result(
 
 impl SqlStep {
     /// Apply this step's assertions and exports to already decoded, in-memory rows.
-    /// Sensitive exports also protect the other projections that echo their values.
+    /// Explicitly sensitive exports and credential names protect matching outputs
+    /// and mask step failures, as they do in a hosted flow.
     /// Supply the resolved values of the compiled contract's reads. This preview
     /// uses catalog metadata only and cannot detect runtime credentials.
     pub fn project_result(
@@ -59,9 +60,13 @@ impl SqlStep {
         rows: Vec<Vec<FlowValue>>,
         affected_rows: u64,
     ) -> Result<FlowOutputs, StepError> {
-        let contract = self
+        let mut contract = self
             .compile(&DiagnosticLocation::root("sql"))
             .map_err(|_| error("SqlDefinition", "invalid SQL step definition"))?;
+        // Offline projection skips the host compiler's credential-name inference.
+        for (name, spec) in &mut contract.writes {
+            spec.sensitive |= common_flow::sensitive_name(name);
+        }
         let mut sensitive = self.catalog.profiles[&self.definition.datasource].sensitive;
         let project = || {
             let inputs = resolve_bindings(
@@ -89,7 +94,14 @@ impl SqlStep {
             }
             .outputs(&self.definition, &inputs)
         };
-        protect_result(project(), sensitive, |_| false).map(common_flow::protect_output_aliases)
+        let result = project();
+        // A failure belongs to the whole step. On success, keep unrelated
+        // projections public and mask echoes only after marking each export.
+        if result.is_err() {
+            sensitive |= contract.writes.values().any(|spec| spec.sensitive);
+        }
+        protect_result(result, sensitive, |name, _| contract.writes[name].sensitive)
+            .map(common_flow::protect_output_aliases)
     }
 }
 
@@ -369,6 +381,133 @@ mod tests {
     }
 
     #[test]
+    fn preview_infers_private_exports_from_names_before_protecting_aliases() {
+        let canary = "synthetic-credential";
+        for name in ["access_token", "apiKey", "password", "token_count"] {
+            let mut step = preview();
+            step.definition =
+                SqlStepDefinition::new("demo", SqlDialect::Sqlite, "SELECT item FROM Items");
+            step.definition.exports.insert(
+                name.into(),
+                SqlExport {
+                    projection: Projection::Scalar,
+                    sensitive: false,
+                },
+            );
+            let outputs = step
+                .project_result(
+                    &FlowInputs::new(),
+                    vec!["item".into()],
+                    vec![vec![FlowValue::from(canary)]],
+                    0,
+                )
+                .unwrap();
+            let private = name != "token_count";
+            for key in [name, "scalar", "first_row", "rows"] {
+                assert_eq!(outputs[key].is_sensitive(), private, "{name} -> {key}");
+            }
+            assert_eq!(outputs[name].to_json(), canary);
+            assert_eq!(outputs["row_count"].inspection(), 1);
+            assert_eq!(outputs["affected_rows"].inspection(), 0);
+            assert_eq!(
+                serde_json::to_string(&outputs).unwrap().contains(canary),
+                !private
+            );
+            assert_eq!(format!("{outputs:?}").contains(canary), !private);
+        }
+    }
+
+    #[test]
+    fn preview_masks_prefixed_credential_echoes_before_json_escaping() {
+        let mut step = preview();
+        step.definition = SqlStepDefinition::new(
+            "demo",
+            SqlDialect::Sqlite,
+            "SELECT item, echo, label FROM Items",
+        );
+        for (name, projection) in [
+            ("access_token", Projection::Scalar),
+            (
+                "echoes",
+                Projection::Column {
+                    column: "echo".into(),
+                },
+            ),
+            (
+                "labels",
+                Projection::Column {
+                    column: "label".into(),
+                },
+            ),
+        ] {
+            step.definition.exports.insert(
+                name.into(),
+                SqlExport {
+                    projection,
+                    sensitive: false,
+                },
+            );
+        }
+        let secret = "synthetic-\"quote\"\nvalue";
+        let echo = format!("prefix-{secret}-suffix");
+        let outputs = step
+            .project_result(
+                &FlowInputs::new(),
+                vec!["item".into(), "echo".into(), "label".into()],
+                vec![vec![
+                    FlowValue::from(secret),
+                    FlowValue::from(echo.clone()),
+                    FlowValue::from("visible"),
+                ]],
+                0,
+            )
+            .unwrap();
+        assert_eq!(outputs["echoes"].inspection(), "[REDACTED]");
+        assert_eq!(outputs["echoes"].to_json()[0], echo);
+        assert_eq!(outputs["labels"].inspection()[0], "visible");
+        assert!(!serde_json::to_string(&outputs)
+            .unwrap()
+            .contains("synthetic"));
+    }
+
+    #[test]
+    fn preview_masks_assertion_errors_for_private_exports_with_public_bindings() {
+        let reads = FlowInputs::from([
+            ("param_0".into(), FlowValue::from("ok")),
+            ("assert_0".into(), FlowValue::from("ok")),
+        ]);
+        for (name, sensitive, private) in [
+            ("protected", true, true),
+            ("access_token", false, true),
+            ("token_count", false, false),
+        ] {
+            let mut step = preview();
+            step.definition.exports.insert(
+                name.into(),
+                SqlExport {
+                    projection: Projection::Scalar,
+                    sensitive,
+                },
+            );
+            let error = step
+                .project_result(
+                    &reads,
+                    vec!["item".into()],
+                    vec![vec![FlowValue::from("different")]],
+                    0,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "SqlAssertion");
+            assert_eq!(error.message.is_sensitive(), private, "{name}");
+            if private {
+                assert_eq!(error.message.inspection(), "[REDACTED]");
+            } else {
+                assert!(error.to_string().contains("SQL result assertion failed"));
+            }
+        }
+    }
+
+    #[test]
     fn projection_protects_counts_and_errors_after_sensitive_reads() {
         let step = preview();
         let mut reads = FlowInputs::from([
@@ -431,7 +570,7 @@ mod tests {
             ("echo".into(), FlowValue::from("synthetic")),
             ("label".into(), FlowValue::from("public")),
         ]);
-        let result = protect_result(Ok(outputs), false, |v| v.to_json() == "synthetic").unwrap();
+        let result = protect_result(Ok(outputs), false, |_, v| v.to_json() == "synthetic").unwrap();
         assert!(result["echo"].is_sensitive());
         assert_eq!(result["label"].inspection(), "public");
     }
