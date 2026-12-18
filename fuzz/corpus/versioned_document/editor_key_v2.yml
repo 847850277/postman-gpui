@@ -1,0 +1,8 @@
+schema_version: 2
+flow:
+  name: Layout
+  steps:
+    - {id: '$serde_json::private::RawValue', kind: iteration_outcome}
+editor:
+  nodes:
+    '$serde_json::private::RawValue': {x: 10, y: 20}

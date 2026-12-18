@@ -32,6 +32,13 @@ static V1: LazyLock<Validator> =
 static V2: LazyLock<[Validator; 4]> =
     LazyLock::new(|| DOMAINS.map(|domains| validator(multi::multi_flow_schema_json(domains))));
 
+fn canonical_wire(canonical: &str) -> Value {
+    // Direct Value deserialization can interpret a user-defined map key as
+    // serde_json's private RawValue marker. Keep YAML keys as data.
+    let yaml: yaml_serde::Value = yaml_serde::from_str(canonical).expect("canonical YAML");
+    serde_json::to_value(yaml).expect("canonical YAML is JSON-compatible")
+}
+
 fn schema_acceptance(version: u64, wire: &Value) -> [bool; 4] {
     assert_eq!(wire["schema_version"], version);
     let valid = match version {
@@ -117,8 +124,14 @@ fn round_trip(source: &str) -> Result<([bool; 4], [bool; 4]), FlowProblem> {
     }
 
     // Decode only bounded, re-parsed canonical YAML with the secondary reader.
-    let wire = yaml_serde::from_str(&canonical).expect("canonical YAML is JSON-compatible");
-    let valid = schema_acceptance(before.schema_version(), &wire);
+    let valid = schema_acceptance(before.schema_version(), &canonical_wire(&canonical));
+    let supported = match &before {
+        // The v1 schema checks the entire catalog, while the compiler only
+        // visits referenced APIs. Its only domain requirement is HTTP.
+        Document::V1(_) => DOMAINS.map(|domains| domains.http),
+        Document::V2(_) => valid,
+    };
+
     // Reuse the first pair and re-parse for the remaining selections because
     // Document::compile consumes its input. No plan is executed.
     let mut first = Some((before, after));
@@ -142,10 +155,13 @@ fn round_trip(source: &str) -> Result<([bool; 4], [bool; 4]), FlowProblem> {
             _ => panic!("round-trip changed compilation for {domains:?}"),
         }
     });
-    // Semantic failures are allowed even for valid structures. For a working
-    // plan, restricting available domains should agree with the selected schema.
+    // A structurally valid draft can still fail semantic compilation.
     for (index, domains) in DOMAINS.iter().enumerate() {
-        assert_eq!(compiled[index], compiled[0] && valid[index], "{domains:?}");
+        assert_eq!(
+            compiled[index],
+            compiled[0] && supported[index],
+            "{domains:?}"
+        );
     }
     Ok((valid, compiled))
 }

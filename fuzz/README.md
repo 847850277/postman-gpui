@@ -92,8 +92,11 @@ Validators are cached, with file and network resolution disabled.
 An empty step list or numeric URL can be saved as a draft but fails
 structural validation. Missing inputs, invalid constant JSON templates
 and writes denied by SQL policy can pass structural validation and still
-fail compilation. Once a document compiles with all domains, the restricted
-schemas and compiler must agree on which domain selections support it.
+fail compilation. The v1 schema checks the entire API catalog, while the
+compiler checks only referenced APIs. A v1 flow with a blank parameter
+name in an unused API can therefore compile when HTTP is enabled. For v2
+flows that compile with all domains, the restricted schemas and compiler
+must agree on which domain selections support them.
 
 ```sh
 cargo test --manifest-path fuzz/Cargo.toml --locked --lib

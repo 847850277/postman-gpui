@@ -35,6 +35,31 @@ fn canonical_examples_preserve_domains_and_plans() {
 }
 
 #[test]
+fn v1_compiles_only_referenced_apis_but_validates_the_whole_catalog() {
+    let source = seed!("unused_api_v1.yml");
+    assert_eq!(round_trip(source).unwrap(), (REJECT, HTTP));
+
+    let mut called = canonical_wire(source);
+    called["flow"]["steps"][0]["request"] = serde_json::json!({
+        "kind": "api", "api": "draft", "bindings": {"": {"literal": "value"}}
+    });
+    assert_eq!(round_trip(&called.to_string()).unwrap(), (REJECT, REJECT));
+}
+
+#[test]
+fn editor_node_ids_are_plain_mapping_keys() {
+    let source = seed!("editor_key_v2.yml");
+    assert_eq!(round_trip(source).unwrap(), (KERNEL, KERNEL));
+    let doc = multi::parse_document(source).unwrap();
+    let wire = canonical_wire(&multi::write_document_yaml(&doc).unwrap());
+    let id = "$serde_json::private::RawValue";
+    assert_eq!(wire["flow"]["steps"][0]["id"], id);
+    let node = &wire["editor"]["nodes"][id];
+    assert_eq!(node["x"].as_f64(), Some(10.0));
+    assert_eq!(node["y"].as_f64(), Some(20.0));
+}
+
+#[test]
 fn editable_drafts_and_semantic_errors_still_round_trip() {
     for (source, structure) in [
         (seed!("empty_draft.json"), REJECT),
@@ -72,7 +97,7 @@ fn exact_numeric_segments_and_item_limits_survive_json_and_yaml() {
     let source = seed!("expressions.json");
     let doc = multi::parse_document(source).unwrap();
     let yaml = multi::write_document_yaml(&doc).unwrap();
-    let wire: Value = yaml_serde::from_str(&yaml).unwrap();
+    let wire = canonical_wire(&yaml);
     let outputs = &wire["flow"]["outputs"];
     assert_eq!(
         outputs[1]["value"]["get"]["path"][0],
