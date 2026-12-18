@@ -4,14 +4,21 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import os
 import random
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
+import tempfile
+import time
 import tomllib
+from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
 
@@ -20,6 +27,12 @@ FUZZ_DIR = Path(__file__).resolve().parents[1] / "fuzz"
 DEFAULT_SECONDS = 300
 MAX_SECONDS = 900
 RSS_LIMIT_MB = 2048
+WATCHDOG_SLACK = 60
+TERM_GRACE = 15
+PR_SET_CHILD_SUBREAPER = 36  # Linux <sys/prctl.h>
+ENCRYPTED_ARCHIVE = "evidence.tar.gz.enc"
+ARTIFACT_PREFIXES = ("crash-", "timeout-", "oom-", "leak-", "slow-unit-")
+KEY_HINT = "Set the FUZZ_ARTIFACT_PUBLIC_KEY Actions variable to a PEM RSA X.509 certificate."
 
 
 class Target(NamedTuple):
@@ -112,99 +125,246 @@ def artifact_files(target: str) -> dict[Path, int]:
     return {
         path: path.stat().st_mtime_ns
         for path in directory.glob("*")
-        if path.name.startswith(("crash-", "timeout-", "oom-", "leak-", "slow-unit-"))
+        if path.name.startswith(ARTIFACT_PREFIXES)
         and not path.is_symlink() and path.is_file()
     }
 
 
-def classify_failure(files: list[str], log: str, status: int) -> str:
-    log = log.lower()
-    if status == 124 or "libfuzzer: timeout" in log or any(
-        name.startswith("timeout-") for name in files
-    ):
+def classify_failure(files: list[str], log: str, *, watchdog_triggered: bool) -> str:
+    """Use explicit evidence first. Raw input dumps can contain diagnostic keywords."""
+    if watchdog_triggered or any(name.startswith("timeout-") for name in files):
         return "timeout"
-    if any(name.startswith("oom-") for name in files) or any(
-        marker in log for marker in (
-            "out-of-memory", "out of memory", "memory allocation of", "rss limit exceeded",
-        )
-    ):
+    if any(name.startswith("oom-") for name in files):
         return "oom"
-    if "panicked at" in log or "assertion failed" in log or "invariant violation" in log:
+    if any(name.startswith("leak-") for name in files):
+        return "crash"
+
+    crash = any(name.startswith("crash-") for name in files)
+    if not crash and re.search(
+        r"^(?:error: (?:could not compile|failed to run custom build command|"
+        r"the compiler unexpectedly panicked)|thread 'rustc\b)", log, re.MULTILINE,
+    ):
+        return "unknown"
+    diagnostic = r"^(?:==\d+== *)?(?:ERROR|SUMMARY): "
+    if not crash:
+        if re.search(diagnostic + r"libFuzzer: timeout\b", log, re.MULTILINE):
+            return "timeout"
+        if re.search(
+            diagnostic + r"(?:libFuzzer|AddressSanitizer): out-of-memory\b"
+            r"|^memory allocation of \d+ bytes failed$", log, re.MULTILINE,
+        ):
+            return "oom"
+    if re.search(r"^thread '(?!rustc\b)[^'\n]+' (?:\(\d+\) )?panicked at ", log, re.MULTILINE):
         return "invariant"
-    if files or "deadly signal" in log or "error: addresssanitizer" in log:
+    if crash or re.search(
+        diagnostic + r"(?:libFuzzer: (?:deadly signal|fuzz target exited)|"
+        r"(?:Address|UndefinedBehavior|Leak)Sanitizer:)"
+        r"|^AddressSanitizer:DEADLYSIGNAL$|^\S+:\d+:\d+: runtime error: ",
+        log, re.MULTILINE,
+    ):
         return "crash"
     return "unknown"
 
 
-def collect_inputs(target: str, before: dict[Path, int], output: Path) -> list[str]:
-    """Stage only inputs written by this invocation, including overwritten files."""
-    files = []
-    for path, modified in artifact_files(target).items():
-        if before.get(path) != modified:
+class RunResult(NamedTuple):
+    returncode: int
+    watchdog_signal: str | None
+
+    @property
+    def exit_code(self) -> int:
+        if self.watchdog_signal:
+            return 137 if self.watchdog_signal == "SIGKILL" else 124
+        return self.returncode if self.returncode >= 0 else 128 - self.returncode
+
+
+def wait_for_group(process: subprocess.Popen, timeout: float) -> None:
+    """Wait for the leader, then reap any descendants adopted on Linux."""
+    deadline = time.monotonic() + timeout
+    process.wait(timeout=timeout)
+    while True:
+        try:
+            pid, _ = os.waitpid(-process.pid, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not pid:
+            if time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            time.sleep(0.01)
+
+
+def run_with_watchdog(
+    command: list[str], log_path: Path, timeout: float, grace: float,
+) -> RunResult:
+    # Adopt orphaned fuzzers if Cargo exits first. This CLI runs one campaign
+    # and only waits on its own group.
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "unable to supervise fuzz descendants")
+    last_signal = None
+    with log_path.open("wb") as log_file, subprocess.Popen(
+        command, cwd=FUZZ_DIR, stdin=subprocess.DEVNULL, stdout=log_file,
+        stderr=subprocess.STDOUT, start_new_session=True,
+    ) as process:
+        try:
+            wait_for_group(process, timeout)
+        except subprocess.TimeoutExpired:
+            last_signal = "SIGTERM"
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+            try:
+                wait_for_group(process, grace)
+            except subprocess.TimeoutExpired:
+                last_signal = "SIGKILL"
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                wait_for_group(process, 5)
+    return RunResult(process.returncode, last_signal)
+
+
+def tool_versions(toolchain: str) -> dict:
+    errors = {}
+
+    def probe(field: str, *command: str) -> str | None:
+        try:
+            return subprocess.check_output(
+                command, cwd=FUZZ_DIR, stderr=subprocess.DEVNULL, text=True, timeout=10,
+            ).strip()
+        except subprocess.CalledProcessError as error:
+            errors[field] = f"exit {error.returncode}"
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
+            errors[field] = type(error).__name__
+        return None
+
+    return {
+        "commit_sha": os.environ.get("GITHUB_SHA") or probe("commit_sha", "git", "rev-parse", "HEAD"),
+        "toolchain": toolchain,
+        "rustc_version": probe("rustc_version", "rustc", f"+{toolchain}", "-vV"),
+        "cargo_fuzz_version": probe("cargo_fuzz_version", "cargo", f"+{toolchain}", "fuzz", "--version"),
+        "expected_cargo_fuzz_version": os.environ.get("CARGO_FUZZ_VERSION", "0.13.2"),
+        "version_errors": errors,
+    }
+
+
+def encrypt_evidence(key: str, files: dict[str, Path], private: Path, output: Path) -> None:
+    """Only a completed CMS envelope may cross into the upload directory."""
+    certificate = private / "recipient.pem"
+    certificate.write_text(key, encoding="utf-8")
+    archive = private / "evidence.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        for name, path in files.items():
+            bundle.add(path, arcname=name, recursive=False)
+    encrypted = private / ENCRYPTED_ARCHIVE
+    subprocess.run(
+        ["openssl", "cms", "-encrypt", "-binary", "-aes-256-gcm", "-outform", "DER",
+         "-recip", certificate, "-keyopt", "rsa_padding_mode:oaep", "-keyopt", "rsa_oaep_md:sha256",
+         "-in", archive, "-out", encrypted],
+        check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=30,
+    )
+    encrypted.replace(output / ENCRYPTED_ARCHIVE)
+
+
+def stage_evidence(
+    ci: bool, inputs: list[Path], private: Path, output: Path,
+) -> tuple[str, list[str], str]:
+    log = private / "fuzz.log"
+    if not ci:
+        for path in [log, *inputs]:
             shutil.copyfile(path, output / path.name)
-            files.append(path.name)
-    return sorted(files)
+        return "local", [path.name for path in inputs], "Private local files only."
+
+    key = os.environ.get("FUZZ_ARTIFACT_PUBLIC_KEY", "").strip()
+    if not key:
+        return "metadata_only", [], KEY_HINT
+    # Never expose untrusted filenames in public metadata or in shell commands.
+    files = {}
+    for n, path in enumerate(inputs, 1):
+        prefix = next(prefix for prefix in ARTIFACT_PREFIXES if path.name.startswith(prefix))
+        files[f"{prefix}{n}"] = path
+    try:
+        encrypt_evidence(key, {"fuzz.log": log, **files}, private, output)
+    except (OSError, subprocess.SubprocessError, tarfile.TarError):
+        return "metadata_only", [], "Encryption failed. " + KEY_HINT
+    return "encrypted", list(files), f"Decrypt {ENCRYPTED_ARCHIVE} locally."
 
 
-def run_target(target: str, seconds: int, toolchain: str) -> int:
+def run_target(
+    target: str, seconds: int, toolchain: str, *, ci: bool, seed: int,
+    watchdog_seconds: float, grace_seconds: float,
+) -> int:
     limits = budgets(target, seconds)
-    seed = random.randrange(1, 2**32)
     command = fuzz_command(target, toolchain, limits, seed)
     output = FUZZ_DIR / "target/fuzz-ci" / target
-    output.mkdir(parents=True, exist_ok=True)
+    if output.resolve() != output:
+        raise ValueError("refusing to clean a symlinked fuzz staging path")
+    if output.exists():
+        shutil.rmtree(output)
+    output.mkdir(parents=True, mode=0o700)
     (FUZZ_DIR / "target/corpus" / target).mkdir(parents=True, exist_ok=True)
+    versions = tool_versions(toolchain)
     before = artifact_files(target)
     print(f"+ cd fuzz && {shlex.join(command)}", flush=True)
-    # cargo-fuzz can dump the input to stderr. Keep raw output in the artifact.
-    # The Linux watchdog leaves time to upload even if libFuzzer itself hangs.
-    watchdog = ["timeout", "--kill-after=15s", f"{seconds + 60}s"]
-    log_path = output / "fuzz.log"
-    with log_path.open("wb") as log_file:
-        result = subprocess.run(
-            [*watchdog, *command], cwd=FUZZ_DIR, stdout=log_file, stderr=subprocess.STDOUT,
-        )
-    log = log_path.read_text(encoding="utf-8", errors="replace")
-    if result.returncode == 0:
-        for line in log.splitlines():
-            if line.startswith(("INFO: seed corpus:", "Dictionary:", "Done ")):
-                print(line)
-        return 0
+    # Never put CI plaintext or partial ciphertext under the upload path.
+    with tempfile.TemporaryDirectory(dir=FUZZ_DIR / "target") as temporary:
+        private = Path(temporary)
+        log_path = private / "fuzz.log"
+        result = run_with_watchdog(command, log_path, watchdog_seconds, grace_seconds)
+        log = log_path.read_text(encoding="utf-8", errors="replace")
+        if result.exit_code == 0:
+            for match in re.finditer(
+                r"^(?:INFO: seed corpus: files: \d+|Dictionary: \d+ entries|"
+                r"Done \d+ runs in \d+ second\(s\))",
+                log, re.MULTILINE,
+            ):
+                print(match.group())
+            return 0
 
-    # Convert a signal from subprocess to the corresponding shell exit status.
-    status = result.returncode if result.returncode > 0 else 128 - result.returncode
-    files = collect_inputs(target, before, output)
-    category = classify_failure(files, log, status)
+        inputs = sorted(
+            path for path, modified in artifact_files(target).items() if before.get(path) != modified
+        )
+        triggered = result.watchdog_signal is not None
+        category = classify_failure([path.name for path in inputs], log, watchdog_triggered=triggered)
+        mode, files, note = stage_evidence(ci, inputs, private, output)
+
     replay = [
         "cd fuzz && " + shlex.join(fuzz_command(target, toolchain, limits, seed, name))
-        for name in files
+        for name in files if not name.startswith("slow-unit-")
     ]
     if not replay:
-        replay.append(f"cd fuzz && mkdir -p target/corpus/{target} && {shlex.join(command)}")
-
-    def read_version(*args: str) -> str:
-        return subprocess.check_output(args, cwd=FUZZ_DIR, text=True).strip()
+        # Reuse this supervisor, with the expensive first build outside its timer.
+        build = ["cargo", f"+{toolchain}", "fuzz", "build", "--fuzz-dir", ".", target]
+        rerun = [
+            "python3", "../scripts/fuzz_ci.py", "run", f"--target={target}", f"--seconds={seconds}",
+            f"--toolchain={toolchain}", f"--seed={seed}", f"--watchdog-seconds={watchdog_seconds}",
+            f"--grace-seconds={grace_seconds}",
+        ]
+        replay.append(f"cd fuzz && {shlex.join(build)} && {shlex.join(rerun)}")
 
     metadata = {
         "target": target,
-        "commit_sha": os.environ.get("GITHUB_SHA") or read_version("git", "rev-parse", "HEAD"),
-        "toolchain": toolchain,
-        "rustc_version": read_version("rustc", f"+{toolchain}", "-vV"),
-        "cargo_fuzz_version": read_version("cargo", f"+{toolchain}", "fuzz", "--version"),
+        **versions,
         "working_directory": "fuzz",
         "command": command,
-        "watchdog": watchdog,
+        "watchdog": {"timeout_seconds": watchdog_seconds, "grace_seconds": grace_seconds},
+        "watchdog_triggered": triggered,
+        "watchdog_signal": result.watchdog_signal,
+        "process_returncode": result.returncode,
         "seed": seed,
         "budgets": limits,
-        "exit_code": status,
+        "exit_code": result.exit_code,
         "failure_category": category,
+        "evidence_mode": mode,
+        "evidence_note": note,
         "artifacts": files,
         "reproduction_commands": replay,
     }
     (output / "reproduction.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
     )
-    print(f"{target} failed ({category}), see {output}", file=sys.stderr)
-    return status
+    summary = f"{target} failed ({category}) with exit code {result.exit_code}. Mode {mode}. {note}"
+    (output / "summary.txt").write_text(summary + "\n", encoding="utf-8")
+    print(summary, file=sys.stderr)
+    return result.exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -215,6 +375,10 @@ def main(argv: list[str] | None = None) -> int:
     run = commands.add_parser("run", help="run one prebuilt target on Linux")
     run.add_argument("--target", required=True)
     run.add_argument("--toolchain", required=True)
+    run.add_argument("--ci", action="store_true", help="stage only metadata and optional ciphertext")
+    run.add_argument("--seed", type=int, help="replay a specific nonzero libFuzzer seed")
+    run.add_argument("--watchdog-seconds", type=float, help="shorten the outer deadline")
+    run.add_argument("--grace-seconds", type=float, default=TERM_GRACE, help="shorten TERM grace")
     for command in (matrix, run):
         command.add_argument("--seconds", type=bounded_seconds, default=DEFAULT_SECONDS)
     args = parser.parse_args(argv)
@@ -230,7 +394,22 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "matrix":
             print(json.dumps({"target": selected, "seconds": [args.seconds]}))
             return 0
-        return run_target(args.target, args.seconds, args.toolchain)
+        if not sys.platform.startswith("linux"):
+            parser.error("the process group watchdog requires Linux")
+        seed = args.seed if args.seed is not None else random.randrange(1, 2**32)
+        if not 1 <= seed < 2**32:
+            parser.error("seed must be a nonzero unsigned 32-bit integer")
+        deadline = args.seconds + WATCHDOG_SLACK
+        if args.watchdog_seconds is not None:
+            if not 0 < args.watchdog_seconds <= deadline:
+                parser.error(f"watchdog seconds must be positive and at most {deadline}")
+            deadline = args.watchdog_seconds
+        if not 0 < args.grace_seconds <= TERM_GRACE:
+            parser.error(f"grace seconds must be positive and at most {TERM_GRACE}")
+        return run_target(
+            args.target, args.seconds, args.toolchain, seed=seed, watchdog_seconds=deadline,
+            grace_seconds=args.grace_seconds, ci=args.ci or os.environ.get("GITHUB_ACTIONS") == "true",
+        )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"fuzz error: {error}", file=sys.stderr)
         return 1

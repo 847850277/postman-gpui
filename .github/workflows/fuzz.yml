@@ -39,7 +39,7 @@ jobs:
           python-version: "3.12"
 
       - name: Test fuzz tooling offline
-        run: python -m unittest discover -s scripts/tests -p test_fuzz_ci.py -v
+        run: python -m unittest discover -s scripts/tests -p fuzz_ci_checks.py -v
 
       - name: Validate budgets and discover targets
         id: targets
@@ -90,15 +90,20 @@ jobs:
         id: run
         env:
           FUZZ_SECONDS: ${{ matrix.seconds }}
+          FUZZ_ARTIFACT_PUBLIC_KEY: ${{ vars.FUZZ_ARTIFACT_PUBLIC_KEY }}
         run: >-
-          python ../scripts/fuzz_ci.py run --target="$TARGET" --seconds="$FUZZ_SECONDS"
+          python ../scripts/fuzz_ci.py run --ci --target="$TARGET" --seconds="$FUZZ_SECONDS"
           --toolchain "$FUZZ_TOOLCHAIN"
 
-      - name: Upload failing inputs and reproduction details
+      - name: Upload sanitized reproduction details and optional encrypted evidence
         if: failure() && steps.run.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
-          path: fuzz/target/fuzz-ci/${{ matrix.target }}/
+          # Never upload the raw artifact directory, logs or a directory glob.
+          path: |
+            fuzz/target/fuzz-ci/${{ matrix.target }}/reproduction.json
+            fuzz/target/fuzz-ci/${{ matrix.target }}/summary.txt
+            fuzz/target/fuzz-ci/${{ matrix.target }}/evidence.tar.gz.enc
           retention-days: 14
           if-no-files-found: error

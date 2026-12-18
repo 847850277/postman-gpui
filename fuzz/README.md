@@ -58,23 +58,95 @@ Time limits below are in seconds and input lengths are in bytes.
 | `http_text` | 300 | 4096 | 5 | 2048 | — |
 | `json_path` | 300 | 4096 | 5 | 2048 | — |
 
-A failing job stays red while the rest of the matrix finishes. Its
-`fuzz-<target>-<run_attempt>` artifact is retained for 14 days. It contains
-new failure inputs from `fuzz/artifacts/<target>/`, the raw `fuzz.log` and
-`reproduction.json` with the commit SHA, tool versions, command, random seed,
-budgets, exit code, failure category and replay commands. If the process died
-before writing an input, the command repeats the bounded run with the same
-seed. Treat inputs and logs as unreviewed data. Keep them out of public
-reports until reviewed and sanitized.
+A failing job stays red while the rest of the matrix finishes. After a
+campaign fails, CI uploads `fuzz-<target>-<run_attempt>` for 14 days.
+Anyone signed in with read access to this public repository can download
+the artifact. Its public files are a short `summary.txt` and
+`reproduction.json` with the revision, tool versions, command, seed, budgets,
+exit status, watchdog details, failure category and reproduction commands.
+If version detection fails, check `version_errors`, `toolchain` and
+`expected_cargo_fuzz_version` against the workflow at that revision.
 
-Preview the matrix and exercise the controlled failure fixture offline with
-Python 3.11+ on Linux. These checks need no Rust toolchain.
+Preview the matrix and run the offline checks on Linux with Python 3.11+
+and OpenSSL 3. The checks create a disposable encryption key and use simulated
+Rust tools. They run separately from release tests.
 
 ```sh
 python3 scripts/fuzz_ci.py matrix
 python3 scripts/fuzz_ci.py matrix --target smoke --seconds 30
-python3 -m unittest discover -s scripts/tests -p test_fuzz_ci.py -v
+python3 -m unittest discover -s scripts/tests -p fuzz_ci_checks.py -v
 ```
+
+### Protecting failure evidence
+
+No key is needed to start a campaign. Check `evidence_mode` before replaying.
+
+- `metadata_only` is the CI default. Without a certificate, or if encryption
+  fails, CI uploads only the two public files. `evidence_note` explains why.
+  Use the seeded campaign command to try to regenerate the failure locally.
+  Timing, scheduling and the starting corpus can affect reproduction.
+- `encrypted` adds `evidence.tar.gz.enc`. It contains the complete `fuzz.log`
+  and only new or overwritten inputs from this invocation. CI assigns names
+  such as `crash-1` inside the archive so raw filenames stay private.
+- `local` keeps plaintext in `fuzz/target/fuzz-ci/<target>/`. This directory
+  is cleared on each run of that target. Save any evidence you need first.
+  The helper leaves the original `fuzz/artifacts/<target>/` files intact.
+  Pass `--ci` to exercise the public artifact policy locally. GitHub Actions
+  always uses that policy.
+
+For a local 30-second run on Linux, install the pinned tools from the
+[playbook](#crash-to-regression-test-playbook), then run from the repository root.
+
+```sh
+(
+  cd fuzz &&
+  cargo +nightly-2026-10-01 fuzz build --fuzz-dir . smoke &&
+  python3 ../scripts/fuzz_ci.py run --target smoke --seconds 30 --toolchain nightly-2026-10-01
+)
+```
+
+To enable encrypted evidence, generate an RSA key and a self-signed X.509
+certificate on a maintainer machine in a private directory outside the
+checkout. Choose a strong passphrase when prompted.
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -days 365 -subj '/CN=Fuzz evidence' \
+  -keyout maintainer.key -out recipient.pem
+openssl x509 -in recipient.pem -noout -fingerprint -sha256
+```
+
+Verify the fingerprint with the intended recipient. Set the repository
+Actions **variable** `FUZZ_ARTIFACT_PUBLIC_KEY` to the full multiline
+contents of `recipient.pem`, including the certificate delimiters. Keep
+`maintainer.key` and its passphrase off GitHub and the runners. Preserve old
+keys until their artifacts expire. OpenSSL CMS uses AES-256-GCM for the
+archive and RSA-OAEP with SHA-256 for its key.
+
+After downloading and unzipping the artifact, decrypt in a fresh private
+directory. Set the two paths to your own certificate and private key.
+
+```sh
+umask 077
+openssl cms -decrypt -binary -inform DER -in evidence.tar.gz.enc \
+  -recip /private/recipient.pem -inkey /private/maintainer.key \
+  -out evidence.tar.gz && tar -tvzf evidence.tar.gz
+```
+
+Only extract after successful decryption. Inspect the listing for unexpected
+paths, links or file types. For example, from a clean checkout of the recorded
+revision, substitute the actual target and archive path.
+
+```sh
+target=smoke
+mkdir -p "fuzz/artifacts/$target"
+tar -xzf /private/evidence.tar.gz -C "fuzz/artifacts/$target" --keep-old-files
+```
+
+Treat inputs and logs as untrusted. Logs can include the input as text, hex
+or Base64. Share potential security findings privately with maintainers
+through an agreed confidential channel. Coordinate the fix and disclosure
+before posting any sanitized reproducer or regression test publicly.
 
 ## Expression targets
 
@@ -323,12 +395,18 @@ cargo test --locked -p <crate> --test <regression-test>
 ```
 
 1. **Identify the finding.** Download the failed job's artifact. Read
-   `target` and `commit_sha` in `reproduction.json`. Use a clean checkout of
-   that revision and extract the files into `fuzz/artifacts/<target>/`.
+   `target`, `commit_sha` and `evidence_mode` in `reproduction.json`. Use a
+   clean checkout of that revision. For encrypted evidence, follow
+   [the decryption instructions](#protecting-failure-evidence) and extract
+   the inputs into `fuzz/artifacts/<target>/`.
 2. **Reproduce it.** Install the recorded Rust toolchain and cargo-fuzz
    version. Review and run the matching `reproduction_commands` entry from
-   the repository root in a subshell. Compare the panic location, assertion
-   or sanitizer report with `fuzz.log`. For the current CI pins, install with
+   the repository root in a subshell. If there is no confirmed input,
+   the command builds the target first and then starts the timed Python
+   runner with the recorded seed. A `slow-unit-*` file is a timing sample
+   and may be unrelated to the failure. Compare the panic location, assertion
+   or sanitizer report with `fuzz.log` when available. For the current CI pins,
+   install with
 
    ```sh
    rustup toolchain install nightly-2026-10-01 --profile minimal
@@ -376,8 +454,13 @@ cargo test --locked -p <crate> --test <regression-test>
 - **Timeout.** Reaching `-max_total_time` normally ends a successful run.
   Replay a `timeout-*` input alone under the recorded `-timeout` on an idle
   machine. Repeat with a modestly higher limit to distinguish slow progress
-  from a hang. Exit 124 can also mean the CI watchdog stopped the process
-  60 seconds after its overall budget. Inspect the last progress lines.
+  from a hang. On Linux the outer watchdog sends SIGTERM to the process
+  group 60 seconds after the campaign budget, then SIGKILL if any member
+  remains after 15 more seconds. Check `watchdog_triggered` and
+  `watchdog_signal`. These interventions return 124 and 137 respectively.
+  `process_returncode` records the leader's actual result, which can differ
+  if only a descendant needed SIGKILL. An external 137 alone cannot identify
+  a timeout or OOM.
 - **Out of memory.** Replay `oom-*` in a fresh process with the same
   `-rss_limit_mb` and sanitizer. Compare peak RSS for one input and a
   seeded run after building. Check whether a single expansion or growth
