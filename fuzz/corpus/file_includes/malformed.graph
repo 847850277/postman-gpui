@@ -1,0 +1,7 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: part.yml
+flow: {name: malformed}
+--- file part.yml
+flow: [

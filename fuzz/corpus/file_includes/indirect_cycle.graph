@@ -1,0 +1,9 @@
+a.yml
+--- file a.yml
+schema_version: 2
+includes: b.yml
+flow: {name: cycle}
+--- file b.yml
+flow: {steps: [{include: c.yml, prefix: sub}]}
+--- file c.yml
+includes: a.yml

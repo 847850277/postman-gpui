@@ -1,0 +1,11 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [{path: part.yml, prefix: p}, later.yml]
+flow: {name: conflict}
+--- file part.yml
+flow:
+  steps: [{id: local, kind: iteration_outcome}]
+  outputs: [{name: n, value: {calc: local.failure_count}}]
+--- file later.yml
+flow: {inputs: [{name: p_local.failure_count}]}

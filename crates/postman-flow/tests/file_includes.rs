@@ -47,6 +47,66 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn virtual_snapshot_and_workspace_compose_the_same_example() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/includes");
+    let workspace = FileLoader::new(&root).unwrap();
+    let names = [
+        "entry.flow.yml",
+        "a.yml",
+        "b.yml",
+        "common.yml",
+        "steps.yml",
+    ];
+    let files = names
+        .into_iter()
+        .map(|name| (name.to_owned(), workspace.read(name).unwrap()))
+        .collect();
+    let memory = FileLoader::from_memory(files);
+    let merged = memory.load("entry.flow.yml").unwrap();
+    assert_eq!(merged.yaml, workspace.load("entry.flow.yml").unwrap().yaml);
+    assert_eq!(compile(&merged).step_count(), 4);
+    assert!(FileLoader::from_memory(Default::default())
+        .read("Cargo.toml")
+        .is_err());
+}
+
+#[test]
+fn virtual_paths_are_validated_even_when_the_exact_key_exists() {
+    for name in [
+        "",
+        ".",
+        "/part.yml",
+        "./part.yml",
+        "../part.yml",
+        "sub/../part.yml",
+        "sub/./part.yml",
+        "sub//part.yml",
+        "part.yml/",
+        "C:/part.yml",
+        "C:part.yml",
+        "sub\\part.yml",
+        "sub/\0part.yml",
+    ] {
+        let loader = FileLoader::from_memory([(name.into(), "{}".into())].into());
+        let reason = loader.read(name).unwrap_err();
+        assert!(reason.starts_with("path must"), "{name:?}: {reason}");
+        let error = loader.load(name).err().unwrap().diagnostics().remove(0);
+        assert_eq!(error.code, "IncludeRead");
+        assert_eq!(error.message, reason);
+
+        let source = json!({"schema_version":2,"includes":name}).to_string();
+        let problem = loader.merge(&source, "entry.yml").err().unwrap();
+        let diagnostic = &problem.diagnostics()[0];
+        if name.ends_with(".yml") {
+            assert_eq!(diagnostic.code, "IncludeRead", "{name:?}");
+            assert_eq!(diagnostic.message, reason);
+        } else {
+            assert_eq!(diagnostic.code, "IncludePath", "{name:?}");
+        }
+    }
+}
+
+#[test]
 fn included_get_paths_are_checked_before_merge_can_round_numeric_scalars() {
     let dir = tempfile::tempdir().unwrap();
     write(

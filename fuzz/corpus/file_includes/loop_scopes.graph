@@ -1,0 +1,32 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [{path: loops.yml, prefix: parent}]
+flow: {name: loops}
+--- file loops.yml
+flow:
+  steps:
+    - id: each
+      kind: for_each
+      as: local.failure_count
+      items: {literal: [0]}
+      max_iterations: 1
+      steps:
+        - {id: before, kind: iteration_outcome}
+        - {include: part.yml, prefix: row}
+        - {id: after, kind: iteration_outcome}
+      exports: [{name: counts, collect: {step: row_local, name: failure_count}}]
+    - id: poll
+      kind: repeat_until
+      interval_ms: 1
+      timeout_ms: 20
+      max_iterations: 1
+      steps: [{include: part.yml, prefix: poll}]
+      carry: [{name: local.failure_count, initial: {literal: 0}, from: {step: poll_local, output: failure_count}}]
+      until: {eq: [{calc: local.failure_count}, {literal: 0}]}
+    - {include: part.yml, prefix: outside}
+--- file part.yml
+flow:
+  steps:
+    - {id: local, kind: iteration_outcome}
+    - {id: check, kind: iteration_outcome, when: {eq: [{calc: local.failure_count}, {literal: 0}]}}

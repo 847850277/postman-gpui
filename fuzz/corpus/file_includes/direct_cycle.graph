@@ -1,0 +1,5 @@
+a.yml
+--- file a.yml
+schema_version: 2
+includes: a.yml
+flow: {name: self}

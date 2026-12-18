@@ -33,6 +33,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "file_includes"
+path = "fuzz_targets/file_includes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "calc"
 path = "fuzz_targets/calc.rs"
 test = false

@@ -1,0 +1,9 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [{path: part.yml, prefix: p}]
+flow: {name: layout}
+--- file part.yml
+flow: {steps: [{id: local, kind: iteration_outcome}]}
+editor:
+  nodes: {local: {x: 1, y: 2}, p_local: {x: 3, y: 4}}

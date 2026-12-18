@@ -1,0 +1,9 @@
+entry.yml
+--- file entry.yml
+schema_version: 2
+includes: [{path: first.yml, prefix: p}, {path: second.yml, prefix: p}]
+flow: {name: duplicate}
+--- file first.yml
+flow: {steps: [{id: local, kind: iteration_outcome}]}
+--- file second.yml
+flow: {steps: [{id: local, kind: iteration_outcome}]}

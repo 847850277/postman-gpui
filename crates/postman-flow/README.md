@@ -10,6 +10,10 @@ Use `merged.diagnostics(&problem)` to map compiler fields back to their source f
 No import syntax or file reads reach the runtime. Single files without imports retain
 their original source bytes.
 
+For an in-memory workspace, pass a `BTreeMap<String, String>` of relative paths
+and UTF-8 sources to `files::FileLoader::from_memory(files)`. It applies the same
+path checks and composition limits. Missing names never fall back to disk.
+
 ```yaml
 # entry.flow.yml (all paths below are relative to the workspace root)
 schema_version: 2

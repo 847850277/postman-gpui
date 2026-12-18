@@ -1,0 +1,34 @@
+entry.flow.yml
+--- file a.yml
+includes: common.yml
+flow:
+  steps:
+    - {id: first, kind: iteration_outcome}
+
+--- file b.yml
+includes: common.yml
+flow:
+  steps:
+    - {id: second, kind: iteration_outcome}
+
+--- file common.yml
+flow:
+  inputs:
+    - {name: label, default: example}
+
+--- file entry.flow.yml
+schema_version: 2
+includes: [common.yml, a.yml, b.yml]
+flow:
+  name: composed
+  steps:
+    - include: steps.yml
+    - include: steps.yml
+      prefix: again
+  outputs:
+    - {name: label, value: {input: label}}
+
+--- file steps.yml
+flow:
+  steps:
+    - {id: state, kind: iteration_outcome}
