@@ -71,6 +71,7 @@ pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
             // Serialize through JSON so enum variants are maps, never YAML tags.
             let mut wire =
                 serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
+            yaml::check_output_depth(&wire, 0)?;
             wire.sort_all_objects();
             #[derive(Serialize)]
             struct Canonical {

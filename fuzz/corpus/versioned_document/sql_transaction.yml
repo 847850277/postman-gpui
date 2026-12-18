@@ -1,0 +1,16 @@
+schema_version: 2
+datasources: {db: {dialect: sqlite, sensitive: true}}
+flow:
+  name: Read inside a transaction
+  steps:
+    - {id: begin, kind: sql_transaction, datasource: db, dialect: sqlite, transaction: tx, action: begin}
+    - id: read
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      transaction: tx
+      sql: 'SELECT :n AS n'
+      params: {n: {literal: 5}}
+      assertions: [{actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}]
+      exports: {n: {projection: {kind: cell, row: 0, column: n}}}
+    - {id: commit, kind: sql_transaction, datasource: db, dialect: sqlite, transaction: tx, action: commit}

@@ -1,0 +1,6 @@
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Read-only datasource
+  steps:
+    - {id: denied, kind: sql, datasource: db, dialect: sqlite, mode: write, sql: 'DELETE FROM sample WHERE id = 1'}

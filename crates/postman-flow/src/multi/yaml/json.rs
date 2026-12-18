@@ -1,6 +1,6 @@
 //! Native JSON string decoding, with bounded, duplicate-rejecting collections.
 //! Numeric expression operands are normalized separately from the original text.
-use super::{get_paths, too_deep, FlowProblem, Location, Value, LIMIT};
+use super::{get_paths, too_deep, FlowProblem, Location, Value, LIMIT, MAX_DEPTH};
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
 use std::{cell::Cell, fmt};
@@ -87,7 +87,7 @@ impl<'de> DeserializeSeed<'de> for Read<'_> {
     type Value = Value;
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
-        if self.depth > 96 {
+        if self.depth > MAX_DEPTH {
             return Err(D::Error::custom("NestingLimit"));
         }
         self.charge(1)?;

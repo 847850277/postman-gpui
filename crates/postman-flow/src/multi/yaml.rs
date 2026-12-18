@@ -6,6 +6,7 @@ use serde_json::Value;
 use yaml_serde::Value as Yaml;
 
 pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
+const MAX_DEPTH: usize = 96;
 
 pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     read_fragment(source, 2)
@@ -64,6 +65,21 @@ fn too_deep(at: &Location) -> super::FlowDiagnostic {
         "Reduce nested collections or expressions.",
     )
 }
+
+// Lossless typed defaults can have more layers than their source literals.
+// Check the expanded tree before passing it to the recursive YAML writer.
+pub(super) fn check_output_depth(value: &Value, depth: usize) -> Result<(), FlowProblem> {
+    if depth > MAX_DEPTH {
+        return Err(too_deep(&Location::at("$")).into());
+    }
+    let child = |v| check_output_depth(v, depth + 1);
+    match value {
+        Value::Array(items) => items.iter().try_for_each(child),
+        Value::Object(fields) => fields.values().try_for_each(child),
+        _ => Ok(()),
+    }
+}
+
 fn tag_error(at: &Location) -> super::FlowDiagnostic {
     at.error(
         "YamlTag",
@@ -72,7 +88,7 @@ fn tag_error(at: &Location) -> super::FlowDiagnostic {
     )
 }
 fn json(node: Yaml, depth: usize, at: &Location) -> Result<Value, FlowProblem> {
-    if depth > 96 {
+    if depth > MAX_DEPTH {
         return Err(too_deep(at).into());
     }
     Ok(match node {

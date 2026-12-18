@@ -290,6 +290,30 @@ fn all_reference_flows_round_trip_in_the_combined_schema() {
     }
 }
 
+#[test]
+fn canonical_yaml_respects_nesting_after_typed_default_expansion() {
+    // The integer needs a lossless typed encoding. Each enclosing array
+    // then occupies three levels in the saved document.
+    let save = |levels| {
+        let source = format!(
+            r#"schema_version: 2
+flow:
+  name: nested
+  inputs:
+    - name: data
+      default: {}9007199254740993{}
+  steps: [{{id: state, kind: iteration_outcome}}]
+"#,
+            "[".repeat(levels),
+            "]".repeat(levels)
+        );
+        multi::write_document_yaml(&multi::parse_document(&source).unwrap())
+    };
+    let yaml = save(29).unwrap();
+    multi::parse_document(&yaml).expect("canonical YAML must remain readable");
+    assert_eq!(save(30).unwrap_err().diagnostics()[0].code, "NestingLimit");
+}
+
 fn diagnostic(src: &str, domains: DomainSet) -> FlowDiagnostic {
     let problem = multi::parse_document(src)
         .and_then(|d| {

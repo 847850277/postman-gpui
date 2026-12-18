@@ -12,13 +12,22 @@ cargo-fuzz = true
 [dependencies]
 common-flow = { path = "../crates/common-flow" }
 http-flow = { path = "../crates/http-flow" }
+jsonschema = { version = "0.33", default-features = false }
 libfuzzer-sys = "0.4"
 postman-flow = { path = "../crates/postman-flow", features = ["http", "sql"] }
 serde_json = "1"
+yaml_serde = "0.10.7"
 
 [[bin]]
 name = "smoke"
 path = "fuzz_targets/smoke.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "versioned_document"
+path = "fuzz_targets/versioned_document.rs"
 test = false
 doc = false
 bench = false
