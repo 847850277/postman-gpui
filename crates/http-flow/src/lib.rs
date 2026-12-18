@@ -9,6 +9,61 @@
 //! a caller-supplied HTTP transport and session. Version 1 supports ordered HTTP steps,
 //! conditions, bounded collection iteration and bounded polling; source documents and optional
 //! editor layout remain separate from runtime state.
+//!
+//! ## Check whether a flow passed
+//!
+//! [`execute_flow`] returns a lazy stream. Collecting it runs the flow and can
+//! succeed even when a response fails a check. Read `success` from the final
+//! [`FlowEvent::FlowFinished`] event to tell whether the flow passed.
+//!
+//! This transport returns a fixed status without opening a network connection.
+//!
+//! ```
+//! use futures::{executor::block_on, TryStreamExt};
+//! use http_flow::{
+//!     compile_flow, execute_flow, ApiCatalog, CompileEnvironment, FlowDefinition, FlowEvent,
+//!     FlowSessionEnvironment, HttpRequestTemplate, HttpStepDefinition, ResponseCheck, TextTemplate,
+//! };
+//! use postman_http::{
+//!     request::{HttpMethod, Request, RequestOptions},
+//!     HttpError, HttpResponse, HttpTransport,
+//! };
+//!
+//! struct FixedStatus(u16);
+//!
+//! impl HttpTransport for FixedStatus {
+//!     async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+//!         Ok(HttpResponse::new(self.0, vec![], String::new()))
+//!     }
+//! }
+//!
+//! fn main() {
+//!     let mut flow = FlowDefinition::new("Health check");
+//!     let request = HttpRequestTemplate::new(
+//!         HttpMethod::GET,
+//!         TextTemplate::literal("https://example.test/health"),
+//!     );
+//!     flow.steps.push(
+//!         HttpStepDefinition::new("health", "Check service health", request)
+//!             .check(ResponseCheck::StatusEquals(200)),
+//!     );
+//!     let plan = compile_flow(&flow, &ApiCatalog::new(), &CompileEnvironment::default()).unwrap();
+//!
+//!     for (status, expected) in [(200, true), (503, false)] {
+//!         let stream = execute_flow(
+//!             plan.clone(),
+//!             FixedStatus(status),
+//!             FlowSessionEnvironment::default(),
+//!         )
+//!         .unwrap();
+//!         let events = block_on(stream.try_collect::<Vec<_>>()).unwrap();
+//!         let Some(FlowEvent::FlowFinished { success, .. }) = events.last() else {
+//!             panic!("expected a final FlowFinished event");
+//!         };
+//!         assert_eq!(*success, expected, "HTTP {status}");
+//!     }
+//! }
+//! ```
 
 pub mod calc;
 mod catalog;
