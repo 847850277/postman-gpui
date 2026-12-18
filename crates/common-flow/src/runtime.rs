@@ -441,6 +441,28 @@ impl Bindings {
         a.sensitive || a.references.iter().any(|r| self.sensitive(r))
     }
 }
+
+/// Protect echoes of sensitive sibling values in an offline output snapshot.
+/// Apply profile, binding and export sensitivity before calling this helper.
+/// The live runner also remembers secrets from other steps in the same run.
+pub fn protect_output_aliases(outputs: FlowOutputs) -> FlowOutputs {
+    if outputs.values().all(FlowValue::is_sensitive) {
+        return outputs;
+    }
+    let mut redactor = Redactor::default();
+    // An alias can sort before the export that marks its value sensitive.
+    for value in outputs.values() {
+        redactor.remember(value);
+    }
+    if redactor.secrets.is_empty() && !redactor.exhausted {
+        return outputs;
+    }
+    outputs
+        .into_iter()
+        .map(|(name, value)| (name, redactor.protect(value)))
+        .collect()
+}
+
 #[derive(Default)]
 struct Redactor {
     secrets: Vec<String>,
@@ -489,8 +511,30 @@ impl Redactor {
     fn contains(&self, text: &str) -> bool {
         self.exhausted || self.secrets.iter().any(|s| text.contains(s))
     }
+    fn contains_unescaped_text(&self, value: &FlowValue) -> bool {
+        match value.value() {
+            FlowValueKind::String(text) => self.contains(text),
+            FlowValueKind::Array(items) => items.iter().any(|v| self.contains_unescaped_text(v)),
+            FlowValueKind::Object(fields) => fields
+                .iter()
+                .any(|(key, v)| self.contains(key) || self.contains_unescaped_text(v)),
+            _ => false,
+        }
+    }
     fn protect(&self, value: FlowValue) -> FlowValue {
-        let sensitive = self.contains(&value.as_text());
+        if self.exhausted || self.secrets.is_empty() {
+            return value.taint(self.exhausted);
+        }
+        // Keep whole-value matches. JSON escaping can split a secret embedded
+        // in a longer string, so also check the original strings in that case.
+        let sensitive = match value.value() {
+            FlowValueKind::String(text) => self.contains(text),
+            _ => {
+                let text = value.as_text();
+                self.contains(&text)
+                    || (text.contains('\\') && self.contains_unescaped_text(&value))
+            }
+        };
         value.taint(sensitive)
     }
     fn text(&self, text: &str) -> String {
@@ -616,6 +660,10 @@ async fn drive(
                     );
                 }
                 Err(message) => {
+                    // A failed expression has no result value to carry runtime taint.
+                    let private = *sensitive
+                        || (!runner.context.legacy
+                            && runner.context.value_sensitive(&output.value));
                     runner.failure(
                         FailureOrigin::FlowOutput,
                         "$outputs",
@@ -627,7 +675,7 @@ async fn drive(
                                 format!("outputs.{}: {message}", output.name)
                             },
                         ),
-                        *sensitive,
+                        private,
                     );
                     outcome = RunOutcome::Failed;
                 }

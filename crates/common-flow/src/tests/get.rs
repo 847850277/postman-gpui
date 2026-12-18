@@ -300,6 +300,42 @@ async fn get_taints_selected_siblings_empty_paths_and_both_default_branches() {
 }
 
 #[tokio::test]
+async fn output_failure_respects_runtime_sensitivity_and_keeps_public_diagnostics() {
+    let mut flow = definition(vec![echo("copy", ValueReference::input("source"))]);
+    flow.inputs.push(FlowInputSpec::required("source"));
+    output(&mut flow, "label", ValueReference::literal("visible"));
+    output(
+        &mut flow,
+        "last",
+        get(
+            ValueReference::step_output("copy", "value"),
+            vec![key("missing")],
+        ),
+    );
+    assert_eq!(plan(&flow).output_is_sensitive("last"), Some(false));
+    for sensitive in [false, true] {
+        let mut session = environment();
+        let input = FlowValue::from("synthetic");
+        session.inputs.insert(
+            "source".into(),
+            if sensitive { input.sensitive() } else { input },
+        );
+        let (events, report) = run(&flow, session).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert_eq!(report.outputs["label"].inspection(), "visible");
+        assert!(!report.outputs.contains_key("last"));
+        let failure = &report.failures[0];
+        assert_eq!(failure.code, "UnavailableOutput");
+        if sensitive {
+            assert_eq!(failure.message, "[REDACTED]");
+            assert!(!serde_json::to_string(&events).unwrap().contains("missing"));
+        } else {
+            assert!(failure.message.contains("missing"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn get_failure_retains_input_iteration_index_and_field_path() {
     let mut each = each(
         vec![echo(

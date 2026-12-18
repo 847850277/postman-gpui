@@ -3,8 +3,12 @@
 
 mod document;
 mod includes;
+mod sensitive;
+mod sql;
 pub use document::versioned_document;
 pub use includes::file_includes;
+pub use sensitive::sensitive_values;
+pub use sql::sql_policy;
 
 use common_flow::{
     calc::{identifier_spans, DecimalContext, Expression},

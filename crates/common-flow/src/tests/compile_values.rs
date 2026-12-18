@@ -255,6 +255,27 @@ async fn runtime_sensitive_inputs_and_sibling_aliases_are_protected() {
         .contains("hidden-value"));
 }
 #[test]
+fn output_aliases_match_escaped_secrets_inside_nested_text() {
+    for secret in ["synthetic\"quote", "synthetic\\path", "synthetic\nline"] {
+        let nested = json!([{"note": format!("prefix-{secret}-suffix")}]);
+        let outputs = protect_output_aliases(FlowOutputs::from([
+            ("echo".into(), FlowValue::from_json(nested.clone())),
+            (
+                "label".into(),
+                FlowValue::from_json(json!(["visible\ntext"])),
+            ),
+            ("private".into(), FlowValue::from(secret).sensitive()),
+        ]));
+        assert_eq!(outputs["echo"].inspection(), "[REDACTED]");
+        assert_eq!(outputs["echo"].to_json(), nested);
+        assert_eq!(outputs["label"].inspection(), json!(["visible\ntext"]));
+        assert!(!serde_json::to_string(&outputs)
+            .unwrap()
+            .contains("synthetic"));
+    }
+}
+
+#[test]
 fn typed_round_trip_and_json_projection_are_unambiguous() {
     let timestamp =
         chrono::DateTime::parse_from_rfc3339("2026-12-01T08:30:00.123456789+08:00").unwrap();

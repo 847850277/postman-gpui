@@ -1,0 +1,1 @@
+DELETE FROM Items WHERE id IN (SELECT id FROM Items)

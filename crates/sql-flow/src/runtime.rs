@@ -2,10 +2,11 @@ use crate::{
     compiler::validate_sql,
     drivers::{DriverPool, Lease, QueryRequest},
     model::*,
+    values::{protect_result, resolve_bindings},
 };
 use common_flow::{
-    DirtyResource, FlowInputs, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource,
-    StepContext, StepError, StepExecutor,
+    DirtyResource, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource, StepContext,
+    StepError, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -271,14 +272,12 @@ impl CompiledQuery {
         sensitive: &mut bool,
     ) -> Result<FlowOutputs, StepError> {
         let d = &self.definition;
-        let mut reads = FlowInputs::new();
-        for name in &self.read_names {
-            let value = cx
-                .resolve(name)
-                .map_err(|message| StepError::new("UnavailableInput", message))?;
-            *sensitive = *sensitive || value.is_sensitive() || profile.pool.contains_secret(&value);
-            reads.insert(name.clone(), value);
-        }
+        let reads = resolve_bindings(
+            &self.read_names,
+            sensitive,
+            |name| cx.resolve(name),
+            |value| profile.pool.contains_secret(value),
+        )?;
         let request = QueryRequest {
             sql: self.sql.clone(),
             params: self.order.iter().map(|name| reads[name].clone()).collect(),
@@ -343,28 +342,10 @@ impl StepExecutor for CompiledQuery {
                 validate_sql(&self.sql, d.mode, d.dialect, policy).map_err(guard_error)?;
             }
             let mut sensitive = self.spec.sensitive || profile.spec.sensitive;
-            let outputs = self
-                .query(cx, &profile, is_query, &mut sensitive)
-                .await
-                .map_err(|mut e| {
-                    if sensitive {
-                        e.message = e.message.sensitive();
-                    }
-                    e
-                })?;
-            Ok(outputs
-                .into_iter()
-                .map(|(name, value)| {
-                    (
-                        name,
-                        if sensitive || profile.pool.contains_secret(&value) {
-                            value.sensitive()
-                        } else {
-                            value
-                        },
-                    )
-                })
-                .collect())
+            let result = self.query(cx, &profile, is_query, &mut sensitive).await;
+            protect_result(result, sensitive, |_, value| {
+                profile.pool.contains_secret(value)
+            })
         })
     }
 }
