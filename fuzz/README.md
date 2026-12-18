@@ -20,8 +20,60 @@ outputs. Commit fuzz dependency updates in `fuzz/Cargo.lock`.
 
 ```sh
 rustup toolchain install nightly
-cargo install cargo-fuzz --locked
+cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz list
+```
+
+## On-demand fuzzing CI
+
+Open **Actions → Fuzzing → Run workflow**. Set `target` to one name below
+or leave `all` to run every `[[bin]]` in [Cargo.toml](Cargo.toml). Set
+`seconds` to an integer from 1 to 900 **per target** (default 300).
+For a quick check, select `smoke` and 30 seconds. Check the discovery job's
+matrix, then look for `-max_total_time=30`, the dictionary size, the seed
+corpus count and the final run count in the target job.
+
+The [workflow](../.github/workflows/fuzz.yml) also supports an opt-in nightly
+run. Set the repository Actions variable `FUZZ_NIGHTLY` to `true` for the full
+matrix at 03:17 UTC daily with the default budget. Unset it to skip scheduled
+jobs. Pull requests, pushes and releases never trigger or depend on fuzzing.
+
+Each Ubuntu job builds one target in `fuzz/` using `nightly-2026-10-01` and
+`cargo-fuzz` 0.13.2. The 60-minute job limit includes installation and build.
+libFuzzer writes mutations to `fuzz/target/corpus/<target>/` and reads seeds
+from `fuzz/corpus/<target>/`. `versioned_document` also reads `corpus/smoke/`.
+Time limits below are in seconds and input lengths are in bytes.
+
+| Target | Default `-max_total_time` | `-max_len` | `-timeout` | `-rss_limit_mb` | Dictionary in `fuzz/dict/` |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `smoke` | 300 | 65536 | 5 | 2048 | `flow.dict` |
+| `versioned_document` | 300 | 2097153 | 10 | 2048 | `flow.dict` |
+| `file_includes` | 300 | 2162688 | 10 | 2048 | `flow.dict` |
+| `sql_policy` | 300 | 256 | 10 | 2048 | `sql.dict` |
+| `sensitive_values` | 300 | 512 | 10 | 2048 | `sensitive.dict` |
+| `calc` | 300 | 65537 | 5 | 2048 | — |
+| `typed_expression` | 300 | 8192 | 5 | 2048 | — |
+| `http_condition` | 300 | 4096 | 5 | 2048 | — |
+| `http_body` | 300 | 4096 | 5 | 2048 | — |
+| `http_text` | 300 | 4096 | 5 | 2048 | — |
+| `json_path` | 300 | 4096 | 5 | 2048 | — |
+
+A failing job stays red while the rest of the matrix finishes. Its
+`fuzz-<target>-<run_attempt>` artifact is retained for 14 days. It contains
+new failure inputs from `fuzz/artifacts/<target>/`, the raw `fuzz.log` and
+`reproduction.json` with the commit SHA, tool versions, command, random seed,
+budgets, exit code, failure category and replay commands. If the process died
+before writing an input, the command repeats the bounded run with the same
+seed. Treat inputs and logs as unreviewed data. Keep them out of public
+reports until reviewed and sanitized.
+
+Preview the matrix and exercise the controlled failure fixture offline with
+Python 3.11+ on Linux. These checks need no Rust toolchain.
+
+```sh
+python3 scripts/fuzz_ci.py matrix
+python3 scripts/fuzz_ci.py matrix --target smoke --seconds 30
+python3 -m unittest discover -s scripts/tests -p test_fuzz_ci.py -v
 ```
 
 ## Expression targets
@@ -257,17 +309,85 @@ Review `git status --short --untracked-files=all fuzz/` before staging.
 Commit only small, named seeds that exercise distinct cases. Leave generated
 hash-named files and crash artifacts out of commits.
 
-## Replay and minimize a crash
+## Crash-to-regression-test playbook
 
-Replace the example path with the artifact reported by libFuzzer.
+These command templates run from the repository root. Substitute the target,
+input path, package and integration test file stem. The short local run writes
+to the default corpus, so use the scratch directories above for longer runs.
 
 ```sh
-artifact=fuzz/artifacts/smoke/crash-EXAMPLE
-cargo +nightly fuzz run smoke "$artifact"
-cargo +nightly fuzz tmin smoke "$artifact"
+cargo +nightly fuzz run <target> -- -max_total_time=300
+cargo +nightly fuzz run <target> <artifact>
+cargo +nightly fuzz tmin <target> <artifact>
+cargo test --locked -p <crate> --test <regression-test>
 ```
 
-Replay the minimized input to confirm the same failure. Add a deterministic
-`#[test]` under the owning crate's `tests/` directory and verify it fails before
-the fix and passes afterward with stable `cargo test`. Regression tests should
-run without nightly or libFuzzer.
+1. **Identify the finding.** Download the failed job's artifact. Read
+   `target` and `commit_sha` in `reproduction.json`. Use a clean checkout of
+   that revision and extract the files into `fuzz/artifacts/<target>/`.
+2. **Reproduce it.** Install the recorded Rust toolchain and cargo-fuzz
+   version. Review and run the matching `reproduction_commands` entry from
+   the repository root in a subshell. Compare the panic location, assertion
+   or sanitizer report with `fuzz.log`. For the current CI pins, install with
+
+   ```sh
+   rustup toolchain install nightly-2026-10-01 --profile minimal
+   cargo +nightly-2026-10-01 install cargo-fuzz --version 0.13.2 --locked
+   ```
+
+3. **Minimize the input.** Keep the original. For repeatable crashes, run
+   `cargo +nightly fuzz tmin <target> <artifact>` with the recorded dated
+   nightly in place of `+nightly`. Keep the same per-input limits. Use the
+   minimized path reported by cargo-fuzz.
+4. **Check the signature.** Replay the minimized file with the same flags.
+   Check that it triggers the same invariant or stack trace on repeated runs.
+   Discard reductions that only trigger a different panic or a parse error.
+5. **Find the owner.** Follow the failing check in `fuzz/src/` to the
+   production API. Strip away harness framing and rebuild the smallest
+   deterministic call in the owning crate. For example, the
+   [dotted layout graph](corpus/file_includes/dotted_layout.graph) reduces
+   to two in-memory files and an assertion about diagnostic origins.
+6. **Add a permanent test.** Put a named `#[test]` under
+   `crates/<crate>/tests/`. Assert the expected result or diagnostic with a
+   small inline value or a minimal fixture owned by the crate. See
+   [file_includes.rs](../crates/postman-flow/tests/file_includes.rs).
+   The test must run with ordinary stable `cargo test` without the fuzz
+   package, nightly, libFuzzer, network services or generated files.
+7. **Prove the fix.** Run the focused test on the pinned stable workspace
+   before the fix and confirm it fails for the expected reason. Apply the
+   fix and run the identical command again. For the example above, use
+
+   ```sh
+   cargo test --locked -p postman-flow --test file_includes -- \
+     prefixed_coordinates_and_dotted_node_ids_have_distinct_origins
+   ```
+
+8. **Check for regressions.** Replay both inputs, repeat the affected
+   bounded fuzz run with its seeds and dictionary, then run the relevant
+   stable checks. For the example, run
+
+   ```sh
+   cargo test --locked -p postman-flow --all-features
+   cargo clippy --locked -p postman-flow --all-targets --all-features -- -D warnings
+   ```
+
+### Timeouts and memory failures
+
+- **Timeout.** Reaching `-max_total_time` normally ends a successful run.
+  Replay a `timeout-*` input alone under the recorded `-timeout` on an idle
+  machine. Repeat with a modestly higher limit to distinguish slow progress
+  from a hang. Exit 124 can also mean the CI watchdog stopped the process
+  60 seconds after its overall budget. Inspect the last progress lines.
+- **Out of memory.** Replay `oom-*` in a fresh process with the same
+  `-rss_limit_mb` and sanitizer. Compare peak RSS for one input and a
+  seeded run after building. Check whether a single expansion or growth
+  across iterations drives memory use. A killed process may leave no input.
+- **Manual reduction.** If `tmin` cannot preserve the failure, remove chunks,
+  rows or nesting levels while measuring time or peak RSS under fixed limits.
+  Encode a deterministic size, depth or work bound in the stable test.
+  Avoid timing assertions and tests that deliberately exhaust memory.
+
+Keep a seed in `fuzz/corpus/<target>/` only when it adds distinct coverage.
+Use a descriptive name, replace private values with synthetic data and replay
+the cleaned input. Stage only that file and the intended test and fix.
+Exclude hash-named mutations, raw artifacts, logs, credentials and user data.
