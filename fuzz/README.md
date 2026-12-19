@@ -85,14 +85,27 @@ No key is needed to start a campaign. Check `evidence_mode` before replaying.
   fails, CI uploads only the two public files. `evidence_note` explains why.
   Use the seeded campaign command to try to regenerate the failure locally.
   Timing, scheduling and the starting corpus can affect reproduction.
-- `encrypted` adds `evidence.tar.gz.enc`. It contains the complete `fuzz.log`
-  and only new or overwritten inputs from this invocation. CI assigns names
-  such as `crash-1` inside the archive so raw filenames stay private.
+- `encrypted` adds `evidence.tar.gz.enc` with a bounded `fuzz.log` and
+  selected inputs from this invocation. CI assigns names such as `crash-1`
+  inside the archive so raw filenames stay private.
 - `local` keeps plaintext in `fuzz/target/fuzz-ci/<target>/`. This directory
   is cleared on each run of that target. Save any evidence you need first.
   The helper leaves the original `fuzz/artifacts/<target>/` files intact.
   Pass `--ci` to exercise the public artifact policy locally. GitHub Actions
   always uses that policy.
+
+Local staging and encrypted archives use the same limits. After the run the
+helper reads at most 4 MiB of the log for classification and retention.
+Longer logs keep the beginning and end with a truncation marker.
+`log_bytes` records the original size and `log_truncated` indicates a gap.
+The temporary log can grow larger on disk during execution.
+
+The helper keeps up to 8 new or overwritten inputs totaling at most 16 MiB.
+It considers `crash-*`, `timeout-*`, `oom-*` and `leak-*` before `slow-unit-*`.
+It skips an input entirely if it exceeds the remaining budget.
+`omitted_input_count` counts all detected inputs absent from the evidence,
+including those withheld in `metadata_only` mode. If no confirmed input was
+retained, use the seeded campaign command in `reproduction_commands`.
 
 For a local 30-second run on Linux, install the pinned tools from the
 [playbook](#crash-to-regression-test-playbook), then run from the repository root.
@@ -461,6 +474,16 @@ cargo test --locked -p <crate> --test <regression-test>
   `process_returncode` records the leader's actual result, which can differ
   if only a descendant needed SIGKILL. An external 137 alone cannot identify
   a timeout or OOM.
+- **Interrupted run.** Sending SIGINT (Ctrl+C) or SIGTERM to the Python
+  launcher during a campaign starts the same group cleanup. The launcher
+  records `interrupted_by` and exits with 130 or 143 respectively. These
+  interruptions leave `watchdog_triggered` false.
+- **Incomplete cleanup.** The helper waits up to 5 seconds after SIGKILL.
+  If `cleanup_incomplete` is true, check for surviving processes before
+  retrying. The helper skips log and input inspection and writes only
+  metadata and a summary. Unavailable counts and the exit status of an
+  unreaped leader are `null`. A Linux environment that denies
+  `PR_SET_CHILD_SUBREAPER` stops the run before the target starts.
 - **Out of memory.** Replay `oom-*` in a fresh process with the same
   `-rss_limit_mb` and sanitizer. Compare peak RSS for one input and a
   seeded run after building. Check whether a single expansion or growth

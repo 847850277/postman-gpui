@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import time
 import tomllib
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import NamedTuple
@@ -29,9 +30,13 @@ MAX_SECONDS = 900
 RSS_LIMIT_MB = 2048
 WATCHDOG_SLACK = 60
 TERM_GRACE = 15
+KILL_WAIT = 5
 PR_SET_CHILD_SUBREAPER = 36  # Linux <sys/prctl.h>
 ENCRYPTED_ARCHIVE = "evidence.tar.gz.enc"
 ARTIFACT_PREFIXES = ("crash-", "timeout-", "oom-", "leak-", "slow-unit-")
+MAX_LOG_BYTES = 4 * 1024 * 1024
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+MAX_INPUT_FILES = 8
 KEY_HINT = "Set the FUZZ_ARTIFACT_PUBLIC_KEY Actions variable to a PEM RSA X.509 certificate."
 
 
@@ -146,14 +151,13 @@ def classify_failure(files: list[str], log: str, *, watchdog_triggered: bool) ->
     ):
         return "unknown"
     diagnostic = r"^(?:==\d+== *)?(?:ERROR|SUMMARY): "
-    if not crash:
-        if re.search(diagnostic + r"libFuzzer: timeout\b", log, re.MULTILINE):
-            return "timeout"
-        if re.search(
-            diagnostic + r"(?:libFuzzer|AddressSanitizer): out-of-memory\b"
-            r"|^memory allocation of \d+ bytes failed$", log, re.MULTILINE,
-        ):
-            return "oom"
+    if not crash and re.search(diagnostic + r"libFuzzer: timeout\b", log, re.MULTILINE):
+        return "timeout"
+    if re.search(
+        diagnostic + r"(?:libFuzzer|AddressSanitizer): (?:out-of-memory|out of memory)\b"
+        r"|^memory allocation of \d+ bytes failed$", log, re.MULTILINE,
+    ):
+        return "oom"
     if re.search(r"^thread '(?!rustc\b)[^'\n]+' (?:\(\d+\) )?panicked at ", log, re.MULTILINE):
         return "invariant"
     if crash or re.search(
@@ -167,29 +171,55 @@ def classify_failure(files: list[str], log: str, *, watchdog_triggered: bool) ->
 
 
 class RunResult(NamedTuple):
-    returncode: int
+    returncode: int | None
     watchdog_signal: str | None
+    cleanup_incomplete: bool = False
+    interrupted_by: signal.Signals | None = None
+    startup_error: str | None = None
 
     @property
     def exit_code(self) -> int:
+        if self.interrupted_by is not None:
+            return 128 + self.interrupted_by
         if self.watchdog_signal:
             return 137 if self.watchdog_signal == "SIGKILL" else 124
+        if self.returncode is None:
+            return 1
         return self.returncode if self.returncode >= 0 else 128 - self.returncode
 
 
-def wait_for_group(process: subprocess.Popen, timeout: float) -> None:
+def wait_for_group(
+    process: subprocess.Popen, timeout: float, interrupted: Callable[[], bool] | None = None,
+) -> None:
     """Wait for the leader, then reap any descendants adopted on Linux."""
     deadline = time.monotonic() + timeout
-    process.wait(timeout=timeout)
     while True:
+        if interrupted and interrupted():
+            raise InterruptedError
+        reaped = 0
+        if process.poll() is not None:
+            try:
+                reaped, _ = os.waitpid(-process.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        if not reaped:
+            time.sleep(min(0.05, remaining))
+
+
+def stop_group(process: subprocess.Popen, grace: float) -> tuple[str, bool]:
+    """Return the last signal sent and whether any children may still be alive."""
+    for sig, limit in ((signal.SIGTERM, grace), (signal.SIGKILL, KILL_WAIT)):
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, sig)
         try:
-            pid, _ = os.waitpid(-process.pid, os.WNOHANG)
-        except ChildProcessError:
-            return
-        if not pid:
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(process.args, timeout)
-            time.sleep(0.01)
+            wait_for_group(process, limit)
+        except subprocess.TimeoutExpired:
+            continue
+        return sig.name, False
+    return signal.SIGKILL.name, True
 
 
 def run_with_watchdog(
@@ -199,26 +229,40 @@ def run_with_watchdog(
     # and only waits on its own group.
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "unable to supervise fuzz descendants")
-    last_signal = None
-    with log_path.open("wb") as log_file, subprocess.Popen(
-        command, cwd=FUZZ_DIR, stdin=subprocess.DEVNULL, stdout=log_file,
-        stderr=subprocess.STDOUT, start_new_session=True,
-    ) as process:
+        reason = f"Cannot enable PR_SET_CHILD_SUBREAPER (errno {ctypes.get_errno()})."
+        return RunResult(None, None, startup_error=f"{reason} Target not started.")
+
+    interrupted_by = None
+
+    def interrupt(signum, _frame):
+        # Defer cancellation until Popen has returned a group we can clean up.
+        nonlocal interrupted_by
+        if interrupted_by is None:
+            interrupted_by = signal.Signals(signum)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, interrupt)
+        # Popen.__exit__ would wait indefinitely if SIGKILL failed to reap the leader.
+        with log_path.open("wb") as log_file:
+            process = subprocess.Popen(
+                command, cwd=FUZZ_DIR, stdin=subprocess.DEVNULL, stdout=log_file,
+                stderr=subprocess.STDOUT, start_new_session=True,
+            )
         try:
-            wait_for_group(process, timeout)
-        except subprocess.TimeoutExpired:
-            last_signal = "SIGTERM"
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
-            try:
-                wait_for_group(process, grace)
-            except subprocess.TimeoutExpired:
-                last_signal = "SIGKILL"
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                wait_for_group(process, 5)
-    return RunResult(process.returncode, last_signal)
+            wait_for_group(process, timeout, lambda: interrupted_by is not None)
+        except (InterruptedError, subprocess.TimeoutExpired):
+            cause = interrupted_by
+            last_signal, incomplete = stop_group(process, grace)
+            return RunResult(
+                process.returncode, watchdog_signal=None if cause else last_signal,
+                cleanup_incomplete=incomplete, interrupted_by=cause,
+            )
+        return RunResult(process.returncode, None, interrupted_by=interrupted_by)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def tool_versions(toolchain: str) -> dict:
@@ -245,6 +289,50 @@ def tool_versions(toolchain: str) -> dict:
     }
 
 
+def read_log(path: Path) -> tuple[bytes, int]:
+    """Keep both startup and final diagnostics within the same byte budget."""
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size <= MAX_LOG_BYTES:
+            return stream.read(size), size
+        marker = b"\n[... fuzz.log truncated ...] "
+        head = MAX_LOG_BYTES // 2
+        tail = MAX_LOG_BYTES - head - len(marker)
+        start = stream.read(head)
+        stream.seek(-tail, os.SEEK_END)
+        return start + marker + stream.read(tail), size
+
+
+def print_run_stats(log_path: Path) -> None:
+    """Only publish numeric libFuzzer counters on success."""
+    data, _ = read_log(log_path)
+    for match in re.finditer(
+        rb"^(?:INFO: seed corpus: files: \d+|Dictionary: \d+ entries|"
+        rb"Done \d+ runs in \d+ second\(s\))",
+        data, re.MULTILINE,
+    ):
+        print(match.group().decode("ascii"))
+
+
+def snapshot_input(path: Path, destination: Path, budget: int) -> int | None:
+    """Stage only whole inputs. Skip oversized files and files that change size."""
+    with path.open("rb") as source:
+        size = os.fstat(source.fileno()).st_size
+        if size > budget:
+            return None
+        with destination.open("wb") as snapshot:
+            remaining = size
+            while remaining:
+                chunk = source.read(min(remaining, 64 * 1024))
+                if not chunk:
+                    return None
+                snapshot.write(chunk)
+                remaining -= len(chunk)
+            if source.read(1):
+                return None
+    return size
+
+
 def encrypt_evidence(key: str, files: dict[str, Path], private: Path, output: Path) -> None:
     """Only a completed CMS envelope may cross into the upload directory."""
     certificate = private / "recipient.pem"
@@ -265,22 +353,34 @@ def encrypt_evidence(key: str, files: dict[str, Path], private: Path, output: Pa
 
 
 def stage_evidence(
-    ci: bool, inputs: list[Path], private: Path, output: Path,
+    ci: bool, inputs: list[Path], log_data: bytes, private: Path, output: Path,
 ) -> tuple[str, list[str], str]:
-    log = private / "fuzz.log"
-    if not ci:
-        for path in [log, *inputs]:
-            shutil.copyfile(path, output / path.name)
-        return "local", [path.name for path in inputs], "Private local files only."
-
     key = os.environ.get("FUZZ_ARTIFACT_PUBLIC_KEY", "").strip()
-    if not key:
+    if ci and not key:
         return "metadata_only", [], KEY_HINT
-    # Never expose untrusted filenames in public metadata or in shell commands.
+
+    log = private / "fuzz.log"
+    log.write_bytes(log_data)
     files = {}
-    for n, path in enumerate(inputs, 1):
-        prefix = next(prefix for prefix in ARTIFACT_PREFIXES if path.name.startswith(prefix))
-        files[f"{prefix}{n}"] = path
+    remaining = MAX_INPUT_BYTES
+    for path in sorted(inputs, key=lambda p: (p.name.startswith("slow-unit-"), p.name)):
+        if len(files) == MAX_INPUT_FILES:
+            break
+        name = path.name
+        if ci:
+            # Never expose untrusted filenames in public metadata or shell commands.
+            prefix = next(prefix for prefix in ARTIFACT_PREFIXES if name.startswith(prefix))
+            name = f"{prefix}{len(files) + 1}"
+        snapshot = private / name
+        size = snapshot_input(path, snapshot, remaining)
+        if size is not None:
+            remaining -= size
+            files[name] = snapshot
+
+    if not ci:
+        for path in [log, *files.values()]:
+            path.replace(output / path.name)
+        return "local", list(files), "Private local files only."
     try:
         encrypt_evidence(key, {"fuzz.log": log, **files}, private, output)
     except (OSError, subprocess.SubprocessError, tarfile.TarError):
@@ -307,24 +407,38 @@ def run_target(
     # Never put CI plaintext or partial ciphertext under the upload path.
     with tempfile.TemporaryDirectory(dir=FUZZ_DIR / "target") as temporary:
         private = Path(temporary)
-        log_path = private / "fuzz.log"
+        log_path = private / "run.log"
         result = run_with_watchdog(command, log_path, watchdog_seconds, grace_seconds)
-        log = log_path.read_text(encoding="utf-8", errors="replace")
         if result.exit_code == 0:
-            for match in re.finditer(
-                r"^(?:INFO: seed corpus: files: \d+|Dictionary: \d+ entries|"
-                r"Done \d+ runs in \d+ second\(s\))",
-                log, re.MULTILINE,
-            ):
-                print(match.group())
+            with suppress(OSError, MemoryError):
+                print_run_stats(log_path)
             return 0
 
-        inputs = sorted(
-            path for path, modified in artifact_files(target).items() if before.get(path) != modified
-        )
         triggered = result.watchdog_signal is not None
-        category = classify_failure([path.name for path in inputs], log, watchdog_triggered=triggered)
-        mode, files, note = stage_evidence(ci, inputs, private, output)
+        category = "timeout" if triggered else "unknown"
+        mode, files = "metadata_only", []
+        log_bytes = log_truncated = input_count = None
+        if result.cleanup_incomplete:
+            note = "Process group cleanup incomplete. Skipped all evidence reads."
+        elif result.startup_error:
+            note = result.startup_error
+        else:
+            try:
+                log_data, log_bytes = read_log(log_path)
+                log_truncated = log_bytes > MAX_LOG_BYTES
+                inputs = [
+                    path for path, modified in artifact_files(target).items()
+                    if before.get(path) != modified
+                ]
+                input_count = len(inputs)
+                category = classify_failure(
+                    [path.name for path in inputs], log_data.decode("utf-8", errors="replace"),
+                    watchdog_triggered=triggered,
+                )
+                mode, files, note = stage_evidence(ci, inputs, log_data, private, output)
+            except (OSError, MemoryError):
+                # Never print raw filenames or override the campaign's exit status.
+                note = "Evidence collection failed. Retry the seeded campaign locally."
 
     replay = [
         "cd fuzz && " + shlex.join(fuzz_command(target, toolchain, limits, seed, name))
@@ -348,6 +462,8 @@ def run_target(
         "watchdog": {"timeout_seconds": watchdog_seconds, "grace_seconds": grace_seconds},
         "watchdog_triggered": triggered,
         "watchdog_signal": result.watchdog_signal,
+        "interrupted_by": result.interrupted_by.name if result.interrupted_by else None,
+        "cleanup_incomplete": result.cleanup_incomplete,
         "process_returncode": result.returncode,
         "seed": seed,
         "budgets": limits,
@@ -355,6 +471,9 @@ def run_target(
         "failure_category": category,
         "evidence_mode": mode,
         "evidence_note": note,
+        "log_bytes": log_bytes,
+        "log_truncated": log_truncated,
+        "omitted_input_count": input_count - len(files) if input_count is not None else None,
         "artifacts": files,
         "reproduction_commands": replay,
     }
