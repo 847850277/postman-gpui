@@ -20,9 +20,146 @@ outputs. Commit fuzz dependency updates in `fuzz/Cargo.lock`.
 
 ```sh
 rustup toolchain install nightly
-cargo install cargo-fuzz --locked
+cargo +nightly install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz list
 ```
+
+## On-demand fuzzing CI
+
+Open **Actions → Fuzzing → Run workflow**. Set `target` to one name below
+or leave `all` to run every `[[bin]]` in [Cargo.toml](Cargo.toml). Set
+`seconds` to an integer from 1 to 900 **per target** (default 300).
+For a quick check, select `smoke` and 30 seconds. Check the discovery job's
+matrix, then look for `-max_total_time=30`, the dictionary size, the seed
+corpus count and the final run count in the target job.
+
+The [workflow](../.github/workflows/fuzz.yml) also supports an opt-in nightly
+run. Set the repository Actions variable `FUZZ_NIGHTLY` to `true` for the full
+matrix at 03:17 UTC daily with the default budget. Unset it to skip scheduled
+jobs. Pull requests, pushes and releases never trigger or depend on fuzzing.
+
+Each Ubuntu job builds one target in `fuzz/` using `nightly-2026-10-01` and
+`cargo-fuzz` 0.13.2. The 60-minute job limit includes installation and build.
+libFuzzer writes mutations to `fuzz/target/corpus/<target>/` and reads seeds
+from `fuzz/corpus/<target>/`. `versioned_document` also reads `corpus/smoke/`.
+Time limits below are in seconds and input lengths are in bytes.
+
+| Target | Default `-max_total_time` | `-max_len` | `-timeout` | `-rss_limit_mb` | Dictionary in `fuzz/dict/` |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `smoke` | 300 | 65536 | 5 | 2048 | `flow.dict` |
+| `versioned_document` | 300 | 2097153 | 10 | 2048 | `flow.dict` |
+| `file_includes` | 300 | 2162688 | 10 | 2048 | `flow.dict` |
+| `sql_policy` | 300 | 256 | 10 | 2048 | `sql.dict` |
+| `sensitive_values` | 300 | 512 | 10 | 2048 | `sensitive.dict` |
+| `calc` | 300 | 65537 | 5 | 2048 | — |
+| `typed_expression` | 300 | 8192 | 5 | 2048 | — |
+| `http_condition` | 300 | 4096 | 5 | 2048 | — |
+| `http_body` | 300 | 4096 | 5 | 2048 | — |
+| `http_text` | 300 | 4096 | 5 | 2048 | — |
+| `json_path` | 300 | 4096 | 5 | 2048 | — |
+
+A failing job stays red while the rest of the matrix finishes. After a
+campaign fails, CI uploads `fuzz-<target>-<run_attempt>` for 14 days.
+Anyone signed in with read access to this public repository can download
+the artifact. Its public files are a short `summary.txt` and
+`reproduction.json` with the revision, tool versions, command, seed, budgets,
+exit status, watchdog details, failure category and reproduction commands.
+If version detection fails, check `version_errors`, `toolchain` and
+`expected_cargo_fuzz_version` against the workflow at that revision.
+
+Preview the matrix and run the offline checks on Linux with Python 3.11+
+and OpenSSL 3. The checks create a disposable encryption key and use simulated
+Rust tools. They run separately from release tests.
+
+```sh
+python3 scripts/fuzz_ci.py matrix
+python3 scripts/fuzz_ci.py matrix --target smoke --seconds 30
+python3 -m unittest discover -s scripts/tests -p fuzz_ci_checks.py -v
+```
+
+### Protecting failure evidence
+
+No key is needed to start a campaign. Check `evidence_mode` before replaying.
+
+- `metadata_only` is the CI default. Without a certificate, or if encryption
+  fails, CI uploads only the two public files. `evidence_note` explains why.
+  Use the seeded campaign command to try to regenerate the failure locally.
+  Timing, scheduling and the starting corpus can affect reproduction.
+- `encrypted` adds `evidence.tar.gz.enc` with a bounded `fuzz.log` and
+  selected inputs from this invocation. CI assigns names such as `crash-1`
+  inside the archive so raw filenames stay private.
+- `local` keeps plaintext in `fuzz/target/fuzz-ci/<target>/`. This directory
+  is cleared on each run of that target. Save any evidence you need first.
+  The helper leaves the original `fuzz/artifacts/<target>/` files intact.
+  Pass `--ci` to exercise the public artifact policy locally. GitHub Actions
+  always uses that policy.
+
+Local staging and encrypted archives use the same limits. After the run the
+helper reads at most 4 MiB of the log for classification and retention.
+Longer logs keep the beginning and end with a truncation marker.
+`log_bytes` records the original size and `log_truncated` indicates a gap.
+The temporary log can grow larger on disk during execution.
+
+The helper keeps up to 8 new or overwritten inputs totaling at most 16 MiB.
+It considers `crash-*`, `timeout-*`, `oom-*` and `leak-*` before `slow-unit-*`.
+It skips an input entirely if it exceeds the remaining budget.
+`omitted_input_count` counts all detected inputs absent from the evidence,
+including those withheld in `metadata_only` mode. If no confirmed input was
+retained, use the seeded campaign command in `reproduction_commands`.
+
+For a local 30-second run on Linux, install the pinned tools from the
+[playbook](#crash-to-regression-test-playbook), then run from the repository root.
+
+```sh
+(
+  cd fuzz &&
+  cargo +nightly-2026-10-01 fuzz build --fuzz-dir . smoke &&
+  python3 ../scripts/fuzz_ci.py run --target smoke --seconds 30 --toolchain nightly-2026-10-01
+)
+```
+
+To enable encrypted evidence, generate an RSA key and a self-signed X.509
+certificate on a maintainer machine in a private directory outside the
+checkout. Choose a strong passphrase when prompted.
+
+```sh
+umask 077
+openssl req -x509 -newkey rsa:3072 -days 365 -subj '/CN=Fuzz evidence' \
+  -keyout maintainer.key -out recipient.pem
+openssl x509 -in recipient.pem -noout -fingerprint -sha256
+```
+
+Verify the fingerprint with the intended recipient. Set the repository
+Actions **variable** `FUZZ_ARTIFACT_PUBLIC_KEY` to the full multiline
+contents of `recipient.pem`, including the certificate delimiters. Keep
+`maintainer.key` and its passphrase off GitHub and the runners. Preserve old
+keys until their artifacts expire. OpenSSL CMS uses AES-256-GCM for the
+archive and RSA-OAEP with SHA-256 for its key.
+
+After downloading and unzipping the artifact, decrypt in a fresh private
+directory. Set the two paths to your own certificate and private key.
+
+```sh
+umask 077
+openssl cms -decrypt -binary -inform DER -in evidence.tar.gz.enc \
+  -recip /private/recipient.pem -inkey /private/maintainer.key \
+  -out evidence.tar.gz && tar -tvzf evidence.tar.gz
+```
+
+Only extract after successful decryption. Inspect the listing for unexpected
+paths, links or file types. For example, from a clean checkout of the recorded
+revision, substitute the actual target and archive path.
+
+```sh
+target=smoke
+mkdir -p "fuzz/artifacts/$target"
+tar -xzf /private/evidence.tar.gz -C "fuzz/artifacts/$target" --keep-old-files
+```
+
+Treat inputs and logs as untrusted. Logs can include the input as text, hex
+or Base64. Share potential security findings privately with maintainers
+through an agreed confidential channel. Coordinate the fix and disclosure
+before posting any sanitized reproducer or regression test publicly.
 
 ## Expression targets
 
@@ -257,17 +394,106 @@ Review `git status --short --untracked-files=all fuzz/` before staging.
 Commit only small, named seeds that exercise distinct cases. Leave generated
 hash-named files and crash artifacts out of commits.
 
-## Replay and minimize a crash
+## Crash-to-regression-test playbook
 
-Replace the example path with the artifact reported by libFuzzer.
+These command templates run from the repository root. Substitute the target,
+input path, package and integration test file stem. The short local run writes
+to the default corpus, so use the scratch directories above for longer runs.
 
 ```sh
-artifact=fuzz/artifacts/smoke/crash-EXAMPLE
-cargo +nightly fuzz run smoke "$artifact"
-cargo +nightly fuzz tmin smoke "$artifact"
+cargo +nightly fuzz run <target> -- -max_total_time=300
+cargo +nightly fuzz run <target> <artifact>
+cargo +nightly fuzz tmin <target> <artifact>
+cargo test --locked -p <crate> --test <regression-test>
 ```
 
-Replay the minimized input to confirm the same failure. Add a deterministic
-`#[test]` under the owning crate's `tests/` directory and verify it fails before
-the fix and passes afterward with stable `cargo test`. Regression tests should
-run without nightly or libFuzzer.
+1. **Identify the finding.** Download the failed job's artifact. Read
+   `target`, `commit_sha` and `evidence_mode` in `reproduction.json`. Use a
+   clean checkout of that revision. For encrypted evidence, follow
+   [the decryption instructions](#protecting-failure-evidence) and extract
+   the inputs into `fuzz/artifacts/<target>/`.
+2. **Reproduce it.** Install the recorded Rust toolchain and cargo-fuzz
+   version. Review and run the matching `reproduction_commands` entry from
+   the repository root in a subshell. If there is no confirmed input,
+   the command builds the target first and then starts the timed Python
+   runner with the recorded seed. A `slow-unit-*` file is a timing sample
+   and may be unrelated to the failure. Compare the panic location, assertion
+   or sanitizer report with `fuzz.log` when available. For the current CI pins,
+   install with
+
+   ```sh
+   rustup toolchain install nightly-2026-10-01 --profile minimal
+   cargo +nightly-2026-10-01 install cargo-fuzz --version 0.13.2 --locked
+   ```
+
+3. **Minimize the input.** Keep the original. For repeatable crashes, run
+   `cargo +nightly fuzz tmin <target> <artifact>` with the recorded dated
+   nightly in place of `+nightly`. Keep the same per-input limits. Use the
+   minimized path reported by cargo-fuzz.
+4. **Check the signature.** Replay the minimized file with the same flags.
+   Check that it triggers the same invariant or stack trace on repeated runs.
+   Discard reductions that only trigger a different panic or a parse error.
+5. **Find the owner.** Follow the failing check in `fuzz/src/` to the
+   production API. Strip away harness framing and rebuild the smallest
+   deterministic call in the owning crate. For example, the
+   [dotted layout graph](corpus/file_includes/dotted_layout.graph) reduces
+   to two in-memory files and an assertion about diagnostic origins.
+6. **Add a permanent test.** Put a named `#[test]` under
+   `crates/<crate>/tests/`. Assert the expected result or diagnostic with a
+   small inline value or a minimal fixture owned by the crate. See
+   [file_includes.rs](../crates/postman-flow/tests/file_includes.rs).
+   The test must run with ordinary stable `cargo test` without the fuzz
+   package, nightly, libFuzzer, network services or generated files.
+7. **Prove the fix.** Run the focused test on the pinned stable workspace
+   before the fix and confirm it fails for the expected reason. Apply the
+   fix and run the identical command again. For the example above, use
+
+   ```sh
+   cargo test --locked -p postman-flow --test file_includes -- \
+     prefixed_coordinates_and_dotted_node_ids_have_distinct_origins
+   ```
+
+8. **Check for regressions.** Replay both inputs, repeat the affected
+   bounded fuzz run with its seeds and dictionary, then run the relevant
+   stable checks. For the example, run
+
+   ```sh
+   cargo test --locked -p postman-flow --all-features
+   cargo clippy --locked -p postman-flow --all-targets --all-features -- -D warnings
+   ```
+
+### Timeouts and memory failures
+
+- **Timeout.** Reaching `-max_total_time` normally ends a successful run.
+  Replay a `timeout-*` input alone under the recorded `-timeout` on an idle
+  machine. Repeat with a modestly higher limit to distinguish slow progress
+  from a hang. On Linux the outer watchdog sends SIGTERM to the process
+  group 60 seconds after the campaign budget, then SIGKILL if any member
+  remains after 15 more seconds. Check `watchdog_triggered` and
+  `watchdog_signal`. These interventions return 124 and 137 respectively.
+  `process_returncode` records the leader's actual result, which can differ
+  if only a descendant needed SIGKILL. An external 137 alone cannot identify
+  a timeout or OOM.
+- **Interrupted run.** Sending SIGINT (Ctrl+C) or SIGTERM to the Python
+  launcher during a campaign starts the same group cleanup. The launcher
+  records `interrupted_by` and exits with 130 or 143 respectively. These
+  interruptions leave `watchdog_triggered` false.
+- **Incomplete cleanup.** The helper waits up to 5 seconds after SIGKILL.
+  If `cleanup_incomplete` is true, check for surviving processes before
+  retrying. The helper skips log and input inspection and writes only
+  metadata and a summary. Unavailable counts and the exit status of an
+  unreaped leader are `null`. A Linux environment that denies
+  `PR_SET_CHILD_SUBREAPER` stops the run before the target starts.
+- **Out of memory.** Replay `oom-*` in a fresh process with the same
+  `-rss_limit_mb` and sanitizer. Compare peak RSS for one input and a
+  seeded run after building. Check whether a single expansion or growth
+  across iterations drives memory use. A killed process may leave no input.
+- **Manual reduction.** If `tmin` cannot preserve the failure, remove chunks,
+  rows or nesting levels while measuring time or peak RSS under fixed limits.
+  Encode a deterministic size, depth or work bound in the stable test.
+  Avoid timing assertions and tests that deliberately exhaust memory.
+
+Keep a seed in `fuzz/corpus/<target>/` only when it adds distinct coverage.
+Use a descriptive name, replace private values with synthetic data and replay
+the cleaned input. Stage only that file and the intended test and fix.
+Exclude hash-named mutations, raw artifacts, logs, credentials and user data.

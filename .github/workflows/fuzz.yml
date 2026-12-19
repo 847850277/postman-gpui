@@ -1,0 +1,109 @@
+name: Fuzzing
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Target name from fuzz/Cargo.toml or all
+        type: string
+        required: true
+        default: all
+      seconds:
+        description: Fuzzing seconds per target (1 to 900)
+        type: number
+        required: true
+        default: 300
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  discover:
+    name: Select fuzz targets
+    if: github.event_name == 'workflow_dispatch' || vars.FUZZ_NIGHTLY == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Test fuzz tooling offline
+        run: python -m unittest discover -s scripts/tests -p fuzz_ci_checks.py -v
+
+      - name: Validate budgets and discover targets
+        id: targets
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+          FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 300 || inputs.seconds }}
+        run: |
+          matrix=$(python scripts/fuzz_ci.py matrix --target="$TARGET" --seconds="$FUZZ_SECONDS")
+          echo "matrix=$matrix" | tee -a "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    needs: discover
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    env:
+      FUZZ_TOOLCHAIN: nightly-2026-10-01
+      CARGO_FUZZ_VERSION: "0.13.2"
+      TARGET: ${{ matrix.target }}
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          cargo +"$FUZZ_TOOLCHAIN" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+
+      - name: Build isolated fuzz target
+        run: |
+          cargo +"$FUZZ_TOOLCHAIN" fetch --locked
+          cargo +"$FUZZ_TOOLCHAIN" fuzz build --fuzz-dir . "$TARGET"
+
+      - name: Run bounded fuzz target
+        id: run
+        env:
+          FUZZ_SECONDS: ${{ matrix.seconds }}
+          FUZZ_ARTIFACT_PUBLIC_KEY: ${{ vars.FUZZ_ARTIFACT_PUBLIC_KEY }}
+        run: >-
+          python ../scripts/fuzz_ci.py run --ci --target="$TARGET" --seconds="$FUZZ_SECONDS"
+          --toolchain "$FUZZ_TOOLCHAIN"
+
+      - name: Upload sanitized reproduction details and optional encrypted evidence
+        if: failure() && steps.run.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ matrix.target }}-${{ github.run_attempt }}
+          # Never upload the raw artifact directory, logs or a directory glob.
+          path: |
+            fuzz/target/fuzz-ci/${{ matrix.target }}/reproduction.json
+            fuzz/target/fuzz-ci/${{ matrix.target }}/summary.txt
+            fuzz/target/fuzz-ci/${{ matrix.target }}/evidence.tar.gz.enc
+          retention-days: 14
+          if-no-files-found: error
