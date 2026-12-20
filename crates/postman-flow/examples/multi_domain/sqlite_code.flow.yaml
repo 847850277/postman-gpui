@@ -1,0 +1,27 @@
+# Standalone SQLite example: a code such as 00123 keeps its leading zeros
+# from a CLI input, through a bound SQLite parameter, into the JSON output.
+#
+# Run it with a database path outside the checkout, for example:
+#   postman-g run sqlite_code.flow.yaml --datasource "demo={dialect: sqlite, path: '/tmp/demo.sqlite'}" --input code=00123 --json
+# SQLite may create an empty database file even though the query is read-only.
+schema_version: 2
+datasources:
+  demo: {dialect: sqlite}
+flow:
+  name: Echo a code through SQLite
+  inputs:
+    - {name: code, default: A17}
+  steps:
+    - id: lookup
+      kind: sql
+      datasource: demo
+      dialect: sqlite
+      mode: read_only
+      sql: SELECT :code AS code
+      params: {code: {input: code}}
+      assertions:
+        - {actual: {kind: cell, row: 0, column: code}, predicate: eq, expected: {input: code}}
+      exports:
+        code: {projection: {kind: cell, row: 0, column: code}}
+  outputs:
+    - {name: code, value: {step: lookup, output: code}}
