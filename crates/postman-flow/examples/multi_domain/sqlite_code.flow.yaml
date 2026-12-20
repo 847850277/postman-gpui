@@ -1,0 +1,21 @@
+schema_version: 2
+datasources:
+  demo: {dialect: sqlite}
+flow:
+  name: SQLite leading-zero code
+  inputs:
+    - {name: code, default: A17}
+  steps:
+    - id: lookup
+      kind: sql
+      datasource: demo
+      dialect: sqlite
+      mode: read_only
+      sql: SELECT :code AS code
+      params: {code: {input: code}}
+      assertions:
+        - {actual: {kind: cell, row: 0, column: code}, predicate: eq, expected: {input: code}}
+      exports:
+        code: {projection: {kind: cell, row: 0, column: code}}
+  outputs:
+    - {name: code, value: {step: lookup, output: code}}
