@@ -10,6 +10,7 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+bigdecimal = "0.4.10"
 common-flow = { path = "../crates/common-flow" }
 futures = "0.3"
 http-flow = { path = "../crates/http-flow" }
@@ -64,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "calc_differential"
+path = "fuzz_targets/calc_differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "typed_expression"
 path = "fuzz_targets/typed_expression.rs"
 test = false
@@ -94,6 +102,13 @@ bench = false
 [[bin]]
 name = "json_path"
 path = "fuzz_targets/json_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_path_differential"
+path = "fuzz_targets/json_path_differential.rs"
 test = false
 doc = false
 bench = false
