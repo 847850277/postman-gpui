@@ -556,3 +556,36 @@ flow:
         json!({"$flow":"decimal","value":value})
     );
 }
+
+#[test]
+fn sqlite_code_example_preserves_leading_zeros() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("demo.sqlite");
+    let source = fixture("sqlite_code");
+    let profile = format!("demo={{dialect: sqlite, path: '{}'}}", database.display());
+
+    let check = command("check", &source).output().unwrap();
+    assert_eq!(report(&check, 0)["step_count"], 1);
+
+    let default = command("run", &source)
+        .arg("--datasource")
+        .arg(&profile)
+        .output()
+        .unwrap();
+    let first = report(&default, 0);
+    assert_eq!(first["outcome"], "succeeded");
+    assert_eq!(first["requests"], json!([]));
+    assert_eq!(first["outputs"]["code"], "A17");
+
+    let override_run = command("run", &source)
+        .arg("--datasource")
+        .arg(&profile)
+        .arg("--input")
+        .arg("code=00123")
+        .output()
+        .unwrap();
+    let second = report(&override_run, 0);
+    assert_eq!(second["outcome"], "succeeded");
+    assert_eq!(second["requests"], json!([]));
+    assert_eq!(second["outputs"]["code"], "00123");
+}
