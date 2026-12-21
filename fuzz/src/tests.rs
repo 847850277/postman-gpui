@@ -11,11 +11,13 @@ fn inputs_are_never_truncated_or_decoded_lossily() {
         sql_policy,
         sensitive_values,
         calc,
+        calc_differential,
         typed_expression,
         http_condition,
         http_body,
         http_text,
         json_path,
+        json_path_differential,
     ] {
         check(b"");
         check(b" \t\n");

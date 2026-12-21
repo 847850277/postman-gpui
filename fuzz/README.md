@@ -7,8 +7,9 @@ and compiling the result. The expression targets work directly on individual fie
 `sql_policy` compiles SQL against metadata. `sensitive_values` runs a fixed
 in-memory kernel fixture to inspect sanitized outputs and events. No target
 executes SQL, opens files referenced by a body, sends requests or connects
-to a database. Invalid UTF-8 is skipped. Ordinary parse and
-evaluation errors are expected. Panics and failed assertions reach libFuzzer.
+to a database. Invalid UTF-8 is skipped. The differential targets fail on
+unexpected errors as well as wrong answers. Panics and failed assertions
+reach libFuzzer.
 
 ## Setup
 
@@ -52,11 +53,13 @@ Time limits below are in seconds and input lengths are in bytes.
 | `sql_policy` | 300 | 256 | 10 | 2048 | `sql.dict` |
 | `sensitive_values` | 300 | 512 | 10 | 2048 | `sensitive.dict` |
 | `calc` | 300 | 65537 | 5 | 2048 | — |
+| `calc_differential` | 300 | 256 | 5 | 2048 | — |
 | `typed_expression` | 300 | 8192 | 5 | 2048 | — |
 | `http_condition` | 300 | 4096 | 5 | 2048 | — |
 | `http_body` | 300 | 4096 | 5 | 2048 | — |
 | `http_text` | 300 | 4096 | 5 | 2048 | — |
 | `json_path` | 300 | 4096 | 5 | 2048 | — |
+| `json_path_differential` | 300 | 256 | 5 | 2048 | — |
 
 A failing job stays red while the rest of the matrix finishes. After a
 campaign fails, CI uploads `fuzz-<target>-<run_attempt>` for 14 days.
@@ -211,6 +214,114 @@ generated inputs and the second supplies the checked-in examples.
   done
 )
 ```
+
+## Differential and metamorphic checks
+
+Select `calc_differential` or `json_path_differential` in the on-demand
+workflow. Both read at most 256 UTF-8 bytes. The harness skips malformed
+instructions and out-of-domain cases before comparison. It checks the
+original and each applicable transformation against the same independent
+expectation. A parse failure on a generated input always fails the check.
+Failure messages include the original UTF-8 instructions as an escaped
+`input` string, including any trailing line endings.
+
+### Arithmetic
+
+The [arithmetic seeds](corpus/calc_differential/) are whitespace-separated
+postfix programs. Each must produce one tree of at most 63 nodes and 10 levels.
+Unsigned literals, variables, unary `pos` and `neg`, and binary `+`, `-` and
+`*` render to infix expressions of at most 1024 bytes. The reference walks
+the tree using checked `i128` arithmetic. It checks every intermediate,
+including values later cancelled by subtraction or multiplication by zero.
+
+- Legacy f64 admits only integers from −2⁵³ through 2⁵³. The
+  `legacy_limit.txt` seed reaches the upper bound. The reference tracks
+  the sign of zero at every operation and compares the final f64 bits.
+  In `signed_zero.txt`, `x=0 x neg 0 + 1 neg *` gives `-0.0` even after
+  swapping the operands of both addition and multiplication.
+- Decimal uses precision 18 and division scale 6. The reference counts
+  millionths, admits at most six fractional places and requires each scaled
+  coefficient to have at most 18 digits. It rejects products that would
+  require rounding. In `fixed.txt`, `0.1 0.2 +` must give exactly `0.3`.
+- Default bindings are `x = 7`, `x1 = -2`, `茶 = 5` and `q` for the quoted name
+  `` x`rate `` with value 3. An optional first token sets `x` to a signed 32-bit
+  integer. In `binding.txt`, `x=-5 x 0.025 *` must give `-0.125` in decimal mode.
+  The `?` instruction in `unbound.txt` must yield the lookup error for
+  `missing` in both modes.
+
+| Transformation | Precondition and example |
+| --- | --- |
+| Group and pad | Insert parentheses around existing subtrees and whitespace only at token boundaries. In `precedence.txt`, `2 + 3 * 4` and `(2 + (3 * 4))` must both give 14. |
+| Swap operands | Only swap addition and multiplication on successful, exact trees with pure lookups. The same seed gives `4 * 3 + 2`. No reassociation is assumed. |
+| Rename | When `x` occurs, move its binding and all its variable nodes to the unused name `fresh`. In `rename.txt` the quoted name, `x1` and `茶` stay intact and the result stays 47. |
+
+Stable negative controls check for a wrong answer of 20 in the precedence
+example, a lost negative zero and a parse error in place of a lookup error.
+
+### JsonPath
+
+The [path seeds](corpus/json_path_differential/) specify a leaf followed by
+up to 12 slash-separated segments. Keys are nonempty and exclude
+`.`, `[`, `]`, `*` and `?`. A leading `#` denotes an array index from 0 to 7.
+The path renders to at most 257 bytes. The fixture wraps the leaf in
+objects and arrays of at most nine elements. The leaves `object`, `array`,
+`numeric_object` and `null` produce `{"id":42}`, `["a"]`, `{"0":"a"}` and
+JSON null respectively. `missing` omits the last key or index used to
+build the fixture and requires at least one such segment. Other text
+produces a string.
+
+An optional `//` starts a nonempty suffix used only for the query. The
+12-segment limit covers both parts together. For example, `null/a//b`
+queries `$.a.b` on `{"a":null}` and `text/a//#0` queries `$.a[0]` on
+`{"a":"text"}`.
+
+| Seed | Instructions | Query | Fixture |
+| --- | --- | --- | --- |
+| `key_on_array.txt` | `array//0` | `$.0` | `["a"]` |
+| `index_on_object.txt` | `numeric_object//#0` | `$[0]` | `{"0":"a"}` |
+| `missing_parent.txt` | `missing/a//b` | `$.a.b` | `{}` |
+
+Direct traversal with `Value::get` determines the outcome before compilation.
+At `$.茶.🍵[1]`, `null.txt` must resolve to null and `missing_index.txt`
+must fail during resolution.
+
+The sibling transformation needs an existing object at the first key's
+parent and an unused sibling name distinct from the requested key, even
+on a miss. In `nested.txt` this keeps `$[1].items[2].id` equal to `"hello"`
+without moving any array elements. Stable tests check both documents
+passed to the resolver and catch a wrong second answer or a mix-up
+between a missing path and JSON null.
+
+### Bounded runs and replay
+
+Run the stable checks, replay all named inputs and then mutate them for up to
+30 seconds or 100,000 executions per target. The first directory is disposable.
+
+```sh
+(
+  set -e
+  cargo test --locked --manifest-path fuzz/Cargo.toml --lib differential
+  for target in calc_differential json_path_differential; do
+    mkdir -p "fuzz/target/corpus/$target"
+    cargo +nightly fuzz run "$target" "fuzz/corpus/$target/"*.txt -- \
+      -runs=1 -max_len=256 -timeout=5 -rss_limit_mb=2048
+    cargo +nightly fuzz run "$target" "fuzz/target/corpus/$target" "fuzz/corpus/$target" -- \
+      -seed=308 -runs=100000 -max_total_time=30 -max_len=256 -timeout=5 -rss_limit_mb=2048
+  done
+)
+```
+
+Replay one case by passing its file directly. For a failure, replace the
+seed with the matching file under `fuzz/artifacts/<target>/`.
+
+```sh
+cargo +nightly fuzz run calc_differential fuzz/corpus/calc_differential/precedence.txt
+cargo +nightly fuzz run json_path_differential fuzz/corpus/json_path_differential/null.txt
+```
+
+Follow the [regression playbook](#crash-to-regression-test-playbook) for
+confirmed engine discrepancies. Reduce the case to a stable test in
+`common-flow` or `http-flow` without the generator or libFuzzer.
 
 ## SQL policy and sensitive values
 

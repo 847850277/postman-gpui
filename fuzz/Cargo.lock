@@ -1080,6 +1080,7 @@ dependencies = [
 name = "postman-flow-fuzz"
 version = "0.0.0"
 dependencies = [
+ "bigdecimal",
  "common-flow",
  "futures",
  "http-flow",

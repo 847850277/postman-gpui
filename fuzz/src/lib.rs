@@ -1,12 +1,16 @@
 //! In-memory checks shared by the standalone targets and their regression tests.
 #![forbid(unsafe_code)]
 
+mod calc_differential;
 mod document;
 mod includes;
+mod json_path_differential;
 mod sensitive;
 mod sql;
+pub use calc_differential::calc_differential;
 pub use document::versioned_document;
 pub use includes::file_includes;
+pub use json_path_differential::json_path_differential;
 pub use sensitive::sensitive_values;
 pub use sql::sql_policy;
 

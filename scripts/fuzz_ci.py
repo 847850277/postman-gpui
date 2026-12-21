@@ -54,11 +54,13 @@ TARGETS = {
     "sql_policy": Target(256, 10, "sql.dict"),
     "sensitive_values": Target(512, 10, "sensitive.dict"),
     "calc": Target(65537, 5),
+    "calc_differential": Target(256, 5),
     "typed_expression": Target(8192, 5),
     "http_condition": Target(4096, 5),
     "http_body": Target(4096, 5),
     "http_text": Target(4096, 5),
     "json_path": Target(4096, 5),
+    "json_path_differential": Target(256, 5),
 }
 
 
