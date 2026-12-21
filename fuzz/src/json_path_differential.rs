@@ -1,6 +1,6 @@
 //! Generate the fixture and the rendered path from the same bounded segment list.
 use http_flow::protocol::JsonPath;
-use serde_json::{json, Value};
+use serde_json::{json, map::Entry, Value};
 
 const MAX_SEGMENTS: usize = 12;
 const MAX_INDEX: usize = 7;
@@ -10,13 +10,19 @@ enum Segment<'a> {
     Index(usize),
 }
 
-fn generate(data: &[u8]) -> Option<(Vec<Segment<'_>>, Value)> {
-    let mut fields = super::text(data, 256)?
-        .trim_end_matches(['\n', '\r'])
-        .split('/');
+fn generate(data: &[u8]) -> Option<(&str, Vec<Segment<'_>>, Value)> {
+    let input = super::text(data, 256)?;
+    let mut fields = input.trim_end_matches(['\n', '\r']).split('/');
     let leaf = fields.next()?;
     let mut segments = Vec::new();
+    let mut prefix_len = None;
     for field in fields {
+        // A single "//" starts a query-only suffix. Both parts count
+        // toward the path limit, but only the prefix wraps the leaf.
+        if field.is_empty() && prefix_len.is_none() {
+            prefix_len = Some(segments.len());
+            continue;
+        }
         if segments.len() == MAX_SEGMENTS {
             return None;
         }
@@ -37,13 +43,19 @@ fn generate(data: &[u8]) -> Option<(Vec<Segment<'_>>, Value)> {
         });
     }
 
+    if prefix_len == Some(segments.len()) {
+        return None;
+    }
+    let prefix = &segments[..prefix_len.unwrap_or(segments.len())];
     let mut value = match leaf {
-        "missing" if segments.is_empty() => return None,
+        "missing" if prefix.is_empty() => return None,
         "null" | "missing" => Value::Null,
         "object" => json!({"id": 42}),
+        "array" => json!(["a"]),
+        "numeric_object" => json!({"0": "a"}),
         s => Value::from(s),
     };
-    for (depth, segment) in segments.iter().rev().enumerate() {
+    for (depth, segment) in prefix.iter().rev().enumerate() {
         let missing = leaf == "missing" && depth == 0;
         value = match segment {
             Segment::Key(key) => {
@@ -63,7 +75,7 @@ fn generate(data: &[u8]) -> Option<(Vec<Segment<'_>>, Value)> {
             }
         };
     }
-    Some((segments, value))
+    Some((input, segments, value))
 }
 
 fn render(segments: &[Segment]) -> String {
@@ -98,9 +110,14 @@ fn add_sibling(root: &mut Value, segments: &[Segment]) -> bool {
     for segment in segments {
         match segment {
             Segment::Key(key) => {
+                let Some(object) = current.as_object_mut() else {
+                    return false;
+                };
                 let name = if *key == "other" { "extra" } else { "other" };
-                let object = current.as_object_mut().unwrap();
-                assert!(object.insert(name.into(), Value::Bool(true)).is_none());
+                let Entry::Vacant(sibling) = object.entry(name) else {
+                    return false;
+                };
+                sibling.insert(Value::Bool(true));
                 return true;
             }
             Segment::Index(index) => {
@@ -114,31 +131,48 @@ fn add_sibling(root: &mut Value, segments: &[Segment]) -> bool {
     false
 }
 
-pub fn json_path_differential(data: &[u8]) {
-    let Some((segments, root)) = generate(data) else {
+fn compile(
+    input: &str,
+    source: &str,
+    fixture: &Value,
+    expected: &Result<&Value, String>,
+) -> JsonPath {
+    JsonPath::compile(source).unwrap_or_else(|error| {
+        panic!(
+            "input={input:?} path={source:?} fixture={fixture} \
+             expected={expected:?} observed=compile error {error}"
+        )
+    })
+}
+
+fn check(
+    data: &[u8],
+    mut resolve: impl for<'a> FnMut(&JsonPath, &'a Value) -> Result<&'a Value, String>,
+) {
+    let Some((input, segments, root)) = generate(data) else {
         return;
     };
     let source = render(&segments);
     let expected = traverse(&root, &segments)
         .ok_or_else(|| format!("JSONPath '{source}' did not resolve in the response"));
-    let path = JsonPath::compile(&source).unwrap_or_else(|error| {
-        panic!(
-            "path={source:?} fixture={root} expected={expected:?} observed=compile error {error}"
-        )
-    });
-    let check = |fixture: &Value, transformation: &str| {
-        let observed = path.resolve(fixture);
+    let path = compile(input, &source, &root, &expected);
+    let mut compare = |fixture: &Value, transformation: &str| {
+        let observed = resolve(&path, fixture);
         assert!(
             expected == observed,
             "path={source:?} original={root} transformation={transformation} \
-             fixture={fixture} expected={expected:?} observed={observed:?}"
+             fixture={fixture} expected={expected:?} observed={observed:?} input={input:?}"
         );
     };
-    check(&root, "original");
+    compare(&root, "original");
     let mut changed = root.clone();
     if add_sibling(&mut changed, &segments) {
-        check(&changed, "add sibling");
+        compare(&changed, "add sibling");
     }
+}
+
+pub fn json_path_differential(data: &[u8]) {
+    check(data, JsonPath::resolve);
 }
 
 #[cfg(test)]

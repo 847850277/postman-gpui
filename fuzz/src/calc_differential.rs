@@ -27,8 +27,9 @@ enum Variant {
     Rename,
 }
 
-fn generate(data: &[u8]) -> Option<(Tree<'_>, Bindings)> {
-    let mut tokens = super::text(data, 256)?.split_ascii_whitespace().peekable();
+fn generate(data: &[u8]) -> Option<(&str, Tree<'_>, Bindings)> {
+    let input = super::text(data, 256)?;
+    let mut tokens = input.split_ascii_whitespace().peekable();
     let x = if let Some(value) = tokens.peek()?.strip_prefix("x=") {
         let x = value.parse::<i32>().ok()?;
         tokens.next();
@@ -71,7 +72,7 @@ fn generate(data: &[u8]) -> Option<(Tree<'_>, Bindings)> {
         stack.push((tree, depth));
     }
     let (tree, _) = stack.pop()?;
-    stack.is_empty().then_some((tree, vars))
+    stack.is_empty().then_some((input, tree, vars))
 }
 
 impl Tree<'_> {
@@ -110,7 +111,18 @@ impl Tree<'_> {
 #[derive(Debug, PartialEq)]
 enum Expected {
     Value(i128),
+    NegativeZero,
     Unbound,
+}
+
+impl Expected {
+    fn value_and_sign(self) -> Option<(i128, bool)> {
+        match self {
+            Self::Value(n) => Some((n, n < 0)),
+            Self::NegativeZero => Some((0, true)),
+            Self::Unbound => None,
+        }
+    }
 }
 
 // A coefficient represents either whole units or millionths. Never parse
@@ -142,49 +154,66 @@ fn reference(tree: &Tree, vars: &Bindings, mode: ArithmeticMode) -> Option<Expec
         ArithmeticMode::LegacyF64 => (1, 1_i128 << 53),
         ArithmeticMode::Decimal(_) => (UNIT, 10_i128.pow(PRECISION) - 1),
     };
-    let value = match tree {
-        Tree::Number(token) => literal(token, unit)?,
+    // The integer determines every nonzero sign. Only a Legacy zero needs
+    // the extra sign bit, including when it feeds another operation.
+    let (value, negative_if_zero) = match tree {
+        Tree::Number(token) => (literal(token, unit)?, false),
         Tree::Variable(name) => match vars.get(name) {
-            Some(value) => i128::from(*value).checked_mul(unit)?,
+            Some(value) => (i128::from(*value).checked_mul(unit)?, false),
             None => return Some(Unbound),
         },
         Tree::Unary(sign, child) => {
-            let Value(n) = reference(child, vars, mode)? else {
+            let Some((n, negative)) = reference(child, vars, mode)?.value_and_sign() else {
                 return Some(Unbound);
             };
             if *sign == '-' {
-                n.checked_neg()?
+                (n.checked_neg()?, !negative)
             } else {
-                n
+                (n, negative)
             }
         }
         Tree::Binary(op, left, right) => {
-            let (Value(a), Value(b)) =
-                (reference(left, vars, mode)?, reference(right, vars, mode)?)
-            else {
+            let left = reference(left, vars, mode)?.value_and_sign();
+            let right = reference(right, vars, mode)?.value_and_sign();
+            let (Some((a, neg_a)), Some((b, neg_b))) = (left, right) else {
                 return Some(Unbound);
             };
             match op {
-                '+' => a.checked_add(b)?,
-                '-' => a.checked_sub(b)?,
+                // Exact cancellation gives +0. Only two negative zeros
+                // sum to -0, with subtraction reversing the right sign.
+                '+' => (a.checked_add(b)?, neg_a && neg_b),
+                '-' => (a.checked_sub(b)?, neg_a && !neg_b),
                 '*' => {
                     let product = a.checked_mul(b)?;
                     if product % unit != 0 {
                         return None;
                     }
-                    product / unit
+                    (product / unit, neg_a ^ neg_b)
                 }
                 _ => unreachable!(),
             }
         }
     };
+    if mode == ArithmeticMode::LegacyF64 && value == 0 && negative_if_zero {
+        return Some(Expected::NegativeZero);
+    }
     (-limit..=limit).contains(&value).then_some(Value(value))
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum Answer {
     Legacy(f64),
     Decimal(BigDecimal),
+}
+
+impl PartialEq for Answer {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Legacy(a), Self::Legacy(b)) => a.to_bits() == b.to_bits(),
+            (Self::Decimal(a), Self::Decimal(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 fn evaluate(source: &str, vars: &Bindings, mode: ArithmeticMode) -> Result<Answer, CalcError> {
@@ -215,7 +244,7 @@ fn check(
     data: &[u8],
     mut engine: impl FnMut(&str, &Bindings, ArithmeticMode) -> Result<Answer, CalcError>,
 ) {
-    let Some((tree, vars)) = generate(data) else {
+    let Some((input, tree, vars)) = generate(data) else {
         return;
     };
     let mut renamed = vars.clone();
@@ -227,6 +256,7 @@ fn check(
         };
         let expected = match (mode, expected) {
             (_, Expected::Unbound) => Err(CalcError::EvalError("unbound missing".into())),
+            (_, Expected::NegativeZero) => Ok(Answer::Legacy(-0.0)),
             (ArithmeticMode::LegacyF64, Expected::Value(n)) => Ok(Answer::Legacy(n as f64)),
             (ArithmeticMode::Decimal(_), Expected::Value(n)) => {
                 Ok(Answer::Decimal(BigDecimal::new(n.into(), SCALE.into())))
@@ -242,7 +272,7 @@ fn check(
                 expected == observed,
                 "mode={mode:?} original={original:?} bindings={vars:?} \
                  transformation={variant:?} source={source:?} transformed_bindings={bindings:?} \
-                 expected={expected:?} observed={observed:?}"
+                 input={input:?} expected={expected:?} observed={observed:?}"
             );
         };
         compare(Variant::Original, &original, &vars);

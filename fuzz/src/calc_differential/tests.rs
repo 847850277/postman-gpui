@@ -1,6 +1,6 @@
 use super::*;
 use ArithmeticMode::LegacyF64;
-use Expected::{Unbound, Value};
+use Expected::{NegativeZero, Unbound, Value};
 
 macro_rules! seed {
     ($name:literal) => {
@@ -9,7 +9,7 @@ macro_rules! seed {
 }
 
 fn expected(data: &[u8], mode: ArithmeticMode) -> Option<Expected> {
-    let (tree, vars) = generate(data)?;
+    let (_, tree, vars) = generate(data)?;
     reference(&tree, &vars, mode)
 }
 
@@ -36,6 +36,68 @@ fn precedence_grouping_and_swaps_reach_both_engines() {
 #[should_panic(expected = "expected=Ok(Legacy(14.0)) observed=Ok(Legacy(20.0))")]
 fn comparison_catches_a_successful_but_wrong_answer() {
     check(seed!("precedence"), |_, _, _| Ok(Answer::Legacy(20.0)));
+}
+
+#[test]
+fn legacy_zero_signs_survive_each_operation() {
+    for (input, zero) in [
+        ("0", Value(0)),
+        ("x=-0 x", Value(0)),
+        ("0 neg", NegativeZero),
+        ("0 neg pos", NegativeZero),
+        ("0 neg neg", Value(0)),
+        ("0 0 +", Value(0)),
+        ("0 neg 0 +", Value(0)),
+        ("0 0 neg +", Value(0)),
+        ("0 neg 0 neg +", NegativeZero),
+        ("x x neg +", Value(0)),
+        ("0 0 -", Value(0)),
+        ("0 neg 0 -", NegativeZero),
+        ("0 0 neg -", Value(0)),
+        ("0 neg 0 neg -", Value(0)),
+        ("x1 x1 -", Value(0)),
+        ("0 0 *", Value(0)),
+        ("0 0 neg *", NegativeZero),
+        ("0 neg 0 *", NegativeZero),
+        ("0 neg 0 neg *", Value(0)),
+        ("0 1 neg *", NegativeZero),
+        ("0 neg 1 *", NegativeZero),
+        ("0 neg 1 neg *", Value(0)),
+        ("0 x1 *", NegativeZero),
+    ] {
+        let data = input.as_bytes();
+        assert_eq!(expected(data, LegacyF64), Some(zero), "{input}");
+        assert_eq!(expected(data, decimal_mode()), Some(Value(0)), "{input}");
+        calc_differential(data);
+    }
+}
+
+#[test]
+fn swapping_addition_and_multiplication_preserves_negative_zero() {
+    let data = seed!("signed_zero");
+    assert_eq!(expected(data, LegacyF64), Some(NegativeZero));
+    let mut sources = Vec::new();
+    check(data, |source, vars, mode| {
+        if mode == LegacyF64 {
+            sources.push(source.to_owned());
+        }
+        evaluate(source, vars, mode)
+    });
+    assert_eq!(
+        sources,
+        [
+            "(-x + 0) * -1",
+            "(\t(\t(\t-x ) + 0 ) * (\t-1 ) )",
+            "-1 * (0 + -x)",
+            "(-fresh + 0) * -1",
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "input=\"0 neg\\n\" expected=Ok(Legacy(-0.0))")]
+fn comparison_catches_lost_negative_zero_and_reports_the_input() {
+    check(b"0 neg\n", |_, _, _| Ok(Answer::Legacy(0.0)));
 }
 
 #[test]
@@ -80,7 +142,7 @@ fn rename_moves_only_x_and_keeps_backticks_and_unrelated_names() {
 
 #[test]
 fn unary_signs_right_grouping_and_lookup_errors() {
-    let (tree, vars) = generate(seed!("unary")).unwrap();
+    let (_, tree, vars) = generate(seed!("unary")).unwrap();
     assert_eq!(tree.render(Variant::Original, 0), "+(5 - -(8 - 3))");
     assert_eq!(reference(&tree, &vars, LegacyF64), Some(Value(10)));
     calc_differential(seed!("unary"));

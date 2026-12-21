@@ -222,6 +222,8 @@ workflow. Both read at most 256 UTF-8 bytes. The harness skips malformed
 instructions and out-of-domain cases before comparison. It checks the
 original and each applicable transformation against the same independent
 expectation. A parse failure on a generated input always fails the check.
+Failure messages include the original UTF-8 instructions as an escaped
+`input` string, including any trailing line endings.
 
 ### Arithmetic
 
@@ -233,7 +235,10 @@ the tree using checked `i128` arithmetic. It checks every intermediate,
 including values later cancelled by subtraction or multiplication by zero.
 
 - Legacy f64 admits only integers from −2⁵³ through 2⁵³. The
-  `legacy_limit.txt` seed reaches the upper bound.
+  `legacy_limit.txt` seed reaches the upper bound. The reference tracks
+  the sign of zero at every operation and compares the final f64 bits.
+  In `signed_zero.txt`, `x=0 x neg 0 + 1 neg *` gives `-0.0` even after
+  swapping the operands of both addition and multiplication.
 - Decimal uses precision 18 and division scale 6. The reference counts
   millionths, admits at most six fractional places and requires each scaled
   coefficient to have at most 18 digits. It rejects products that would
@@ -250,9 +255,8 @@ including values later cancelled by subtraction or multiplication by zero.
 | Swap operands | Only swap addition and multiplication on successful, exact trees with pure lookups. The same seed gives `4 * 3 + 2`. No reassociation is assumed. |
 | Rename | When `x` occurs, move its binding and all its variable nodes to the unused name `fresh`. In `rename.txt` the quoted name, `x1` and `茶` stay intact and the result stays 47. |
 
-Stable negative controls require the comparison to catch both a wrong
-answer of 20 for the precedence example and a parse error in place of a
-lookup error.
+Stable negative controls check for a wrong answer of 20 in the precedence
+example, a lost negative zero and a parse error in place of a lookup error.
 
 ### JsonPath
 
@@ -260,17 +264,33 @@ The [path seeds](corpus/json_path_differential/) specify a leaf followed by
 up to 12 slash-separated segments. Keys are nonempty and exclude
 `.`, `[`, `]`, `*` and `?`. A leading `#` denotes an array index from 0 to 7.
 The path renders to at most 257 bytes. The fixture wraps the leaf in
-objects and arrays of at most nine elements.
-`object` selects a small object, `null` a JSON null and other text a string.
-`missing` omits the final key or index and requires at least one segment.
+objects and arrays of at most nine elements. The leaves `object`, `array`,
+`numeric_object` and `null` produce `{"id":42}`, `["a"]`, `{"0":"a"}` and
+JSON null respectively. `missing` omits the last key or index used to
+build the fixture and requires at least one such segment. Other text
+produces a string.
+
+An optional `//` starts a nonempty suffix used only for the query. The
+12-segment limit covers both parts together. For example, `null/a//b`
+queries `$.a.b` on `{"a":null}` and `text/a//#0` queries `$.a[0]` on
+`{"a":"text"}`.
+
+| Seed | Instructions | Query | Fixture |
+| --- | --- | --- | --- |
+| `key_on_array.txt` | `array//0` | `$.0` | `["a"]` |
+| `index_on_object.txt` | `numeric_object//#0` | `$[0]` | `{"0":"a"}` |
+| `missing_parent.txt` | `missing/a//b` | `$.a.b` | `{}` |
+
 Direct traversal with `Value::get` determines the outcome before compilation.
 At `$.茶.🍵[1]`, `null.txt` must resolve to null and `missing_index.txt`
 must fail during resolution.
 
-When a key segment exists, insert a fresh sibling into its first parent
-object. It must differ from the requested key, including on a miss. In
-`nested.txt` this keeps `$[1].items[2].id` equal to `"hello"` without moving
-any array elements. Root and index-only paths have no such parent.
+The sibling transformation needs an existing object at the first key's
+parent and an unused sibling name distinct from the requested key, even
+on a miss. In `nested.txt` this keeps `$[1].items[2].id` equal to `"hello"`
+without moving any array elements. Stable tests check both documents
+passed to the resolver and catch a wrong second answer or a mix-up
+between a missing path and JSON null.
 
 ### Bounded runs and replay
 
