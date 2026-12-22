@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "common-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "http-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "common-flow",
  "futures",
@@ -6209,7 +6209,7 @@ dependencies = [
 
 [[package]]
 name = "postman-cli"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures",
  "postman-flow",
@@ -6225,7 +6225,7 @@ dependencies = [
 
 [[package]]
 name = "postman-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bigdecimal",
  "common-flow",
@@ -6258,7 +6258,7 @@ dependencies = [
 
 [[package]]
 name = "postman-flow-e2e"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "postman-cli",
  "postman-flow",
@@ -6274,7 +6274,7 @@ dependencies = [
 
 [[package]]
 name = "postman-flow-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "futures",
  "futures-timer",
@@ -6297,7 +6297,7 @@ dependencies = [
 
 [[package]]
 name = "postman-gpui"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6331,11 +6331,11 @@ dependencies = [
 
 [[package]]
 name = "postman-http"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "postman-request"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -7787,7 +7787,7 @@ dependencies = [
 
 [[package]]
 name = "sql-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bigdecimal",
  "chrono",

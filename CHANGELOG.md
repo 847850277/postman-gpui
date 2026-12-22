@@ -5,6 +5,21 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-22
+
+### Fixed
+
+- Keep trailing comments and directives out of the request body in `.http` files.
+  CLI path errors now list all five supported file extensions. Refs #318, #321.
+- Preserve repeated and empty response headers when the colon is followed by a tab
+  or no space. Keep additional colons in the header value. Refs #316.
+- Redact sensitive SQL exports and their aliases in previews and mask error details
+  when a step with private outputs fails. Refs #325.
+- Report the correct source file and field for included Flow steps with dotted IDs
+  or escaped keys. Refs #324.
+- Preserve floating-point literals when reading and writing HTTP bodies and conditions.
+  Reject generated Flow YAML that exceeds the reader's nesting limit. Refs #307, #323.
+
 ### Changed
 
 - Upgraded the desktop app to GPUI Kit 1.0.0 and official GPUI 0.3.0. Pasting into a
@@ -12,6 +27,18 @@ All notable changes to Postman GPUI are documented in this file. The project fol
   Rust 1.100 or newer. Refs #305.
 - CLI smoke reports are now available in GitHub Actions artifacts only. Release downloads
   still include the installers, CLI archives, build metadata and checksums.
+
+### Added
+
+- Try the [standalone SQLite example](crates/postman-flow/examples/multi_domain/sqlite_code.flow.yaml)
+  to pass a code such as `00123` through a SQL query without losing its leading zeros. Refs #327.
+- Run [Flow fuzz tests](fuzz/README.md) locally or on demand in GitHub Actions. Coverage
+  includes expressions, JSONPath, file includes, SQL policies and redaction. Refs #297, #329.
+
+### Known limitations
+
+- Full clean-install and native input checks across all supported desktops remain pending.
+  See [current limitations](docs/guide.md#current-limitations) for editor and response viewer limits.
 
 ## [0.1.5] - 2026-12-15
 
@@ -281,7 +308,8 @@ All notable changes to Postman GPUI are documented in this file. The project fol
   streaming progress are not implemented.
 - Unsigned candidate packages can trigger macOS Gatekeeper or Windows SmartScreen warnings.
 
-[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/847850277/postman-gpui/compare/v0.1.5...v0.1.6
 [0.1.1]: https://github.com/847850277/postman-gpui/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/847850277/postman-gpui/compare/v0.1.0-rc.4...v0.1.0
 [0.1.0-rc.4]: https://github.com/847850277/postman-gpui/compare/v0.1.0-rc.3...v0.1.0-rc.4

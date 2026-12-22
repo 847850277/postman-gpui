@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "common-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "http-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "common-flow",
  "futures",
@@ -1060,7 +1060,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "postman-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "common-flow",
  "futures",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "postman-http"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "potential_utf"
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "sql-flow"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "bigdecimal",
  "chrono",
