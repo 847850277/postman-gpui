@@ -1,0 +1,21 @@
+# Cursor pagination: each page returns the cursor for the next one.
+# The same capture name is replaced after every page, so later requests
+# always use the most recent cursor. The host is a placeholder.
+@host = https://example.invalid
+
+### First page
+# @name first_page
+# @assert status == 200
+# @capture cursor = jsonpath "$.next_cursor"
+GET {{host}}/items
+
+### Second page: uses the first cursor, then replaces it with the next one
+# @name second_page
+# @assert status == 200
+# @capture cursor = jsonpath "$.next_cursor"
+GET {{host}}/items?cursor={{cursor}}
+
+### Third page: uses the latest cursor and captures nothing further
+# @name third_page
+# @assert status == 200
+GET {{host}}/items?cursor={{cursor}}

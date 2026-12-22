@@ -270,6 +270,48 @@ Authorization: Bearer {{secret}}
     }
 
     #[tokio::test]
+    async fn cursor_pagination_example_reuses_the_latest_cursor() {
+        let file = parse_http_file(include_str!("../examples/cursor-pagination.http"))
+            .expect("the cursor pagination example should parse");
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::new(
+                200,
+                Vec::new(),
+                r#"{"items":[1,2],"next_cursor":"page-2"}"#.to_owned(),
+            )),
+            Ok(HttpResponse::new(
+                200,
+                Vec::new(),
+                r#"{"items":[3,4],"next_cursor":"page-3"}"#.to_owned(),
+            )),
+            Ok(HttpResponse::new(
+                200,
+                Vec::new(),
+                r#"{"items":[5],"next_cursor":null}"#.to_owned(),
+            )),
+        ]);
+
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&file, &BTreeMap::new())
+            .await
+            .expect("the cursor pagination example should run");
+
+        assert!(report.success, "{report:#?}");
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].url, "https://example.invalid/items");
+        assert_eq!(
+            requests[1].url,
+            "https://example.invalid/items?cursor=page-2"
+        );
+        assert_eq!(
+            requests[2].url,
+            "https://example.invalid/items?cursor=page-3"
+        );
+        assert_eq!(report.outputs["cursor"], serde_json::json!("page-3"));
+    }
+
+    #[tokio::test]
     async fn a_failed_assertion_stops_the_remaining_flow() {
         let file = parse_http_file(
             "### first\n# @assert status == 201\nGET https://example.com/first\n\n### second\nGET https://example.com/second\n",
