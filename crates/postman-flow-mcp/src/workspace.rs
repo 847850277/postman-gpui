@@ -8,6 +8,8 @@ use std::io::Write;
 #[cfg(unix)]
 mod unix;
 
+pub(crate) const FLOW_SUFFIXES: &[&str] = &[".http.yml", ".http.yaml", ".flow.yml", ".flow.yaml"];
+
 pub(crate) struct Workspace {
     #[cfg(unix)]
     directory: fs::File,
@@ -50,10 +52,7 @@ impl Workspace {
                 "path must not contain dot components, backslashes or platform prefixes".into(),
             );
         }
-        if ![".http.yml", ".http.yaml", ".flow.yml", ".flow.yaml"]
-            .iter()
-            .any(|ext| name.ends_with(ext))
-        {
+        if !FLOW_SUFFIXES.iter().any(|ext| name.ends_with(ext)) {
             return Err("path must end in .http.yml, .http.yaml, .flow.yml or .flow.yaml".into());
         }
         Ok(self.root.join(relative))

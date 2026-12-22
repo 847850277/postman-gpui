@@ -74,6 +74,46 @@ fn redirect(location: &str) -> HttpResponse {
 }
 
 #[tokio::test]
+async fn capabilities_distinguish_empty_policy_and_project_only_usable_sql_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = configured(dir.path(), &json!({})).get_capabilities().0;
+    assert!(empty.execution_enabled);
+    assert_eq!(empty.budgets.max_steps, 64);
+    assert_eq!(
+        serde_json::to_value(empty.http_execution).unwrap(),
+        if cfg!(feature = "http-client") {
+            "deny_all"
+        } else {
+            "client_unavailable"
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(empty.datasources).unwrap(),
+        json!({"mode":"restricted","profiles":{}})
+    );
+
+    let server = configured(
+        dir.path(),
+        &json!({"datasources":{
+            "reports":{"dialect":"mysql","url":"mysql://owner:protected-value@db.invalid/reports",
+                "write_policy":{"insert":true,"update":true,"upsert":true,"delete":true,"table_allowlist":["t"]}},
+            "events":{"dialect":"sqlite","path":"events.sqlite",
+                "write_policy":{"insert":true,"upsert":true,"table_allowlist":["t"]}},
+            "protected-value":{"dialect":"sqlite","path":"a.sqlite"},
+            "/private/alias":{"dialect":"sqlite","path":"b.sqlite"}
+        }}),
+    );
+    let caps = server.get_capabilities().0;
+    assert_eq!(
+        serde_json::to_value(caps.datasources).unwrap(),
+        json!({"mode":"restricted","profiles":{
+            "events":{"dialect":"sqlite","sensitive":false,"allowed_operations":["select","insert"]},
+            "reports":{"dialect":"mysql","sensitive":false,"allowed_operations":["select","insert","update","delete","upsert"]}
+        }})
+    );
+}
+
+#[tokio::test]
 async fn disabled_gate_precedes_source_io_and_policy_is_host_only() {
     let temp = tempfile::tempdir().unwrap();
     let server = FlowMcpServer::new(temp.path(), None).unwrap();
@@ -564,6 +604,13 @@ async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
         ..Default::default()
     };
     let server = FlowMcpServer::with_config(config).unwrap();
+    let caps = server.get_capabilities().0;
+    assert!(caps.domains.is_empty());
+    assert_eq!(caps.schema_versions, [2]);
+    assert!(caps.execution_enabled);
+    assert_eq!(caps.budgets.max_steps, 1);
+    assert!(matches!(caps.datasources, DatasourceCapabilities::Disabled));
+    assert!(matches!(caps.http_execution, HttpExecution::Disabled));
     assert!(server
         .get_dsl_schema(Parameters(SchemaArguments::default()))
         .unwrap()

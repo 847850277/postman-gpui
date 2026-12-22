@@ -1,4 +1,52 @@
 use super::*;
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CapabilitiesOutput {
+    pub schema_versions: Vec<u64>,
+    /// Domains available for authoring, independent of live transport support.
+    pub domains: Vec<String>,
+    /// Whether the host has enabled run_flow. Individual steps remain subject to policy.
+    pub execution_enabled: bool,
+    pub budgets: CapabilityBudgets,
+    pub file_suffixes: &'static [&'static str],
+    pub http_execution: HttpExecution,
+    pub datasources: DatasourceCapabilities,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CapabilityBudgets {
+    pub max_steps: usize,
+    pub run_timeout_ms: Option<u64>,
+    pub max_request_timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HttpExecution {
+    Disabled,
+    ClientUnavailable,
+    DenyAll,
+    AllowlistOnly,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DatasourceCapabilities {
+    Disabled,
+    FlowDeclared,
+    Restricted {
+        profiles: BTreeMap<String, DatasourceCapability>,
+    },
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DatasourceCapability {
+    pub dialect: &'static str,
+    pub sensitive: bool,
+    /// Compile-time permissions. Writes still require an approved target table.
+    pub allowed_operations: Vec<&'static str>,
+}
+
 #[derive(Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SchemaArguments {

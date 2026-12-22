@@ -104,7 +104,52 @@ The default `http-client` feature supplies the live RequestClient. A build with 
 - The run result contains the outcome, flow name, version, step outcomes, inspected outputs, redacted output names and categorical diagnostics. Sensitive values appear as `[REDACTED]`. It omits raw requests, headers, driver errors and SQL text. Use sensitive inputs for credentials. Canonical YAML returned by authoring tools contains the literals supplied by its author.
 - Tool file paths are relative to `--root` and end in `.http.yml`, `.http.yaml`, `.flow.yml` or `.flow.yaml`. The server rejects dot components, absolute or prefixed paths and symlinked ancestors or destinations. It validates the directory chain around directory creation and publication. Successful saves publish a complete file atomically. Replacing an existing flow requires `overwrite: true`.
 
+## Discover host capabilities
+
+Call `get_capabilities` first, with `{}` or no arguments. It reads the effective settings
+already held by the server. It does not open a database, send a request or scan the workspace.
+The default host returns this `structuredContent`.
+
+```json
+{
+  "schema_versions": [1, 2],
+  "domains": ["http", "sql"],
+  "execution_enabled": false,
+  "budgets": {
+    "max_steps": 256,
+    "run_timeout_ms": null,
+    "max_request_timeout_ms": null
+  },
+  "file_suffixes": [".http.yml", ".http.yaml", ".flow.yml", ".flow.yaml"],
+  "http_execution": "disabled",
+  "datasources": {"mode": "flow_declared"}
+}
+```
+
+- `domains` lists what the host can compile after applying CLI and policy restrictions.
+  An empty list permits kernel steps in v2. Version 1 is available only with HTTP.
+- `execution_enabled` tells you whether the host has enabled `run_flow`. The tool remains
+  listed when disabled. Each run must still pass compilation and policy checks.
+- `max_steps` includes nested definitions and uses the smaller CLI and policy limit.
+  `run_timeout_ms` is null without execution. `max_request_timeout_ms` gives the host's
+  HTTP cap when execution and the HTTP domain are enabled, otherwise null.
+- `http_execution` describes the built-in transport for `run_flow`. It is `disabled` when
+  execution or the HTTP domain is off, `client_unavailable` in a build without `http-client`,
+  `deny_all` with an empty allowlist, or `allowlist_only` when some rules are configured.
+  Hostnames, ports and redirect rules stay private.
+- `datasources.mode` is `disabled` without SQL, `flow_declared` when a draft can declare
+  its own profiles, or `restricted` when a host catalog applies. In restricted mode,
+  `profiles` maps discoverable names to compile metadata. An empty map advertises no profiles.
+  For example, a profile can appear as
+  `"audit": {"dialect":"mysql","sensitive":true,"allowed_operations":["select","insert"]}`.
+  A static catalog can narrow the runtime catalog. Writes still require an approved table
+  and an explicit declaration in the flow. Runtime redaction may be stricter.
+  Connection details, table lists and aliases resembling paths or protected values are omitted.
+
 ## Agent workflow
+
+Start with [host discovery](#discover-host-capabilities) to select a version, domains
+and any datasource profiles. Use the returned file suffixes when choosing a path.
 
 1. Call `get_dsl_schema` with an empty object for v2 and the active domains. Optional `domains` is a list such as `["http"]`. For the legacy DSL pass `{"schema_version":1}`. Disabled domains are rejected. `get_dsl_reference` reports the active domains and describes both DSL versions. `list_flow_examples` returns documents that compile within the current host scope.
 2. Draft JSON with `schema_version` and `flow`. V2 supports `http` (inline or an `apis` binding), `sql`, `sql_transaction`, `for_each`, `repeat_until` and `iteration_outcome`. Use `literal`, `typed`, `input`, step outputs and `calc` in expression fields. SQL values belong in named or positional `params`.

@@ -137,6 +137,38 @@ impl FlowMcpServer {
 #[tool_router]
 impl FlowMcpServer {
     #[tool(
+        name = "get_capabilities",
+        description = "Discover supported Flow versions, authoring domains, execution limits, HTTP access and datasource metadata before drafting a flow.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn get_capabilities(&self) -> Json<CapabilitiesOutput> {
+        let domains = self.options.domains;
+        let policy = self.policy.as_deref();
+        let http = policy.filter(|_| domains.http);
+        Json(CapabilitiesOutput {
+            schema_versions: if domains.http { vec![1, 2] } else { vec![2] },
+            domains: policy::names(domains),
+            execution_enabled: policy.is_some(),
+            budgets: CapabilityBudgets {
+                max_steps: self
+                    .options
+                    .max_steps
+                    .expect("MCP always sets a step limit"),
+                run_timeout_ms: policy.map(|p| p.budgets.run_timeout_ms),
+                max_request_timeout_ms: http.map(|p| p.budgets.max_request_timeout_ms),
+            },
+            file_suffixes: workspace::FLOW_SUFFIXES,
+            http_execution: match http {
+                None => HttpExecution::Disabled,
+                Some(_) if !cfg!(feature = "http-client") => HttpExecution::ClientUnavailable,
+                Some(p) if p.http_allowlist.is_empty() => HttpExecution::DenyAll,
+                Some(_) => HttpExecution::AllowlistOnly,
+            },
+            datasources: policy::datasource_capabilities(&self.options, policy),
+        })
+    }
+
+    #[tool(
         name = "get_dsl_schema",
         description = "Get the selected version and domain subset of the flow JSON Schema. Defaults to v2 and the host's enabled domains."
     )]
@@ -312,7 +344,7 @@ impl ServerHandler for FlowMcpServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("postman-flow-mcp",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Use get_dsl_schema to draft a flow. Correct validate_flow diagnostics before create_flow. Execution requires a host policy.")
+            .with_instructions("Call get_capabilities first to discover domains, profiles and execution limits. Use get_dsl_schema to draft a flow. Correct validate_flow diagnostics before create_flow. Call run_flow only when execution_enabled is true.")
     }
 }
 
