@@ -17,14 +17,22 @@ pub use types::*;
 
 use rmcp::{
     handler::server::wrapper::{Json, Parameters},
-    model::{Implementation, ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router, ServerHandler,
+    model::{
+        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    service::RequestContext,
+    tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const DSL_REFERENCE: &str = include_str!("../../postman-flow/README.md");
+const FLOW_PROTOCOL: &str = include_str!("../FLOW_PROTOCOL.md");
+const PROTOCOL_URI: &str = "flow://protocol";
+const PROTOCOL_MIME: &str = "text/markdown";
 
 #[derive(Clone)]
 pub struct FlowMcpServer {
@@ -342,9 +350,42 @@ impl FlowMcpServer {
 #[tool_handler]
 impl ServerHandler for FlowMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("postman-flow-mcp",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Call get_capabilities first to discover domains, profiles and execution limits. Use get_dsl_schema to draft a flow. Correct validate_flow diagnostics before create_flow. Call run_flow only when execution_enabled is true.")
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "postman-flow-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(FLOW_PROTOCOL)
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let guide = Resource::new(PROTOCOL_URI, "FLOW_PROTOCOL")
+            .with_description("Agent guide to authoring, validating and running Postman flows")
+            .with_mime_type(PROTOCOL_MIME)
+            .with_size(FLOW_PROTOCOL.len() as u64);
+        Ok(ListResourcesResult::with_all_items(vec![guide]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != PROTOCOL_URI {
+            return Err(ErrorData::resource_not_found("Unknown Flow resource", None));
+        }
+        let guide =
+            ResourceContents::text(FLOW_PROTOCOL, PROTOCOL_URI).with_mime_type(PROTOCOL_MIME);
+        Ok(ReadResourceResult::new(vec![guide]).into())
     }
 }
 

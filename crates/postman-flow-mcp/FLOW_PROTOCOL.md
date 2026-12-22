@@ -1,0 +1,93 @@
+# FLOW_PROTOCOL v1
+
+`postman-flow-mcp` helps you draft, check and save Flow DSL workflows and,
+when authorized, run them. HTTP steps send requests, SQL steps query or
+update databases, and expressions reuse inputs and earlier step outputs.
+Bounded loops repeat work. Assertions check results. This guide is versioned
+independently of MCP and the Flow DSL schema.
+
+## 1. Core principles
+
+Call `get_capabilities` before drafting. Choose a supported schema version and domains.
+Validate before saving. Inspection reads a flow, saving writes a file, and
+execution can change external state.
+
+## 2. Tool selection decision table
+
+See `tools/list` for full argument schemas. A `document` is the complete flow
+as a JSON object. Use `yaml` for source text or `path` for an existing file.
+Read structured results in `structuredContent` and the DSL reference in `content`.
+
+| Situation | Recommended tool | Arguments | Next action |
+| --- | --- | --- | --- |
+| First connection | `get_capabilities` | Omit or pass {} | Check `schema_versions`, `domains`, `datasources` and `execution_enabled` to choose a workflow. |
+| Choose a structure | `get_dsl_schema` | Optional `schema_version` and `domains` | Draft from `schema` and `rules`. Defaults to v2 and active domains. V1 requires HTTP alone. |
+| Resolve a syntax question | `get_dsl_reference` | None | Look up the rules for your version in the full language reference. |
+| Find a starting flow | `list_flow_examples` | None | Adapt a compatible `document` from `examples`. |
+| Check a draft | `validate_flow` | Exactly one of `document`, `yaml` or `path` | If `valid` is false, use `diagnostics` to repair the draft and revalidate. |
+| Review without running | `inspect_flow` | Exactly one of `document`, `yaml` or `path` | Review steps, checks, inputs and outputs. |
+| Save a validated draft | `create_flow` | Relative `path`, structured `document`, optional `overwrite` (default false) | Confirm `created` and keep the returned `path`. Saving flattens includes. |
+| Run with permission | `run_flow` | Exactly one of `document`, `yaml` or `path`, plus declared `inputs` (default {}) | Stop if execution is disabled. Check `outcome`, `steps` and `diagnostics` before reporting success. |
+
+## 3. Recommended workflow
+
+1. Check `get_capabilities` for v2 and SQL. For this example, use a host with
+   `flow_declared` datasources or a SQLite profile `db` that allows `select`.
+   Request `get_dsl_schema` with `{"domains":["sql"]}` and look up named
+   parameters in `get_dsl_reference`.
+2. Find `sql_scalar` in `list_flow_examples`. If it is absent, skip this
+   example. Keep the document's datasource and output, and replace
+   `flow.steps[0]` with this deliberately incomplete step.
+
+   ```json
+   {"id":"read","kind":"sql","datasource":"db","dialect":"sqlite","sql":"SELECT :n"}
+   ```
+
+3. Pass the whole document to `validate_flow`. Expect `valid` to be false
+   because `:n` has no binding. Apply the repair in section 4 and validate
+   again. Once valid, pass the corrected document to `inspect_flow` and
+   confirm one SQL step and output `value`.
+4. Save that same document with `create_flow` at `answer.flow.yml`. Stop here
+   on an authoring-only host. If authorized, pass the returned `path` to
+   `run_flow`. Expect `outcome` to be `succeeded` and `outputs.value` to be 42.
+
+## 4. Error handling and recovery
+
+A tool error (`isError` true) can indicate bad arguments. Check the schema
+and the returned message. A successful validation call can still report an
+invalid draft. In the example, find the `SqlParameters` diagnostic and follow
+`location.field` to `flow.steps[0].params`. Its `hint` asks for each binding
+exactly once. Set that field to the following object.
+
+```json
+{"n":{"literal":42}}
+```
+
+- **Missing input.** Check `inspect_flow` for required names. Obtain the
+  value and supply it in `inputs` when authorized to run.
+- **Policy denial.** Stop and report the restriction to the host operator.
+- **Failed assertion.** Inspect the failed step and expected result. Report
+  unexpected behavior. If the expectation itself is wrong, correct the draft
+  and revalidate.
+
+## 5. Execution permissions and sensitive data
+
+Seeing `run_flow` in the tool list grants no permission. Require
+`execution_enabled` and check the effective `domains` before a run.
+
+- For SQL, check the profile's dialect and `allowed_operations`. Writes also
+  require an approved table and explicit permission in the document.
+- HTTP needs `http_execution` set to `allowlist_only` and an approved target.
+- Respect `budgets` for nested steps, request timeouts and total run time.
+- Declare credentials as sensitive inputs and supply their values at run time.
+  Canonical YAML preserves literals. Keep secrets out of drafts and reports.
+
+## 6. Agent operating rules
+
+Use workspace-relative paths with a suffix from `file_suffixes`. Overwrite
+only with explicit approval. Preserve existing includes by editing their
+source files. A flattened save can discard the original file structure.
+Never automatically retry a potentially side-effecting run. Even a timed-out
+run may have sent requests or committed writes.
+
+Reread this guide with `resources/read` and `{"uri":"flow://protocol"}`.
