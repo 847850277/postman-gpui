@@ -341,6 +341,40 @@ fn prepare(
     }
 }
 
+/// Options the parser recognizes. Used where a value is expected: seeing one of these means the
+/// previous option's value was forgotten, and consuming it would hide the mistake.
+fn is_known_option(token: &str) -> bool {
+    matches!(
+        token,
+        "--root"
+            | "--print-merged"
+            | "-v"
+            | "--verbose"
+            | "--var"
+            | "--input"
+            | "--datasources"
+            | "--datasource"
+            | "--check"
+            | "--timeout-ms"
+            | "--no-follow-redirects"
+            | "--json"
+            | "-h"
+            | "--help"
+    )
+}
+
+/// The next argument as an option's value, unless it is another option.
+fn value_after(
+    arguments: &mut impl Iterator<Item = String>,
+    option: &str,
+    expected: &str,
+) -> Result<String, String> {
+    match arguments.next() {
+        Some(value) if !is_known_option(&value) => Ok(value),
+        _ => Err(format!("{option} requires {expected}")),
+    }
+}
+
 fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut arguments = arguments.into_iter();
     let mut check = match arguments.next().as_deref() {
@@ -363,9 +397,11 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--root" => {
-                root = Some(PathBuf::from(
-                    arguments.next().ok_or("--root requires a directory")?,
-                ))
+                root = Some(PathBuf::from(value_after(
+                    &mut arguments,
+                    "--root",
+                    "a directory",
+                )?))
             }
             "--print-merged" => print_merged = true,
             "-v" | "--verbose" => verbose = true,
@@ -381,16 +417,16 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
                 }
                 variables.insert(name.to_owned(), value.to_owned());
             }
-            "--datasources" => configs.push(PathBuf::from(
-                arguments
-                    .next()
-                    .ok_or("--datasources requires a config file")?,
-            )),
-            "--datasource" => profiles.push(
-                arguments
-                    .next()
-                    .ok_or("--datasource requires a named profile")?,
-            ),
+            "--datasources" => configs.push(PathBuf::from(value_after(
+                &mut arguments,
+                "--datasources",
+                "a config file",
+            )?)),
+            "--datasource" => profiles.push(value_after(
+                &mut arguments,
+                "--datasource",
+                "a named profile",
+            )?),
             "--check" => check = true,
             "--timeout-ms" => {
                 let value = arguments
@@ -756,5 +792,84 @@ mod tests {
         for (name, kind) in cases {
             assert_eq!(classify_file(Path::new(name)), kind, "{name}");
         }
+    }
+
+    #[test]
+    fn a_value_option_followed_by_another_option_reports_the_missing_value() {
+        let cases = [
+            (
+                vec!["check", "example.flow.yml", "--root", "--json"],
+                "--root",
+                "directory",
+            ),
+            (
+                vec!["check", "example.flow.yml", "--root", "-v"],
+                "--root",
+                "directory",
+            ),
+            (
+                vec!["check", "example.flow.yml", "--datasources", "--json"],
+                "--datasources",
+                "config file",
+            ),
+            (
+                vec!["run", "example.flow.yml", "--datasource", "--verbose"],
+                "--datasource",
+                "profile",
+            ),
+        ];
+        for (arguments, option, expected) in cases {
+            let Err(error) = parse_arguments(args(&arguments)) else {
+                panic!("{} should fail", arguments.join(" "));
+            };
+            assert!(error.contains(option), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn value_options_still_accept_real_values() {
+        let arguments = parse_arguments(args(&[
+            "check",
+            "example.flow.yml",
+            "--root",
+            "./flows",
+            "--json",
+        ]))
+        .expect("a directory followed by --json should parse");
+        assert_eq!(arguments.root, Some(PathBuf::from("./flows")));
+        assert!(arguments.json);
+
+        let arguments = parse_arguments(args(&["check", "example.flow.yml", "--root", "./--json"]))
+            .expect("an explicit relative path should parse");
+        assert_eq!(arguments.root, Some(PathBuf::from("./--json")));
+
+        let arguments =
+            parse_arguments(args(&["run", "example.flow.yml", "--input", "name=--json"]))
+                .expect("an assignment value should be kept");
+        assert_eq!(
+            arguments.variables.get("name").map(String::as_str),
+            Some("--json")
+        );
+    }
+
+    #[test]
+    fn repeated_datasource_options_are_kept() {
+        let arguments = parse_arguments(args(&[
+            "check",
+            "example.flow.yml",
+            "--datasources",
+            "one.yml",
+            "--datasources",
+            "two.yml",
+            "--datasource",
+            "prod",
+        ]))
+        .expect("datasources should parse");
+        assert_eq!(
+            arguments.configs,
+            vec![PathBuf::from("one.yml"), PathBuf::from("two.yml")]
+        );
+        assert_eq!(arguments.profiles, vec!["prod".to_owned()]);
     }
 }
