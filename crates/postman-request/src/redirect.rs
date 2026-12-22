@@ -207,4 +207,69 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn chained_redirects_apply_to_the_request_left_by_the_previous_hop() {
+        const MID: &str = "https://example.test/mid";
+        const FINAL: &str = "https://example.test/final";
+        let framings = [("CONTENT-LENGTH", "7"), ("transfer-Encoding", "chunked")];
+        // (initial method, [(status, expected method, keeps payload) per hop])
+        let chains = [
+            (
+                HttpMethod::DELETE,
+                [
+                    (StatusCode::SEE_OTHER, HttpMethod::GET, false),
+                    (StatusCode::TEMPORARY_REDIRECT, HttpMethod::GET, false),
+                ],
+            ),
+            (
+                HttpMethod::OPTIONS,
+                [
+                    (StatusCode::FOUND, HttpMethod::OPTIONS, true),
+                    (StatusCode::SEE_OTHER, HttpMethod::GET, false),
+                ],
+            ),
+        ];
+
+        for framing in framings {
+            for (method, hops) in chains {
+                let original = payload_request(method, framing);
+                let mut request = original.clone();
+                let mut previous = OLD;
+
+                for (hop, (status, expected_method, keeps_payload)) in hops.iter().enumerate() {
+                    let next = if hop == 0 { MID } else { FINAL };
+                    let case = format!(
+                        "{method:?} chain hop {} ({status}) with {}",
+                        hop + 1,
+                        framing.0
+                    );
+                    apply_redirect_semantics(
+                        &mut request,
+                        *status,
+                        &Url::parse(previous).unwrap(),
+                        Url::parse(next).unwrap(),
+                    );
+
+                    assert_eq!(request.method, *expected_method, "{case}");
+                    assert_eq!(request.url, next, "{case}");
+                    if *keeps_payload {
+                        assert_eq!(request.body, original.body, "{case}");
+                        assert_eq!(request.headers, original.headers, "{case}");
+                    } else {
+                        assert_eq!(request.body, RequestBody::None, "{case}");
+                        assert_eq!(
+                            request.headers,
+                            [
+                                ("X-Tag".to_owned(), "first".to_owned()),
+                                ("X-Tag".to_owned(), "second".to_owned()),
+                            ],
+                            "{case}"
+                        );
+                    }
+                    previous = next;
+                }
+            }
+        }
+    }
 }
