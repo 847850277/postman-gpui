@@ -812,7 +812,7 @@ fn parse_assertion(assertion: &str, line_number: usize) -> Result<Assertion, Par
         if operator == "exists" {
             return Ok(Assertion::HeaderExists { name });
         }
-        let expected = operator.strip_prefix("contains").ok_or_else(|| {
+        let expected = directive_value(operator, "contains").ok_or_else(|| {
             ParseError::new(
                 line_number,
                 "header assertions must use `header \"Name\" exists` or `header \"Name\" contains VALUE`",
@@ -832,7 +832,7 @@ fn parse_assertion(assertion: &str, line_number: usize) -> Result<Assertion, Par
     }
 
     if let Some(rest) = directive_value(assertion, "body") {
-        let expected = rest.trim().strip_prefix("contains").ok_or_else(|| {
+        let expected = directive_value(rest.trim(), "contains").ok_or_else(|| {
             ParseError::new(
                 line_number,
                 "body assertions must use `body contains VALUE`",
@@ -1036,6 +1036,49 @@ Accept: application/json
             Assertion::HeaderExists {
                 name: "etag".to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn rejects_contains_operators_without_a_word_boundary() {
+        for (assertion, message) in [
+            ("body containsXYZ", "body contains VALUE"),
+            ("body contains\"success\"", "body contains VALUE"),
+            (
+                "header \"Content-Type\" containsapplication/json",
+                "contains VALUE",
+            ),
+        ] {
+            let source = format!("# @assert {assertion}\nGET https://example.com/resource\n");
+            let error = parse_http_file(&source).expect_err("malformed operator should fail");
+
+            assert_eq!(error.line, 1, "{assertion}");
+            assert!(error.message.contains(message), "{assertion}");
+        }
+    }
+
+    #[test]
+    fn contains_assertions_require_a_value_and_accept_tab_separators() {
+        let error = parse_http_file("# @assert body contains\nGET https://example.com\n")
+            .expect_err("missing value should fail");
+        assert_eq!(error.line, 1);
+        assert!(error.message.contains("expected value"));
+
+        let file = parse_http_file(
+            "# @assert body contains\tsuccess\n# @assert header \"Content-Type\" contains\tapplication/json\nGET https://example.com\n",
+        )
+        .expect("tab separators should parse");
+        assert_eq!(
+            file.requests[0].assertions,
+            vec![
+                Assertion::BodyContains {
+                    expected: "success".to_owned()
+                },
+                Assertion::HeaderContains {
+                    name: "Content-Type".to_owned(),
+                    expected: "application/json".to_owned()
+                },
+            ]
         );
     }
 
