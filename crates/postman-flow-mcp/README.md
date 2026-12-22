@@ -14,6 +14,26 @@ This stdio MCP server lets an agent draft, validate, inspect and save versioned 
 cargo run --locked -p postman-flow-mcp -- --root ./flows --domains http,sql
 ```
 
+## Discover the agent guide
+
+The server advertises tools and resources. A new client receives the full
+[FLOW_PROTOCOL v1](FLOW_PROTOCOL.md) in `initialize.result.instructions` before
+calling any tool. The guide has a budget of **40,960 UTF-8 bytes** (40 KiB). Its version
+is independent of the negotiated MCP version and the Flow DSL schema version.
+
+After initialization, send `resources/list` to find `flow://protocol`, then
+request it over the same stdio session.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"flow://protocol"}}
+```
+
+`result.contents[0]` has MIME type `text/markdown` and the same text as the
+initial instructions, byte for byte. Only this exact URI is supported.
+Discovery serves embedded text without opening workspace files, contacting
+services or running flows. Use `tools/list` for full tool schemas and
+`get_capabilities` for the effective host settings.
+
 ## Host configuration
 
 | Flag | Meaning |
