@@ -3,18 +3,32 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+// Keep the flattened properties at the schema root for tools/list clients.
+fn exactly_one_source(schema: &mut schemars::Schema) {
+    schema.insert(
+        "oneOf".into(),
+        serde_json::json!([
+            {"required": ["document"], "properties": {"document": {"type": "object"}}},
+            {"required": ["yaml"], "properties": {"yaml": {"type": "string"}}},
+            {"required": ["path"], "properties": {"path": {"type": "string"}}}
+        ]),
+    );
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = exactly_one_source)]
 pub struct ResolveScopeArguments {
     #[serde(flatten)]
     pub source: FlowSource,
-    /// Expanded field, e.g. flow.steps[1].params.id. A step index means
+    /// Expanded expression field, e.g. flow.steps[1].params.id. A step index means
     /// insertion before it (the length appends). Use flow.outputs at the end.
     pub field: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = exactly_one_source)]
 pub struct ExplainFlowArguments {
     #[serde(flatten)]
     pub source: FlowSource,

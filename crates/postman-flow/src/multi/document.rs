@@ -411,6 +411,19 @@ fn parse_step(value: Value, at: &Location) -> Result<Step, FlowProblem> {
         #[cfg(not(feature = "sql"))]
         "sql" | "sql_transaction" => return Err(disabled("SQL domain", &at.child("kind"))),
         "for_each" | "repeat_until" => {
+            for (key, reference) in [("carry", "from"), ("exports", "collect")] {
+                if let Some(index) = fields
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .and_then(|entries| {
+                        entries
+                            .iter()
+                            .position(|v| !v.is_object() || v[reference].is_array())
+                    })
+                {
+                    return Err(diagnostic("Schema", &at.child(&format!("{key}[{index}]"))).into());
+                }
+            }
             let children = fields
                 .remove("steps")
                 .ok_or_else(|| diagnostic("MissingField", &at.child("steps")))?;
@@ -453,6 +466,9 @@ impl MultiDocument {
         let fields = tree
             .as_object_mut()
             .ok_or_else(|| diagnostic("Schema", &root))?;
+        if fields.get("flow").is_some_and(|flow| !flow.is_object()) {
+            return Err(diagnostic("Schema", &root.child("flow")).into());
+        }
         let editor = fields
             .remove("editor")
             .map(|v| decode(v, &root.child("editor")))

@@ -99,15 +99,12 @@ pub fn compile_with_info(
     if let Some(info) = &mut info {
         info.clear();
     }
-    let mut compiler = Compiler::default();
+    let mut compiler = Compiler {
+        authoring: info.is_some(),
+        diagnostic_limit: info.as_ref().and_then(|i| i.diagnostic_limit),
+        ..Default::default()
+    };
     compiler.name(&source.name, &DiagnosticLocation::root("flow.name"));
-    if source.steps.is_empty() {
-        compiler.error(
-            DiagnosticCode::EmptyFlow,
-            &DiagnosticLocation::root("flow.steps"),
-            "flow must contain at least one step",
-        );
-    }
     let mut inputs = HashSet::new();
     for (index, input) in source.inputs.iter().enumerate() {
         compiler.unique(
@@ -133,15 +130,7 @@ pub fn compile_with_info(
     }
     // The lowerer requires structurally validated expressions. Unresolved
     // references alone are safe to lower for names, never for execution.
-    if !compiler.errors.is_empty()
-        && (info.is_none()
-            || !compiler.errors.iter().all(|d| {
-                matches!(
-                    d.code,
-                    DiagnosticCode::UnknownInput | DiagnosticCode::UnavailableOutput
-                )
-            }))
-    {
+    if !compiler.errors.is_empty() && (!compiler.authoring || compiler.structural_error) {
         return Err(compiler.errors);
     }
     let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs, info);
@@ -161,6 +150,9 @@ pub fn compile_with_info(
 
 #[derive(Default)]
 struct Compiler {
+    authoring: bool,
+    diagnostic_limit: Option<std::num::NonZeroUsize>,
+    structural_error: bool,
     errors: Vec<Diagnostic>,
     step_count: usize,
     max_steps: Option<usize>,
@@ -531,6 +523,22 @@ impl Compiler {
         location: &DiagnosticLocation,
         message: impl Into<String>,
     ) {
+        let structural = !matches!(
+            code,
+            DiagnosticCode::UnknownInput
+                | DiagnosticCode::UnavailableOutput
+                | DiagnosticCode::EmptyFlow
+        );
+        self.structural_error |= structural;
+        if self
+            .diagnostic_limit
+            .is_some_and(|limit| self.errors.len() >= limit.get())
+        {
+            if !structural {
+                return;
+            }
+            self.errors.pop();
+        }
         self.errors.push(Diagnostic {
             code,
             location: location.clone(),
@@ -1000,7 +1008,9 @@ impl Compiler {
             &HashSet::new(),
             &api_at.child("request"),
         );
-        if self.errors.len() != start {
+        // A reference error must not remove a declaration and shift all later
+        // source slots. The outer error gate still rejects the executable plan.
+        if self.errors.len() != start && (!self.authoring || self.structural_error) {
             return None;
         }
         self.request_literals(

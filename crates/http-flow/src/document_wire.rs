@@ -49,6 +49,13 @@ fn is_false(value: &bool) -> bool {
 /// Check variant-specific shape before normalization can discard missing or inapplicable fields.
 /// Empty but structurally complete drafts remain loadable; the compiler validates their semantics.
 pub(super) fn validate_step_shapes(document: &Value) -> Result<(), DocumentError> {
+    if document.get("flow").is_some_and(|flow| !flow.is_object()) {
+        return Err(DocumentError::new(
+            DocumentErrorCode::Schema,
+            "flow",
+            "expected a flow object",
+        ));
+    }
     if let Some(steps) = document.pointer("/flow/steps").and_then(Value::as_array) {
         for (index, step) in steps.iter().enumerate() {
             validate_step_shape(step, &format!("flow.steps[{index}]"))?;
@@ -59,7 +66,11 @@ pub(super) fn validate_step_shapes(document: &Value) -> Result<(), DocumentError
 
 fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
     let Some(fields) = step.as_object() else {
-        return Ok(()); // Typed deserialization reports non-object steps.
+        return Err(DocumentError::new(
+            DocumentErrorCode::Schema,
+            path,
+            "expected a step object",
+        ));
     };
     let (required, allowed): (&[&str], &[&str]) = match fields.get("kind") {
         None => (
@@ -124,6 +135,19 @@ fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
             ));
         }
     }
+    // Serde also accepts positional sequences for structs. The wire schema
+    // requires named fields, including for each nested declaration.
+    if let Some(carry) = fields.get("carry").and_then(Value::as_array) {
+        for (index, entry) in carry.iter().enumerate() {
+            if !entry.is_object() || entry["from"].is_array() {
+                return Err(DocumentError::new(
+                    DocumentErrorCode::Schema,
+                    format!("{path}.carry[{index}]"),
+                    "expected named carry and output fields",
+                ));
+            }
+        }
+    }
     if let Some(exports) = fields.get("exports").and_then(Value::as_array) {
         let collection = fields.contains_key("kind");
         let required = if collection { "collect" } else { "path" };
@@ -134,9 +158,20 @@ fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
         };
         for (index, export) in exports.iter().enumerate() {
             let Some(export) = export.as_object() else {
-                continue;
+                return Err(DocumentError::new(
+                    DocumentErrorCode::Schema,
+                    format!("{path}.exports[{index}]"),
+                    "expected an export object",
+                ));
             };
             let export_path = format!("{path}.exports[{index}]");
+            if collection && export.get("collect").is_some_and(Value::is_array) {
+                return Err(DocumentError::new(
+                    DocumentErrorCode::Schema,
+                    format!("{export_path}.collect"),
+                    "expected an output object",
+                ));
+            }
             if export.get(required).is_none_or(Value::is_null) {
                 return Err(DocumentError::new(
                     DocumentErrorCode::Schema,

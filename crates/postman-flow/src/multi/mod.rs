@@ -22,7 +22,9 @@ pub use document::{
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
-pub use sql::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles};
+pub use sql::{
+    apply_datasource_catalog, validate_datasource_catalog, DatasourceConfig, DatasourceProfiles,
+};
 
 use common_flow as core;
 use serde::Serialize;

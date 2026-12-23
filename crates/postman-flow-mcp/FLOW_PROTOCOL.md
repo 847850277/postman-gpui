@@ -71,9 +71,17 @@ exactly once. Set that field to the following object.
 - **Unavailable reference.** Use `resolve_scope` with the same source and an
   expanded field such as `flow.steps[1].params.id`. A step index refers to
   the insertion point before it. Use `flow.outputs` after the last step.
+  Choose an expression field or insertion point. IDs, SQL text and JSONPath
+  selectors cannot accept references. Copy the candidate's `reference`
+  verbatim to preserve quoting and escaping.
   For example, `sql_scalar` exposes `read.scalar` there even though its explicit
   exports are empty. A guarded producer can be skipped. Check fallback handling
   and trace consumers with `explain_flow` before changing an export.
+- **Incomplete analysis.** A `truncated` response may omit names or locations
+  protected by the host, or exceed a result limit. Focus on one step to
+  review its direct dependencies. On `AnalysisLimit`, simplify large templates
+  and repeated bindings. A draft with diagnostics still needs validation
+  even when the editor can suggest names.
 - **Missing input.** Check `inspect_flow` for required names. Obtain the
   value and supply it in `inputs` when authorized to run.
 - **Policy denial.** Stop and report the restriction to the host operator.

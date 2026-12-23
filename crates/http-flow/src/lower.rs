@@ -190,10 +190,9 @@ impl core::DomainStep for HttpDomain {
     ) -> Result<core::StepContract, Vec<core::Diagnostic>> {
         let mut reads = BTreeMap::new();
         let r = &self.request.template;
-        let scope = |value| match &self.request.bindings {
-            None => value,
-            Some(bindings) => core::ValueReference::Scope {
-                bindings: bindings
+        let shared = self.request.bindings.as_ref().map(|bindings| {
+            Arc::new(
+                bindings
                     .iter()
                     .map(|(k, v)| {
                         (
@@ -208,6 +207,12 @@ impl core::DomainStep for HttpDomain {
                         )
                     })
                     .collect(),
+            )
+        });
+        let scope = |value| match &shared {
+            None => value,
+            Some(bindings) => core::ValueReference::SharedScope {
+                bindings: Arc::clone(bindings),
                 value: Box::new(value),
             },
         };

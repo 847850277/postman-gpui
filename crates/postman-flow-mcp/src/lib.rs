@@ -84,8 +84,9 @@ impl FlowMcpServer {
             options.domains = options.domains.intersection(policy.domains);
             options.max_steps = Some(config.max_steps.min(policy.budgets.max_steps));
             let runtime = policy.sql.catalog();
-            if let Some(catalog) = &options.catalog {
-                multi::validate_datasource_catalog(catalog, &runtime).map_err(|p| details(&p))?;
+            if let Some(catalog) = &mut options.catalog {
+                multi::apply_datasource_catalog(Arc::make_mut(catalog), &runtime)
+                    .map_err(|p| details(&p))?;
             } else {
                 options.catalog = Some(runtime);
             }
@@ -349,7 +350,7 @@ impl FlowMcpServer {
     }
     #[tool(
         name = "resolve_scope",
-        description = "Find visible references at an expanded field or step insertion position, including SQL built-ins. Returns safe suggestions and diagnostics even for unresolved references.",
+        description = "Find visible references at an expanded expression field or step insertion position, including SQL built-ins. Returns safe suggestions and diagnostics even for unresolved references.",
         annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
     pub fn resolve_scope(

@@ -14,6 +14,9 @@ use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 const LIMIT: usize = multi::yaml::LIMIT;
+// A long map key is repeated in every descendant's source and expanded path.
+// Bound each index independently of the serialized document size.
+const PATH_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Expanded source plus a small, source-only diagnostic map (never runtime values).
 pub struct MergedDocument {
@@ -52,7 +55,7 @@ impl MergedDocument {
                 let field = &d.location.field;
                 if let Some((len, origin)) = lookup_origin(field, |path| self.origins.get(path)) {
                     d.location.file = Some(origin.file.to_string());
-                    d.location.field = format!("{}{}", origin.field, &field[len..]);
+                    d.location.field = format!("{}{}", safe_path(&origin.field), &field[len..]);
                 } else {
                     d.location.file = Some(self.origins["$"].file.to_string());
                 }
@@ -126,7 +129,7 @@ impl Origin {
         };
         Self {
             file: self.file.clone(),
-            field: safe_path(&field),
+            field,
         }
     }
     fn error(&self, code: &str, message: impl Into<String>) -> FlowProblem {
@@ -134,7 +137,7 @@ impl Origin {
             code: code.into(),
             location: FlowDiagnosticLocation {
                 file: Some(self.file.to_string()),
-                field: self.field.clone(),
+                field: safe_path(&self.field),
                 ..Default::default()
             },
             message: message.into(),
@@ -159,27 +162,38 @@ enum Data {
     Object(BTreeMap<String, Node>),
 }
 impl Node {
-    fn new(value: Value, origin: Origin) -> Self {
+    fn charge(path: &str, origin: &Origin, remaining: &mut usize) -> Result<(), FlowProblem> {
+        *remaining = remaining.checked_sub(path.len()).ok_or_else(|| {
+            origin.error(
+                "DocumentTooLarge",
+                "Source paths exceed the indexing budget",
+            )
+        })?;
+        Ok(())
+    }
+
+    fn build(value: Value, origin: Origin, remaining: &mut usize) -> Result<Self, FlowProblem> {
+        Self::charge(&origin.field, &origin, remaining)?;
         let value = match value {
             Value::Array(items) => Data::Array(
                 items
                     .into_iter()
                     .enumerate()
-                    .map(|(i, v)| Self::new(v, origin.child(&format!("[{i}]"))))
-                    .collect(),
+                    .map(|(i, v)| Self::build(v, origin.child(&format!("[{i}]")), remaining))
+                    .collect::<Result<_, _>>()?,
             ),
             Value::Object(fields) => Data::Object(
                 fields
                     .into_iter()
                     .map(|(k, v)| {
-                        let n = Self::new(v, origin.child(&field_path::key(&k)));
-                        (k, n)
+                        Self::build(v, origin.child(&field_path::key(&k)), remaining)
+                            .map(|n| (k, n))
                     })
-                    .collect(),
+                    .collect::<Result<_, _>>()?,
             ),
             scalar => Data::Scalar(scalar),
         };
-        Self { value, origin }
+        Ok(Self { value, origin })
     }
     fn object(&mut self) -> Result<&mut BTreeMap<String, Node>, FlowProblem> {
         match &mut self.value {
@@ -231,7 +245,13 @@ impl Node {
             _ => false,
         }
     }
-    fn origins(&self, field: &str, out: &mut BTreeMap<String, Origin>) {
+    fn origins(
+        &self,
+        field: &str,
+        out: &mut BTreeMap<String, Origin>,
+        remaining: &mut usize,
+    ) -> Result<(), FlowProblem> {
+        Self::charge(field, &self.origin, remaining)?;
         out.insert(field.into(), self.origin.clone());
         match &self.value {
             Data::Object(fields) => {
@@ -244,16 +264,18 @@ impl Node {
                             format!("{field}.{key}")
                         },
                         out,
-                    );
+                        remaining,
+                    )?;
                 }
             }
             Data::Array(items) => {
                 for (i, node) in items.iter().enumerate() {
-                    node.origins(&format!("{field}[{i}]"), out);
+                    node.origins(&format!("{field}[{i}]"), out, remaining)?;
                 }
             }
             Data::Scalar(_) => (),
         }
+        Ok(())
     }
 }
 
@@ -271,7 +293,8 @@ impl FileLoader {
     pub fn merge(&self, source: &str, name: &str) -> Result<MergedDocument, FlowProblem> {
         let at = origin(name);
         let tree = multi::yaml::read(source).map_err(|p| attach_file(p, &at))?;
-        let mut root = Node::new(tree, at);
+        let mut remaining = PATH_BUDGET;
+        let mut root = Node::build(tree, at, &mut remaining)?;
         let expanded = merge::has_includes(&root);
         if expanded {
             let version = match root.get("schema_version").map(|v| &v.value) {
@@ -285,7 +308,7 @@ impl FileLoader {
                         .error("UnsupportedVersion", "Expected schema_version 1 or 2"))
                 }
             };
-            root = merge::expand(self, root, version)?;
+            root = merge::expand(self, root, version, remaining)?;
         }
         let yaml = if expanded {
             merge::serialize(&root)?
@@ -293,7 +316,8 @@ impl FileLoader {
             source.to_owned()
         };
         let mut origins = BTreeMap::new();
-        root.origins("$", &mut origins);
+        let mut remaining = PATH_BUDGET;
+        root.origins("$", &mut origins, &mut remaining)?;
         Ok(MergedDocument {
             yaml,
             origins,

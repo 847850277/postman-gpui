@@ -24,6 +24,18 @@ pub enum DiagnosticCode {
     InvalidLoop,
     Domain(String),
 }
+impl DiagnosticCode {
+    /// These failures allow editor scope recovery, but still reject execution.
+    pub fn allows_scope_recovery(&self) -> bool {
+        matches!(
+            self,
+            Self::UnknownInput
+                | Self::UnavailableOutput
+                | Self::EmptyFlow
+                | Self::InvalidExpression
+        )
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticLocation {
     pub field: String,
@@ -152,7 +164,7 @@ fn compile(
     }
     c.capture("flow.outputs", &scope);
     if let Some(info) = &mut c.authoring {
-        info.record(&steps);
+        info.record(&steps, legacy);
     }
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
@@ -175,6 +187,21 @@ fn compile(
     }
 }
 impl Compiler<'_> {
+    fn retain_diagnostic(&mut self, code: &DiagnosticCode) -> bool {
+        let limit = self
+            .authoring
+            .as_ref()
+            .and_then(|info| info.diagnostic_limit);
+        if limit.is_some_and(|limit| self.errors.len() >= limit.get()) {
+            // A late structural failure must still prevent reference recovery.
+            if code.allows_scope_recovery() {
+                return false;
+            }
+            self.errors.pop();
+        }
+        true
+    }
+
     fn capture(&mut self, position: &str, scope: &Scope) {
         if let Some(info) = &mut self.authoring {
             if info.position.as_deref() == Some(position) {
@@ -193,6 +220,9 @@ impl Compiler<'_> {
         message: impl Into<String>,
         hint: impl Into<String>,
     ) {
+        if !self.retain_diagnostic(&code) {
+            return;
+        }
         self.errors.push(Diagnostic {
             code,
             location: at.clone(),
@@ -392,7 +422,11 @@ impl Compiler<'_> {
                                     "return at least one diagnostic",
                                 );
                             }
-                            self.errors.extend(errors);
+                            for error in errors {
+                                if self.retain_diagnostic(&error.code) {
+                                    self.errors.push(error);
+                                }
+                            }
                             continue;
                         }
                     };

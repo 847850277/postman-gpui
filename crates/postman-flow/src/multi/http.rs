@@ -232,7 +232,10 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
 }
 
-pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProblem> {
+pub(super) fn validate_apis(
+    apis: &BTreeMap<String, Api>,
+    diagnostic_limit: Option<std::num::NonZeroUsize>,
+) -> Result<(), FlowProblem> {
     // Compile unused entries too, in their own parameter scope.
     for (id, api) in apis {
         let mut at = Location::at("apis").child(safe_id(id).as_deref().unwrap_or("[key]"));
@@ -254,7 +257,16 @@ pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProb
             id,
             core::StepAction::Domain(domain),
         ));
-        core::compile_flow(&definition, &Default::default()).map_err(|e| {
+        let result = if diagnostic_limit.is_some() {
+            let mut facts = core::authoring::AuthoringInfo {
+                diagnostic_limit,
+                ..Default::default()
+            };
+            core::compile_for_authoring(&definition, &Default::default(), false, &mut facts)
+        } else {
+            core::compile_flow(&definition, &Default::default())
+        };
+        result.map_err(|e| {
             let original = &e[0];
             let mut d = from_core(original);
             d.location = if original.location.field.starts_with("flow.inputs") {
@@ -285,6 +297,13 @@ impl Http {
             .map(|v| decode(v, &at.child("checks")))
             .transpose()?
             .unwrap_or_default();
+        if let Some(index) = fields
+            .get("exports")
+            .and_then(Value::as_array)
+            .and_then(|entries| entries.iter().position(|entry| !entry.is_object()))
+        {
+            return Err(diagnostic("Schema", &at.child(&format!("exports[{index}]"))).into());
+        }
         let exports = fields
             .remove("exports")
             .map(|v| decode(v, &at.child("exports")))
@@ -332,12 +351,12 @@ impl Http {
                 }
                 (
                     api.request.clone(),
-                    Some(
+                    Some(Arc::new(
                         call.bindings
                             .into_iter()
                             .map(|(k, v)| (k, v.into_ref()))
                             .collect::<BTreeMap<_, _>>(),
-                    ),
+                    )),
                 )
             }
         };
@@ -345,7 +364,7 @@ impl Http {
         let mut bind = |name: String, expr: ValueReference| {
             let v = match &bindings {
                 None => expr,
-                Some(b) => ValueReference::Scope {
+                Some(b) => ValueReference::SharedScope {
                     bindings: b.clone(),
                     value: Box::new(expr),
                 },
@@ -361,7 +380,7 @@ impl Http {
         })?;
         if let Body::JsonTemplate { value } = &template.body {
             let value = match &bindings {
-                Some(bindings) => ValueReference::Scope {
+                Some(bindings) => ValueReference::SharedScope {
                     bindings: bindings.clone(),
                     value: Box::new(value.clone().into_ref()),
                 },

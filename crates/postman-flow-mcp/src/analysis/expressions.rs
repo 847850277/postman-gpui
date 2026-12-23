@@ -13,12 +13,14 @@ impl View<'_> {
         let Some(producer) = producer else {
             if !self.report.graph.valid
                 && self.position.is_none()
-                && self.report.unresolved.len() < MAX_DIAGNOSTICS
                 && !self.report.unresolved.iter().any(|s| s == path)
-                && multi::safe_field_path(path) == path
                 && self.source.field_origin(path).is_some()
             {
-                self.report.unresolved.push(path.to_owned());
+                if self.report.unresolved.len() < MAX_DIAGNOSTICS {
+                    self.report.unresolved.push(path.to_owned());
+                } else {
+                    self.report.graph.truncated = true;
+                }
             }
             return true;
         };
@@ -52,6 +54,9 @@ impl View<'_> {
         id: Option<&str>,
         conditional: bool,
     ) -> bool {
+        if let Some(position) = &mut self.position {
+            position.matched |= !expr.is_null() && position.field == path;
+        }
         let Some(fields) = expr.as_object() else {
             return false;
         };
@@ -85,7 +90,8 @@ impl View<'_> {
                     kernel::FlowValue::from_typed_json(body.clone()).is_ok_and(|v| v.is_sensitive())
             }
             "calc" => {
-                if self.position.as_ref().is_some_and(|p| p.field == base) {
+                if let Some(pos) = self.position.as_mut().filter(|p| p.field == base) {
+                    pos.matched = true;
                     self.snapshot(frame, id, Syntax::Calc);
                 }
                 let source = body.as_str().unwrap_or_default();
@@ -95,7 +101,10 @@ impl View<'_> {
                     Expression::parse_decimal(source, Default::default())
                 };
                 if let Ok(calc) = parsed {
-                    for name in calc.variables() {
+                    // One consumer field per calc. Identical occurrences have
+                    // the same producer and conditionality at this use site.
+                    let mut seen = BTreeSet::new();
+                    for name in calc.variables().filter(|name| seen.insert(*name)) {
                         // A lexical name containing a dot wins over step.output.
                         let producer = frame.inputs.get(name).or_else(|| {
                             let (step, output) = name.split_once('.')?;

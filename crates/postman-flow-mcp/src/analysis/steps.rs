@@ -11,7 +11,10 @@ impl View<'_> {
     ) {
         for (index, step) in array(group).iter().enumerate() {
             let path = format!("{base}[{index}]");
-            let id = step["id"].as_str().unwrap();
+            let Some(id) = step["id"].as_str() else {
+                self.report.graph.truncated = true;
+                continue;
+            };
             self.capture(&path, frame, Some(id));
             let Some(facts) = self.info.steps.get(id) else {
                 continue;
@@ -19,7 +22,7 @@ impl View<'_> {
             let conditional = facts.guarded || !loops.is_empty();
             let outputs = self.outputs(step, facts, &path, id, conditional);
             if self.report.graph.valid && self.position.is_none() {
-                self.describe(step, facts, &path, loops, &outputs);
+                self.describe(step, id, facts, &path, loops, &outputs);
             }
             if facts.guarded {
                 self.expr(
@@ -54,6 +57,10 @@ impl View<'_> {
                     }
                 }
                 for (i, carry) in array(&step["carry"]).iter().enumerate() {
+                    let Some(name) = carry["name"].as_str() else {
+                        self.report.graph.truncated = true;
+                        continue;
+                    };
                     let at = format!("{path}.carry[{i}]");
                     self.expr(
                         &carry["initial"],
@@ -72,7 +79,7 @@ impl View<'_> {
                                 .unwrap_or(true)
                         });
                     child.bind(
-                        carry["name"].as_str().unwrap(),
+                        name,
                         "carry",
                         self.site(&at, Some(id)),
                         sensitive,
@@ -126,12 +133,12 @@ impl View<'_> {
     fn describe(
         &mut self,
         step: &Value,
+        id: &str,
         facts: &StepFacts,
         path: &str,
         loops: &[String],
         outputs: &Outputs,
     ) {
-        let id = step["id"].as_str().unwrap();
         let conditional = facts.guarded || !loops.is_empty();
         let request = if self.legacy { &step["request"] } else { step };
         let api = request["api"].as_str();
@@ -143,7 +150,7 @@ impl View<'_> {
         if self.focus.is_some_and(|target| target != id) {
             return;
         }
-        if self.report.graph.steps.len() >= MAX_STEPS || !self.safe_name(id) {
+        if self.report.graph.steps.len() >= MAX_STEPS {
             self.report.graph.truncated = true;
             return;
         }
@@ -165,7 +172,7 @@ impl View<'_> {
         let count = outputs.len().min(MAX_NAMES - self.report.output_count);
         self.report.output_count += count;
         self.report.graph.truncated |= count < outputs.len() || count < facts.writes.len();
-        let label = |v: &Value| v.as_str().filter(|s| self.safe_name(s)).map(str::to_owned);
+        let label = |v: &Value| v.as_str().map(str::to_owned);
         let site = |key: &str| self.site(&format!("{path}.{key}"), Some(id));
         self.report.graph.steps.push(ExplainedStep {
             id: id.into(),
@@ -174,15 +181,14 @@ impl View<'_> {
             conditional,
             possible_write,
             guard: facts.guarded.then(|| site("when")),
-            enclosing_loops: loops
-                .iter()
-                .filter(|s| self.safe_name(s))
-                .cloned()
-                .collect(),
-            max_iterations: step["max_iterations"].as_u64(),
+            enclosing_loops: loops.to_vec(),
+            max_iterations: facts.max_iterations.map(|limit| limit as u64),
             until: step.get("until").map(|_| site("until")),
-            fail_when: step.get("fail_when").map(|_| site("fail_when")),
-            api: api.filter(|s| self.safe_name(s)).map(str::to_owned),
+            fail_when: step
+                .get("fail_when")
+                .filter(|v| !v.is_null())
+                .map(|_| site("fail_when")),
+            api: api.map(str::to_owned),
             profile: label(&step["datasource"]),
             transaction: label(&step["transaction"]),
             action: label(&step["action"]),
@@ -205,9 +211,6 @@ impl View<'_> {
     ) -> Outputs {
         let kind = step["kind"].as_str().unwrap_or("http");
         let mut result = BTreeMap::new();
-        if !self.safe_name(id) {
-            return result;
-        }
         let exports = &step["exports"];
         let indices: BTreeMap<_, _> = array(exports)
             .iter()
@@ -215,9 +218,6 @@ impl View<'_> {
             .filter_map(|(i, v)| Some((v["name"].as_str()?, i)))
             .collect();
         for (name, sensitive) in &facts.writes {
-            if !self.safe_name(name) {
-                continue;
-            }
             let (field, source, value_type) = if let Some(i) = indices.get(name.as_str()) {
                 let field = format!("{path}.exports[{i}]");
                 if kind == "for_each" {
@@ -281,6 +281,7 @@ impl View<'_> {
             (step, path.to_owned())
         };
         if let Some(api) = request["api"].as_str() {
+            let mut sensitive = BTreeSet::new();
             if let Some(bindings) = request["bindings"].as_object() {
                 for (key, expr) in bindings {
                     if self.expr(
@@ -290,17 +291,25 @@ impl View<'_> {
                         Some(id),
                         conditional,
                     ) {
-                        self.sensitive_params.insert((api.into(), key.clone()));
+                        sensitive.insert(key.clone());
                     }
                 }
             }
-            if self.position.is_none() {
-                self.api(api, Some(id), conditional);
+            if self.position.as_ref().and_then(|p| p.api.as_deref()) == Some(api) {
+                self.definition_sensitive.extend(sensitive);
+            } else if self.position.is_none() && (self.legacy || self.report.graph.valid) {
+                self.api(api, Some(id), conditional, &sensitive);
             }
         } else if request.get("url").is_some() {
             self.request(request, &base, frame, Some(id), conditional);
         }
         for (i, check) in array(&step["checks"]).iter().enumerate() {
+            if !matches!(
+                check["kind"].as_str(),
+                Some("jsonpath" | "body_contains" | "header_contains")
+            ) {
+                continue;
+            }
             self.expr(
                 &check["equals"],
                 &format!("{path}.checks[{i}].equals"),
@@ -330,15 +339,29 @@ impl View<'_> {
         }
     }
 
-    pub(super) fn api(&mut self, api: &str, step: Option<&str>, conditional: bool) {
+    pub(super) fn api(
+        &mut self,
+        api: &str,
+        step: Option<&str>,
+        conditional: bool,
+        sensitive: &BTreeSet<String>,
+    ) {
         let definition = &self.tree["apis"][api];
         let path = format!("apis.{}", field_path::key(api));
         let mut locals = self.builtins();
         for (i, param) in array(&definition["parameters"]).iter().enumerate() {
             let site = self.site(&format!("{path}.parameters[{i}]"), None);
-            let param = param.as_str().unwrap();
-            let sensitive = self.sensitive_params.contains(&(api.into(), param.into()));
-            locals.bind(param, "api_parameter", site, sensitive, "unknown");
+            let Some(param) = param.as_str() else {
+                self.report.graph.truncated = true;
+                continue;
+            };
+            locals.bind(
+                param,
+                "api_parameter",
+                site,
+                sensitive.contains(param),
+                "unknown",
+            );
         }
         if step.is_none() {
             self.snapshot(&locals, None, Syntax::Expression);

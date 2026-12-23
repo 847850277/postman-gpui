@@ -4,6 +4,8 @@ pub(super) struct Position<'a> {
     pub field: &'a str,
     pub slot: Option<String>,
     pub api: Option<String>,
+    /// Set by insertion-point recognition or by visiting a real DSL expression.
+    pub matched: bool,
     // collect and carry.from accept only immediate loop-body outputs.
     body_only: bool,
 }
@@ -17,13 +19,14 @@ pub(super) fn within(field: &str, parent: &str) -> bool {
 impl<'a> Position<'a> {
     pub fn find(tree: &Value, source: &MergedDocument, field: &'a str) -> Result<Self, String> {
         let invalid = "expected an expanded field or step insertion position such as flow.steps[0] or flow.outputs";
-        if multi::safe_field_path(field) != field {
+        if field.is_empty() || field.chars().any(char::is_control) {
             return Err(invalid.into());
         }
         let mut position = Self {
             field,
             slot: None,
             api: None,
+            matched: false,
             body_only: false,
         };
         let exists = source.field_origin(field).is_some();
@@ -33,6 +36,8 @@ impl<'a> Position<'a> {
                 || field == format!("flow.outputs[{}]", array(&tree["flow"]["outputs"]).len()))
         {
             position.slot = Some("flow.outputs".into());
+            position.matched = field == "flow.outputs"
+                || field == format!("flow.outputs[{}]", array(&tree["flow"]["outputs"]).len());
             return Ok(position);
         }
         if let Some(apis) = tree["apis"].as_object() {
@@ -49,6 +54,7 @@ impl<'a> Position<'a> {
             let steps = array(group);
             if field == base || field == format!("{base}[{}]", steps.len()) {
                 position.slot = Some(format!("{base}[{}]", steps.len()));
+                position.matched = true;
                 return Ok(position);
             }
             let (index, rest) = field
@@ -71,9 +77,10 @@ impl<'a> Position<'a> {
                 return Err(invalid.into());
             }
             if let Some((list, member)) = rest.split_once(']') {
-                position.body_only = (list.starts_with(".exports[") && within(member, ".collect"))
-                    || (list.starts_with(".carry[") && within(member, ".from"));
+                position.body_only = (list.starts_with(".exports[") && member == ".collect")
+                    || (list.starts_with(".carry[") && member == ".from");
             }
+            position.matched = rest.is_empty() || position.body_only;
             position.slot = Some(
                 if position.body_only || within(rest, ".until") || within(rest, ".fail_when") {
                     format!("{path}.steps[{}]", array(&step["steps"]).len())
@@ -129,11 +136,14 @@ impl View<'_> {
             if !visible.is_some_and(|v| v.outputs.contains(key)) {
                 continue;
             }
-            if pos.body_only {
-                let group = pos.slot.as_deref().unwrap().rsplit_once('[').unwrap().0;
-                if !within(&candidate.origin.field, group) {
-                    continue;
-                }
+            if pos.body_only
+                && !pos
+                    .slot
+                    .as_deref()
+                    .and_then(|s| s.rsplit_once('['))
+                    .is_some_and(|(group, _)| within(&candidate.origin.field, group))
+            {
+                continue;
             }
             if matches!(syntax, Syntax::Calc)
                 && (frame.inputs.contains_key(&candidate.name) || key.0.contains('.'))

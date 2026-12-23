@@ -1,6 +1,9 @@
 use super::{fs, json, Command, Host, Value};
 use tempfile::TempDir;
 
+#[path = "analysis_regressions.rs"]
+mod regressions;
+
 fn command(root: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-flow-mcp"));
     cmd.arg("--root").arg(root.path());

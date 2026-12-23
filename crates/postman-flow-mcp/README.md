@@ -248,20 +248,38 @@ Both tools accept exactly one of `document`, `yaml` or workspace-relative
 
 Use `flow.steps[0]` before the first step, the group length to append, or
 `flow.outputs` for the final scope. Nested step lists use the same convention.
+Empty groups retain their input and built-in names while reporting `EmptyFlow`.
+For an existing expression, pass its exact field. Step IDs, SQL text,
+JSONPath selectors and literal contents are outside the expression grammar.
 `collect` and `carry.from` return only body outputs in step/name syntax.
 At a `calc` field, references are quoted symbols. An exact local name wins
 over a dotted output name. A request in `apis` sees its parameters and
-built-ins. Its caller supplies bindings from the caller's scope. Escape dots
-in map keys with a backslash.
+built-ins. Its caller supplies bindings from the caller's scope. Copy
+`reference` verbatim to retain spaces, Unicode names and quoting. Escape
+dots, brackets and backslashes in map keys with a backslash.
 
 Step IDs and `field` use the expanded document. `file` and `source_field` locate
 the original declaration or use in included files. Types describe static
-shapes, with `unknown` for data-dependent values. Treat `conditional` and
-`possible_write` as possibilities. The tools omit runtime values, raw headers
-and SQL text.
+shapes, with `unknown` for data-dependent values. Each edge goes from a
+producer to a direct use. Repeated symbols in the same calculation share
+one edge. Loop limits include compiler defaults. Treat `conditional` and
+`possible_write` as possibilities. Invalid drafts can provide repair positions
+and candidates, but cannot produce an executable graph.
+
+The tools omit runtime values, raw headers and SQL text. API parameter
+sensitivity covers all calls at the definition and each call's own bindings
+on dependency edges. SQL results inherit the effective host profile's
+sensitivity, including stricter runtime metadata. Legacy HTTP exports
+include inspection sensitivity for credential names and sensitive steps.
+
 A response includes up to 64 steps, 128 direct dependencies, 256 output
-declarations or candidates, and 32 diagnostics. Check `truncated` and use a
-step ID to focus before these limits are applied.
+declarations or candidates, and 32 diagnostics. Use a step ID to focus
+before applying these limits. `truncated` also marks omissions for host
+secrets, control characters or URL-like identifiers. Source and expanded
+field indexes each have a 16 MiB path budget. Static analysis separately
+limits estimated work to 16 MiB of weighted data, accounting for nodes,
+repeated templates, bindings and loop scopes. On `AnalysisLimit`, simplify
+the draft or split up repeated calls before retrying.
 
 ## Agent workflow
 

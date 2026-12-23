@@ -39,13 +39,19 @@ pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
     Ok(yaml)
 }
 
-pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<Node, FlowProblem> {
+pub(super) fn expand(
+    loader: &FileLoader,
+    root: Node,
+    version: u64,
+    remaining: usize,
+) -> Result<Node, FlowProblem> {
     let mut merger = Merger {
         loader,
         version,
         stack: vec![root.origin.file.clone()],
         loads: 1,
         scanning: true,
+        remaining,
         sources: BTreeMap::new(),
         inputs: BTreeSet::new(),
         locals: BTreeSet::new(),
@@ -56,6 +62,7 @@ pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<No
     merger.document(root.clone())?;
     merger.scanning = false;
     merger.loads = 1;
+    merger.remaining = remaining;
     merger.document(root)
 }
 struct Merger<'a> {
@@ -64,6 +71,7 @@ struct Merger<'a> {
     stack: Vec<Arc<str>>,
     loads: usize,
     scanning: bool,
+    remaining: usize,
     sources: BTreeMap<String, Value>,
     inputs: BTreeSet<String>,
     locals: BTreeSet<String>,
@@ -133,7 +141,8 @@ impl Merger<'_> {
             tree
         };
         self.stack.push(at.file.clone());
-        let mut node = self.document(Node::new(tree, at))?;
+        let node = Node::build(tree, at, &mut self.remaining)?;
+        let mut node = self.document(node)?;
         self.stack.pop();
         if !self.scanning {
             if let Some(prefix) = prefix {
@@ -302,7 +311,8 @@ fn conflict(a: &Node, b: &Node) -> FlowProblem {
         "IncludeConflict",
         format!(
             "Conflicting definition; first defined in {} at {}",
-            a.origin.file, a.origin.field
+            a.origin.file,
+            safe_path(&a.origin.field)
         ),
     )
 }

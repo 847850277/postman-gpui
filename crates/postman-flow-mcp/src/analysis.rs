@@ -1,6 +1,8 @@
 //! Read-only authoring. The compiler decides which declarations exist and which
 //! names are visible. Walk only expression-bearing source fields to recover the
 //! exact use sites erased by lowering (especially API calls and concatenations).
+mod budget;
+mod disclosure;
 mod expressions;
 mod position;
 mod steps;
@@ -13,7 +15,10 @@ use postman_flow::{
     kernel::{self, authoring::AuthoringInfo, field_path},
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, rc::Rc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use types::*;
 
 const MAX_STEPS: usize = 64;
@@ -25,7 +30,8 @@ pub(super) fn resolve(
     server: &FlowMcpServer,
     args: ResolveScopeArguments,
 ) -> Result<ResolveScopeOutput, String> {
-    let analysis = analyze(server, args.source, Some(&args.field), None)?;
+    let mut analysis = analyze(server, args.source, Some(&args.field), None)?;
+    analysis.protect(server);
     Ok(ResolveScopeOutput {
         valid: analysis.graph.valid,
         position: analysis.position,
@@ -39,7 +45,9 @@ pub(super) fn explain(
     server: &FlowMcpServer,
     args: ExplainFlowArguments,
 ) -> Result<ExplainFlowOutput, String> {
-    Ok(analyze(server, args.source, None, args.step_id.as_deref())?.graph)
+    let mut report = analyze(server, args.source, None, args.step_id.as_deref())?;
+    report.protect(server);
+    Ok(report.graph)
 }
 
 #[derive(Default)]
@@ -81,10 +89,25 @@ fn analyze(
             return Ok(report);
         }
     };
+    if !budget::fits(&tree) {
+        report.graph.truncated = true;
+        report.diagnostics(vec![FlowDiagnostic {
+            code: "AnalysisLimit".into(),
+            location: multi::FlowDiagnosticLocation {
+                field: "$".into(),
+                file: Some(name),
+                ..Default::default()
+            },
+            message: "Flow exceeds the static analysis work budget".into(),
+            hint: "Reduce the document, repeated API templates or argument expressions.".into(),
+        }]);
+        return Ok(report);
+    }
     let position = field
         .map(|s| Position::find(&tree, &source, s))
         .transpose()?;
     let mut info = AuthoringInfo {
+        diagnostic_limit: std::num::NonZeroUsize::new(MAX_DIAGNOSTICS + 1),
         position: position.as_ref().and_then(|p| p.slot.clone()),
         ..Default::default()
     };
@@ -105,39 +128,21 @@ fn analyze(
                 )
             });
             report.diagnostics(diagnostics);
-            let fields = &mut report.graph.scope_fields;
-            for d in problem.diagnostics().into_iter().take(MAX_DIAGNOSTICS) {
-                if matches!(
-                    d.code.as_str(),
-                    "UnknownInput" | "UnavailableOutput" | "InvalidExpression"
-                ) && !fields.contains(&d.location.field)
-                    && Position::find(&tree, &source, &d.location.field).is_ok()
-                {
-                    fields.push(d.location.field);
-                }
-            }
-            if !fields.is_empty() {
-                report.graph.next_tool = Some("resolve_scope");
-            }
             // Never describe a partial plan as executable. Reference errors
             // still have useful scope, including in an unused API definition.
             if !can_recover {
                 return Ok(report);
             }
-            if field.is_none() && info.steps.is_empty() {
-                return Ok(report);
-            }
         }
     }
     let mut view = View {
-        server,
         source: &source,
         tree: &tree,
         info: &info,
         position,
         focus,
         legacy,
-        sensitive_params: Default::default(),
+        definition_sensitive: BTreeSet::new(),
         report,
     };
     if !info.steps.is_empty() || info.visible.is_some() {
@@ -164,7 +169,23 @@ fn analyze(
         }
     }
     if let Some(api) = view.position.as_ref().and_then(|p| p.api.clone()) {
-        view.api(&api, None, false);
+        let sensitive = std::mem::take(&mut view.definition_sensitive);
+        view.api(&api, None, false, &sensitive);
+    } else if !legacy && !view.report.graph.valid && view.position.is_none() {
+        // V2 validates unused definitions too. Resolve their actual wire
+        // fields, including nested expressions and escaped API names.
+        if let Some(apis) = tree["apis"].as_object() {
+            for api in apis.keys() {
+                view.api(api, None, false, &BTreeSet::new());
+            }
+        }
+    }
+    // A syntactically invalid legacy expression can stop lowering before
+    // the compiler has supplied any scope. Keep its structured diagnostic.
+    if view.position.as_ref().is_some_and(|p| !p.matched)
+        && (info.visible.is_some() || !info.steps.is_empty() || view.report.graph.valid)
+    {
+        return Err("expected a reference expression or step insertion position".into());
     }
     // A lowered field can cover many uses (e.g. v1 text parts, API bindings
     // or nested map expressions). Prefer the precise wire fields for repair.
@@ -176,27 +197,19 @@ fn analyze(
 }
 
 struct View<'a> {
-    server: &'a FlowMcpServer,
     source: &'a MergedDocument,
     tree: &'a Value,
     info: &'a AuthoringInfo,
     position: Option<Position<'a>>,
     focus: Option<&'a str>,
     legacy: bool,
-    sensitive_params: std::collections::BTreeSet<(String, String)>,
+    // Only used when resolving the selected definition, never for call sites.
+    definition_sensitive: BTreeSet<String>,
     report: Report,
 }
 
 fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
-}
-
-fn identifier(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-.$".contains(&c))
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +224,10 @@ impl Candidate {
         let mut candidate = self.clone();
         match syntax {
             Syntax::Expression => {}
-            Syntax::Calc => candidate.reference = Value::String(format!("`{}`", self.name)),
+            Syntax::Calc => {
+                let name = self.name.replace('\\', "\\\\").replace('`', "\\`");
+                candidate.reference = Value::String(format!("`{name}`"));
+            }
             Syntax::BodyOutput => {
                 // The v1 output wrapper and the v2 shorthand both lower to a
                 // bare step/name pair in collect and carry.from.
@@ -244,9 +260,6 @@ impl Frame {
         sensitive: bool,
         value_type: &'static str,
     ) -> Option<Rc<Candidate>> {
-        if !identifier(name) {
-            return None;
-        }
         self.inputs.insert(
             name.into(),
             Rc::new(Candidate {
@@ -263,20 +276,11 @@ impl Frame {
 }
 
 impl View<'_> {
-    fn safe_name(&self, name: &str) -> bool {
-        identifier(name)
-            && !self
-                .server
-                .policy
-                .as_ref()
-                .is_some_and(|p| p.secrets.is_sensitive("", &Value::from(name)))
-    }
-
     fn site(&self, field: &str, step_id: Option<&str>) -> Site {
         let location = self.source.field_origin(field);
         Site {
-            field: multi::safe_field_path(field),
-            step_id: step_id.filter(|s| self.safe_name(s)).map(str::to_owned),
+            field: field.to_owned(),
+            step_id: step_id.map(str::to_owned),
             file: location.map(|(f, _)| f.to_owned()),
             source_field: location.map(|(_, p)| p.to_owned()),
         }

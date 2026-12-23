@@ -155,6 +155,18 @@ impl Query {
     }
 }
 
+/// Keep the narrower permissions while inheriting all host redaction requirements.
+pub fn apply_datasource_catalog(
+    declared: &mut SqlCompileCatalog,
+    host: &SqlCompileCatalog,
+) -> Result<(), FlowProblem> {
+    validate_datasource_catalog(declared, host)?;
+    for (name, profile) in &mut declared.profiles {
+        profile.sensitive |= host.profiles[name].sensitive;
+    }
+    Ok(())
+}
+
 pub fn validate_datasource_catalog(
     expected: &SqlCompileCatalog,
     configured: &SqlCompileCatalog,
