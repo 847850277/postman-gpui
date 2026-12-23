@@ -1,4 +1,9 @@
 //! Exercise the public MCP wire contract, including absent tool arguments.
+#[path = "stdio/discovery.rs"]
+mod discovery;
+#[path = "stdio/snippets.rs"]
+mod snippets;
+
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -381,19 +386,23 @@ fn author_sql_example(host: &mut Host) -> Value {
     let schema = host.tool("get_dsl_schema", json!({"domains":["sql"]}));
     assert_eq!(schema["schema_version"], 2);
     assert_eq!(schema["domains"], json!(["sql"]));
-    let reference = host.call("tools/call", json!({"name":"get_dsl_reference"}));
-    assert!(reference["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("named or positional"));
-    let examples = host.tool("list_flow_examples", json!({}));
-    let mut document = examples["examples"]
+    let help = host.tool(
+        "get_dsl_help",
+        json!({"topic":"sql_parameters","domains":["sql"]}),
+    );
+    assert!(help["topic"]["example"]["params"].is_object());
+    let examples = host.tool(
+        "list_flow_examples",
+        json!({"query":"SQLite","domains":["sql"]}),
+    );
+    let example = examples["examples"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|e| e["name"] == "sql_scalar")
-        .unwrap()["document"]
-        .clone();
+        .find(|e| e["id"] == "sql_scalar")
+        .unwrap();
+    let mut document =
+        host.tool("get_flow_example", json!({"id": example["id"]}))["document"].take();
 
     let text = guide();
     let (_, workflow) = text.split_once("## 3. Recommended workflow").unwrap();

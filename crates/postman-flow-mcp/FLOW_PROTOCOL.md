@@ -22,8 +22,10 @@ Read structured results in `structuredContent` and the DSL reference in `content
 | --- | --- | --- | --- |
 | First connection | `get_capabilities` | Omit or pass {} | Check `schema_versions`, `domains`, `datasources` and `execution_enabled` to choose a workflow. |
 | Choose a structure | `get_dsl_schema` | Optional `schema_version` and `domains` | Draft from `schema` and `rules`. Defaults to v2 and active domains. V1 requires HTTP alone. |
-| Resolve a syntax question | `get_dsl_reference` | None | Look up the rules for your version in the full language reference. |
-| Find a starting flow | `list_flow_examples` | None | Adapt a compatible `document` from `examples`. |
+| Look up a feature | `get_dsl_help` | Optional `topic`, `schema_version` and `domains` | Omit the key to list topics. Defaults to v2 and active domains. Read the snippet and follow `topic.example_ids` to compatible flows. |
+| Read the full language reference | `get_dsl_reference` | None | Check broader rules for both versions when focused help is insufficient. |
+| Search for a starting flow | `list_flow_examples` | `index` (default false), optional `query`, `schema_version` and `domains` | Use `index=true` or any filter for metadata across matching versions. Pick an ID and check `run_requirements`. Omit arguments to retrieve the original full documents. |
+| Fetch one example | `get_flow_example` | `id`, optional `schema_version` and `domains` | Adapt `document`. Follow `topics` back to help with the same version and domains. Preserve `files` and `entry_path` for split sources. |
 | Check a draft | `validate_flow` | Exactly one of `document`, `yaml` or `path` | If `valid` is false, use `diagnostics` to repair the draft and revalidate. |
 | Review without running | `inspect_flow` | Exactly one of `document`, `yaml` or `path` | Review steps, checks, inputs and outputs. |
 | Save a validated draft | `create_flow` | Relative `path`, structured `document`, optional `overwrite` (default false) | Confirm `created` and keep the returned `path`. Saving flattens includes. |
@@ -34,9 +36,10 @@ Read structured results in `structuredContent` and the DSL reference in `content
 1. Check `get_capabilities` for v2 and SQL. For this example, use a host with
    `flow_declared` datasources or a SQLite profile `db` that allows `select`.
    Request `get_dsl_schema` with `{"domains":["sql"]}` and look up named
-   parameters in `get_dsl_reference`.
-2. Find `sql_scalar` in `list_flow_examples`. If it is absent, skip this
-   example. Keep the document's datasource and output, and replace
+   parameters with `get_dsl_help` and `{"topic":"sql_parameters","domains":["sql"]}`.
+2. Search `list_flow_examples` with `{"query":"SQLite","domains":["sql"]}`.
+   If `sql_scalar` is available, fetch it with `get_flow_example` using its ID.
+   Otherwise skip this example. Keep the document's datasource and output, and replace
    `flow.steps[0]` with this deliberately incomplete step.
 
    ```json
