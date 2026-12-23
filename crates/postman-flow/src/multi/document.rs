@@ -14,6 +14,7 @@ use serde_json::Value;
 #[serde(deny_unknown_fields)]
 pub struct Layout {
     #[serde(default)]
+    #[serde(deserialize_with = "common_flow::named::entries")]
     pub nodes: BTreeMap<String, Position>,
 }
 #[derive(Deserialize, Serialize, Clone, Copy, Debug)]
@@ -178,14 +179,14 @@ struct Source<S> {
     #[cfg(feature = "http")]
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "common_flow::named::present_entries",
         skip_serializing_if = "Option::is_none"
     )]
     apis: Option<BTreeMap<String, http::Api>>,
     #[cfg(feature = "sql")]
     #[serde(
         default,
-        deserialize_with = "present",
+        deserialize_with = "common_flow::named::present_entries",
         serialize_with = "sql::wire::catalog",
         skip_serializing_if = "Option::is_none"
     )]
@@ -203,9 +204,11 @@ pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 struct Flow<S> {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     inputs: Vec<Input>,
     steps: Vec<S>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     outputs: Vec<Output>,
 }
 #[derive(Deserialize, Serialize)]
@@ -471,7 +474,9 @@ impl MultiDocument {
         }
         let editor = fields
             .remove("editor")
-            .map(|v| decode(v, &root.child("editor")))
+            .map(|v| {
+                decode::<common_flow::named::Named<Layout>>(v, &root.child("editor")).map(|v| v.0)
+            })
             .transpose()?
             .unwrap_or_default();
         #[cfg(not(feature = "http"))]

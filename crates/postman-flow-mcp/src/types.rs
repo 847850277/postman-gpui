@@ -35,6 +35,9 @@ pub enum DatasourceCapabilities {
     Disabled,
     FlowDeclared,
     Restricted {
+        /// One or more aliases were withheld.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        truncated: bool,
         profiles: BTreeMap<String, DatasourceCapability>,
     },
 }

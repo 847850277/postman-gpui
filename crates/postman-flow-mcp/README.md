@@ -160,6 +160,8 @@ The default host returns this `structuredContent`.
 - `datasources.mode` is `disabled` without SQL, `flow_declared` when a draft can declare
   its own profiles, or `restricted` when a host catalog applies. In restricted mode,
   `profiles` maps discoverable names to compile metadata. An empty map advertises no profiles.
+  `datasources.truncated` is true when a host secret or a path or connection
+  string used as a profile name has been withheld.
   For example, a profile can appear as
   `"audit": {"dialect":"mysql","sensitive":true,"allowed_operations":["select","insert"]}`.
   A static catalog can narrow the runtime catalog. Writes still require an approved table
@@ -252,6 +254,8 @@ Empty groups retain their input and built-in names while reporting `EmptyFlow`.
 For an existing expression, pass its exact field. Step IDs, SQL text,
 JSONPath selectors and literal contents are outside the expression grammar.
 `collect` and `carry.from` return only body outputs in step/name syntax.
+For a whole condition such as `when`, candidates compare a value with
+`true`. Select an operand such as `when.eq[0]` to insert a value directly.
 At a `calc` field, references are quoted symbols. An exact local name wins
 over a dotted output name. A request in `apis` sees its parameters and
 built-ins. Its caller supplies bindings from the caller's scope. Copy
@@ -271,12 +275,18 @@ sensitivity covers all calls at the definition and each call's own bindings
 on dependency edges. SQL results inherit the effective host profile's
 sensitivity, including stricter runtime metadata. Legacy HTTP exports
 include inspection sensitivity for credential names and sensitive steps.
+These labels propagate through downstream reads, loop collections and
+repeat bindings during authoring, including recoverable reference errors.
+Legacy execution retains its existing explicit sensitivity rules.
 
 A response includes up to 64 steps, 128 direct dependencies, 256 output
-declarations or candidates, and 32 diagnostics. Use a step ID to focus
-before applying these limits. `truncated` also marks omissions for host
-secrets, control characters or URL-like identifiers. Source and expanded
-field indexes each have a 16 MiB path budget. Static analysis separately
+declarations or candidates, and 32 diagnostics. Analysis reserves up to
+96 KiB for compact structured JSON, with 1 KiB per metadata string.
+Use a step ID to focus before applying these limits. `truncated` also marks
+omissions for host secrets, control characters, URL-like identifiers or
+private datasource aliases. Source and expanded field indexes each have
+a 16 MiB path budget. Literal payloads are indexed only at their root.
+Static analysis separately
 limits estimated work to 16 MiB of weighted data, accounting for nodes,
 repeated templates, bindings and loop scopes. On `AnalysisLimit`, simplify
 the draft or split up repeated calls before retrying.

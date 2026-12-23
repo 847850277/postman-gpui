@@ -620,12 +620,15 @@ fn shared_api_arguments_keep_scope_and_sensitivity_when_cloned() {
 
 #[test]
 fn legacy_authoring_sensitivity_does_not_change_executable_writes() {
-    let flow = definition(vec![mock(
-        "send",
-        BTreeMap::new(),
-        &[("token", false), ("plain", false), ("explicit", true)],
-        |_| unreachable!(),
-    )]);
+    let flow = definition(vec![
+        mock(
+            "send",
+            BTreeMap::new(),
+            &[("token", false), ("plain", false), ("explicit", true)],
+            |_| unreachable!(),
+        ),
+        echo("derived", ValueReference::step_output("send", "token")),
+    ]);
     let mut info = authoring::AuthoringInfo::default();
     let plan = compile_for_authoring(&flow, &Default::default(), true, &mut info).unwrap();
     let plan::ActionPlan::Domain { writes, .. } = &plan.steps[0].action else {
@@ -638,6 +641,12 @@ fn legacy_authoring_sensitivity_does_not_change_executable_writes() {
     assert!(facts["token"]);
     assert!(facts["explicit"]);
     assert!(!facts["plain"]);
+    assert!(info.steps["derived"].writes["value"]);
+    let plan::ActionPlan::Domain { writes, .. } = &plan.steps[1].action else {
+        panic!("expected a domain contract");
+    };
+    assert!(!plan.steps[1].sensitive);
+    assert!(!writes["value"].sensitive);
 }
 
 #[test]

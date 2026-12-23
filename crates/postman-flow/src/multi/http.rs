@@ -1,5 +1,5 @@
 use super::{
-    diagnostic::{decode, diagnostic, from_core, safe_id},
+    diagnostic::{decode, diagnostic, from_core, safe_api_id},
     expr::Expr,
     runtime::HttpSession,
     FlowDiagnosticLocation as Location, FlowProblem,
@@ -30,6 +30,7 @@ use std::{
 pub(super) struct Api {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parameters: Vec<String>,
+    #[serde(deserialize_with = "common_flow::named::object")]
     request: Template,
 }
 #[derive(Serialize)]
@@ -61,17 +62,23 @@ struct Template {
     method: String,
     url: Expr,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     body: Body,
     #[serde(
         default,
-        deserialize_with = "super::document::present",
+        deserialize_with = "present_auth",
         skip_serializing_if = "Option::is_none"
     )]
     auth: Option<Auth>,
     #[serde(default, skip_serializing_if = "Options::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     options: Options,
+}
+fn present_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Auth>, D::Error> {
+    core::named::object(d).map(Some)
 }
 fn uppercase_method<S: serde::Serializer>(method: &str, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&method.to_ascii_uppercase())
@@ -238,8 +245,14 @@ pub(super) fn validate_apis(
 ) -> Result<(), FlowProblem> {
     // Compile unused entries too, in their own parameter scope.
     for (id, api) in apis {
-        let mut at = Location::at("apis").child(safe_id(id).as_deref().unwrap_or("[key]"));
-        at.api_id = safe_id(id);
+        let api_id = safe_api_id(id);
+        let mut at = Location::at("apis").child(
+            &api_id
+                .as_deref()
+                .map(core::field_path::key)
+                .unwrap_or("[key]".into()),
+        );
+        at.api_id = api_id;
         http_flow::validate_definition_name(id).map_err(|_| diagnostic("InvalidName", &at))?;
         let domain = Http {
             source: Source::Inline(Box::new(api.request.clone())),
@@ -294,7 +307,10 @@ impl Http {
     ) -> Result<Self, FlowProblem> {
         let checks = fields
             .remove("checks")
-            .map(|v| decode(v, &at.child("checks")))
+            .map(|v| {
+                decode::<Vec<core::named::Named<Check>>>(v, &at.child("checks"))
+                    .map(|values| values.into_iter().map(|v| v.0).collect())
+            })
             .transpose()?
             .unwrap_or_default();
         if let Some(index) = fields

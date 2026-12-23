@@ -89,3 +89,95 @@ pub(super) fn fits(tree: &Value) -> bool {
     }
     work <= WORK_LIMIT
 }
+
+// Account for compact structured JSON before copying source strings into the
+// response. Fixed allowances cover keys, punctuation, booleans and numbers.
+// The MCP transport additionally emits a text representation of this object.
+const RESPONSE_LIMIT: usize = 96 * 1024;
+const TEXT_LIMIT: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct Response {
+    used: usize,
+}
+
+impl super::Report {
+    pub(super) fn reserve(&mut self, size: usize) -> bool {
+        // Reserve space for the envelope including next_tool and truncated.
+        if self.budget.used.saturating_add(size) > RESPONSE_LIMIT - 256 {
+            self.graph.truncated = true;
+            return false;
+        }
+        self.budget.used += size;
+        true
+    }
+}
+
+pub(super) fn text(s: &str) -> usize {
+    if s.len() > TEXT_LIMIT {
+        return RESPONSE_LIMIT;
+    }
+    3 + s
+        .bytes()
+        .map(|b| match b {
+            b'"' | b'\\' => 2,
+            0..=31 => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+pub(super) fn site(field: &str, id: Option<&str>, origin: Option<(&str, &str)>) -> usize {
+    64 + text(field)
+        + id.map_or(0, text)
+        + origin.map_or(0, |(file, source)| text(file) + text(source))
+}
+
+impl super::View<'_> {
+    pub(super) fn site_size(&self, field: &str, id: Option<&str>) -> usize {
+        site(field, id, self.source.field_origin(field))
+    }
+}
+
+impl super::Candidate {
+    pub(super) fn size(&self, syntax: super::Syntax) -> usize {
+        let at = &self.origin;
+        let name = text(&self.name);
+        // A reference contains either the input name or the two parts of
+        // step.output. Calc adds backticks and quotes backslashes/backticks.
+        let extra = if matches!(syntax, super::Syntax::Calc) {
+            if self.name.len() > TEXT_LIMIT {
+                return RESPONSE_LIMIT;
+            }
+            let escapes = self.name.matches(['\\', '`']).count();
+            if self.name.len() + escapes + 2 > TEXT_LIMIT {
+                return RESPONSE_LIMIT;
+            }
+            2 * escapes + 2
+        } else {
+            0
+        };
+        152 + text(self.kind)
+            + text(self.value_type)
+            + name * 2
+            + extra
+            + site(
+                &at.field,
+                at.step_id.as_deref(),
+                at.file.as_deref().zip(at.source_field.as_deref()),
+            )
+    }
+}
+
+pub(super) fn diagnostic(d: &super::FlowDiagnostic) -> usize {
+    let at = &d.location;
+    176 + text(&d.code)
+        + text(&d.message)
+        + text(&d.hint)
+        + text(&at.field)
+        + [&at.file, &at.step_id, &at.api_id]
+            .into_iter()
+            .flatten()
+            .map(|v| text(v))
+            .sum::<usize>()
+}

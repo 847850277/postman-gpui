@@ -69,15 +69,7 @@ impl View<'_> {
                         Some(id),
                         conditional,
                     );
-                    let sensitive = facts.sensitive
-                        || output_key(&carry["from"]).is_some_and(|(step, name)| {
-                            self.info
-                                .steps
-                                .get(step)
-                                .and_then(|s| s.writes.get(name))
-                                .copied()
-                                .unwrap_or(true)
-                        });
+                    let sensitive = facts.carry.get(name).copied().unwrap_or(true);
                     child.bind(
                         name,
                         "carry",
@@ -169,9 +161,39 @@ impl View<'_> {
             "sql" | "sql_transaction" => step["mode"] == "write" || step["action"] == "commit",
             _ => false,
         };
-        let count = outputs.len().min(MAX_NAMES - self.report.output_count);
-        self.report.output_count += count;
-        self.report.graph.truncated |= count < outputs.len() || count < facts.writes.len();
+        let mut size = 320 + budget::text(id) + budget::text(kind) + self.site_size(path, Some(id));
+        for label in [
+            api,
+            step["datasource"].as_str(),
+            step["transaction"].as_str(),
+            step["action"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .chain(loops.iter().map(String::as_str))
+        {
+            size += budget::text(label);
+        }
+        for (key, present) in [
+            ("when", facts.guarded),
+            ("until", step.get("until").is_some()),
+            ("fail_when", !step["fail_when"].is_null()),
+        ] {
+            if present {
+                size += self.site_size(&format!("{path}.{key}"), Some(id));
+            }
+        }
+        if !self.report.reserve(size) {
+            return;
+        }
+        let mut included = Vec::new();
+        for candidate in outputs.values().take(MAX_NAMES - self.report.output_count) {
+            if self.report.reserve(candidate.size(Syntax::Expression)) {
+                included.push((**candidate).clone());
+            }
+        }
+        self.report.output_count += included.len();
+        self.report.graph.truncated |= included.len() < facts.writes.len();
         let label = |v: &Value| v.as_str().map(str::to_owned);
         let site = |key: &str| self.site(&format!("{path}.{key}"), Some(id));
         self.report.graph.steps.push(ExplainedStep {
@@ -193,11 +215,7 @@ impl View<'_> {
             transaction: label(&step["transaction"]),
             action: label(&step["action"]),
             dry_run: step["dry_run"].as_bool(),
-            outputs: outputs
-                .values()
-                .take(count)
-                .map(|c| (**c).clone())
-                .collect(),
+            outputs: included,
         });
     }
 
@@ -362,9 +380,6 @@ impl View<'_> {
                 sensitive.contains(param),
                 "unknown",
             );
-        }
-        if step.is_none() {
-            self.snapshot(&locals, None, Syntax::Expression);
         }
         self.request(
             &definition["request"],

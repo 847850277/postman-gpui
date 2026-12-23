@@ -11,6 +11,7 @@ pub mod field_path;
 mod inspection;
 mod legacy_json;
 mod model;
+pub mod named;
 mod plan;
 mod resources;
 mod runtime;

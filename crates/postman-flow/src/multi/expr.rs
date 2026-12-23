@@ -31,7 +31,7 @@ enum Tagged {
     Literal(Value),
     Typed(#[serde(with = "typed")] FlowValue),
     Input(String),
-    Output(StepRef),
+    Output(#[serde(deserialize_with = "common_flow::named::object")] StepRef),
     Calc(Calculation),
     Coalesce(Vec<Expr>),
     Concat(Vec<Expr>),
@@ -39,9 +39,9 @@ enum Tagged {
     Array(Vec<Expr>),
     Object(BTreeMap<String, Expr>),
     Merge(Vec<Expr>),
-    Map(Box<Map>),
-    Filter(Box<Filter>),
-    Get(Get),
+    Map(#[serde(deserialize_with = "common_flow::named::object")] Box<Map>),
+    Filter(#[serde(deserialize_with = "common_flow::named::object")] Box<Filter>),
+    Get(#[serde(deserialize_with = "common_flow::named::object")] Get),
     IterationFailures(bool),
 }
 

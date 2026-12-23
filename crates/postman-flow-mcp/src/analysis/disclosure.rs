@@ -74,7 +74,10 @@ impl Report {
         }
         graph.steps.retain_mut(|step| {
             omitted |= safe.optional(&mut step.api);
-            omitted |= safe.optional(&mut step.profile);
+            omitted |= step
+                .profile
+                .take_if(|v| !crate::policy::disclose_profile(v, server.policy.as_deref()))
+                .is_some();
             omitted |= safe.optional(&mut step.transaction);
             omitted |= safe.optional(&mut step.action);
             let public = safe.site(&step.origin)

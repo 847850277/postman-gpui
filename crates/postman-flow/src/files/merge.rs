@@ -12,10 +12,22 @@ fn step_includes(steps: &Node) -> bool {
     matches!(&steps.value, Data::Array(items) if items.iter().any(|s| s.get("include").is_some() || s.get("steps").is_some_and(step_includes)))
 }
 
+// Unindexed literal payloads still count towards the merged nesting limit.
+fn fits_depth(value: &Value, depth: usize) -> bool {
+    if depth > 96 {
+        return false;
+    }
+    match value {
+        Value::Object(values) => values.values().all(|v| fits_depth(v, depth + 1)),
+        Value::Array(values) => values.iter().all(|v| fits_depth(v, depth + 1)),
+        _ => true,
+    }
+}
+
 pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
     let mut pending = vec![(node, 0)];
     while let Some((node, depth)) = pending.pop() {
-        if depth > 96 {
+        if depth > 96 || matches!(&node.value, Data::Scalar(v) if !fits_depth(v, depth)) {
             return Err(node.origin.error(
                 "NestingLimit",
                 "Merged document exceeds 96 levels of nesting",

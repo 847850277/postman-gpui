@@ -43,7 +43,7 @@ impl Topic {
 // get_capabilities, including when a static catalog narrows an execution policy.
 fn adapt_sql_example(server: &FlowMcpServer, example: &mut Value) -> Option<&'static str> {
     example.get("datasource")?;
-    let DatasourceCapabilities::Restricted { profiles } =
+    let DatasourceCapabilities::Restricted { profiles, .. } =
         policy::datasource_capabilities(&server.options, server.policy.as_deref())
     else {
         return None;

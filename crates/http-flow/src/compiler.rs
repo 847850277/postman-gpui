@@ -523,21 +523,26 @@ impl Compiler {
         location: &DiagnosticLocation,
         message: impl Into<String>,
     ) {
-        let structural = !matches!(
-            code,
-            DiagnosticCode::UnknownInput
-                | DiagnosticCode::UnavailableOutput
-                | DiagnosticCode::EmptyFlow
-        );
-        self.structural_error |= structural;
+        let structural = |code| {
+            !matches!(
+                code,
+                DiagnosticCode::UnknownInput
+                    | DiagnosticCode::UnavailableOutput
+                    | DiagnosticCode::EmptyFlow
+            )
+        };
+        self.structural_error |= structural(code);
         if self
             .diagnostic_limit
             .is_some_and(|limit| self.errors.len() >= limit.get())
         {
-            if !structural {
+            if !structural(code) {
                 return;
             }
-            self.errors.pop();
+            let Some(index) = self.errors.iter().rposition(|d| !structural(d.code)) else {
+                return;
+            };
+            self.errors.remove(index);
         }
         self.errors.push(Diagnostic {
             code,

@@ -96,17 +96,18 @@ impl<'a> Position<'a> {
 impl View<'_> {
     pub(super) fn capture(&mut self, slot: &str, frame: &Frame, step: Option<&str>) {
         let Some(pos) = &self.position else { return };
-        if pos.slot.as_deref() != Some(slot) {
+        if !pos.matched || pos.slot.as_deref() != Some(slot) {
             return;
         }
         self.snapshot(frame, step, Syntax::Expression);
     }
 
-    // A nested collection expression can refine the snapshot by shadowing
-    // caller inputs, never by making a subsequent step visible.
+    // Snapshot once at the actual expression, after applying lexical shadowing.
     pub(super) fn snapshot(&mut self, frame: &Frame, step: Option<&str>, syntax: Syntax) {
         let Some(pos) = &self.position else { return };
-        self.report.position = Some(self.site(pos.field, step));
+        if self.report.reserve(self.site_size(pos.field, step)) {
+            self.report.position = Some(self.site(pos.field, step));
+        }
         let syntax = if pos.body_only {
             Syntax::BodyOutput
         } else {
@@ -115,8 +116,21 @@ impl View<'_> {
         let visible = self.info.visible.as_ref();
         let mut names = Vec::new();
         let mut push = |candidate: &Candidate| {
-            if names.len() < MAX_NAMES {
-                names.push(candidate.at_use(syntax));
+            if names.len() < MAX_NAMES && self.report.reserve(candidate.size(syntax)) {
+                let candidate = candidate.at_use(syntax);
+                if matches!(syntax, Syntax::Calc) {
+                    let symbol = candidate.reference.as_str().unwrap_or_default();
+                    let parsed = if self.legacy {
+                        kernel::calc::Expression::parse(symbol)
+                    } else {
+                        kernel::calc::Expression::parse_decimal(symbol, Default::default())
+                    };
+                    if !parsed.is_ok_and(|calc| calc.variables().eq([candidate.name.as_str()])) {
+                        self.report.graph.truncated = true;
+                        return;
+                    }
+                }
+                names.push(candidate);
             } else {
                 self.report.graph.truncated = true;
             }

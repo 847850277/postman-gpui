@@ -34,8 +34,10 @@ pub(super) struct Document {
     schema_version: u64,
     flow: Flow,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::entries")]
     apis: BTreeMap<String, Api>,
     #[serde(default, skip_serializing_if = "layout_empty")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     editor: EditorLayout,
 }
 
@@ -203,10 +205,12 @@ fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
 struct Flow {
     name: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     inputs: Vec<Input>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     steps: Vec<Step>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     outputs: Vec<Output>,
 }
 
@@ -239,6 +243,7 @@ struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kind: Option<WireStepKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "common_flow::named::optional")]
     request: Option<Request>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     items: Option<Json>,
@@ -263,6 +268,7 @@ struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     steps: Option<Vec<Step>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     checks: Vec<Check>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     exports: Vec<Export>,
@@ -308,12 +314,16 @@ struct HttpWire {
     method: Method,
     url: Text,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     body: Body,
     #[serde(default, skip_serializing_if = "WireRequestOptions::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     options: WireRequestOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "common_flow::named::optional")]
     auth: Option<WireAuth>,
 }
 
@@ -379,7 +389,7 @@ pub(super) enum ConditionWire {
 pub(super) enum Text {
     Literal(String),
     Input(String),
-    Output(Ref),
+    Output(#[serde(deserialize_with = "common_flow::named::object")] Ref),
     Coalesce(Vec<Text>),
     Concat(Vec<Text>),
     Calc(String),
@@ -391,7 +401,7 @@ pub(super) enum Json {
     Literal(Value),
     String(Text),
     Input(String),
-    Output(Ref),
+    Output(#[serde(deserialize_with = "common_flow::named::object")] Ref),
     Coalesce(Vec<Json>),
     Object(BTreeMap<String, Json>),
     Array(Vec<Json>),
@@ -440,7 +450,7 @@ struct Output {
 #[serde(rename_all = "snake_case")]
 enum Reference {
     Input(String),
-    Output(Ref),
+    Output(#[serde(deserialize_with = "common_flow::named::object")] Ref),
     Literal(Value),
     Coalesce(Vec<Reference>),
 }
@@ -450,6 +460,7 @@ enum Reference {
 struct Api {
     #[serde(default)]
     parameters: Vec<String>,
+    #[serde(deserialize_with = "common_flow::named::object")]
     request: ApiRequest,
 }
 
@@ -523,12 +534,16 @@ struct ApiRequest {
     method: Method,
     url: Text,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     body: Body,
     #[serde(default, skip_serializing_if = "WireRequestOptions::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     options: WireRequestOptions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "common_flow::named::optional")]
     auth: Option<WireAuth>,
 }
 

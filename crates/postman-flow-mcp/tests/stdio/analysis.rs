@@ -1,8 +1,22 @@
 use super::{fs, json, Command, Host, Value};
 use tempfile::TempDir;
 
+#[path = "analysis_hardening.rs"]
+mod hardening;
 #[path = "analysis_regressions.rs"]
 mod regressions;
+
+fn scope(host: &mut Host, doc: &Value, field: &str) -> Value {
+    host.tool("resolve_scope", json!({"document":doc, "field":field}))
+}
+
+fn explain(host: &mut Host, doc: &Value) -> Value {
+    host.tool("explain_flow", json!({"document":doc}))
+}
+
+fn both(host: &mut Host, doc: &Value) -> [Value; 2] {
+    [scope(host, doc, "flow.outputs"), explain(host, doc)]
+}
 
 fn command(root: &TempDir) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-flow-mcp"));

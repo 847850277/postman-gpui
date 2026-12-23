@@ -106,7 +106,7 @@ async fn capabilities_distinguish_empty_policy_and_project_only_usable_sql_opera
     let caps = server.get_capabilities().0;
     assert_eq!(
         serde_json::to_value(caps.datasources).unwrap(),
-        json!({"mode":"restricted","profiles":{
+        json!({"mode":"restricted","truncated":true,"profiles":{
             "events":{"dialect":"sqlite","sensitive":false,"allowed_operations":["select","insert"]},
             "reports":{"dialect":"mysql","sensitive":false,"allowed_operations":["select","insert","update","delete","upsert"]}
         }})

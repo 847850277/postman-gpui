@@ -1,4 +1,4 @@
-use super::{position::within, steps::output_key, *};
+use super::{steps::output_key, *};
 use kernel::calc::Expression;
 
 impl View<'_> {
@@ -16,7 +16,9 @@ impl View<'_> {
                 && !self.report.unresolved.iter().any(|s| s == path)
                 && self.source.field_origin(path).is_some()
             {
-                if self.report.unresolved.len() < MAX_DIAGNOSTICS {
+                if self.report.unresolved.len() < MAX_DIAGNOSTICS
+                    && self.report.reserve(budget::text(path))
+                {
                     self.report.unresolved.push(path.to_owned());
                 } else {
                     self.report.graph.truncated = true;
@@ -30,7 +32,11 @@ impl View<'_> {
                 .focus
                 .is_none_or(|s| Some(s) == id || Some(s) == producer.origin.step_id.as_deref())
         {
-            if self.report.graph.dependencies.len() < MAX_EDGES {
+            if self.report.graph.dependencies.len() < MAX_EDGES
+                && self
+                    .report
+                    .reserve(64 + producer.size(syntax) + self.site_size(path, id))
+            {
                 self.report.graph.dependencies.push(Dependency {
                     producer: producer.at_use(syntax),
                     consumer: self.site(path, id),
@@ -54,8 +60,30 @@ impl View<'_> {
         id: Option<&str>,
         conditional: bool,
     ) -> bool {
-        if let Some(position) = &mut self.position {
-            position.matched |= !expr.is_null() && position.field == path;
+        if let Some(position) = self
+            .position
+            .as_mut()
+            .filter(|p| !expr.is_null() && p.field == path)
+        {
+            position.matched = true;
+            // A whole predicate needs a condition, whereas its operands take values.
+            let condition = expr.as_object().is_some_and(|fields| {
+                fields.keys().any(|key| {
+                    matches!(
+                        key.as_str(),
+                        "eq" | "ne" | "gt" | "gte" | "lt" | "lte" | "in" | "and" | "or" | "not"
+                    )
+                })
+            });
+            self.snapshot(
+                frame,
+                id,
+                if condition {
+                    Syntax::Condition
+                } else {
+                    Syntax::Expression
+                },
+            );
         }
         let Some(fields) = expr.as_object() else {
             return false;
@@ -130,13 +158,6 @@ impl View<'_> {
                         let old = frame.bind(name, kind, binding, sensitive, shape);
                         previous.push((name, old));
                     }
-                }
-                if self
-                    .position
-                    .as_ref()
-                    .is_some_and(|p| within(p.field, &inner))
-                {
-                    self.snapshot(frame, id, Syntax::Expression);
                 }
                 sensitive |= self.expr(&body[field], &inner, frame, id, true);
                 for (name, old) in previous.into_iter().rev() {

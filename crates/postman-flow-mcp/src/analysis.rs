@@ -52,6 +52,7 @@ pub(super) fn explain(
 
 #[derive(Default)]
 struct Report {
+    budget: budget::Response,
     graph: ExplainFlowOutput,
     position: Option<Site>,
     candidates: Vec<Candidate>,
@@ -61,9 +62,25 @@ struct Report {
 
 impl Report {
     fn diagnostics(&mut self, mut diagnostics: Vec<FlowDiagnostic>) {
-        self.graph.truncated |= diagnostics.len() > MAX_DIAGNOSTICS;
-        diagnostics.truncate(MAX_DIAGNOSTICS);
-        self.graph.diagnostics = diagnostics;
+        if diagnostics.len() > MAX_DIAGNOSTICS {
+            self.graph.truncated = true;
+            diagnostics
+                .sort_by_key(|d| matches!(d.code.as_str(), "UnknownInput" | "UnavailableOutput"));
+            diagnostics.truncate(MAX_DIAGNOSTICS);
+        }
+        for mut d in diagnostics {
+            if !self.reserve(budget::diagnostic(&d)) {
+                // Keep a categorical error even if its source location is too long.
+                d.location = multi::FlowDiagnosticLocation {
+                    field: "$".into(),
+                    ..Default::default()
+                };
+                if !self.reserve(budget::diagnostic(&d)) {
+                    continue;
+                }
+            }
+            self.graph.diagnostics.push(d);
+        }
     }
 }
 
@@ -145,7 +162,7 @@ fn analyze(
         definition_sensitive: BTreeSet::new(),
         report,
     };
-    if !info.steps.is_empty() || info.visible.is_some() {
+    if !info.steps.is_empty() || !info.inputs.is_empty() || info.visible.is_some() {
         let mut frame = view.builtins();
         for (i, (name, sensitive)) in info.inputs.iter().enumerate() {
             let site = view.site(&format!("flow.inputs[{i}]"), None);
@@ -215,6 +232,7 @@ fn array(value: &Value) -> &[Value] {
 #[derive(Clone, Copy)]
 enum Syntax {
     Expression,
+    Condition,
     Calc,
     BodyOutput,
 }
@@ -224,6 +242,9 @@ impl Candidate {
         let mut candidate = self.clone();
         match syntax {
             Syntax::Expression => {}
+            Syntax::Condition => {
+                candidate.reference = json!({"eq":[candidate.reference, {"literal":true}]});
+            }
             Syntax::Calc => {
                 let name = self.name.replace('\\', "\\\\").replace('`', "\\`");
                 candidate.reference = Value::String(format!("`{name}`"));

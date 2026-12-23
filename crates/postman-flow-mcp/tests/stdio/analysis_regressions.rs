@@ -1,16 +1,4 @@
-use super::{candidate, command, edge, fs, json, Host, Value, LOOPS};
-
-fn scope(host: &mut Host, doc: &Value, field: &str) -> Value {
-    host.tool("resolve_scope", json!({"document":doc, "field":field}))
-}
-
-fn explain(host: &mut Host, doc: &Value) -> Value {
-    host.tool("explain_flow", json!({"document":doc}))
-}
-
-fn both(host: &mut Host, doc: &Value) -> [Value; 2] {
-    [scope(host, doc, "flow.outputs"), explain(host, doc)]
-}
+use super::{both, candidate, command, edge, explain, fs, json, scope, Host, Value, LOOPS};
 
 #[test]
 fn positional_structs_are_diagnostics_and_stdio_survives() {
@@ -700,6 +688,11 @@ fn late_structural_errors_cannot_bypass_the_diagnostic_limit() {
         assert_eq!(reply["valid"], false);
         assert_eq!(reply["truncated"], true, "{reply}");
         assert_eq!(reply["diagnostics"].as_array().unwrap().len(), 32);
+        assert!(reply["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "InvalidExpression"));
         assert!(reply["candidates"].as_array().is_none_or(Vec::is_empty));
     }
     doc["flow"]["steps"][0]["request"]["url"] = json!({"literal":"https://example.invalid"});

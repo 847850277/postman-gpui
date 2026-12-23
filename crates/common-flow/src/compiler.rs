@@ -193,11 +193,18 @@ impl Compiler<'_> {
             .as_ref()
             .and_then(|info| info.diagnostic_limit);
         if limit.is_some_and(|limit| self.errors.len() >= limit.get()) {
-            // A late structural failure must still prevent reference recovery.
-            if code.allows_scope_recovery() {
+            // Prefer structural errors without losing a blocker for scope recovery.
+            let priority = |c: &DiagnosticCode| match c {
+                DiagnosticCode::UnknownInput | DiagnosticCode::UnavailableOutput => 0,
+                _ if c.allows_scope_recovery() => 1,
+                _ => 2,
+            };
+            let Some(index) = (0..priority(code))
+                .find_map(|rank| self.errors.iter().rposition(|e| priority(&e.code) == rank))
+            else {
                 return false;
-            }
-            self.errors.pop();
+            };
+            self.errors.remove(index);
         }
         true
     }

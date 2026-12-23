@@ -648,6 +648,26 @@ async fn a_typed_mysql_credential_redacts_a_later_binding_error_before_io() {
 }
 
 #[test]
+fn sql_wire_keeps_positional_params_but_requires_named_expressions_and_assertions() {
+    let parse = |fields: &str| {
+        yaml_serde::from_str::<SqlStepDefinition>(&format!(
+            "datasource: main\ndialect: sqlite\nsql: SELECT ?\n{fields}"
+        ))
+    };
+    assert!(parse("params: [{input: n}]").is_ok());
+    assert!(parse("params: [{literal: [1, 2]}]").is_ok());
+    for fields in [
+        "params: [[n]]",
+        "params: [{coalesce: [[n]]}]",
+        "assertions: [[{kind: scalar}, eq, {input: expected}]]",
+        "assertions: [{actual: {kind: scalar}, predicate: eq, expected: [expected]}]",
+        "exports: {out: [{kind: scalar}, false]}",
+    ] {
+        assert!(parse(fields).is_err(), "{fields}");
+    }
+}
+
+#[test]
 fn yaml_model_schema_and_common_flow_expression_contract() {
     let fixture = Fixture::new();
     let d: SqlStepDefinition = yaml_serde::from_str(

@@ -73,12 +73,14 @@ exactly once. Set that field to the following object.
   the insertion point before it. Use `flow.outputs` after the last step.
   Choose an expression field or insertion point. IDs, SQL text and JSONPath
   selectors cannot accept references. Copy the candidate's `reference`
-  verbatim to preserve quoting and escaping.
+  verbatim to preserve quoting and escaping. A whole condition such as
+  `when` gets a comparison with `true`. Choose `when.eq[0]` for a value.
   For example, `sql_scalar` exposes `read.scalar` there even though its explicit
   exports are empty. A guarded producer can be skipped. Check fallback handling
   and trace consumers with `explain_flow` before changing an export.
 - **Incomplete analysis.** A `truncated` response may omit names or locations
-  protected by the host, or exceed a result limit. Focus on one step to
+  protected by the host. Analysis also limits structured results to 96 KiB
+  and each metadata string to 1 KiB. Focus on one step to
   review its direct dependencies. On `AnalysisLimit`, simplify large templates
   and repeated bindings. A draft with diagnostics still needs validation
   even when the editor can suggest names.

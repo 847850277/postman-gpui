@@ -28,7 +28,7 @@ pub struct MergedDocument {
 impl MergedDocument {
     /// Return the original file and field for an exact path in the merged YAML.
     /// Escape punctuation inside map keys, e.g. `editor.nodes.a\.b.x`.
-    /// Compiler-only subfields have no entry of their own.
+    /// Compiler-only subfields and data inside literal payloads have no entry.
     pub fn field_origin(&self, field: &str) -> Option<(&str, &str)> {
         let origin = self.origins.get(field)?;
         Some((&origin.file, &origin.field))
@@ -37,18 +37,6 @@ impl MergedDocument {
     /// Attribute existing parser/compiler diagnostics to their original file and field.
     pub fn diagnostics(&self, problem: &FlowProblem) -> Vec<FlowDiagnostic> {
         let diagnostics = problem.diagnostics();
-        // V1 uses quoted map keys in compiler paths. Recover only identifier-shaped
-        // keys for source lookup; arbitrary keys or source values remain redacted.
-        #[cfg(feature = "http")]
-        let diagnostics = {
-            let mut diagnostics = diagnostics;
-            if let FlowProblem::LegacyCompile(legacy) = problem {
-                for (diagnostic, original) in diagnostics.iter_mut().zip(legacy) {
-                    diagnostic.location.field = compiler_field(&original.location.field);
-                }
-            }
-            diagnostics
-        };
         diagnostics
             .into_iter()
             .map(|mut d| {
@@ -91,26 +79,6 @@ fn lookup_origin<'a>(
     std::iter::once(field)
         .chain(parents)
         .find_map(|path| get(path).map(|origin| (path.len(), origin)))
-}
-
-#[cfg(feature = "http")]
-fn compiler_field(field: &str) -> String {
-    let mut rest = field;
-    let mut path = String::new();
-    while let Some((before, after)) = rest.split_once("[\"") {
-        let Some((key, after)) = after.split_once("\"]") else {
-            return "$".into();
-        };
-        if multi::diagnostic::safe_id(key).is_none() {
-            return "$".into();
-        }
-        path.push_str(before);
-        path.push('.');
-        path.push_str(key);
-        rest = after;
-    }
-    path.push_str(rest);
-    safe_path(&path)
 }
 
 #[derive(Clone)]
@@ -173,6 +141,15 @@ impl Node {
     }
 
     fn build(value: Value, origin: Origin, remaining: &mut usize) -> Result<Self, FlowProblem> {
+        Self::index(value, origin, remaining, false)
+    }
+
+    fn index(
+        value: Value,
+        origin: Origin,
+        remaining: &mut usize,
+        named_keys: bool,
+    ) -> Result<Self, FlowProblem> {
         Self::charge(&origin.field, &origin, remaining)?;
         let value = match value {
             Value::Array(items) => Data::Array(
@@ -182,15 +159,45 @@ impl Node {
                     .map(|(i, v)| Self::build(v, origin.child(&format!("[{i}]")), remaining))
                     .collect::<Result<_, _>>()?,
             ),
-            Value::Object(fields) => Data::Object(
-                fields
-                    .into_iter()
-                    .map(|(k, v)| {
-                        Self::build(v, origin.child(&field_path::key(&k)), remaining)
-                            .map(|n| (k, n))
-                    })
-                    .collect::<Result<_, _>>()?,
-            ),
+            Value::Object(fields) => {
+                // Data within a literal or input default cannot contain DSL
+                // references. Index its root once, even for very wide arrays.
+                // A user-defined key called "literal" is not an operator.
+                let single = fields.len() == 1 && !named_keys;
+                let input = origin.field.starts_with("flow.inputs[") && origin.field.ends_with(']');
+                Data::Object(
+                    fields
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let at = origin.child(&field_path::key(&k));
+                            let node = if (input && k == "default")
+                                || (single && matches!(k.as_str(), "literal" | "typed"))
+                            {
+                                Self::charge(&at.field, &at, remaining)?;
+                                Node {
+                                    value: Data::Scalar(v),
+                                    origin: at,
+                                }
+                            } else {
+                                let names = !named_keys
+                                    && matches!(
+                                        k.as_str(),
+                                        "object"
+                                            | "params"
+                                            | "bindings"
+                                            | "apis"
+                                            | "datasources"
+                                            | "nodes"
+                                            | "exports"
+                                            | "column_types"
+                                    );
+                                Self::index(v, at, remaining, names)?
+                            };
+                            Ok((k, node))
+                        })
+                        .collect::<Result<_, FlowProblem>>()?,
+                )
+            }
             scalar => Data::Scalar(scalar),
         };
         Ok(Self { value, origin })
