@@ -142,6 +142,12 @@ Content-Type: application/json
 {"request_id":"{{request_id}}"}
 ```
 
+A longer, copy-ready example that pages through an API by reusing a cursor across three requests is in
+[`examples/cursor-pagination.http`](examples/cursor-pagination.http). Validate it without sending requests with
+`postman-g check crates/postman-cli/examples/cursor-pagination.http`. The offline test
+`runner::tests::cursor_pagination_example_reuses_the_latest_cursor` runs that file with simulated responses
+through a fake transport, so no live service or placeholder-host access is needed.
+
 Supported assertion forms are `status == CODE`, `redirects == COUNT`,
 `error == timeout|redirect-limit|network|invalid-request|invalid-response|response-too-large|cancelled`,
 `header "Name" exists`, `header "Name" contains VALUE`, `body contains VALUE`, and
