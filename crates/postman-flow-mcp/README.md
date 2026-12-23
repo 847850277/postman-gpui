@@ -185,6 +185,18 @@ cart items before mapping them into an order. Its `topics` link back to both
 `sqlite_code` and use `{"code":"00123"}` as the run inputs to preserve the
 leading zeros. The example defaults to `A17` when the input is omitted.
 
+`required_fields` lists the fields required by the syntax shown in the
+snippet. Nested fields use dotted paths. When a requirement depends on
+other content, `conditional_fields` maps the field path to its condition.
+APIs with parameters require `request.bindings` in v1 or `bindings` in v2.
+SQL statements with placeholders require `params`.
+
+For `sql_parameters` and `transactions`, a restricted host uses the first
+profile by name visible in `get_capabilities` and its dialect. When the
+catalog has no visible profiles, `example_note` identifies `db` and `sqlite`
+as placeholders to replace before validation. Hosts that allow flow-declared
+profiles use `db` and `sqlite` directly.
+
 All three tools accept optional `schema_version` and `domains` filters.
 Help defaults to v2. The index and single fetch accept either version by
 default. Pass the entry's `schema_version` and `domains` back to help to stay

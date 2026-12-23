@@ -19,6 +19,43 @@ impl Topic {
             summary: self.summary,
         }
     }
+
+    fn conditional_fields(&self, version: u64) -> BTreeMap<&'static str, &'static str> {
+        match self.key {
+            "api_bindings" => BTreeMap::from([(
+                if version == 1 {
+                    "request.bindings"
+                } else {
+                    "bindings"
+                },
+                "Required when the API declares parameters. Bind each parameter exactly once.",
+            )]),
+            "sql_parameters" => BTreeMap::from([(
+                "params",
+                "Required when SQL contains placeholders. Bind each named or positional parameter.",
+            )]),
+            _ => BTreeMap::new(),
+        }
+    }
+}
+
+// Keep the profile and dialect together. Only use metadata visible through
+// get_capabilities, including when a static catalog narrows an execution policy.
+fn adapt_sql_example(server: &FlowMcpServer, example: &mut Value) -> Option<&'static str> {
+    example.get("datasource")?;
+    let DatasourceCapabilities::Restricted { profiles } =
+        policy::datasource_capabilities(&server.options, server.policy.as_deref())
+    else {
+        return None;
+    };
+    let Some((name, profile)) = profiles.into_iter().next() else {
+        return Some(
+            "No datasource is visible. Replace the placeholders db and sqlite with a configured profile and its dialect before validating.",
+        );
+    };
+    example["datasource"] = Value::String(name);
+    example["dialect"] = json!(profile.dialect);
+    None
 }
 
 pub(super) fn lookup(
@@ -45,10 +82,13 @@ pub(super) fn lookup(
             keys.join(", ")
         ));
     };
+    let mut example = topic.example.clone();
     result.topic = Some(TopicHelp {
         info: topic.summary(),
         required_fields: topic.required_fields,
-        example: topic.example.clone(),
+        conditional_fields: topic.conditional_fields(version),
+        example_note: adapt_sql_example(server, &mut example),
+        example,
         common_mistakes: topic.common_mistakes,
         related_topics: topic
             .related
@@ -70,7 +110,11 @@ fn topics(version: u64, domains: DomainSet) -> Vec<Topic> {
     let mut topics = vec![
         Topic {
             key: "references",
-            summary: "In a value expression, read a declared input with input or a visible step export with output. Use the producer's step ID and export name.",
+            summary: if version == 1 {
+                "Use input for a declared input or output with step and name for a visible export."
+            } else {
+                "Use input for a declared input or output for a visible export. A step reference accepts step and name, or step and output."
+            },
             required_fields: &["output.step", "output.name"],
             example: json!({"output":producer}),
             common_mistakes: &["Using a display name or a later step's output.", "Reading a child step outside its loop."],
@@ -98,7 +142,11 @@ fn topics(version: u64, domains: DomainSet) -> Vec<Topic> {
         },
         Topic {
             key: "loop_exports",
-            summary: "In for_each.exports, collect a child output under a new name. Read it through the loop ID. Bound the loop with max_iterations.",
+            summary: if version == 1 {
+                "In for_each.exports, collect a child output by step and name. Read the collection through the loop ID. Bound the loop with max_iterations."
+            } else {
+                "In for_each.exports, collect a child output by step and either name or output. Read the collection through the loop ID. Bound the loop with max_iterations."
+            },
             required_fields: &["name","collect.step","collect.name"],
             example: json!({"name":"values","collect":producer}),
             common_mistakes: &["Referencing the child directly after the loop.", "Expecting one result per iteration when the producing step can be skipped."],
@@ -160,8 +208,8 @@ fn topics(version: u64, domains: DomainSet) -> Vec<Topic> {
     if domains.http {
         topics.push(Topic {
             key: "api_bindings",
-            summary: "Declare parameters on an API. Evaluate bindings in the caller's scope. The API request sees its own parameters and built-ins.",
-            required_fields: if version == 1 { &["id","request.kind","request.api","request.bindings"] } else { &["id","kind","api","bindings"] },
+            summary: "If the API declares parameters, supply bindings in the caller's scope. The API request sees its own parameters and built-ins.",
+            required_fields: if version == 1 { &["id","request.kind","request.api"] } else { &["id","kind","api"] },
             example: if version == 1 {
                 json!({"id":"call","request":{"kind":"api","api":"lookup","bindings":{"key":{"input":"customer"}}}})
             } else {
@@ -182,7 +230,10 @@ fn topics(version: u64, domains: DomainSet) -> Vec<Topic> {
                 },
                 required_fields: &["actual","predicate","expected"],
                 example: json!({"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}}),
-                common_mistakes: &["Comparing affected_rows when you need row_count.", "Expecting a missing cell to equal null."],
+                common_mistakes: &[
+                    "Comparing affected_rows when you need row_count.",
+                    "Confusing missing rows and columns in a cell projection. An out-of-range row returns null. A missing column raises SqlProjection.",
+                ],
                 related: &["sql_parameters","transactions","api_bindings"],
             }
         } else {
@@ -201,7 +252,7 @@ fn topics(version: u64, domains: DomainSet) -> Vec<Topic> {
             Topic {
                 key: "sql_parameters",
                 summary: "Bind each named placeholder in params or use an ordered array for positional placeholders. Bind codes such as 00123 as strings to keep leading zeros.",
-                required_fields: &["id","kind","datasource","dialect","sql","params"],
+                required_fields: &["id","kind","datasource","dialect","sql"],
                 example: json!({"id":"read","kind":"sql","datasource":"db","dialect":"sqlite","sql":"SELECT :code","params":{"code":{"literal":"00123"}}}),
                 common_mistakes: &["Interpolating values into SQL.", "Mixing named and positional bindings or including the colon in a binding key."],
                 related: &["transactions","assertions","references"],

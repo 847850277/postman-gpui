@@ -187,8 +187,14 @@ pub struct TopicSummary {
 pub struct TopicHelp {
     #[serde(flatten)]
     pub info: TopicSummary,
+    /// Unconditional requirements for the syntax variant in the example.
     pub required_fields: &'static [&'static str],
+    /// Field paths and the conditions that make them required.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditional_fields: BTreeMap<&'static str, &'static str>,
     pub example: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example_note: Option<&'static str>,
     pub common_mistakes: &'static [&'static str],
     pub related_topics: Vec<&'static str>,
     pub example_ids: Vec<&'static str>,

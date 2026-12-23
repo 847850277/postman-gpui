@@ -17,6 +17,84 @@ fn contains(list: &Value, item: &str) -> bool {
     list.as_array().unwrap().iter().any(|v| v == item)
 }
 
+fn check_legacy_examples(host: &mut Host, legacy: &Value) {
+    // Independent expectations for the pre-index response. Both tools use the
+    // same catalog, so comparing their results alone would miss shared drift.
+    let expected = [
+        (
+            "minimal",
+            "Extract and reuse an HTTP response value",
+            "httpbingo-minimal",
+            "generate-correlation-id",
+        ),
+        (
+            "api_catalog",
+            "Declare and call reusable v1 API definitions",
+            "httpbingo-catalog",
+            "seed",
+        ),
+        (
+            "bounded_loops",
+            "Iterate over a collection and poll an endpoint",
+            "HTTPBingo bounded loop patterns",
+            "collect-items",
+        ),
+        (
+            "http_status",
+            "Check an HTTP response in v2",
+            "Status",
+            "check",
+        ),
+        (
+            "sql_scalar",
+            "Read a scalar from a named SQLite profile",
+            "Scalar",
+            "read",
+        ),
+        (
+            "iteration_outcome",
+            "Inspect kernel iteration state",
+            "Outcome",
+            "state",
+        ),
+        (
+            "api_db_verification",
+            "Verify an HTTP registration against persisted account data",
+            "Verify account registration",
+            "register",
+        ),
+        (
+            "binance_price_monitor",
+            "Record spot prices and conditionally notify over HTTP",
+            "Record one spot-price sample",
+            "capture",
+        ),
+        (
+            "controlled_batch_renewal",
+            "Renew grants and record per-item outcomes",
+            "Reconcile renewal grants",
+            "roster",
+        ),
+    ];
+    let original = legacy["examples"].as_array().unwrap();
+    assert_eq!(original.len(), expected.len());
+    for (old, (id, description, name, first_step)) in original.iter().zip(expected) {
+        assert_eq!(old.as_object().unwrap().len(), 4, "{id}");
+        assert_eq!(old["name"], id);
+        assert_eq!(old["description"], description, "{id}");
+        assert_eq!(old["flow_name"], name, "{id}");
+        assert_eq!(old["document"]["flow"]["name"], name, "{id}");
+        assert_eq!(
+            old["document"]["flow"]["steps"][0]["id"], first_step,
+            "{id}"
+        );
+        let current = host.tool("get_flow_example", json!({"id":old["name"]}));
+        for field in ["description", "flow_name", "document"] {
+            assert_eq!(old[field], current[field], "{}.{field}", old["name"]);
+        }
+    }
+}
+
 #[test]
 fn focused_help_and_index_are_compact_and_keep_the_legacy_contract() {
     let root = tempfile::tempdir().unwrap();
@@ -24,41 +102,7 @@ fn focused_help_and_index_are_compact_and_keep_the_legacy_contract() {
     let legacy = host.call("tools/call", json!({"name":"list_flow_examples"}));
     let legacy = &legacy["structuredContent"];
     assert_eq!(host.tool("list_flow_examples", json!({})), *legacy);
-    let names = legacy["examples"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| {
-            assert_eq!(e.as_object().unwrap().len(), 4);
-            assert!(
-                e["document"].is_object()
-                    && e["description"].is_string()
-                    && e["flow_name"].is_string()
-            );
-            e["name"].as_str().unwrap()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        names,
-        [
-            "minimal",
-            "api_catalog",
-            "bounded_loops",
-            "http_status",
-            "sql_scalar",
-            "iteration_outcome",
-            "api_db_verification",
-            "binance_price_monitor",
-            "controlled_batch_renewal"
-        ]
-    );
-
-    for old in legacy["examples"].as_array().unwrap() {
-        let current = host.tool("get_flow_example", json!({"id":old["name"]}));
-        for field in ["description", "flow_name", "document"] {
-            assert_eq!(old[field], current[field], "{}.{field}", old["name"]);
-        }
-    }
+    check_legacy_examples(&mut host, legacy);
 
     let reference = host.call("tools/call", json!({"name":"get_dsl_reference"}));
     let text = reference["content"][0]["text"].as_str().unwrap();
