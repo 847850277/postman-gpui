@@ -5,6 +5,13 @@ on:
     branches: [ main, master, develop ]
   pull_request:
     branches: [ main, master, develop ]
+  schedule:
+    # Keep native Apple Silicon coverage off the PR and push critical path.
+    - cron: '17 3 * * *'
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,127 +19,99 @@ env:
 
 jobs:
   cli-installer:
-    name: CLI Installer (${{ matrix.os }})
+    if: &regular-ci github.event_name != 'schedule'
+    name: CLI Installer (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Preserve the existing check names for branch protection.
+        include:
+          - label: ubuntu-latest
+            os: ubuntu-latest
+          - label: macos-latest
+            os: &macos-intel macos-15-intel
     steps:
-    - name: Checkout code
+    - &checkout
+      name: Checkout code
       uses: actions/checkout@v7
 
-    - name: Install Python
+    - &setup-python
+      name: Install Python
       uses: actions/setup-python@v7
       with:
         python-version: "3.12"
 
-    - name: Check installer syntax
+    - &installer-syntax
+      name: Check installer syntax
       run: /bin/bash -n install.sh
 
-    - name: Test installer without network or Cargo
+    - &installer-tests
+      name: Test installer without network or Cargo
       run: python -m unittest discover -s scripts/tests -p test_install.py -v
 
   request-scenarios:
+    if: *regular-ci
     name: Request Scenario Contract
-    # Keep core checks off the capacity-constrained macOS arm64 runner pool.
-    runs-on: macos-15-intel
+    runs-on: *macos-intel
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Rust toolchain
+    - *checkout
+    - &setup-rust
+      name: Install Rust toolchain
+      shell: bash
       run: |
         rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
         rustup default "$RUST_TOOLCHAIN"
 
-    - name: Cache cargo registry
+    # Share downloaded sources across jobs. Keep compiled outputs separate by
+    # job, architecture and compiler, including when restoring a partial match.
+    - &cargo-sources
+      name: Cache Cargo sources
       uses: actions/cache@v6
       with:
-        path: ~/.cargo/registry
-        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-cargo-sources-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-cargo-sources-
 
-    - name: Cache cargo index
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/git
-        key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo build
+    - &cargo-target
+      name: Cache Cargo build
       uses: actions/cache@v6
       with:
         path: target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-scenarios-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-cargo-target-${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-cargo-target-${{ github.job }}-
 
     - name: Run request scenario contract
       run: cargo test --locked --test request_scenarios --verbose
 
   persistence-e2e:
+    if: *regular-ci
     name: SQLite Persistence E2E
-    runs-on: macos-latest
-
+    runs-on: *macos-intel
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Rust toolchain
-      run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-        rustup default "$RUST_TOOLCHAIN"
-
-    - name: Cache cargo registry
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/registry
-        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo index
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/git
-        key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache persistence E2E build
-      uses: actions/cache@v6
-      with:
-        path: target
-        key: ${{ runner.os }}-cargo-persistence-e2e-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Run SQLite persistence E2E
+    - *checkout
+    - *setup-rust
+    - *cargo-sources
+    - *cargo-target
+    - &persistence-tests
+      name: Run SQLite persistence E2E
       run: cargo history-persistence
 
   build-and-test:
+    if: *regular-ci
     name: Build and Test
-    # Keep core checks off the capacity-constrained macOS arm64 runner pool.
-    runs-on: macos-15-intel
-
+    runs-on: *macos-intel
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Rust toolchain
-      run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-        rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
-        rustup default "$RUST_TOOLCHAIN"
-
-    - name: Cache cargo registry
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/registry
-        key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo index
-      uses: actions/cache@v6
-      with:
-        path: ~/.cargo/git
-        key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
-
-    - name: Cache cargo build
-      uses: actions/cache@v6
-      with:
-        path: target
-        key: ${{ runner.os }}-${{ runner.arch }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
+    - *checkout
+    - *setup-rust
+    - name: Install Rust components
+      run: rustup component add rustfmt clippy --toolchain "$RUST_TOOLCHAIN"
+    - *cargo-sources
+    - *cargo-target
 
     - name: Check code formatting
       run: cargo fmt -- --check
@@ -179,10 +158,9 @@ jobs:
         cargo test --locked --lib models::curl::tests::exported_commands_match_native_redirects_with_real_curl
         -- --ignored --nocapture
 
-    - name: Build release
-      run: cargo build --locked --release --verbose
-
+  # This matrix also covers the Intel release build for build-and-test.
   cross-platform-release-build:
+    if: *regular-ci
     name: Release Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -190,37 +168,17 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: macos-latest
+            os: *macos-intel
           - name: Windows
             os: windows-latest
           - name: Linux
             os: ubuntu-latest
-
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Python for release smoke
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.12"
-
-    - name: Install Rust toolchain
-      shell: bash
-      run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-        rustup default "$RUST_TOOLCHAIN"
-
-    - name: Cache Cargo dependencies and release output
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          target
-        key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          ${{ runner.os }}-cargo-release-
+    - *checkout
+    - *setup-python
+    - *setup-rust
+    - *cargo-sources
+    - *cargo-target
 
     - name: Install Linux build dependencies
       if: runner.os == 'Linux'
@@ -230,13 +188,16 @@ jobs:
           build-essential clang cmake libasound2-dev libfontconfig1-dev libvulkan1 \
           libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev pkg-config
 
-    - name: Build locked release binary
+    - &release-binary
+      name: Build locked release binary
       run: cargo build --locked --release --verbose
 
-    - name: Build locked CLI for controlled release smoke
+    - &release-cli
+      name: Build locked CLI for controlled release smoke
       run: cargo build --locked --release -p postman-cli --bin postman-g
 
-    - name: Verify CLI body bytes and Flow fixtures without external services
+    - &cli-smoke
+      name: Verify CLI body bytes and Flow fixtures without external services
       shell: bash
       run: |
         binary=target/release/postman-g
@@ -245,7 +206,8 @@ jobs:
         POSTMAN_SMOKE_TEST_CLI="$binary" python3 -m unittest discover \
           -s scripts/tests -p test_release_smoke.py -k RealCliProxyTests -v
 
-    - name: Verify embedded fonts with the native text backend
+    - &native-fonts
+      name: Verify embedded fonts with the native text backend
       shell: bash
       run: |
         if [ "$RUNNER_OS" = "Windows" ]; then
@@ -255,16 +217,12 @@ jobs:
         fi
 
   release-configuration:
+    if: *regular-ci
     name: Release Configuration
     runs-on: ubuntu-latest
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Python
-      uses: actions/setup-python@v7
-      with:
-        python-version: "3.12"
+    - *checkout
+    - *setup-python
 
     - name: Install SquashFS test tools
       run: |
@@ -279,21 +237,44 @@ jobs:
         version=$(PYTHONPATH=scripts python3 -c 'import release; print(release.load_manifest()["version"])')
         python3 scripts/release.py verify --tag "v${version}"
 
-  # Security audit
   security-audit:
+    if: *regular-ci
     name: Security Audit
     runs-on: ubuntu-latest
+    env:
+      CARGO_AUDIT_VERSION: "0.23.0"
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v7
-
-    - name: Install Rust toolchain
-      run: |
-        rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
-        rustup default "$RUST_TOOLCHAIN"
+    - *checkout
+    - *setup-rust
+    - name: Cache cargo-audit executable
+      id: audit-cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/bin/cargo-audit
+        key: ${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
 
     - name: Install cargo-audit
-      run: cargo install cargo-audit --locked
+      if: steps.audit-cache.outputs.cache-hit != 'true'
+      run: cargo install cargo-audit --version "=$CARGO_AUDIT_VERSION" --locked
 
     - name: Run security audit
       run: cargo audit
+
+  macos-arm64:
+    if: github.event_name == 'schedule'
+    name: Native macOS ARM64
+    runs-on: macos-latest
+    # Request a single ARM64 runner for all three native checks.
+    steps:
+    - *checkout
+    - *setup-python
+    - *installer-syntax
+    - *installer-tests
+    - *setup-rust
+    - *cargo-sources
+    - *cargo-target
+    - *persistence-tests
+    - *release-binary
+    - *release-cli
+    - *cli-smoke
+    - *native-fonts
