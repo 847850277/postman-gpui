@@ -55,6 +55,36 @@ pub struct SchemaArguments {
     #[serde(default)]
     pub domains: Option<Vec<String>>,
 }
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DslHelpArguments {
+    /// Omit for a topic index. Use a stable key such as "filter" for details.
+    pub topic: Option<String>,
+    #[serde(flatten)]
+    pub scope: SchemaArguments,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListExamplesArguments {
+    /// Request metadata only. Search and scope filters also select the index.
+    #[serde(default)]
+    pub index: bool,
+    /// Case-insensitive substring in the example metadata.
+    pub query: Option<String>,
+    #[serde(flatten)]
+    pub scope: SchemaArguments,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetExampleArguments {
+    /// Stable ID from list_flow_examples or get_dsl_help.
+    pub id: String,
+    #[serde(flatten)]
+    pub scope: SchemaArguments,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RunFlowArguments {
@@ -98,8 +128,76 @@ pub struct DslSchemaOutput {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-pub struct ExamplesOutput {
-    pub examples: Vec<FlowExample>,
+pub struct ExamplesOutput<T = FlowExample> {
+    pub examples: Vec<T>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ListedExample {
+    Full(FlowExample),
+    Index(ExampleInfo),
+}
+
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ExampleInfo {
+    pub id: &'static str,
+    pub description: &'static str,
+    pub flow_name: String,
+    pub schema_version: u64,
+    pub domains: Vec<String>,
+    pub features: &'static [&'static str],
+    pub required_profiles: Vec<String>,
+    pub required_inputs: Vec<String>,
+    /// Prerequisites to check before running. Compilation never grants permission.
+    pub run_requirements: Vec<&'static str>,
+    pub topics: &'static [&'static str],
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GetExampleOutput {
+    #[serde(flatten)]
+    pub info: ExampleInfo,
+    /// Complete, flattened document suitable for validate_flow.
+    pub document: Value,
+    /// Split examples also include the unmodified entry and its companion files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_path: Option<&'static str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<&'static str, &'static str>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DslHelpOutput {
+    pub schema_version: u64,
+    pub domains: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<TopicSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topic: Option<TopicHelp>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TopicSummary {
+    pub key: &'static str,
+    pub summary: &'static str,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TopicHelp {
+    #[serde(flatten)]
+    pub info: TopicSummary,
+    /// Unconditional requirements for the syntax variant in the example.
+    pub required_fields: &'static [&'static str],
+    /// Field paths and the conditions that make them required.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub conditional_fields: BTreeMap<&'static str, &'static str>,
+    pub example: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub example_note: Option<&'static str>,
+    pub common_mistakes: &'static [&'static str],
+    pub related_topics: Vec<&'static str>,
+    pub example_ids: Vec<&'static str>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

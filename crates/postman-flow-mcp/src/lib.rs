@@ -1,5 +1,6 @@
 //! Stdio MCP authoring tools and host-controlled execution of compiled flows.
 mod examples;
+mod help;
 mod policy;
 mod run;
 mod transport;
@@ -38,6 +39,7 @@ const PROTOCOL_MIME: &str = "text/markdown";
 pub struct FlowMcpServer {
     workspace: Arc<workspace::Workspace>,
     options: CompileOptions,
+    examples: Arc<examples::Catalog>,
     policy: Option<Arc<HostSecurityPolicy>>,
     #[cfg(feature = "http-client")]
     client: Option<postman_request::RequestClient>,
@@ -97,8 +99,33 @@ impl FlowMcpServer {
             client,
             workspace,
             options,
+            examples: Arc::default(),
             policy,
         })
+    }
+
+    fn selected_domains(&self, args: &SchemaArguments) -> Result<DomainSet, String> {
+        let enabled = self.options.domains;
+        let domains = match &args.domains {
+            Some(names) => parse_domains(names.iter().map(String::as_str))?,
+            None if args.schema_version == Some(1) => DomainSet::HTTP,
+            None => enabled,
+        };
+        if !enabled.contains(domains) {
+            return Err("requested domain is disabled on this server".into());
+        }
+        match args.schema_version {
+            Some(1) if domains != DomainSet::HTTP => {
+                Err("schema_version 1 requires the HTTP domain alone".into())
+            }
+            None | Some(1 | 2) => Ok(domains),
+            _ => Err("unsupported schema_version (expected 1 or 2)".into()),
+        }
+    }
+
+    /// The original Rust API and no-argument MCP response both use the full list.
+    pub fn list_flow_examples(&self) -> Result<Json<ExamplesOutput>, String> {
+        examples::legacy(self).map(Json)
     }
 
     fn source(&self, source: FlowSource) -> Result<(String, String), String> {
@@ -185,23 +212,12 @@ impl FlowMcpServer {
         Parameters(args): Parameters<SchemaArguments>,
     ) -> Result<Json<DslSchemaOutput>, String> {
         let version = args.schema_version.unwrap_or(2);
-        let enabled = self.options.domains;
-        let domains = match args.domains {
-            Some(names) => parse_domains(names.iter().map(String::as_str))?,
-            None if version == 1 => DomainSet::HTTP,
-            None => enabled,
-        };
-        if !enabled.contains(domains) {
-            return Err("requested domain is disabled on this server".into());
-        }
-        let schema = match version {
-            1 if domains == DomainSet::HTTP => {
-                serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON)
-                    .expect("embedded v1 schema")
-            }
-            1 => return Err("schema_version 1 requires the HTTP domain alone".into()),
-            2 => multi::multi_flow_schema_json(domains),
-            _ => return Err("unsupported schema_version (expected 1 or 2)".into()),
+        let domains = self.selected_domains(&args)?;
+        let schema = if version == 1 {
+            serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON)
+                .expect("embedded v1 schema")
+        } else {
+            multi::multi_flow_schema_json(domains)
         };
         let mut rules=vec![
             "Use declared inputs, loop bindings and exports of earlier visible steps.".into(),
@@ -238,11 +254,39 @@ impl FlowMcpServer {
         )
     }
     #[tool(
-        name = "list_flow_examples",
-        description = "List built-in examples that compile with this server's domains, catalog and step budget."
+        name = "get_dsl_help",
+        description = "List DSL topics or read one topic with a short example, common mistakes and compatible example IDs. Defaults to v2 and active domains.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
     )]
-    pub fn list_flow_examples(&self) -> Result<Json<ExamplesOutput>, String> {
-        examples::list(self).map(Json)
+    pub fn get_dsl_help(
+        &self,
+        Parameters(args): Parameters<DslHelpArguments>,
+    ) -> Result<Json<DslHelpOutput>, String> {
+        help::lookup(self, args).map(Json)
+    }
+
+    #[tool(
+        name = "list_flow_examples",
+        description = "Use index=true or a query to search compatible example metadata across versions. No arguments returns the original full documents.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn list_flow_examples_with_options(
+        &self,
+        Parameters(args): Parameters<ListExamplesArguments>,
+    ) -> Result<Json<ExamplesOutput<ListedExample>>, String> {
+        examples::list(self, args).map(Json)
+    }
+
+    #[tool(
+        name = "get_flow_example",
+        description = "Fetch one compatible built-in example by ID, including its document, related help topics and any split source files.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn get_flow_example(
+        &self,
+        Parameters(args): Parameters<GetExampleArguments>,
+    ) -> Result<Json<GetExampleOutput>, String> {
+        examples::get(self, args).map(Json)
     }
 
     #[tool(

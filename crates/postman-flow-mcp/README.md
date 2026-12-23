@@ -166,12 +166,74 @@ The default host returns this `structuredContent`.
   and an explicit declaration in the flow. Runtime redaction may be stricter.
   Connection details, table lists and aliases resembling paths or protected values are omitted.
 
+## Focused DSL help and examples
+
+These lookups work offline. They use embedded sources and the host compiler
+without reading the workspace, opening database connections or sending requests.
+
+| Tool and arguments | Result in `structuredContent` |
+| --- | --- |
+| `get_dsl_help` with `{}` | A list of `topics` with stable keys and summaries. |
+| `get_dsl_help` with `{"topic":"filter"}` | One `topic` with `required_fields`, a JSON `example`, `common_mistakes`, `related_topics` and eligible `example_ids`. |
+| `list_flow_examples` with `{"index":true}` | Metadata for each compatible example, omitting documents and files. |
+| `list_flow_examples` with `{"query":"SQLite"}` | A filtered index. Search matches a case-insensitive substring of the ID, flow name, description, features, topics, domains or profile names. |
+| `get_flow_example` with `{"id":"json_transform"}` | One index entry plus its complete `document` for validation. |
+
+On a host with HTTP, follow `filter` to `json_transform` to see how to select
+cart items before mapping them into an order. Its `topics` link back to both
+`filter` and `map`. On a host with SQL and the SQLite profile `demo`, fetch
+`sqlite_code` and use `{"code":"00123"}` as the run inputs to preserve the
+leading zeros. The example defaults to `A17` when the input is omitted.
+
+`required_fields` lists the fields required by the syntax shown in the
+snippet. Nested fields use dotted paths. When a requirement depends on
+other content, `conditional_fields` maps the field path to its condition.
+APIs with parameters require `request.bindings` in v1 or `bindings` in v2.
+SQL statements with placeholders require `params`.
+
+For `sql_parameters` and `transactions`, a restricted host uses the first
+profile by name visible in `get_capabilities` and its dialect. When the
+catalog has no visible profiles, `example_note` identifies `db` and `sqlite`
+as placeholders to replace before validation. Hosts that allow flow-declared
+profiles use `db` and `sqlite` directly.
+
+All three tools accept optional `schema_version` and `domains` filters.
+Help defaults to v2. The index and single fetch accept either version by
+default. Pass the entry's `schema_version` and `domains` back to help to stay
+within the same scope. V1 requires HTTP alone. In v2, `domains: []` selects
+only the kernel. Examples must compile with the host's domain selection,
+datasource catalog and nested step budget. A narrower domain filter must
+still include every domain the example uses. A topic can have no matching
+examples. Unknown keys and unavailable IDs return alternatives in scope.
+
+Topic keys include `references`, `scope`, `calc`, `loop_exports` and `includes`.
+V2 adds `get`, `merge`, `map`, `filter` and `iteration_outcome`. HTTP adds
+`api_bindings`, SQL adds `sql_parameters` and `transactions`, and either
+domain enables `assertions`.
+
+Check `required_profiles`, `required_inputs` and `run_requirements` before
+running. The latter flags disabled execution, missing HTTP client support,
+runtime profile setup, required inputs and prerequisites such as an
+allowlisted target, a service fixture or provisioned tables. Discovery
+cannot verify a live service, a database schema or permission to run.
+
+The split example `includes` also returns `entry_path` and a `files` map from
+workspace-relative paths to original YAML text. The entry and its companions
+are limited to five files and 64 KiB of source text in total. To preserve the
+nested includes, write the files in an isolated workspace and validate the
+entry by path. The returned `document` is the flattened equivalent.
+
+Calling `list_flow_examples` without arguments or with `{}` keeps the original
+order and full `name`, `description`, `flow_name` and `document` records for
+eligible legacy examples. Use `index: true` or any search or scope filter to
+include the new examples.
+
 ## Agent workflow
 
 Start with [host discovery](#discover-host-capabilities) to select a version, domains
 and any datasource profiles. Use the returned file suffixes when choosing a path.
 
-1. Call `get_dsl_schema` with an empty object for v2 and the active domains. Optional `domains` is a list such as `["http"]`. For the legacy DSL pass `{"schema_version":1}`. Disabled domains are rejected. `get_dsl_reference` reports the active domains and describes both DSL versions. `list_flow_examples` returns documents that compile within the current host scope.
+1. Call `get_dsl_schema` with an empty object for v2 and the active domains. Optional `domains` is a list such as `["http"]`. For the legacy DSL pass `{"schema_version":1}`. Disabled domains are rejected. `get_dsl_reference` reports the active domains and describes both DSL versions. Use [focused help and examples](#focused-dsl-help-and-examples) to look up one feature or fetch a compatible starting document.
 2. Draft JSON with `schema_version` and `flow`. V2 supports `http` (inline or an `apis` binding), `sql`, `sql_transaction`, `for_each`, `repeat_until` and `iteration_outcome`. Use `literal`, `typed`, `input`, step outputs and `calc` in expression fields. SQL values belong in named or positional `params`.
 3. Call `validate_flow` with exactly one of `document`, `yaml` or `path`. An invalid draft returns `valid: false`, the schema version when known, null summary and canonical YAML, and diagnostics. Each diagnostic supplies a stable code, field location, message and repair hint. YAML errors can include line and column. For example,
 
