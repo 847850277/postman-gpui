@@ -363,7 +363,7 @@ sending network requests.
 
 The `run_yaml` example can also drive the crate API directly, matching `postman-g run` behavior.
 
-Seven example documents are available in `examples/flows/`:
+Eight example documents are available in `examples/flows/`:
 
 - `httpbingo_minimal.http.yml`: Two-step UUID extraction and reuse.
 - `httpbingo_order_chain.http.yml`: Three-step order scenario simulation.
@@ -372,6 +372,7 @@ Seven example documents are available in `examples/flows/`:
 - `httpbingo_json_values.http.yml`: Chaining JSON values across requests, preserving escaping and data types.
 - `httpbingo_catalog.http.yml`: Reusable API catalog, named outputs, and visual canvas coordinates.
 - `httpbingo_loops.http.yml`: Bounded collection iteration, aggregation, and idempotent polling.
+- `httpbingo_branching.http.yml`: Conditional branches selected by a value from an earlier response.
 
 HTTPBingo scenarios provide request echoing and UUID generation to verify orchestration behavior
 without invoking external state changes or billing effects.

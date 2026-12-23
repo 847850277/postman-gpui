@@ -47,35 +47,77 @@ def heading_slugs(path: Path) -> set[str]:
     return slugs
 
 
+def broken_links(root: Path) -> list[str]:
+    """Local links in the documentation whose target or heading is missing."""
+    docs = root / "docs"
+    contributing = root / "CONTRIBUTING.md"
+    workflow = root / ".github/workflows/release.yml"
+    crate_readmes = list(root.glob("crates/*/README.md"))
+    sources = [
+        root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
+        *crate_readmes, *docs.glob("*.md"),
+    ]
+    broken = []
+    for source in sources:
+        for number, line in markdown_lines(source):
+            if source == workflow:
+                line = line.replace("https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/", "../../")
+            for href in re.findall(r"\]\(([^)\s]+)\)", line):
+                url = urlsplit(href)
+                if url.scheme or url.netloc:
+                    continue
+                target = (source.parent / unquote(url.path)).resolve() if url.path else source
+                if (
+                    source.parent != docs
+                    and source not in crate_readmes
+                    and not target.is_relative_to(docs)
+                    and contributing not in (source, target)
+                ):
+                    continue
+                link = f"{source.relative_to(root)}:{number}: {href}"
+                if not target.exists():
+                    broken.append(f"{link}: missing target")
+                elif url.fragment and target.suffix == ".md" and unquote(url.fragment) not in heading_slugs(target):
+                    broken.append(f"{link}: missing heading")
+    return broken
+
+
 class ReleaseDocumentationTests(unittest.TestCase):
     def test_documentation_links(self) -> None:
-        root = release.ROOT
-        docs = root / "docs"
-        contributing = root / "CONTRIBUTING.md"
-        workflow = root / ".github/workflows/release.yml"
-        sources = [
-            root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
-            *root.glob("crates/*/README.md"), *docs.glob("*.md"),
-        ]
-        for source in sources:
-            for number, line in markdown_lines(source):
-                if source == workflow:
-                    line = line.replace("https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/", "../../")
-                for href in re.findall(r"\]\(([^)\s]+)\)", line):
-                    url = urlsplit(href)
-                    if url.scheme or url.netloc:
-                        continue
-                    target = (source.parent / unquote(url.path)).resolve() if url.path else source
-                    if (
-                        source.parent != docs
-                        and not target.is_relative_to(docs)
-                        and contributing not in (source, target)
-                    ):
-                        continue
-                    with self.subTest(source=str(source.relative_to(root)), line=number, href=href):
-                        self.assertTrue(target.exists(), f"Missing link target: {target}")
-                        if url.fragment:
-                            self.assertIn(unquote(url.fragment), heading_slugs(target))
+        self.assertEqual(broken_links(release.ROOT), [])
+
+    def test_documentation_links_in_crate_readmes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name, text in {
+                "README.md": "", "README-zh.md": "", "CONTRIBUTING.md": "", "CHANGELOG.md": "",
+                ".github/workflows/release.yml": "",
+                "crates/a/README.md": """\
+                    # Crate a
+                    [flow](examples/my%20flow.yaml) [source](../b/src/lib.rs#L1) [guide](GUIDE.md#set-up)
+                    [here](#crate-a) [other crate](../b/README.md#crate-b)
+                    [site](https://example.invalid/missing#gone) [resource](flow://protocol) [mail](mailto:a@b.invalid)
+                    ```
+                    [in a code block](missing.md)
+                    ```
+                    [flow](examples/gone.yaml) and [guide](GONE.md)
+                    [here](#gone)
+                    [other crate](../b/README.md#gone)
+                """,
+                "crates/a/GUIDE.md": "## Set up\n",
+                "crates/a/examples/my flow.yaml": "",
+                "crates/b/README.md": "# Crate b\n",
+                "crates/b/src/lib.rs": "",
+            }.items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(textwrap.dedent(text), encoding="utf-8")
+            self.assertEqual(broken_links(root), [
+                "crates/a/README.md:8: examples/gone.yaml: missing target",
+                "crates/a/README.md:8: GONE.md: missing target",
+                "crates/a/README.md:9: #gone: missing heading",
+                "crates/a/README.md:10: ../b/README.md#gone: missing heading",
+            ])
 
 
 class ReleaseConfigurationTests(unittest.TestCase):
