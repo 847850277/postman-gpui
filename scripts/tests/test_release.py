@@ -52,10 +52,10 @@ def broken_links(root: Path) -> list[str]:
     docs = root / "docs"
     contributing = root / "CONTRIBUTING.md"
     workflow = root / ".github/workflows/release.yml"
-    crate_readmes = list(root.glob("crates/*/README.md"))
+    crate_readmes = sorted(root.glob("crates/*/README.md"))
     sources = [
         root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
-        *crate_readmes, *docs.glob("*.md"),
+        *crate_readmes, *sorted(docs.glob("*.md")),
     ]
     broken = []
     for source in sources:
@@ -74,17 +74,24 @@ def broken_links(root: Path) -> list[str]:
                     and contributing not in (source, target)
                 ):
                     continue
-                link = f"{source.relative_to(root)}:{number}: {href}"
+                link = f"{source.relative_to(root).as_posix()}:{number}: {href}"
                 if not target.exists():
                     broken.append(f"{link}: missing target")
-                elif url.fragment and target.suffix == ".md" and unquote(url.fragment) not in heading_slugs(target):
+                elif (
+                    url.fragment
+                    and target.is_file()
+                    and target.suffix.lower() in {".md", ".markdown"}
+                    and unquote(url.fragment) not in heading_slugs(target)
+                ):
                     broken.append(f"{link}: missing heading")
     return broken
 
 
 class ReleaseDocumentationTests(unittest.TestCase):
     def test_documentation_links(self) -> None:
-        self.assertEqual(broken_links(release.ROOT), [])
+        broken = broken_links(release.ROOT)
+        if broken:
+            self.fail("\n".join(broken))
 
     def test_documentation_links_in_crate_readmes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -103,8 +110,12 @@ class ReleaseDocumentationTests(unittest.TestCase):
                     [flow](examples/gone.yaml) and [guide](GONE.md)
                     [here](#gone)
                     [other crate](../b/README.md#gone)
+                    [directory](notes.md#any) [upper case](OLD.MD#gone) [long suffix](old.markdown#gone)
                 """,
                 "crates/a/GUIDE.md": "## Set up\n",
+                "crates/a/OLD.MD": "",
+                "crates/a/old.markdown": "",
+                "crates/a/notes.md/keep.txt": "",
                 "crates/a/examples/my flow.yaml": "",
                 "crates/b/README.md": "# Crate b\n",
                 "crates/b/src/lib.rs": "",
@@ -117,6 +128,8 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 "crates/a/README.md:8: GONE.md: missing target",
                 "crates/a/README.md:9: #gone: missing heading",
                 "crates/a/README.md:10: ../b/README.md#gone: missing heading",
+                "crates/a/README.md:11: OLD.MD#gone: missing heading",
+                "crates/a/README.md:11: old.markdown#gone: missing heading",
             ])
 
 
