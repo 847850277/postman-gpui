@@ -84,12 +84,21 @@ impl Query {
     ) -> Result<Self, FlowProblem> {
         let exports = fields
             .remove("exports")
-            .map(|v| decode(v, &at.child("exports")))
+            .map(|v| {
+                decode::<BTreeMap<String, common_flow::named::Named<Export>>>(
+                    v,
+                    &at.child("exports"),
+                )
+                .map(|values| values.into_iter().map(|(k, v)| (k, v.0)).collect())
+            })
             .transpose()?
             .unwrap_or_default();
         let assertions = fields
             .remove("assertions")
-            .map(|v| decode(v, &at.child("assertions")))
+            .map(|v| {
+                decode::<Vec<common_flow::named::Named<Assertion>>>(v, &at.child("assertions"))
+                    .map(|values| values.into_iter().map(|v| v.0).collect())
+            })
             .transpose()?
             .unwrap_or_default();
         let params = match fields.remove("params") {
@@ -153,6 +162,18 @@ impl Query {
             ..self.base
         }
     }
+}
+
+/// Keep the narrower permissions while inheriting all host redaction requirements.
+pub fn apply_datasource_catalog(
+    declared: &mut SqlCompileCatalog,
+    host: &SqlCompileCatalog,
+) -> Result<(), FlowProblem> {
+    validate_datasource_catalog(declared, host)?;
+    for (name, profile) in &mut declared.profiles {
+        profile.sensitive |= host.profiles[name].sensitive;
+    }
+    Ok(())
 }
 
 pub fn validate_datasource_catalog(

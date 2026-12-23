@@ -47,6 +47,33 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn wide_literals_are_opaque_but_keys_named_literal_still_have_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let large = json!({"literal":{("k".repeat(16_700)):vec![1;1024]}});
+    let fragment = json!({"flow":{
+        "inputs":[{"name":"payload","default":large}],
+        "steps":[step("local")],
+        "outputs":[{"name":"out","value":{"object":{"literal":{"step":"local","output":"failure_count"}}}}]
+    }});
+    write(dir.path(), "part.yml", fragment);
+    write(
+        dir.path(),
+        "entry.flow.yml",
+        entry(json!([{"include":"part.yml","prefix":"p"}])),
+    );
+    let merged = load(dir.path());
+    let doc = value(&merged);
+    assert_eq!(doc["flow"]["inputs"][0]["default"], large);
+    let field = "flow.outputs[0].value.object.literal";
+    assert_eq!(merged.field_origin(field), Some(("part.yml", field)));
+    assert_eq!(
+        doc["flow"]["outputs"][0]["value"]["object"]["literal"]["step"],
+        "p_local"
+    );
+    assert_eq!(compile(&merged).step_count(), 1);
+}
+
+#[test]
 fn virtual_snapshot_and_workspace_compose_the_same_example() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/includes");
     let workspace = FileLoader::new(&root).unwrap();

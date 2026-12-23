@@ -50,6 +50,7 @@ impl WritePolicy {
 pub struct DatasourceProfileSpec {
     pub dialect: SqlDialect,
     #[serde(default)]
+    #[serde(deserialize_with = "common_flow::named::object")]
     pub write_policy: WritePolicy,
     /// Mark database-derived outputs sensitive even with public parameters.
     #[serde(default)]
@@ -65,12 +66,12 @@ pub struct SqlCompileCatalog {
 #[derive(Clone, Deserialize)]
 #[serde(untagged)]
 pub enum SqlValueRef {
-    Input(InputRef),
-    Output(OutputRef),
-    Calc(CalcRef),
-    Coalesce(CoalesceRef),
-    Literal(LiteralRef),
-    Typed(TypedRef),
+    Input(#[serde(deserialize_with = "common_flow::named::object")] InputRef),
+    Output(#[serde(deserialize_with = "common_flow::named::object")] OutputRef),
+    Calc(#[serde(deserialize_with = "common_flow::named::object")] CalcRef),
+    Coalesce(#[serde(deserialize_with = "common_flow::named::object")] CoalesceRef),
+    Literal(#[serde(deserialize_with = "common_flow::named::object")] LiteralRef),
+    Typed(#[serde(deserialize_with = "common_flow::named::object")] TypedRef),
     #[serde(skip)]
     Native(ValueReference),
 }
@@ -167,6 +168,7 @@ pub enum Projection {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqlExport {
+    #[serde(deserialize_with = "common_flow::named::object")]
     pub projection: Projection,
     #[serde(default)]
     pub sensitive: bool,
@@ -184,6 +186,7 @@ pub enum Predicate {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqlAssertion {
+    #[serde(deserialize_with = "common_flow::named::object")]
     pub actual: Projection,
     pub predicate: Predicate,
     pub expected: SqlValueRef,
@@ -214,15 +217,16 @@ pub struct SqlStepDefinition {
     #[serde(default)]
     pub mode: ExecutionMode,
     #[serde(default)]
+    #[serde(deserialize_with = "common_flow::named::optional")]
     pub write_policy: Option<WritePolicy>,
     #[serde(default)]
     pub dry_run: bool,
     /// Attach to an existing explicit transaction; never auto-enlist.
     #[serde(default)]
     pub transaction: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "common_flow::named::entries")]
     pub exports: BTreeMap<String, SqlExport>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "common_flow::named::list")]
     pub assertions: Vec<SqlAssertion>,
     #[serde(default)]
     pub column_types: BTreeMap<String, ColumnType>,

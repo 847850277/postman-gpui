@@ -60,6 +60,13 @@ pub(crate) fn names(set: DomainSet) -> Vec<String> {
         .collect()
 }
 
+// A path or connection string is never a public datasource alias.
+pub(crate) fn disclose_profile(name: &str, policy: Option<&HostSecurityPolicy>) -> bool {
+    !name.contains(['/', '\\', ':', '@'])
+        && !name.chars().any(char::is_control)
+        && !policy.is_some_and(|p| p.secrets.is_sensitive("", &serde_json::Value::from(name)))
+}
+
 pub(crate) fn datasource_capabilities(
     options: &CompileOptions,
     policy: Option<&HostSecurityPolicy>,
@@ -73,19 +80,15 @@ pub(crate) fn datasource_capabilities(
     };
     let mut profiles = BTreeMap::new();
     for (name, spec) in &catalog.profiles {
-        // A host may have used a path, URL or a protected connection value as an alias.
-        if name.contains(['/', '\\', ':', '@'])
-            || name.chars().any(char::is_control)
-            || policy.is_some_and(|p| {
-                p.secrets
-                    .is_sensitive("", &serde_json::Value::from(name.as_str()))
-            })
-        {
+        if !disclose_profile(name, policy) {
             continue;
         }
         profiles.insert(name.clone(), DatasourceCapability::from(spec));
     }
-    DatasourceCapabilities::Restricted { profiles }
+    DatasourceCapabilities::Restricted {
+        truncated: profiles.len() < catalog.profiles.len(),
+        profiles,
+    }
 }
 
 impl From<&DatasourceProfileSpec> for DatasourceCapability {

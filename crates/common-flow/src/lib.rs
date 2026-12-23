@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 
+pub mod authoring;
 pub mod calc;
 mod compiler;
 mod expression;
@@ -10,6 +11,7 @@ pub mod field_path;
 mod inspection;
 mod legacy_json;
 mod model;
+pub mod named;
 mod plan;
 mod resources;
 mod runtime;

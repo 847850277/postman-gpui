@@ -45,6 +45,7 @@ impl FlowDocument {
 #[serde(deny_unknown_fields)]
 pub struct EditorLayout {
     #[serde(default)]
+    #[serde(deserialize_with = "common_flow::named::entries")]
     pub nodes: BTreeMap<String, NodePosition>,
 }
 

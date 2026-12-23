@@ -1,5 +1,5 @@
 use super::{
-    diagnostic::{decode, diagnostic, from_core, safe_id},
+    diagnostic::{decode, diagnostic, from_core, safe_api_id},
     expr::Expr,
     runtime::HttpSession,
     FlowDiagnosticLocation as Location, FlowProblem,
@@ -30,6 +30,7 @@ use std::{
 pub(super) struct Api {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parameters: Vec<String>,
+    #[serde(deserialize_with = "common_flow::named::object")]
     request: Template,
 }
 #[derive(Serialize)]
@@ -61,17 +62,23 @@ struct Template {
     method: String,
     url: Expr,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::list")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     body: Body,
     #[serde(
         default,
-        deserialize_with = "super::document::present",
+        deserialize_with = "present_auth",
         skip_serializing_if = "Option::is_none"
     )]
     auth: Option<Auth>,
     #[serde(default, skip_serializing_if = "Options::is_empty")]
+    #[serde(deserialize_with = "common_flow::named::object")]
     options: Options,
+}
+fn present_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Auth>, D::Error> {
+    core::named::object(d).map(Some)
 }
 fn uppercase_method<S: serde::Serializer>(method: &str, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&method.to_ascii_uppercase())
@@ -232,11 +239,20 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
 }
 
-pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProblem> {
+pub(super) fn validate_apis(
+    apis: &BTreeMap<String, Api>,
+    diagnostic_limit: Option<std::num::NonZeroUsize>,
+) -> Result<(), FlowProblem> {
     // Compile unused entries too, in their own parameter scope.
     for (id, api) in apis {
-        let mut at = Location::at("apis").child(safe_id(id).as_deref().unwrap_or("[key]"));
-        at.api_id = safe_id(id);
+        let api_id = safe_api_id(id);
+        let mut at = Location::at("apis").child(
+            &api_id
+                .as_deref()
+                .map(core::field_path::key)
+                .unwrap_or("[key]".into()),
+        );
+        at.api_id = api_id;
         http_flow::validate_definition_name(id).map_err(|_| diagnostic("InvalidName", &at))?;
         let domain = Http {
             source: Source::Inline(Box::new(api.request.clone())),
@@ -254,7 +270,16 @@ pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProb
             id,
             core::StepAction::Domain(domain),
         ));
-        core::compile_flow(&definition, &Default::default()).map_err(|e| {
+        let result = if diagnostic_limit.is_some() {
+            let mut facts = core::authoring::AuthoringInfo {
+                diagnostic_limit,
+                ..Default::default()
+            };
+            core::compile_for_authoring(&definition, &Default::default(), false, &mut facts)
+        } else {
+            core::compile_flow(&definition, &Default::default())
+        };
+        result.map_err(|e| {
             let original = &e[0];
             let mut d = from_core(original);
             d.location = if original.location.field.starts_with("flow.inputs") {
@@ -282,9 +307,19 @@ impl Http {
     ) -> Result<Self, FlowProblem> {
         let checks = fields
             .remove("checks")
-            .map(|v| decode(v, &at.child("checks")))
+            .map(|v| {
+                decode::<Vec<core::named::Named<Check>>>(v, &at.child("checks"))
+                    .map(|values| values.into_iter().map(|v| v.0).collect())
+            })
             .transpose()?
             .unwrap_or_default();
+        if let Some(index) = fields
+            .get("exports")
+            .and_then(Value::as_array)
+            .and_then(|entries| entries.iter().position(|entry| !entry.is_object()))
+        {
+            return Err(diagnostic("Schema", &at.child(&format!("exports[{index}]"))).into());
+        }
         let exports = fields
             .remove("exports")
             .map(|v| decode(v, &at.child("exports")))
@@ -332,12 +367,12 @@ impl Http {
                 }
                 (
                     api.request.clone(),
-                    Some(
+                    Some(Arc::new(
                         call.bindings
                             .into_iter()
                             .map(|(k, v)| (k, v.into_ref()))
                             .collect::<BTreeMap<_, _>>(),
-                    ),
+                    )),
                 )
             }
         };
@@ -345,7 +380,7 @@ impl Http {
         let mut bind = |name: String, expr: ValueReference| {
             let v = match &bindings {
                 None => expr,
-                Some(b) => ValueReference::Scope {
+                Some(b) => ValueReference::SharedScope {
                     bindings: b.clone(),
                     value: Box::new(expr),
                 },
@@ -361,7 +396,7 @@ impl Http {
         })?;
         if let Body::JsonTemplate { value } = &template.body {
             let value = match &bindings {
-                Some(bindings) => ValueReference::Scope {
+                Some(bindings) => ValueReference::SharedScope {
                     bindings: bindings.clone(),
                     value: Box::new(value.clone().into_ref()),
                 },

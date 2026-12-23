@@ -160,6 +160,8 @@ The default host returns this `structuredContent`.
 - `datasources.mode` is `disabled` without SQL, `flow_declared` when a draft can declare
   its own profiles, or `restricted` when a host catalog applies. In restricted mode,
   `profiles` maps discoverable names to compile metadata. An empty map advertises no profiles.
+  `datasources.truncated` is true when a host secret or a path or connection
+  string used as a profile name has been withheld.
   For example, a profile can appear as
   `"audit": {"dialect":"mysql","sensitive":true,"allowed_operations":["select","insert"]}`.
   A static catalog can narrow the runtime catalog. Writes still require an approved table
@@ -227,6 +229,67 @@ Calling `list_flow_examples` without arguments or with `{}` keeps the original
 order and full `name`, `description`, `flow_name` and `document` records for
 eligible legacy examples. Use `index: true` or any search or scope filter to
 include the new examples.
+
+## Resolve references and trace dependencies
+
+Both tools accept exactly one of `document`, `yaml` or workspace-relative
+`path`. They run the configured v1 or v2 compiler and never execute a flow.
+`inspect_flow` continues to return the compact source summary.
+
+1. Fetch `api_db_verification` with `get_flow_example`. Change the SQL binding
+   at `flow.steps[1].params.id` to `{"step":"register","output":"user_id"}`.
+2. Call `explain_flow` on this document. On `valid: false`, inspect the compiler
+   diagnostics. For reference errors, use an expanded path from `scope_fields`
+   with `resolve_scope` as the `field` argument. The result includes visible
+   `candidates` even when a reference prevents full compilation.
+3. Use the `register.id` candidate's `reference` in the SQL binding. Validate
+   again, then call `explain_flow` with the corrected document and
+   `"step_id":"persisted"`. The focused step's incoming and outgoing
+   dependencies show the binding from `register` and where `verify` reads
+   `persisted.name` and `persisted.state`.
+
+Use `flow.steps[0]` before the first step, the group length to append, or
+`flow.outputs` for the final scope. Nested step lists use the same convention.
+Empty groups retain their input and built-in names while reporting `EmptyFlow`.
+For an existing expression, pass its exact field. Step IDs, SQL text,
+JSONPath selectors and literal contents are outside the expression grammar.
+`collect` and `carry.from` return only body outputs in step/name syntax.
+For a whole condition such as `when`, candidates compare a value with
+`true`. Select an operand such as `when.eq[0]` to insert a value directly.
+At a `calc` field, references are quoted symbols. An exact local name wins
+over a dotted output name. A request in `apis` sees its parameters and
+built-ins. Its caller supplies bindings from the caller's scope. Copy
+`reference` verbatim to retain spaces, Unicode names and quoting. Escape
+dots, brackets and backslashes in map keys with a backslash.
+
+Step IDs and `field` use the expanded document. `file` and `source_field` locate
+the original declaration or use in included files. Types describe static
+shapes, with `unknown` for data-dependent values. Each edge goes from a
+producer to a direct use. Repeated symbols in the same calculation share
+one edge. Loop limits include compiler defaults. Treat `conditional` and
+`possible_write` as possibilities. Invalid drafts can provide repair positions
+and candidates, but cannot produce an executable graph.
+
+The tools omit runtime values, raw headers and SQL text. API parameter
+sensitivity covers all calls at the definition and each call's own bindings
+on dependency edges. SQL results inherit the effective host profile's
+sensitivity, including stricter runtime metadata. Legacy HTTP exports
+include inspection sensitivity for credential names and sensitive steps.
+These labels propagate through downstream reads, loop collections and
+repeat bindings during authoring, including recoverable reference errors.
+Legacy execution retains its existing explicit sensitivity rules.
+
+A response includes up to 64 steps, 128 direct dependencies, 256 output
+declarations or candidates, and 32 diagnostics. Analysis reserves up to
+96 KiB for compact structured JSON, with 1 KiB per metadata string.
+Use a step ID to focus before applying these limits. `truncated` also marks
+omissions for host secrets, control characters, URL-like identifiers or
+private datasource aliases. Source and expanded field indexes each have
+a 16 MiB path budget. Literal payloads are indexed only at their root.
+Static analysis separately
+limits estimated work to 16 MiB of weighted data, accounting for nodes,
+repeated templates, bindings and loop scopes. On `AnalysisLimit`, simplify
+the draft or split up repeated calls before retrying.
 
 ## Agent workflow
 

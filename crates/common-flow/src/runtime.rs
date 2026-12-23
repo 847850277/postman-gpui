@@ -21,11 +21,15 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub const BUILTIN_VARIABLES: [&str; 5] = [
+    "$timestamp",
+    "$timestamp_ms",
+    "$uuid",
+    "$guid",
+    "$randomInt",
+];
 pub fn is_builtin_variable(name: &str) -> bool {
-    matches!(
-        name,
-        "$timestamp" | "$timestamp_ms" | "$uuid" | "$guid" | "$randomInt"
-    )
+    BUILTIN_VARIABLES.contains(&name)
 }
 /// Wall time, monotonic deadlines, and sleep share an injectable clock. Virtual
 /// clocks must advance monotonically and wake sleepers when deadlines elapse.

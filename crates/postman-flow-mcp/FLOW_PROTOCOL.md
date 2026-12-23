@@ -28,6 +28,8 @@ Read structured results in `structuredContent` and the DSL reference in `content
 | Fetch one example | `get_flow_example` | `id`, optional `schema_version` and `domains` | Adapt `document`. Follow `topics` back to help with the same version and domains. Preserve `files` and `entry_path` for split sources. |
 | Check a draft | `validate_flow` | Exactly one of `document`, `yaml` or `path` | If `valid` is false, use `diagnostics` to repair the draft and revalidate. |
 | Review without running | `inspect_flow` | Exactly one of `document`, `yaml` or `path` | Review steps, checks, inputs and outputs. |
+| Repair a reference | `resolve_scope` | Exactly one of `document`, `yaml` or `path`, plus `field` | Choose a visible `reference` from `candidates`. Check its origin, sensitivity, type and conditional availability. Revalidate after editing. |
+| Trace data without running | `explain_flow` | Exactly one of `document`, `yaml` or `path`, optional `step_id` | Review `steps` and `dependencies`. Focus on a step if truncated. If invalid, follow diagnostics and pass an expanded `scope_fields` entry to `resolve_scope`. |
 | Save a validated draft | `create_flow` | Relative `path`, structured `document`, optional `overwrite` (default false) | Confirm `created` and keep the returned `path`. Saving flattens includes. |
 | Run with permission | `run_flow` | Exactly one of `document`, `yaml` or `path`, plus declared `inputs` (default {}) | Stop if execution is disabled. Check `outcome`, `steps` and `diagnostics` before reporting success. |
 
@@ -66,6 +68,22 @@ exactly once. Set that field to the following object.
 {"n":{"literal":42}}
 ```
 
+- **Unavailable reference.** Use `resolve_scope` with the same source and an
+  expanded field such as `flow.steps[1].params.id`. A step index refers to
+  the insertion point before it. Use `flow.outputs` after the last step.
+  Choose an expression field or insertion point. IDs, SQL text and JSONPath
+  selectors cannot accept references. Copy the candidate's `reference`
+  verbatim to preserve quoting and escaping. A whole condition such as
+  `when` gets a comparison with `true`. Choose `when.eq[0]` for a value.
+  For example, `sql_scalar` exposes `read.scalar` there even though its explicit
+  exports are empty. A guarded producer can be skipped. Check fallback handling
+  and trace consumers with `explain_flow` before changing an export.
+- **Incomplete analysis.** A `truncated` response may omit names or locations
+  protected by the host. Analysis also limits structured results to 96 KiB
+  and each metadata string to 1 KiB. Focus on one step to
+  review its direct dependencies. On `AnalysisLimit`, simplify large templates
+  and repeated bindings. A draft with diagnostics still needs validation
+  even when the editor can suggest names.
 - **Missing input.** Check `inspect_flow` for required names. Obtain the
   value and supply it in `inputs` when authorized to run.
 - **Policy denial.** Stop and report the restriction to the host operator.
