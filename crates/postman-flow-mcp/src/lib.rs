@@ -1,4 +1,5 @@
 //! Stdio MCP authoring tools and host-controlled execution of compiled flows.
+mod analysis;
 mod examples;
 mod help;
 mod policy;
@@ -9,6 +10,7 @@ mod workspace;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+pub use analysis::types::*;
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::multi::{self, CompileOptions, Document, DomainSet, FlowDiagnostic, FlowProblem};
 pub use postman_flow::multi::{FlowSummary, InputSummary, StepSummary};
@@ -345,6 +347,30 @@ impl FlowMcpServer {
             .map_err(|p| source_details(&source, &p))?;
         Ok(Json(summary))
     }
+    #[tool(
+        name = "resolve_scope",
+        description = "Find visible references at an expanded field or step insertion position, including SQL built-ins. Returns safe suggestions and diagnostics even for unresolved references.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn resolve_scope(
+        &self,
+        Parameters(args): Parameters<ResolveScopeArguments>,
+    ) -> Result<Json<ResolveScopeOutput>, String> {
+        analysis::resolve(self, args).map(Json)
+    }
+
+    #[tool(
+        name = "explain_flow",
+        description = "Trace compiled producers, consumers, guards, loops and possible writes without running. Optionally focus on a step_id. Use resolve_scope to repair invalid references.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn explain_flow(
+        &self,
+        Parameters(args): Parameters<ExplainFlowArguments>,
+    ) -> Result<Json<ExplainFlowOutput>, String> {
+        analysis::explain(self, args).map(Json)
+    }
+
     #[tool(
         name = "create_flow",
         description = "Compile a structured document, verify its canonical YAML, and save it under the host's workspace root."

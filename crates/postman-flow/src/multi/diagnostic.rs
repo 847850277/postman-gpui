@@ -148,7 +148,8 @@ pub(crate) fn safe_id(s: &str) -> Option<String> {
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
     .then(|| s.into())
 }
-pub(crate) fn safe_path(s: &str) -> String {
+/// Bound a source field and omit unsafe key text from authoring responses.
+pub fn safe_path(s: &str) -> String {
     if s.len() > 512 {
         return "$".into();
     }

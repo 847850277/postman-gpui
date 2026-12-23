@@ -36,14 +36,26 @@ pub fn parse_document(source: &str) -> Result<Document, FlowProblem> {
 
 /// Also return the declared schema version when a structurally invalid draft has one.
 pub fn parse_versioned_document(source: &str) -> (Option<u64>, Result<Document, FlowProblem>) {
-    let mut tree = match yaml::read(source) {
+    let tree = match yaml::read(source) {
         Ok(v) => v,
         Err(e) => return (None, Err(e)),
     };
+    parse_tree(source, tree)
+}
+
+/// Return the parsed wire fields alongside the typed document for editors.
+/// The tree contains source values and must never be returned as inspection data.
+pub fn parse_for_authoring(source: &str) -> Result<(Document, Value), FlowProblem> {
+    let tree = yaml::read(source)?;
+    let doc = parse_tree(source, tree.clone()).1?;
+    Ok((doc, tree))
+}
+
+fn parse_tree(_source: &str, mut tree: Value) -> (Option<u64>, Result<Document, FlowProblem>) {
     let version = tree.get("schema_version").and_then(Value::as_u64);
     let result = match version {
         #[cfg(feature = "http")]
-        Some(1) => http_flow::parse_flow_yaml(source)
+        Some(1) => http_flow::parse_flow_yaml(_source)
             .map(Document::V1)
             .map_err(FlowProblem::LegacyDocument),
         #[cfg(not(feature = "http"))]

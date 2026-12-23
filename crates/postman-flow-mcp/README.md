@@ -228,6 +228,41 @@ order and full `name`, `description`, `flow_name` and `document` records for
 eligible legacy examples. Use `index: true` or any search or scope filter to
 include the new examples.
 
+## Resolve references and trace dependencies
+
+Both tools accept exactly one of `document`, `yaml` or workspace-relative
+`path`. They run the configured v1 or v2 compiler and never execute a flow.
+`inspect_flow` continues to return the compact source summary.
+
+1. Fetch `api_db_verification` with `get_flow_example`. Change the SQL binding
+   at `flow.steps[1].params.id` to `{"step":"register","output":"user_id"}`.
+2. Call `explain_flow` on this document. On `valid: false`, inspect the compiler
+   diagnostics. For reference errors, use an expanded path from `scope_fields`
+   with `resolve_scope` as the `field` argument. The result includes visible
+   `candidates` even when a reference prevents full compilation.
+3. Use the `register.id` candidate's `reference` in the SQL binding. Validate
+   again, then call `explain_flow` with the corrected document and
+   `"step_id":"persisted"`. The focused step's incoming and outgoing
+   dependencies show the binding from `register` and where `verify` reads
+   `persisted.name` and `persisted.state`.
+
+Use `flow.steps[0]` before the first step, the group length to append, or
+`flow.outputs` for the final scope. Nested step lists use the same convention.
+`collect` and `carry.from` return only body outputs in step/name syntax.
+At a `calc` field, references are quoted symbols. An exact local name wins
+over a dotted output name. A request in `apis` sees its parameters and
+built-ins. Its caller supplies bindings from the caller's scope. Escape dots
+in map keys with a backslash.
+
+Step IDs and `field` use the expanded document. `file` and `source_field` locate
+the original declaration or use in included files. Types describe static
+shapes, with `unknown` for data-dependent values. Treat `conditional` and
+`possible_write` as possibilities. The tools omit runtime values, raw headers
+and SQL text.
+A response includes up to 64 steps, 128 direct dependencies, 256 output
+declarations or candidates, and 32 diagnostics. Check `truncated` and use a
+step ID to focus before these limits are applied.
+
 ## Agent workflow
 
 Start with [host discovery](#discover-host-capabilities) to select a version, domains

@@ -1,4 +1,6 @@
 //! Exercise the public MCP wire contract, including absent tool arguments.
+#[path = "stdio/analysis.rs"]
+mod analysis;
 #[path = "stdio/discovery.rs"]
 mod discovery;
 #[path = "stdio/snippets.rs"]

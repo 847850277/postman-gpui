@@ -1,22 +1,39 @@
 use super::*;
 use crate::multi::outcome::IterationOutcome;
-use common_flow::{FlowDefinition, FlowInputSpec, FlowOutputSpec, StepAction, StepDefinition};
+use common_flow::{
+    authoring::AuthoringInfo, FlowDefinition, FlowInputSpec, FlowOutputSpec, StepAction,
+    StepDefinition,
+};
 use std::sync::Arc;
 
 impl Document {
     pub fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
+        self.compile_with_info(options, None)
+    }
+
+    /// Capture the compiler's visible names and domain contracts without
+    /// changing the normal compile result or exposing a partial plan.
+    pub fn compile_with_info(
+        self,
+        options: &CompileOptions,
+        mut info: Option<&mut AuthoringInfo>,
+    ) -> Result<CompiledFlow, FlowProblem> {
+        if let Some(info) = &mut info {
+            info.clear();
+        }
         match self {
             #[cfg(feature = "http")]
             Self::V1(d) => {
                 if !options.domains.http {
                     return Err(disabled("HTTP domain", &Location::at("schema_version")));
                 }
-                let plan = http_flow::compile_flow(
+                let plan = http_flow::compile_with_info(
                     &d.flow,
                     &d.apis,
                     &http_flow::CompileEnvironment {
                         max_steps: options.max_steps,
                     },
+                    info,
                 )
                 .map_err(FlowProblem::LegacyCompile)?;
                 let mut steps = BTreeMap::new();
@@ -26,7 +43,7 @@ impl Document {
                     steps,
                 })
             }
-            Self::V2(d) => d.compile(options),
+            Self::V2(d) => d.compile(options, info),
         }
     }
 }
@@ -119,7 +136,11 @@ struct Compiler {
     info: BTreeMap<String, StepInfo>,
 }
 impl MultiDocument {
-    fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
+    fn compile(
+        self,
+        options: &CompileOptions,
+        info: Option<&mut AuthoringInfo>,
+    ) -> Result<CompiledFlow, FlowProblem> {
         let source = self.source;
         #[cfg(feature = "sql")]
         let catalog = {
@@ -180,12 +201,23 @@ impl MultiDocument {
                 })
                 .collect(),
         };
-        let plan = core::compile_flow(
-            &definition,
-            &core::CompileEnvironment {
-                max_steps: options.max_steps,
-            },
-        )
+        let env = core::CompileEnvironment {
+            max_steps: options.max_steps,
+        };
+        let plan = match info {
+            None => core::compile_flow(&definition, &env),
+            Some(info) => {
+                let result = core::compile_for_authoring(&definition, &env, false, info);
+                for (id, step) in &mut info.steps {
+                    step.reads = step
+                        .reads
+                        .iter()
+                        .filter_map(|key| compiler.reads.field(id, key))
+                        .collect();
+                }
+                result
+            }
+        }
         .map_err(|mut errors| {
             compiler.reads.translate(&mut errors);
             FlowProblem::Compile(errors)

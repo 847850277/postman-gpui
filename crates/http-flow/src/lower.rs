@@ -8,6 +8,7 @@ pub(crate) fn compile(
     inputs: &[FlowInputSpec],
     steps: &[HttpStepPlan],
     outputs: &[FlowOutputSpec],
+    info: Option<&mut core::authoring::AuthoringInfo>,
 ) -> Result<core::FlowPlan, Vec<Diagnostic>> {
     let definition = core::FlowDefinition {
         name: name.into(),
@@ -28,7 +29,12 @@ pub(crate) fn compile(
             })
             .collect(),
     };
-    core::compile_legacy_flow(&definition, &core::CompileEnvironment::default()).map_err(|errors| {
+    let env = core::CompileEnvironment::default();
+    match info {
+        Some(info) => core::compile_for_authoring(&definition, &env, true, info),
+        None => core::compile_legacy_flow(&definition, &env),
+    }
+    .map_err(|errors| {
         errors
             .into_iter()
             .map(|error| Diagnostic {

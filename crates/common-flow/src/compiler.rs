@@ -1,4 +1,5 @@
 use crate::{
+    authoring::{AuthoringInfo, VisibleNames},
     expression::{Analysis, Reference},
     inspection::sensitive_name,
     plan::{ActionPlan, StepPlan},
@@ -64,7 +65,8 @@ struct Scope {
     outputs: BTreeMap<(String, String), bool>,
 }
 #[derive(Default)]
-struct Compiler {
+struct Compiler<'a> {
+    authoring: Option<&'a mut AuthoringInfo>,
     legacy: bool,
     errors: Vec<Diagnostic>,
     ids: BTreeSet<String>,
@@ -78,7 +80,7 @@ pub fn compile_flow(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
-    compile(source, environment, false)
+    compile(source, environment, false, None)
 }
 
 /// Compile through the same kernel with JSON v1 compatibility: explicit taint,
@@ -88,14 +90,27 @@ pub fn compile_legacy_flow(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
-    compile(source, environment, true)
+    compile(source, environment, true, None)
+}
+/// Compile through the normal entry point while capturing static metadata.
+/// A position at the length of a step group means insertion at its end.
+pub fn compile_for_authoring(
+    source: &FlowDefinition,
+    environment: &CompileEnvironment,
+    legacy: bool,
+    info: &mut AuthoringInfo,
+) -> Result<FlowPlan, Vec<Diagnostic>> {
+    info.clear();
+    compile(source, environment, legacy, Some(info))
 }
 fn compile(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
     legacy: bool,
+    authoring: Option<&mut AuthoringInfo>,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
     let mut c = Compiler {
+        authoring,
         legacy,
         max_steps: environment.max_steps,
         ..Default::default()
@@ -116,6 +131,9 @@ fn compile(
         let sensitive = input.sensitive
             || sensitive_name(&input.name)
             || input.default.as_ref().is_some_and(FlowValue::is_sensitive);
+        if let Some(info) = &mut c.authoring {
+            info.inputs.push((input.name.clone(), sensitive));
+        }
         if scope.inputs.insert(input.name.clone(), sensitive).is_some() {
             c.duplicate(&at);
         }
@@ -131,6 +149,10 @@ fn compile(
     if !legacy && c.errors.is_empty() {
         scope.outputs.clear();
         refresh_steps(&mut steps, &mut scope, false);
+    }
+    c.capture("flow.outputs", &scope);
+    if let Some(info) = &mut c.authoring {
+        info.record(&steps);
     }
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
@@ -152,7 +174,18 @@ fn compile(
         Err(c.errors)
     }
 }
-impl Compiler {
+impl Compiler<'_> {
+    fn capture(&mut self, position: &str, scope: &Scope) {
+        if let Some(info) = &mut self.authoring {
+            if info.position.as_deref() == Some(position) {
+                info.visible = Some(VisibleNames {
+                    inputs: scope.inputs.keys().cloned().collect(),
+                    outputs: scope.outputs.keys().cloned().collect(),
+                });
+            }
+        }
+    }
+
     fn error(
         &mut self,
         code: DiagnosticCode,
@@ -327,6 +360,7 @@ impl Compiler {
                 field: format!("{}[{index}]", at.field),
                 step_id: Some(step.id.clone()),
             };
+            self.capture(&at.field, scope);
             self.count += 1;
             if self.max_steps.is_some_and(|n| self.count > n) {
                 self.error(
@@ -502,6 +536,9 @@ impl Compiler {
                 sensitive: taint,
                 action,
             }));
+        }
+        if self.authoring.is_some() {
+            self.capture(&format!("{}[{}]", at.field, source.len()), scope);
         }
         plans
     }

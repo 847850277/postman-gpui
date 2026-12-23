@@ -82,7 +82,8 @@ mod validation;
 
 pub use catalog::{ApiCatalog, ApiDefinition};
 pub use compiler::{
-    compile_flow, CompileEnvironment, Diagnostic, DiagnosticCode, DiagnosticLocation,
+    compile_flow, compile_with_info, CompileEnvironment, Diagnostic, DiagnosticCode,
+    DiagnosticLocation,
 };
 pub use document::{
     parse_body_expression, parse_condition_expression, parse_flow_yaml, parse_header_expressions,

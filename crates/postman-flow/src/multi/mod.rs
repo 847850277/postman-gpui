@@ -11,11 +11,13 @@ mod schema;
 mod sql;
 pub(crate) mod yaml;
 
-pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
+pub use diagnostic::{
+    safe_path as safe_field_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
+};
 pub use document::summary::{FlowSummary, InputSummary, StepSummary};
 pub use document::{
-    input_value, parse_document, parse_versioned_document, write_document_yaml, Document, Layout,
-    MultiDocument, Position,
+    input_value, parse_document, parse_for_authoring, parse_versioned_document,
+    write_document_yaml, Document, Layout, MultiDocument, Position,
 };
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;

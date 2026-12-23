@@ -86,6 +86,19 @@ pub fn compile_flow(
     api_catalog: &ApiCatalog,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
+    compile_with_info(source, api_catalog, environment, None)
+}
+
+/// Optional static inspection uses the same lowering and kernel contracts as execution.
+pub fn compile_with_info(
+    source: &FlowDefinition,
+    api_catalog: &ApiCatalog,
+    environment: &CompileEnvironment,
+    mut info: Option<&mut common_flow::authoring::AuthoringInfo>,
+) -> Result<FlowPlan, Vec<Diagnostic>> {
+    if let Some(info) = &mut info {
+        info.clear();
+    }
     let mut compiler = Compiler::default();
     compiler.name(&source.name, &DiagnosticLocation::root("flow.name"));
     if source.steps.is_empty() {
@@ -118,8 +131,22 @@ pub fn compile_flow(
         compiler.unique(&output.name, &mut output_names, &at.child("name"));
         compiler.value_reference(&output.value, &inputs, &available, &at.child("value"));
     }
+    // The lowerer requires structurally validated expressions. Unresolved
+    // references alone are safe to lower for names, never for execution.
+    if !compiler.errors.is_empty()
+        && (info.is_none()
+            || !compiler.errors.iter().all(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::UnknownInput | DiagnosticCode::UnavailableOutput
+                )
+            }))
+    {
+        return Err(compiler.errors);
+    }
+    let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs, info);
     if compiler.errors.is_empty() {
-        let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs)?;
+        let kernel = kernel?;
         Ok(FlowPlan {
             kernel,
             name: source.name.clone(),
