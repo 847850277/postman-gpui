@@ -1,0 +1,27 @@
+# Use instead of datasources.yml. Only this HTTPS origin is allowed.
+domains: [http, sql]
+http_allowlist:
+  - schemes: [https]
+    host: api.example.org
+    ports: [443]
+    allow_redirects: false
+datasources:
+  # Both profiles can read the same file. Protect results from either one.
+  accounts:
+    dialect: sqlite
+    path: demo.sqlite
+    sensitive: true
+  inventory:
+    dialect: sqlite
+    path: demo.sqlite
+    sensitive: true
+    write_policy:
+      insert: true
+      update: false
+      delete: false
+      upsert: false
+      table_allowlist: [inventory]
+budgets:
+  max_steps: 32
+  max_request_timeout_ms: 3000
+  run_timeout_ms: 15000

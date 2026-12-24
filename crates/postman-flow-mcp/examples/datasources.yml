@@ -1,0 +1,15 @@
+# Copy this file next to the database created by seed.sql, outside --root.
+datasources:
+  accounts:
+    dialect: sqlite
+    path: demo.sqlite
+  inventory:
+    dialect: sqlite
+    path: demo.sqlite
+    write_policy:
+      insert: true
+      table_allowlist: [inventory]
+  orders:
+    dialect: mysql
+    # Resolved at startup. Remove this profile if only using SQLite.
+    url_env: EXAMPLE_MYSQL_URL

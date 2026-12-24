@@ -1,0 +1,56 @@
+schema_version: 2
+datasources:
+  inventory:
+    dialect: sqlite
+    write_policy: {insert: true, table_allowlist: [inventory]}
+flow:
+  name: Preview inventory
+  inputs:
+    - {name: sku, default: A17}
+    - {name: quantity, default: 2}
+  steps:
+    - id: begin
+      kind: sql_transaction
+      datasource: inventory
+      dialect: sqlite
+      transaction: preview
+      action: begin
+      mode: write
+    - id: insert
+      kind: sql
+      datasource: inventory
+      dialect: sqlite
+      transaction: preview
+      mode: write
+      sql: INSERT INTO inventory (sku, quantity) VALUES (:sku, :quantity)
+      params: {sku: {input: sku}, quantity: {input: quantity}}
+      assertions:
+        - {actual: {kind: affected_rows}, predicate: eq, expected: {literal: 1}}
+    - id: verify
+      kind: sql
+      datasource: inventory
+      dialect: sqlite
+      transaction: preview
+      # An enlisted SELECT must match the transaction's mode.
+      mode: write
+      sql: SELECT quantity FROM inventory WHERE sku = :sku
+      params: {sku: {input: sku}}
+      assertions:
+        - {actual: {kind: scalar}, predicate: eq, expected: {input: quantity}}
+    - id: rollback
+      kind: sql_transaction
+      datasource: inventory
+      dialect: sqlite
+      transaction: preview
+      action: rollback
+    - id: remaining
+      kind: sql
+      datasource: inventory
+      dialect: sqlite
+      sql: SELECT COUNT(*) FROM inventory WHERE sku = :sku
+      params: {sku: {input: sku}}
+      assertions:
+        - {actual: {kind: scalar}, predicate: eq, expected: {literal: 0}}
+  outputs:
+    - {name: quantity_in_tx, value: {step: verify, output: scalar}}
+    - {name: rows_after_rollback, value: {step: remaining, output: scalar}}

@@ -1,0 +1,45 @@
+schema_version: 2
+datasources:
+  accounts: {dialect: sqlite}
+flow:
+  name: Load orders for an active account
+  inputs:
+    - {name: origin, default: "http://127.0.0.1:8080"}
+  steps:
+    - id: fetch
+      kind: http
+      method: GET
+      url: {concat: [{input: origin}, /account.json]}
+      checks: [{kind: status, equals: 200}]
+      exports: [{name: account, path: "$"}]
+    - id: lookup
+      kind: sql
+      datasource: accounts
+      dialect: sqlite
+      sql: SELECT id, name, state FROM accounts WHERE id = :id
+      params:
+        id: {get: {value: {step: fetch, output: account}, path: [id]}}
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+        - actual: {kind: cell, row: 0, column: name}
+          predicate: eq
+          expected: {get: {value: {step: fetch, output: account}, path: [name]}}
+      exports:
+        id: {projection: {kind: cell, row: 0, column: id}}
+        state: {projection: {kind: cell, row: 0, column: state}}
+    - id: orders
+      kind: http
+      when: {eq: [{step: lookup, output: state}, active]}
+      method: GET
+      url: {concat: [{input: origin}, /orders/, {string: {step: lookup, output: id}}, .json]}
+      checks:
+        - {kind: status, equals: 200}
+        - {kind: jsonpath, path: $.account_id, equals: {step: lookup, output: id}}
+      exports: [{name: items, path: $.orders}]
+  outputs:
+    - name: account
+      value:
+        merge:
+          - {step: lookup, output: first_row}
+          - object:
+              orders: {coalesce: [{step: orders, output: items}, {literal: []}]}

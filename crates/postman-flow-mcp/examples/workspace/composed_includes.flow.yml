@@ -1,0 +1,13 @@
+schema_version: 2
+includes: [common/apis.yml]
+flow:
+  name: Verify account twice
+  inputs:
+    - {name: origin, default: "http://127.0.0.1:8080"}
+  steps:
+    - include: common/verify_step.yml
+    - include: common/verify_step.yml
+      prefix: again
+  outputs:
+    - {name: first_id, value: {step: verify, output: id}}
+    - {name: second_id, value: {step: again_verify, output: id}}

@@ -1,0 +1,15 @@
+schema_version: 1
+flow:
+  name: Read account with v1
+  inputs:
+    - {name: origin, default: "http://127.0.0.1:8080"}
+  steps:
+    - id: fetch
+      request:
+        kind: http
+        method: GET
+        url: {concat: [{input: origin}, {literal: /account.json}]}
+      checks: [{kind: status, equals: 200}]
+      exports: [{name: id, path: $.id}]
+  outputs:
+    - {name: account_id, value: {output: {step: fetch, name: id}}}

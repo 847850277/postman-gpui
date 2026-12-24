@@ -1,0 +1,21 @@
+schema_version: 2
+flow:
+  name: Read account
+  inputs:
+    - {name: origin, default: "http://127.0.0.1:8080"}
+    - {name: token, sensitive: true}
+  steps:
+    - id: fetch
+      kind: http
+      method: GET
+      url: {concat: [{input: origin}, /account.json]}
+      headers:
+        - {name: Authorization, value: {concat: ["Bearer ", {input: token}]}}
+      checks:
+        - {kind: status, equals: 200}
+        - {kind: jsonpath, path: $.state, equals: {literal: active}}
+      exports:
+        - {name: id, path: $.id}
+  outputs:
+    # This export inherits the sensitivity of the token used by fetch.
+    - {name: account_id, value: {step: fetch, output: id}}

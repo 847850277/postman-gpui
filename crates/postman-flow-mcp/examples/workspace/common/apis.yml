@@ -1,0 +1,6 @@
+apis:
+  account:
+    parameters: [origin]
+    request:
+      method: GET
+      url: {concat: [{input: origin}, /account.json]}

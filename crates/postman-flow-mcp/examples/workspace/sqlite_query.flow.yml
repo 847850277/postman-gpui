@@ -1,0 +1,22 @@
+schema_version: 2
+datasources:
+  accounts: {dialect: sqlite}
+flow:
+  name: Find account
+  inputs:
+    - {name: account_id, default: 7}
+  steps:
+    - id: lookup
+      kind: sql
+      datasource: accounts
+      dialect: sqlite
+      mode: read_only
+      sql: SELECT name, state FROM accounts WHERE id = :id
+      params: {id: {input: account_id}}
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+        - {actual: {kind: cell, row: 0, column: state}, predicate: eq, expected: {literal: active}}
+      exports:
+        name: {projection: {kind: cell, row: 0, column: name}}
+  outputs:
+    - {name: customer, value: {step: lookup, output: name}}

@@ -1,0 +1,10 @@
+flow:
+  steps:
+    - id: verify
+      kind: http
+      api: account
+      bindings: {origin: {input: origin}}
+      checks:
+        - {kind: status, equals: 200}
+        - {kind: jsonpath, path: $.state, equals: {literal: active}}
+      exports: [{name: id, path: $.id}]
