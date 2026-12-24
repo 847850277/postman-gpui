@@ -4,7 +4,7 @@ use postman_http::{
     request::{HttpMethod, MultipartPart, RedirectPolicy, Request, RequestBody, RequestOptions},
     HttpError, HttpResponse, HttpTransport,
 };
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::{handler::server::wrapper::Parameters, ServerHandler};
 use rusqlite::Connection;
 use serde_json::{json, Value};
 use std::{
@@ -71,6 +71,32 @@ fn redirect(location: &str) -> HttpResponse {
         vec![("Location".into(), location.into())],
         String::new(),
     )
+}
+
+#[test]
+fn instructions_report_effective_limits_without_disclosing_host_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(temp.path(), Some(17)).unwrap();
+    let guide = server.get_info().instructions.unwrap();
+    assert!(guide.contains("run_flow is disabled"));
+    assert!(guide.contains("17 step definitions"));
+    assert!(!guide.contains("Run timeout"));
+
+    let server = configured(
+        temp.path(),
+        &json!({
+            "http_allowlist":[{"schemes":["https"],"host":"internal.test"}],
+            "budgets":{"max_request_timeout_ms":1234}
+        }),
+    );
+    let guide = server.get_info().instructions.unwrap();
+    assert!(!guide.contains("internal.test"));
+    assert!(!guide.contains(temp.path().to_str().unwrap()));
+    if cfg!(feature = "http-client") {
+        assert!(guide.contains("1234 ms"));
+    } else {
+        assert!(guide.contains("HTTP execution is unavailable"));
+    }
 }
 
 #[tokio::test]

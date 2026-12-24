@@ -17,14 +17,29 @@ pub use types::*;
 
 use rmcp::{
     handler::server::wrapper::{Json, Parameters},
-    model::{Implementation, ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router, ServerHandler,
+    model::{
+        Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
+        ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+        ServerConfig,
+    },
+    service::RequestContext,
+    tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const DSL_REFERENCE: &str = include_str!("../../postman-flow/README.md");
+const PROTOCOL_URI: &str = "flow://protocol";
+const WORKFLOW: &str = r#"For existing flows, call validate_flow with {"path":"account.flow.yml"} relative to --root. Use inspect_flow if you only need a summary. Both accept exactly one of path, yaml or document (complete JSON).
+
+For new flows, call get_dsl_schema with {} for v2 or {"schema_version":1} for legacy HTTP. Use list_flow_examples for working documents and get_dsl_reference for syntax as needed.
+
+Call validate_flow after edits. If valid=false, use each diagnostic's location, code and hint to fix the source and validate again. Success already includes summary and canonical_yaml.
+
+To save a new file, pass path and document to create_flow. This flattens includes. To preserve a split flow, edit the source files and validate the entry path.
+
+Only run when enabled and requested. Give run_flow one source and optional declared inputs, e.g. {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Keep secrets in sensitive inputs. Check outcome, steps and diagnostics before reporting success or retrying."#;
 
 #[derive(Clone)]
 pub struct FlowMcpServer {
@@ -93,6 +108,45 @@ impl FlowMcpServer {
         })
     }
 
+    fn active_domains(&self) -> String {
+        let domains = policy::names(self.options.domains);
+        if domains.is_empty() {
+            "none".into()
+        } else {
+            domains.join(", ")
+        }
+    }
+
+    fn instructions(&self) -> String {
+        let domains = self.active_domains();
+        let max_steps = self.options.max_steps.expect("configured step limit");
+        let execution = match &self.policy {
+            None => "run_flow is disabled. Stop after authoring or validation.".to_owned(),
+            Some(policy) => {
+                let budgets = &policy.budgets;
+                let mut status = format!(
+                    "run_flow is enabled under host policy. Run timeout {} ms.",
+                    budgets.run_timeout_ms
+                );
+                if self.options.domains.http {
+                    if cfg!(feature = "http-client") && !policy.http_allowlist.is_empty() {
+                        status.push_str(&format!(
+                            " HTTP requests are limited to allowed targets and {} ms each.",
+                            budgets.max_request_timeout_ms
+                        ));
+                    } else {
+                        status.push_str(" HTTP execution is unavailable.");
+                    }
+                }
+                status
+            }
+        };
+        format!(
+            "Postman Flow ({PROTOCOL_URI}). Active domains: {domains}. \
+             At most {max_steps} step definitions including nested steps. {execution}\n\n{WORKFLOW}"
+        )
+    }
+
     fn source(&self, source: FlowSource) -> Result<(String, String), String> {
         match (source.path, source.document, source.yaml) {
             (Some(path), None, None) => self.workspace.read(&path).map(|yaml| (yaml, path)),
@@ -138,7 +192,7 @@ impl FlowMcpServer {
 impl FlowMcpServer {
     #[tool(
         name = "get_dsl_schema",
-        description = "Get the selected version and domain subset of the flow JSON Schema. Defaults to v2 and the host's enabled domains."
+        description = "Start a new flow with {} for the v2 JSON Schema and active domains. Set schema_version to 1 for legacy HTTP or restrict domains to an enabled subset."
     )]
     pub fn get_dsl_schema(
         &self,
@@ -184,22 +238,17 @@ impl FlowMcpServer {
 
     #[tool(
         name = "get_dsl_reference",
-        description = "Read the multi-domain v2 and legacy HTTP v1 authoring reference and active domain selection."
+        description = "Look up DSL syntax and semantics in the full v2 and legacy HTTP v1 reference. Includes the host's active domains."
     )]
     pub fn get_dsl_reference(&self) -> String {
-        let selected = policy::names(self.options.domains);
         format!(
             "Active domains: {}\n\n{DSL_REFERENCE}",
-            if selected.is_empty() {
-                "none".into()
-            } else {
-                selected.join(", ")
-            }
+            self.active_domains()
         )
     }
     #[tool(
         name = "list_flow_examples",
-        description = "List built-in examples that compile with this server's domains, catalog and step budget."
+        description = "Get complete example documents that compile on this host. Adapt one and pass it to validate_flow as document."
     )]
     pub fn list_flow_examples(&self) -> Result<Json<ExamplesOutput>, String> {
         examples::list(self).map(Json)
@@ -207,7 +256,7 @@ impl FlowMcpServer {
 
     #[tool(
         name = "validate_flow",
-        description = "Validate one relative flow path, structured document or YAML draft. Inspect diagnostics on valid=false and revise the draft."
+        description = "Check exactly one of path, yaml or document without execution. On valid=false fix diagnostics and revalidate. Success includes summary and flattened canonical_yaml."
     )]
     pub fn validate_flow(
         &self,
@@ -248,7 +297,7 @@ impl FlowMcpServer {
     }
     #[tool(
         name = "inspect_flow",
-        description = "Compile and inspect a flow's ordered steps, nested loops, checks, exports and inputs without execution."
+        description = "Get only the compiled summary of steps, loops, checks, exports and inputs without running. Supply exactly one of path, yaml or document."
     )]
     pub fn inspect_flow(
         &self,
@@ -263,7 +312,7 @@ impl FlowMcpServer {
     }
     #[tool(
         name = "create_flow",
-        description = "Compile a structured document, verify its canonical YAML, and save it under the host's workspace root."
+        description = "Save a complete JSON document at a relative path as validated YAML. Includes are flattened. Set overwrite=true only for an intended replacement."
     )]
     pub fn create_flow(
         &self,
@@ -287,7 +336,7 @@ impl FlowMcpServer {
     }
     #[tool(
         name = "run_flow",
-        description = "Execute a compiled flow only when the host has enabled execution with a security policy. Accepts declared inputs and returns sanitized results."
+        description = "Run only when requested and enabled by host policy. Supply exactly one of path, yaml or document plus optional declared inputs. Check outcome, steps and diagnostics."
     )]
     pub async fn run_flow(
         &self,
@@ -310,9 +359,41 @@ impl FlowMcpServer {
 #[tool_handler]
 impl ServerHandler for FlowMcpServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("postman-flow-mcp",env!("CARGO_PKG_VERSION")))
-            .with_instructions("Use get_dsl_schema to draft a flow. Correct validate_flow diagnostics before create_flow. Execution requires a host policy.")
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .build(),
+        )
+        .with_server_info(Implementation::new(
+            "postman-flow-mcp",
+            env!("CARGO_PKG_VERSION"),
+        ))
+        .with_instructions(self.instructions())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let guide = Resource::new(PROTOCOL_URI, "Postman Flow quick start")
+            .with_description("How to use the flow tools with this host's current limits")
+            .with_mime_type("text/plain");
+        Ok(ListResourcesResult::with_all_items(vec![guide]))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        if request.uri != PROTOCOL_URI {
+            return Err(ErrorData::resource_not_found("Unknown Flow resource", None));
+        }
+        let guide =
+            ResourceContents::text(self.instructions(), PROTOCOL_URI).with_mime_type("text/plain");
+        Ok(ReadResourceResult::new(vec![guide]).into())
     }
 }
 

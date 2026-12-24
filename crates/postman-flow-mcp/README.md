@@ -14,6 +14,28 @@ This stdio MCP server lets an agent draft, validate, inspect and save versioned 
 cargo run --locked -p postman-flow-mcp -- --root ./flows --domains http,sql
 ```
 
+## Connect an MCP client
+
+Build once with `cargo build --locked -p postman-flow-mcp`. For clients using
+`mcpServers`, replace both paths below with absolute paths on the host.
+
+```json
+{
+  "mcpServers": {
+    "postman-flow": {
+      "command": "/path/to/postman-gpui/target/debug/postman-flow-mcp",
+      "args": ["--root", "/path/to/project/autotest/e2e"]
+    }
+  }
+}
+```
+
+The server sends its workflow, active domains, step limit and execution status in
+`initialize.instructions`. Clients can read the same text again with
+`resources/read` and `{"uri":"flow://protocol"}`. Each tool also describes its
+usage in `tools/list`. To check an existing flow, start with `validate_flow` and
+pass a path relative to `--root`.
+
 ## Host configuration
 
 | Flag | Meaning |
