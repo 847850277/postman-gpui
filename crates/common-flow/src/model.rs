@@ -72,7 +72,11 @@ impl StepContext<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepErrorKind {
     Failure,
-    /// A domain timeout. It ends the loop only if its deadline has elapsed.
+    AssertionMismatch,
+    PolicyDenied,
+    UnavailableInput,
+    InvalidItems,
+    /// A domain timeout ends the loop only if its deadline has elapsed.
     Timeout,
     Cancelled,
 }
@@ -93,8 +97,12 @@ impl StepError {
             message: message.into(),
         }
     }
-}
-impl StepError {
+
+    pub fn with_kind(mut self, kind: StepErrorKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
     /// Domain-requested cancellation unwinds all loops, including Continue bodies.
     pub fn cancelled() -> Self {
         Self {
@@ -275,6 +283,9 @@ pub struct IterationFailure {
     /// Typed provenance for adapters. Keep the existing failure JSON shape.
     #[serde(skip)]
     pub origin: FailureOrigin,
+    /// Stable even when the public error code contains a redacted substring.
+    #[serde(skip)]
+    pub kind: StepErrorKind,
     /// Adapter metadata only. Keep the iteration_outcome DSL value unchanged.
     #[serde(skip)]
     pub assertion_index: Option<usize>,

@@ -6,7 +6,7 @@ use crate::{
 };
 use common_flow::{
     DirtyResource, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource, StepContext,
-    StepError, StepExecutor,
+    StepError, StepErrorKind, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -235,7 +235,11 @@ fn state(bag: &mut ResourceBag) -> Result<&mut RunState, StepError> {
     })
 }
 pub(crate) fn error(code: &'static str, message: &'static str) -> StepError {
-    StepError::new(code, message)
+    StepError::new(code, message).with_kind(match code {
+        "SqlAssertion" => StepErrorKind::AssertionMismatch,
+        "SqlWriteDenied" | "SqlTableDenied" => StepErrorKind::PolicyDenied,
+        _ => StepErrorKind::Failure,
+    })
 }
 pub(crate) fn driver_error() -> StepError {
     error(

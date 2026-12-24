@@ -139,11 +139,15 @@ tool errors. A run that continues after a failure can have later successful step
   An empty path means top level. Paths run from outermost to innermost loop.
   For example, `[{"step_id":"batch","iteration":2,"limit":3}]` identifies
   the second iteration, using the CLI's **one-based** numbering.
-- `location.field` uses **zero-based** source indices. For a file source,
-  `location.file` and the field refer to the original entry or included
-  fragment. Step IDs keep their include prefixes. Sensitive labels and
-  output values are masked. The stdio server suppresses legacy HTTP debug
-  traces that can contain request details.
+- `location.field` uses **zero-based** indices in the original draft or file,
+  before include expansion. `location.file` identifies the entry or included
+  fragment and is omitted for inline draft fields. Step IDs keep their include
+  prefixes. Use `category` even when part of `code` is masked.
+- Sensitive output values appear as `[REDACTED]`. A masked output name gets
+  a unique key such as `[REDACTED]` or `[REDACTED 2]`, skipping existing keys.
+  `redacted_outputs` lists the resulting keys whose **values** were masked.
+  The stdio server suppresses legacy HTTP debug traces that can contain
+  request details.
 
 | Diagnostic category | What to inspect |
 | --- | --- |

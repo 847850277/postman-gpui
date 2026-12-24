@@ -6,6 +6,7 @@ use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use common_flow::{
     DiagnosticLocation, DomainStep, FlowInputs, FlowOutputs, FlowValue, FlowValueKind, StepError,
+    StepErrorKind,
 };
 use std::{cmp::Ordering, collections::BTreeMap};
 
@@ -21,7 +22,8 @@ pub(crate) fn resolve_bindings<'a>(
     let mut reads = FlowInputs::new();
     for name in names {
         let value = resolve(name).map_err(|message| {
-            let mut error = StepError::new("UnavailableInput", message);
+            let mut error = StepError::new("UnavailableInput", message)
+                .with_kind(StepErrorKind::UnavailableInput);
             // The compiler names assertion reads independently of SQL parameters.
             error.assertion_index = name.strip_prefix("assert_").and_then(|n| n.parse().ok());
             error
@@ -543,10 +545,12 @@ mod tests {
         assert!(outputs.values().all(FlowValue::is_sensitive));
         let mismatch = project(&reads, "different").unwrap_err();
         assert_eq!(mismatch.code, "SqlAssertion");
+        assert_eq!(mismatch.kind, StepErrorKind::AssertionMismatch);
         assert_eq!(mismatch.assertion_index, Some(0));
         assert!(mismatch.message.is_sensitive());
         let unbound = project(&FlowInputs::new(), "ok").unwrap_err();
         assert_eq!(unbound.code, "UnavailableInput");
+        assert_eq!(unbound.kind, StepErrorKind::UnavailableInput);
         assert_eq!(unbound.assertion_index, Some(0));
         reads.remove("param_0");
         let missing = project(&reads, "ok").unwrap_err();

@@ -817,7 +817,8 @@ impl core::StepExecutor for Executable {
                 })
                 .await?;
             if !self.checks(&mut session, Ok(&response), &mut cx).await? {
-                return Err(StepError::new("HttpCheck", "HTTP response check failed"));
+                return Err(StepError::new("HttpCheck", "HTTP response check failed")
+                    .with_kind(core::StepErrorKind::AssertionMismatch));
             }
             outputs
         })

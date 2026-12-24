@@ -133,8 +133,11 @@ impl RunFlowOutput {
     /// Resolve original source locations and protect every dynamic label after
     /// the last exchange, including credentials discovered after a step ran.
     pub(super) fn finish(&mut self, source: &MergedDocument, protected: impl Fn(&str) -> bool) {
+        let private = |label: &str| {
+            protected(label) || label.chars().any(char::is_control) || label.contains("://")
+        };
         let redact = |label: &mut String| {
-            if protected(label) || label.chars().any(char::is_control) || label.contains("://") {
+            if private(label) {
                 *label = "[REDACTED]".into();
             }
         };
@@ -147,11 +150,11 @@ impl RunFlowOutput {
         }
         for d in &mut self.diagnostics {
             if let Some((file, field)) = source.field_origin(&d.location.field) {
+                d.location.field = multi::safe_field_path(field);
                 if file != "<draft>" {
                     let mut file = file.to_owned();
                     redact(&mut file);
                     d.location.file = Some(file);
-                    d.location.field = multi::safe_field_path(field);
                 }
             }
             if let Some(id) = &mut d.location.step_id {
@@ -164,16 +167,27 @@ impl RunFlowOutput {
                 redact(&mut item.step_id);
             }
         }
-        for name in &mut self.redacted_outputs {
-            redact(name);
-        }
-        self.outputs = std::mem::take(&mut self.outputs)
-            .into_iter()
-            .map(|(mut name, value)| {
-                redact(&mut name);
-                (name, value)
-            })
+        // Reserve every original key, including literal placeholder names. Assign
+        // aliases in sorted order and use the same mapping for masked values.
+        let available = std::iter::once("[REDACTED]".to_owned())
+            .chain((2..).map(|i| format!("[REDACTED {i}]")))
+            .filter(|alias| !self.outputs.contains_key(alias));
+        let aliases: BTreeMap<_, _> = self
+            .outputs
+            .keys()
+            .filter(|name| private(name))
+            .cloned()
+            .zip(available)
             .collect();
+        for name in &mut self.redacted_outputs {
+            if let Some(alias) = aliases.get(name) {
+                name.clone_from(alias);
+            }
+        }
+        for (name, alias) in aliases {
+            let value = self.outputs.remove(&name).expect("original output");
+            self.outputs.insert(alias, value);
+        }
     }
 
     fn output(&mut self, name: String, value: Value, sensitive: bool) {
@@ -269,21 +283,26 @@ impl Report {
         self.out.diagnostics.push(d);
     }
 
-    fn failed(&mut self, id: &str, code: &str, failure: Option<&kernel::IterationFailure>) {
+    fn failed(
+        &mut self,
+        id: &str,
+        code: &str,
+        kind: Option<kernel::StepErrorKind>,
+        failure: Option<&kernel::IterationFailure>,
+    ) {
+        use kernel::StepErrorKind;
         use FailureCategory::*;
         let exchange = *self.exchange.lock().expect("exchange classification");
-        let category = match exchange {
-            Some(ExchangeFailure::Policy) => PolicyDenied,
-            Some(ExchangeFailure::Timeout) => Timeout,
-            Some(ExchangeFailure::Transport) => Transport,
-            None => match code {
-                "Timeout" => Timeout,
-                _ if self.legacy_loop_timeout => Timeout,
-                "SqlAssertion" | "HttpCheck" => AssertionMismatch,
-                "SqlWriteDenied" | "SqlTableDenied" => PolicyDenied,
-                _ if !self.http.failed_checks.is_empty() => AssertionMismatch,
-                _ => Execution,
-            },
+        let category = match (exchange, kind) {
+            (Some(ExchangeFailure::Policy), _) => PolicyDenied,
+            (Some(ExchangeFailure::Timeout), _) => Timeout,
+            (Some(ExchangeFailure::Transport), _) => Transport,
+            (_, Some(StepErrorKind::Timeout)) => Timeout,
+            _ if self.legacy_loop_timeout => Timeout,
+            (_, Some(StepErrorKind::AssertionMismatch)) => AssertionMismatch,
+            (_, Some(StepErrorKind::PolicyDenied)) => PolicyDenied,
+            _ if !self.http.failed_checks.is_empty() => AssertionMismatch,
+            _ => Execution,
         };
         let mut d = self.diagnostic(id, code, category);
         if let Some(f) = failure {
@@ -295,12 +314,13 @@ impl Report {
             if let Some(index) = f.assertion_index {
                 d.assertion_index = Some(index);
                 d.location.field.push_str(&format!(".assertions[{index}]"));
-                if code == "UnavailableInput" {
+                if kind == Some(StepErrorKind::UnavailableInput) {
                     d.location.field.push_str(".expected");
                 }
-            } else if code == "InvalidItems" {
-                d.location.field.push_str(".items");
             }
+        }
+        if kind == Some(StepErrorKind::InvalidItems) {
+            d.location.field.push_str(".items");
         }
         if self.http.failed_checks.is_empty() {
             self.out.diagnostics.push(d);
@@ -317,8 +337,9 @@ impl Report {
     pub(super) fn observe(
         &mut self,
         event: multi::MultiEvent,
+        kind: Option<kernel::StepErrorKind>,
         stream: &multi::MultiRun<'_>,
-        policy: &HostSecurityPolicy,
+        secrets: &postman_flow::protocol::HttpInspector,
     ) {
         use kernel::FlowEvent as K;
         use multi::MultiEvent::{Http, Kernel};
@@ -346,7 +367,7 @@ impl Report {
                 self.http.checks += 1;
             }
             Kernel(K::StepFailed { failure }) => {
-                self.failed(&failure.failed_step, &failure.code, Some(&failure));
+                self.failed(&failure.failed_step, &failure.code, kind, Some(&failure));
             }
             Kernel(K::StepFinished { step_id, success }) => {
                 self.step(step_id, if success { "succeeded" } else { "failed" })
@@ -361,7 +382,7 @@ impl Report {
                 if matches!(outcome, StepOutcome::Succeeded) {
                     self.step(step_id, "succeeded");
                 } else {
-                    self.failed(&step_id, "HttpStepFailed", None);
+                    self.failed(&step_id, "HttpStepFailed", kind, None);
                     self.step(step_id, "failed");
                 }
                 self.legacy_loop_timeout = false;
@@ -389,7 +410,7 @@ impl Report {
                 for (name, value) in report.outputs {
                     let inspected = value.inspection();
                     let sensitive = value.is_sensitive()
-                        || policy.secrets.is_sensitive(&name, &inspected)
+                        || secrets.is_sensitive(&name, &inspected)
                         || stream.is_sensitive_output(&name, &inspected);
                     self.out.output(name, inspected, sensitive);
                 }
@@ -401,7 +422,7 @@ impl Report {
                     let sensitive = value.is_sensitive()
                         || preview
                             .value()
-                            .is_some_and(|v| policy.secrets.is_sensitive(&name, v))
+                            .is_some_and(|v| secrets.is_sensitive(&name, v))
                         || preview.is_truncated()
                         || !preview.redacted_paths().is_empty();
                     self.out.output(
@@ -413,5 +434,54 @@ impl Report {
             }
             _ => (),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // No transport timer or policy classification. Only the kernel can end this exchange.
+    struct Pending;
+    impl HttpTransport for Pending {
+        async fn execute(
+            &self,
+            _: postman_http::request::Request,
+            _: postman_http::request::RequestOptions,
+        ) -> Result<postman_http::HttpResponse, postman_http::HttpError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_kernel_deadline_marks_both_pending_http_and_loop_as_timeouts() {
+        let source = serde_json::json!({"schema_version":1,"flow":{"name":"wait","steps":[
+            {"id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":5,"timeout_ms":50,
+             "until":{"eq":[{"literal":1},{"literal":2}]},
+             "steps":[{"id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":"https://example.invalid/"}}}]}
+        ]}});
+        let plan = multi::parse_document(&source.to_string())
+            .unwrap()
+            .compile(&Default::default())
+            .unwrap();
+        let secrets = Default::default();
+        let mut report = Report::new(
+            RunFlowOutput::new(1, plan.name()),
+            &plan,
+            Default::default(),
+        );
+        let mut stream = multi::execute_document(plan, Pending, Default::default()).unwrap();
+        while let Some(event) = stream.next_with_failure_kind().await {
+            let (event, kind) = event.unwrap();
+            report.observe(event, kind, &stream, &secrets);
+        }
+        let errors = report.out.diagnostics;
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert_eq!(errors[0].location.step_id.as_deref(), Some("fetch"));
+        assert_eq!(errors[0].loop_path[0].iteration, 1);
+        assert_eq!(errors[0].category, FailureCategory::Timeout);
+        assert_eq!(errors[1].location.step_id.as_deref(), Some("poll"));
+        assert!(errors[1].loop_path.is_empty());
+        assert_eq!(errors[1].category, FailureCategory::Timeout);
     }
 }

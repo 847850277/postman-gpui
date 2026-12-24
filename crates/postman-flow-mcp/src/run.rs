@@ -68,7 +68,7 @@ impl FlowMcpServer {
             let event = tokio::select! {
                 biased;
                 _ = &mut until => break true,
-                event = stream.next() => event,
+                event = stream.next_with_failure_kind() => event,
             };
             match event {
                 None => break false,
@@ -76,13 +76,13 @@ impl FlowMcpServer {
                     report.interrupted("RunFailed", FailureCategory::Execution);
                     break false;
                 }
-                Some(Ok(event)) => {
+                Some(Ok((event, kind))) => {
                     let finished = matches!(
                         event,
                         multi::MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { .. })
                             | multi::MultiEvent::Http(HttpEvent::FlowFinished { .. })
                     );
-                    report.observe(event, &stream, policy);
+                    report.observe(event, kind, &stream, &policy.secrets);
                     if finished {
                         break false;
                     }

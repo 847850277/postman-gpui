@@ -10,7 +10,7 @@ pub use core::is_builtin_variable;
 use futures::{
     channel::{mpsc, oneshot},
     future::{select, BoxFuture, Either},
-    stream, SinkExt, Stream, StreamExt,
+    stream, SinkExt, Stream, StreamExt, TryStreamExt,
 };
 use postman_http::{
     request::{Request, RequestBody, RequestOptions},
@@ -163,10 +163,15 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
         session_environment,
         Default::default(),
     )
+    .map(|(token, events)| (token, events.map_ok(|(event, _)| event)))
 }
+
+type ProjectedEvent = (FlowEvent, Option<core::StepErrorKind>);
 
 /// Share the v1 run's credential classifier with a reporting host so that
 /// identifiers can also be checked against secrets learned later in the run.
+/// Attach the kernel failure kind to the corresponding failed StepFinished
+/// without changing the stable v1 event or exposing the raw error code.
 pub fn execute_flow_with_inspector<T: HttpTransport>(
     plan: FlowPlan,
     http_transport: T,
@@ -175,7 +180,7 @@ pub fn execute_flow_with_inspector<T: HttpTransport>(
 ) -> Result<
     (
         core::CancellationToken,
-        impl Stream<Item = Result<FlowEvent, FlowError>> + Send,
+        impl Stream<Item = Result<ProjectedEvent, FlowError>> + Send,
     ),
     FlowError,
 > {
@@ -263,7 +268,7 @@ pub fn execute_flow_with_inspector<T: HttpTransport>(
             let event = match select(state.kernel.next(), state.receiver.next()).await {
                 Either::Left((event, _)) => event?,
                 Either::Right((Some(Operation::Event(event)), _)) => {
-                    return Some((Ok(event), state))
+                    return Some((Ok((event, None)), state))
                 }
                 Either::Right((
                     Some(Operation::Request {
@@ -303,13 +308,14 @@ struct Pump<T> {
     transport: T,
     session: Session,
     metadata: BTreeMap<String, (String, bool)>,
-    errors: BTreeMap<String, String>,
+    errors: BTreeMap<String, (String, core::StepErrorKind)>,
     total_steps: usize,
     finished: bool,
 }
 impl<T> Pump<T> {
-    fn project(&mut self, event: core::FlowEvent) -> Option<Result<FlowEvent, FlowError>> {
-        Some(Ok(match event {
+    fn project(&mut self, event: core::FlowEvent) -> Option<Result<ProjectedEvent, FlowError>> {
+        let mut failure_kind = None;
+        let event = match event {
             core::FlowEvent::FlowStarted { name } => FlowEvent::FlowStarted {
                 name,
                 total_steps: self.total_steps,
@@ -327,19 +333,22 @@ impl<T> Pump<T> {
                 reason: "condition evaluated to false".into(),
             },
             core::FlowEvent::StepFailed { failure } => {
-                self.errors.insert(failure.failed_step, failure.message);
+                self.errors
+                    .insert(failure.failed_step, (failure.message, failure.kind));
                 return None;
             }
             core::FlowEvent::StepFinished { step_id, success } => FlowEvent::StepFinished {
                 outcome: if success {
                     StepOutcome::Succeeded
                 } else {
-                    StepOutcome::Failed {
-                        message: self
-                            .errors
-                            .remove(&step_id)
-                            .unwrap_or_else(|| "step failed".into()),
-                    }
+                    let message = match self.errors.remove(&step_id) {
+                        Some((message, kind)) => {
+                            failure_kind = Some(kind);
+                            message
+                        }
+                        None => "step failed".into(),
+                    };
+                    StepOutcome::Failed { message }
                 },
                 step_id,
             },
@@ -457,7 +466,8 @@ impl<T> Pump<T> {
                 FlowEvent::FlowFinished { success, outputs }
             }
             core::FlowEvent::Log { .. } => return None,
-        }))
+        };
+        Some(Ok((event, failure_kind)))
     }
 }
 fn loop_reason(r: core::LoopFinishReason) -> LoopFinishReason {

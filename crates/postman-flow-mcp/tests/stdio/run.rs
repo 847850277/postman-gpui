@@ -24,6 +24,121 @@ fn run(host: &mut Host, args: Value) -> Value {
 }
 
 #[test]
+fn masked_output_names_preserve_all_values_and_reserve_real_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let mut server = host(root.path(), json!({}));
+    let doc = json!({"schema_version":2,"flow":{
+        "name":"regions","inputs":[{"name":"private","sensitive":true,"default":"CANARY"}],
+        "steps":[{"id":"state","kind":"iteration_outcome"}],
+        "outputs":[
+            {"name":"region://east","value":{"literal":1}},
+            {"name":"region://west","value":{"literal":2}},
+            {"name":"region://north","value":{"input":"private"}},
+            {"name":"[REDACTED]","value":{"literal":3}},
+            {"name":"[REDACTED 2]","value":{"literal":4}}
+        ]
+    }});
+    let result = run(&mut server, json!({"document":doc}));
+    assert_eq!(result["outcome"], "succeeded", "{result}");
+    assert_eq!(
+        result["outputs"],
+        json!({
+            "[REDACTED]":3,"[REDACTED 2]":4,"[REDACTED 3]":1,
+            "[REDACTED 4]":"[REDACTED]","[REDACTED 5]":2
+        })
+    );
+    assert_eq!(result["redacted_outputs"], json!(["[REDACTED 4]"]));
+    server.finish();
+}
+
+fn failing_query() -> Value {
+    json!({"schema_version":2,"datasources":{"db":{"dialect":"sqlite"}},
+    "flow":{"name":"verify","steps":[{
+        "id":"read","kind":"sql","datasource":"db","dialect":"sqlite","sql":"SELECT 1",
+        "assertions":[{"actual":{"kind":"scalar"},"predicate":"eq","expected":{"literal":2}}]
+    }]}})
+}
+
+#[test]
+fn redacted_error_codes_preserve_failure_category_and_field() {
+    let root = tempfile::tempdir().unwrap();
+    let mut server = host(
+        root.path(),
+        json!({"datasources":{"db":{"dialect":"sqlite","path":"test.sqlite"}}}),
+    );
+    let mut doc = failing_query();
+    doc["flow"]["inputs"] = json!([{"name":"hidden","sensitive":true}]);
+    let result = run(
+        &mut server,
+        json!({"document":doc,"inputs":{"hidden":"Assertion"}}),
+    );
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["code"], "Sql[REDACTED]");
+    assert_eq!(d["category"], "assertion_mismatch");
+    assert_eq!(d["assertion_index"], 0);
+    doc["flow"]["steps"][0]["assertions"][0]["expected"] = json!({"calc":"1 / 0"});
+    let result = run(
+        &mut server,
+        json!({"document":doc,"inputs":{"hidden":"Unavailable"}}),
+    );
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["code"], "[REDACTED]Input");
+    assert_eq!(d["category"], "execution");
+    assert_eq!(
+        d["location"]["field"],
+        "flow.steps[0].assertions[0].expected"
+    );
+    doc["flow"]["steps"] = json!([{
+        "id":"batch","kind":"for_each","items":{"input":"hidden"},"as":"row","max_iterations":1,
+        "steps":[{"id":"state","kind":"iteration_outcome"}]
+    }]);
+    let result = run(
+        &mut server,
+        json!({"document":doc,"inputs":{"hidden":"Items"}}),
+    );
+    let d = &result["diagnostics"][0];
+    assert_eq!(d["code"], "Invalid[REDACTED]");
+    assert_eq!(d["location"]["field"], "flow.steps[0].items");
+    server.finish();
+}
+
+#[test]
+fn inline_failure_after_include_uses_original_index_for_drafts_and_files() {
+    let root = tempfile::tempdir().unwrap();
+    let mut server = host(
+        root.path(),
+        json!({"datasources":{"db":{"dialect":"sqlite","path":"test.sqlite"}}}),
+    );
+    fs::write(
+        root.path().join("steps.yml"),
+        json!({"flow":{"steps":[
+            {"id":"first","kind":"iteration_outcome"},{"id":"second","kind":"iteration_outcome"}
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut doc = failing_query();
+    doc["flow"]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"include":"steps.yml"}));
+    fs::write(root.path().join("entry.flow.yml"), doc.to_string()).unwrap();
+    for args in [
+        json!({"document":doc}),
+        json!({"yaml":doc.to_string()}),
+        json!({"path":"entry.flow.yml"}),
+    ] {
+        let result = run(&mut server, args.clone());
+        let mut expected = json!({"field":"flow.steps[1].assertions[0]","step_id":"read"});
+        if let Some(path) = args.get("path") {
+            expected["file"] = path.clone();
+        }
+        assert_eq!(result["diagnostics"][0]["location"], expected, "{result}");
+    }
+    server.finish();
+}
+
+#[test]
 fn continued_failure_uses_cli_iteration_numbers_and_original_fragment_fields() {
     let root = tempfile::tempdir().unwrap();
     let mut server = host(

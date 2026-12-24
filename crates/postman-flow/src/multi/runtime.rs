@@ -1,6 +1,6 @@
 use super::{CompiledFlow, VersionedPlan};
 use common_flow as core;
-use futures::{future::BoxFuture, Stream, StreamExt};
+use futures::{future::BoxFuture, stream::BoxStream, Stream, StreamExt};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -57,8 +57,18 @@ pub enum MultiEvent {
     #[cfg(feature = "http")]
     Http(http_flow::FlowEvent),
 }
+type ClassifiedEvent = (MultiEvent, Option<core::StepErrorKind>);
+
+fn classify(event: MultiEvent) -> ClassifiedEvent {
+    let kind = match &event {
+        MultiEvent::Kernel(core::FlowEvent::StepFailed { failure }) => Some(failure.kind),
+        _ => None,
+    };
+    (event, kind)
+}
+
 pub struct MultiRun<'a> {
-    events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
+    events: BoxStream<'a, Result<ClassifiedEvent, String>>,
     token: Option<core::CancellationToken>,
     #[cfg(feature = "http")]
     inspector: Arc<Mutex<http_flow::protocol::HttpInspector>>,
@@ -110,6 +120,12 @@ impl CompiledFlow {
 }
 
 impl MultiRun<'_> {
+    /// Like StreamExt::next, with the failure kind for a v1 StepFinished or
+    /// v2 StepFailed. A loop propagating a child failure may have no kind of its own.
+    pub async fn next_with_failure_kind(&mut self) -> Option<Result<ClassifiedEvent, String>> {
+        self.events.next().await
+    }
+
     /// Classify kernel outputs against credentials observed in HTTP exchanges during this run.
     #[cfg(feature = "http")]
     pub fn is_sensitive_output(&self, name: &str, value: &serde_json::Value) -> bool {
@@ -126,7 +142,10 @@ impl MultiRun<'_> {
 impl Stream for MultiRun<'_> {
     type Item = Result<MultiEvent, String>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.events.as_mut().poll_next(cx)
+        self.events
+            .as_mut()
+            .poll_next(cx)
+            .map(|next| next.map(|result| result.map(|(event, _)| event)))
     }
 }
 
@@ -233,7 +252,7 @@ pub fn execute_document(
     )?;
     Ok(MultiRun {
         token: Some(kernel.cancellation_token()),
-        events: Box::pin(kernel.map(|e| Ok(MultiEvent::Kernel(e)))),
+        events: Box::pin(kernel.map(|e| Ok(classify(MultiEvent::Kernel(e))))),
     })
 }
 
@@ -311,9 +330,10 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             Ok(MultiRun {
                 token: Some(token),
                 inspector,
-                events: Box::pin(
-                    events.map(|r| r.map(MultiEvent::Http).map_err(|e| e.to_string())),
-                ),
+                events: Box::pin(events.map(|r| {
+                    r.map(|(event, kind)| (MultiEvent::Http(event), kind))
+                        .map_err(|e| e.to_string())
+                })),
             })
         }
         VersionedPlan::Multi {
@@ -368,7 +388,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                             }
                         }
                     };
-                    Some((Ok(event), (kernel, rx, transport)))
+                    Some((Ok(classify(event)), (kernel, rx, transport)))
                 },
             );
             Ok(MultiRun {

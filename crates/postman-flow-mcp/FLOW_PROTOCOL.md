@@ -88,12 +88,14 @@ exactly once. Set that field to the following object.
   in `flow.inputs`. Supply `input_name` (for example `host`) as a key in
   `inputs` when authorized. No step ran.
 - **Execution failure.** Check `diagnostics` even after `on_error: continue`.
+  Choose the recovery action by `category` since `code` can be partially masked.
   Match `location.step_id` and `loop_path` to a step's `id` and `loop_path`.
   Each path lists enclosing loops from outer to inner. As in the CLI,
   `iteration` starts at 1 and `limit` is the configured maximum. HTTP steps
   include `status` and `elapsed_ms` when a response arrived.
 - **Failed assertion.** For `category: assertion_mismatch`, follow
-  `location.file` when present and `location.field`. Source array indices,
+  `location.file` when present and `location.field`. Fields refer to the
+  original draft or file before includes are expanded. Source array indices,
   `assertion_index` (SQL) and `check_index` (HTTP) start at 0.
   For example, `flow.steps[1].assertions[2]` identifies the third assertion
   of the second step. Check the fixture and the expectation before editing.

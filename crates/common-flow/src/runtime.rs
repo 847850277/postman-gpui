@@ -571,8 +571,14 @@ struct ExecutionError {
 }
 impl ExecutionError {
     fn new(code: &str, message: &str, reason: LoopFinishReason) -> Self {
+        let kind = match code {
+            "Timeout" => StepErrorKind::Timeout,
+            "InvalidItems" => StepErrorKind::InvalidItems,
+            "UnavailableInput" => StepErrorKind::UnavailableInput,
+            _ => StepErrorKind::Failure,
+        };
         Self {
-            error: Some(Box::new(StepError::new(code, message))),
+            error: Some(Box::new(StepError::new(code, message).with_kind(kind))),
             reason,
         }
     }
@@ -759,6 +765,7 @@ impl Runner {
         };
         let failure = IterationFailure {
             origin,
+            kind: error.kind,
             assertion_index: error.assertion_index,
             iteration: self.path.clone(),
             failed_step: step.into(),
@@ -974,7 +981,8 @@ impl Runner {
                             Err(StepError::new(
                                 "Timeout",
                                 "step exceeded the repeat_until deadline",
-                            ))
+                            )
+                            .with_kind(StepErrorKind::Timeout))
                         }
                     }
                 } else {
@@ -1398,6 +1406,7 @@ impl Runner {
                         }) {
                             vec![IterationFailure {
                                 origin: FailureOrigin::Step,
+                                kind: StepErrorKind::Failure,
                                 assertion_index: None,
                                 iteration: self.path.clone(),
                                 failed_step: step.id.clone(),
