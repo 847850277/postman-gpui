@@ -21,6 +21,8 @@ Read structured results in `structuredContent` and the DSL reference in `content
 | Situation | Recommended tool | Arguments | Next action |
 | --- | --- | --- | --- |
 | First connection | `get_capabilities` | Omit or pass {} | Check `schema_versions`, `domains`, `datasources` and `execution_enabled` to choose a workflow. |
+| Find an existing flow | `list_flows` | Optional `directory`, `query`, `offset` (default 0), `limit` | Search relative paths and flow names. Pass `next_offset` with unchanged filters until null. |
+| Locate the source to edit | `read_flow` | Entry `path`, optional `fragment`, `include_source` (default false) | Inspect `revision`, `locations`, `includes` and `diagnostics`. Check `source_read_enabled` before requesting YAML. |
 | Choose a structure | `get_dsl_schema` | Optional `schema_version` and `domains` | Draft from `schema` and `rules`. Defaults to v2 and active domains. V1 requires HTTP alone. |
 | Look up a feature | `get_dsl_help` | Optional `topic`, `schema_version` and `domains` | Omit the key to list topics. Defaults to v2 and active domains. Read the snippet and follow `topic.example_ids` to compatible flows. |
 | Read the full language reference | `get_dsl_reference` | None | Check broader rules for both versions when focused help is insufficient. |
@@ -34,6 +36,16 @@ Read structured results in `structuredContent` and the DSL reference in `content
 | Run with permission | `run_flow` | Exactly one of `document`, `yaml` or `path`, plus declared `inputs` (default {}) | Stop if execution is disabled. Check `outcome`, `steps` and `diagnostics` before reporting success. |
 
 ## 3. Recommended workflow
+
+For an existing workflow, check `get_capabilities`, then call `list_flows`
+with a relative directory or a case-insensitive query. Pass a result's
+`path` to `read_flow`. Match expanded step IDs to `file` and `source_field`
+in `locations`. Follow each include occurrence and prefix separately.
+Keep the entry `path` and add `fragment` to select one of its loaded files.
+Record the whole graph's `revision` and the selected file's `source_revision`.
+When authorized, explicitly set `include_source` to true to read `source_yaml`
+with comments and original line endings. Use `merged_yaml` only as a
+validation preview. Saving it via `create_flow` would flatten the includes.
 
 1. Check `get_capabilities` for v2 and SQL. For this example, use a host with
    `flow_declared` datasources or a SQLite profile `db` that allows `select`.
@@ -87,6 +99,13 @@ exactly once. Set that field to the following object.
 - **Missing input.** A `missing_input` diagnostic points to the declaration
   in `flow.inputs`. Supply `input_name` (for example `host`) as a key in
   `inputs` when authorized. No step ran.
+- **Incomplete discovery.** Follow `next_offset` even on an empty page.
+  If `truncated` persists, narrow the directory or reduce the file graph.
+  `inaccessible` counts unreadable entries or directories. A null `valid`
+  means validation was unavailable. For `valid: false`, read the entry
+  and follow the diagnostic file and field. A malformed fragment can
+  have its own line and column. Missing imports point to the include site.
+  Treat an incomplete graph as unsuitable for editing.
 - **Execution failure.** Check `diagnostics` even after `on_error: continue`.
   Choose the recovery action by `category` since `code` can be partially masked.
   Match `location.step_id` and `loop_path` to a step's `id` and `loop_path`.
@@ -115,6 +134,10 @@ Seeing `run_flow` in the tool list grants no permission. Require
 - Respect `budgets` for nested steps, request timeouts and total run time.
 - Declare credentials as sensitive inputs and supply their values at run time.
   Canonical YAML preserves literals. Keep secrets out of drafts and reports.
+- Discovery is read-only and works without execution or source access.
+  If `source_read_enabled` is false, omit `include_source`. Workspace
+  validation withholds canonical YAML in this mode. Never echo source
+  comments, credentials or literals into a report.
 
 ## 6. Agent operating rules
 

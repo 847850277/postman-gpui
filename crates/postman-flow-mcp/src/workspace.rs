@@ -5,8 +5,10 @@ use std::{
 
 #[cfg(not(unix))]
 use std::io::Write;
+mod scan;
 #[cfg(unix)]
 mod unix;
+pub(crate) use scan::MAX_PATH;
 
 pub(crate) const FLOW_SUFFIXES: &[&str] = &[".http.yml", ".http.yaml", ".flow.yml", ".flow.yaml"];
 
@@ -79,6 +81,14 @@ impl Workspace {
     pub fn read(&self, name: &str) -> Result<String, String> {
         self.path(name)?;
         self.loader.read(name)
+    }
+    pub fn snapshot(
+        &self,
+        name: &str,
+        remaining: &mut usize,
+    ) -> Result<postman_flow::files::SourceSnapshot, String> {
+        self.path(name)?;
+        self.loader.snapshot(name, remaining)
     }
     pub fn write(&self, name: &str, yaml: &str, overwrite: bool) -> Result<(), String> {
         let path = self.path(name)?;

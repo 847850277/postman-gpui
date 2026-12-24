@@ -20,6 +20,7 @@ pub struct FlowMcpConfig {
     pub max_steps: usize,
     pub domains: DomainSet,
     pub datasources: Vec<PathBuf>,
+    pub allow_source_read: bool,
     pub enable_run: bool,
     pub policy: Option<PathBuf>,
 }
@@ -30,6 +31,7 @@ impl Default for FlowMcpConfig {
             max_steps: DEFAULT_MAX_STEPS,
             domains: DomainSet::ALL,
             datasources: vec![],
+            allow_source_read: false,
             enable_run: false,
             policy: None,
         }

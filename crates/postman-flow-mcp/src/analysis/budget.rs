@@ -46,7 +46,7 @@ impl Cost {
     }
 }
 
-pub(super) fn fits(tree: &Value) -> bool {
+pub(crate) fn fits(tree: &Value) -> bool {
     let mut work = Cost::measure(tree).weight("");
     let mut templates = BTreeMap::new();
     if let Some(apis) = tree["apis"].as_object() {

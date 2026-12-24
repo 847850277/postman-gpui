@@ -26,6 +26,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde_path_to_error = "0.1"
 yaml_serde = "0.10.7"
 libyaml-rs = "0.3"
+same-file = "1"
 url = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]

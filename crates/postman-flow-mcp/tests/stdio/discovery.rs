@@ -229,7 +229,7 @@ fn sqlite_search_and_fetch_preserve_a_text_code_without_running_during_discovery
 #[test]
 fn split_example_is_self_contained_and_resolves_nested_includes() {
     let root = tempfile::tempdir().unwrap();
-    let mut host = Host::start(&mut command(root.path()));
+    let mut host = Host::start(command(root.path()).arg("--allow-source-read"));
     let example = host.tool("get_flow_example", json!({"id":"includes"}));
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
     let files = example["files"].as_object().unwrap();

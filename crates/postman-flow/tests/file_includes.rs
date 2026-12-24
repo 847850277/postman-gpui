@@ -47,6 +47,42 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
 }
 
 #[test]
+fn snapshot_charges_each_loaded_file_once_and_never_parses_a_partial_fragment() {
+    let root = tempfile::tempdir().unwrap();
+    let main =
+        entry(json!([{"include":"part.yml"},{"include":"part.yml","prefix":"again"}])).to_string();
+    let part = json!({"flow":{"steps":[step("inner")]}}).to_string();
+    fs::write(root.path().join("entry.flow.yml"), &main).unwrap();
+    fs::write(root.path().join("part.yml"), &part).unwrap();
+    let disk = FileLoader::new(root.path()).unwrap();
+    let memory = FileLoader::from_memory(
+        [
+            ("entry.flow.yml".into(), main.clone()),
+            ("part.yml".into(), part.clone()),
+        ]
+        .into(),
+    );
+    for loader in [disk, memory] {
+        let mut bytes = main.len() + part.len();
+        let result = loader.snapshot("entry.flow.yml", &mut bytes).unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.includes.len(), 2);
+        assert_eq!(result.includes[1].prefix.as_deref(), Some("again"));
+        assert_eq!(compile(&result.merged.unwrap()).step_count(), 2);
+
+        let mut short = main.len() + part.len() - 1;
+        let result = loader.snapshot("entry.flow.yml", &mut short).unwrap();
+        assert_eq!(short, 0);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(
+            result.merged.err().unwrap().diagnostics()[0].code,
+            "IncludeRead"
+        );
+    }
+}
+
+#[test]
 fn wide_literals_are_opaque_but_keys_named_literal_still_have_origins() {
     let dir = tempfile::tempdir().unwrap();
     let large = json!({"literal":{("k".repeat(16_700)):vec![1;1024]}});

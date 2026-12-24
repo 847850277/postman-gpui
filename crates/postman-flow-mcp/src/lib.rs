@@ -1,5 +1,6 @@
 //! Stdio MCP authoring tools and host-controlled execution of compiled flows.
 mod analysis;
+mod discovery;
 mod examples;
 mod help;
 mod policy;
@@ -40,6 +41,7 @@ const PROTOCOL_MIME: &str = "text/markdown";
 #[derive(Clone)]
 pub struct FlowMcpServer {
     workspace: Arc<workspace::Workspace>,
+    allow_source_read: bool,
     options: CompileOptions,
     examples: Arc<examples::Catalog>,
     policy: Option<Arc<HostSecurityPolicy>>,
@@ -68,7 +70,7 @@ impl FlowMcpServer {
         if config.max_steps == 0 {
             return Err("max_steps must be greater than zero".into());
         }
-        let workspace = Arc::new(workspace::Workspace::new(&config.root)?);
+        let mut workspace = workspace::Workspace::new(&config.root)?;
         let mut options = CompileOptions {
             domains: config.domains,
             max_steps: Some(config.max_steps),
@@ -97,10 +99,14 @@ impl FlowMcpServer {
             .map(|_| postman_request::RequestClient::try_new_stateless("postman-flow-mcp"))
             .transpose()
             .map_err(|_| "cannot initialize HTTP client")?;
+        for file in config.datasources.iter().chain(config.policy.iter()) {
+            workspace.loader.exclude_file(file)?;
+        }
         Ok(Self {
             #[cfg(feature = "http-client")]
             client,
-            workspace,
+            workspace: Arc::new(workspace),
+            allow_source_read: config.allow_source_read,
             options,
             examples: Arc::default(),
             policy,
@@ -150,6 +156,43 @@ impl FlowMcpServer {
             .map_err(|p| details(&p))
     }
 
+    fn validate_merged(
+        &self,
+        source: &str,
+        merged: &Result<postman_flow::files::MergedDocument, FlowProblem>,
+    ) -> ValidateFlowOutput {
+        let (schema_version, result) = match merged {
+            Ok(merged) => {
+                let (version, doc) = multi::parse_versioned_document(&merged.yaml);
+                (
+                    version,
+                    doc.and_then(|d| self.canonical(d))
+                        .map_err(|p| merged.diagnostics(&p)),
+                )
+            }
+            Err(problem) => (
+                multi::parse_versioned_document(source).0,
+                Err(problem.diagnostics()),
+            ),
+        };
+        match result {
+            Ok((summary, yaml)) => ValidateFlowOutput {
+                valid: true,
+                schema_version,
+                summary: Some(summary),
+                canonical_yaml: Some(yaml),
+                diagnostics: vec![],
+            },
+            Err(problem) => ValidateFlowOutput {
+                valid: false,
+                schema_version,
+                summary: None,
+                canonical_yaml: None,
+                diagnostics: problem,
+            },
+        }
+    }
+
     fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
         let summary = doc.summary();
         let yaml = multi::write_document_yaml(&doc)?;
@@ -187,6 +230,7 @@ impl FlowMcpServer {
             schema_versions: if domains.http { vec![1, 2] } else { vec![2] },
             domains: policy::names(domains),
             execution_enabled: policy.is_some(),
+            source_read_enabled: self.allow_source_read,
             budgets: CapabilityBudgets {
                 max_steps: self
                     .options
@@ -293,6 +337,30 @@ impl FlowMcpServer {
     }
 
     #[tool(
+        name = "list_flows",
+        description = "Find workspace flow entries by relative directory, path or flow name. Follow next_offset for metadata-only pages, including invalid flows.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn list_flows(
+        &self,
+        Parameters(args): Parameters<ListFlowsArguments>,
+    ) -> Result<Json<ListFlowsOutput>, String> {
+        discovery::list(self, args).map(Json)
+    }
+
+    #[tool(
+        name = "read_flow",
+        description = "Read a workspace entry's revision, validation, include uses and original step locations. Request include_source only with source_read_enabled. Select a fragment through its owning entry.",
+        annotations(read_only_hint = true, idempotent_hint = true, open_world_hint = false)
+    )]
+    pub fn read_flow(
+        &self,
+        Parameters(args): Parameters<ReadFlowArguments>,
+    ) -> Result<Json<ReadFlowOutput>, String> {
+        discovery::read(self, args).map(Json)
+    }
+
+    #[tool(
         name = "validate_flow",
         description = "Validate one relative flow path, structured document or YAML draft. Inspect diagnostics on valid=false and revise the draft."
     )]
@@ -301,36 +369,18 @@ impl FlowMcpServer {
         Parameters(args): Parameters<FlowSource>,
     ) -> Result<Json<ValidateFlowOutput>, String> {
         let (source, name) = self.source(args)?;
-        let (schema_version, result) = match self.workspace.loader.merge(&source, &name) {
-            Ok(merged) => {
-                let (version, doc) = multi::parse_versioned_document(&merged.yaml);
-                (
-                    version,
-                    doc.and_then(|d| self.canonical(d))
-                        .map_err(|p| merged.diagnostics(&p)),
-                )
-            }
-            Err(problem) => (
-                multi::parse_versioned_document(&source).0,
-                Err(problem.diagnostics()),
-            ),
-        };
-        let result = match result {
-            Ok((summary, yaml)) => ValidateFlowOutput {
-                valid: true,
-                schema_version,
-                summary: Some(summary),
-                canonical_yaml: Some(yaml),
-                diagnostics: vec![],
-            },
-            Err(problem) => ValidateFlowOutput {
-                valid: false,
-                schema_version,
-                summary: None,
-                canonical_yaml: None,
-                diagnostics: problem,
-            },
-        };
+        let merged = self.workspace.loader.merge(&source, &name);
+        let workspace_source = name != "<draft>" || merged.as_ref().is_ok_and(|m| m.has_includes());
+        let mut result = self.validate_merged(&source, &merged);
+        if workspace_source
+            && (!self.allow_source_read
+                || result
+                    .canonical_yaml
+                    .as_deref()
+                    .is_some_and(|text| self.protected_text(text)))
+        {
+            result.canonical_yaml = None;
+        }
         Ok(Json(result))
     }
     #[tool(

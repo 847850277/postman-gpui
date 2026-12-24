@@ -25,6 +25,7 @@ pub use schema::multi_flow_schema_json;
 pub use sql::{
     apply_datasource_catalog, validate_datasource_catalog, DatasourceConfig, DatasourceProfiles,
 };
+pub use yaml::read as read_document_tree;
 
 use common_flow as core;
 use serde::Serialize;

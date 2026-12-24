@@ -35,7 +35,12 @@ fn setup(root: &Path) {
 fn validate_inspect_and_create_use_shared_merging_for_paths_and_drafts() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
-    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let server = FlowMcpServer::with_config(FlowMcpConfig {
+        root: dir.path().into(),
+        allow_source_read: true,
+        ..Default::default()
+    })
+    .unwrap();
     let validated = server.validate_flow(source("entry.flow.yml")).unwrap().0;
     assert!(validated.valid, "{:?}", validated.diagnostics);
     let yaml = validated.canonical_yaml.unwrap();

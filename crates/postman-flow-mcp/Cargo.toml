@@ -24,6 +24,7 @@ postman-request = { path = "../postman-request", optional = true }
 postman-flow = { path = "../postman-flow", features = ["schemars"] }
 rmcp = { version = "3.9.0", features = ["schemars", "server", "transport-io"] }
 schemars = "1"
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

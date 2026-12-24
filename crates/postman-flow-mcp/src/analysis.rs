@@ -1,7 +1,7 @@
 //! Read-only authoring. The compiler decides which declarations exist and which
 //! names are visible. Walk only expression-bearing source fields to recover the
 //! exact use sites erased by lowering (especially API calls and concatenations).
-mod budget;
+pub(crate) mod budget;
 mod disclosure;
 mod expressions;
 mod position;

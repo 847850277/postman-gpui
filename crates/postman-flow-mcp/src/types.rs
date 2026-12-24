@@ -7,6 +7,8 @@ pub struct CapabilitiesOutput {
     pub domains: Vec<String>,
     /// Whether the host has enabled run_flow. Individual steps remain subject to policy.
     pub execution_enabled: bool,
+    /// Whether read_flow may return original and merged YAML on explicit request.
+    pub source_read_enabled: bool,
     pub budgets: CapabilityBudgets,
     pub file_suffixes: &'static [&'static str],
     pub http_execution: HttpExecution,
@@ -226,4 +228,79 @@ pub struct CreateFlowOutput {
     pub path: String,
     pub summary: FlowSummary,
     pub canonical_yaml: String,
+}
+
+#[derive(Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListFlowsArguments {
+    /// Search this workspace-relative directory and its descendants.
+    pub directory: Option<String>,
+    /// Case-insensitive substring of the relative path or flow name.
+    pub query: Option<String>,
+    /// Resume with next_offset from the previous page with the same filters.
+    #[serde(default)]
+    pub offset: usize,
+    /// 1 to 100 results per page. Defaults to 25.
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WorkspaceFlow {
+    pub path: String,
+    pub flow_name: Option<String>,
+    pub schema_version: Option<u64>,
+    pub domains: Vec<String>,
+    /// Null when the source was inaccessible or exceeded a discovery budget.
+    pub valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ListFlowsOutput {
+    pub flows: Vec<WorkspaceFlow>,
+    pub next_offset: Option<usize>,
+    pub truncated: bool,
+    pub inaccessible: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadFlowArguments {
+    /// Owning entry, with a supported flow suffix.
+    pub path: String,
+    /// Select an included workspace-relative file through its owning entry.
+    pub fragment: Option<String>,
+    /// Request original and merged YAML. Requires source_read_enabled.
+    #[serde(default)]
+    pub include_source: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FlowInclude {
+    pub path: String,
+    pub prefix: Option<String>,
+    pub location: multi::FlowDiagnosticLocation,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ReadFlowOutput {
+    #[serde(flatten)]
+    pub info: WorkspaceFlow,
+    /// Revision of the entry and every distinct source loaded for this composition.
+    pub revision: String,
+    pub source_path: String,
+    /// Revision of the selected file alone.
+    pub source_revision: String,
+    pub includes: Vec<FlowInclude>,
+    /// Expanded step fields and IDs mapped back to file and source_field.
+    pub locations: Vec<Site>,
+    pub diagnostics: Vec<FlowDiagnostic>,
+    pub truncated: bool,
+    /// Exact original text of source_path, including comments and line endings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_yaml: Option<String>,
+    /// Canonical validation preview of the entire entry, only for valid flows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_yaml: Option<String>,
 }

@@ -3,7 +3,7 @@ use std::{env, path::PathBuf, process::ExitCode};
 use postman_flow_mcp::{parse_domains, FlowMcpConfig, FlowMcpServer};
 use rmcp::{transport::stdio, ServiceExt};
 
-const USAGE: &str = "Usage: postman-flow-mcp [--root DIRECTORY] [--max-steps N] [--domains http,sql|http|sql|none] [--datasources FILE]... [--enable-run --policy FILE]";
+const USAGE: &str = "Usage: postman-flow-mcp [--root DIRECTORY] [--max-steps N] [--domains http,sql|http|sql|none] [--datasources FILE]... [--allow-source-read] [--enable-run --policy FILE]";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -59,6 +59,7 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<FlowMc
             "--root" => config.root = PathBuf::from(value()?),
             "--domains" => config.domains = parse_domains(value()?.split(','))?,
             "--datasources" => config.datasources.push(value()?.into()),
+            "--allow-source-read" => config.allow_source_read = true,
             "--enable-run" => config.enable_run = true,
             "--policy" => config.policy = Some(value()?.into()),
             "--max-steps" => {
