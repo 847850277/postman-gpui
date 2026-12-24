@@ -5,6 +5,14 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Changed
+
+- The MCP tools are now `schema`, `check` and `run`. Update clients to use these names.
+  Edit flow files in the client. The server returns a compact check result and source diagnostics.
+- `postman-flow-mcp` now permits HTTP(S) requests by default. Existing authoring-only
+  setups should add `--disable-run`. Use `--datasources FILE` for SQL connections
+  or `--policy FILE` for a restricted host. Existing policies still apply.
+
 ## [0.1.6] - 2026-12-22
 
 ### Fixed

@@ -1,6 +1,4 @@
-use postman_flow_mcp::{
-    CreateFlowArguments, FlowMcpConfig, FlowMcpServer, FlowSource, RunFlowArguments,
-};
+use postman_flow_mcp::{FlowMcpConfig, FlowMcpServer, FlowSource, RunFlowArguments};
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
 use std::{fs, path::Path};
@@ -32,43 +30,35 @@ fn setup(root: &Path) {
 }
 
 #[test]
-fn validate_inspect_and_create_use_shared_merging_for_paths_and_drafts() {
+fn check_merges_paths_and_drafts_without_rewriting_files_or_echoing_literals() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());
     let server = FlowMcpServer::new(dir.path(), None).unwrap();
-    let validated = server.validate_flow(source("entry.flow.yml")).unwrap().0;
-    assert!(validated.valid, "{:?}", validated.diagnostics);
-    let yaml = validated.canonical_yaml.unwrap();
-    assert!(!yaml.contains("includes:") && yaml.contains("p_state"));
-    assert_eq!(
-        server
-            .inspect_flow(source("entry.flow.yml"))
-            .unwrap()
-            .0
-            .step_count,
-        1
-    );
-    let inline = server
-        .validate_flow(Parameters(FlowSource {
+    for input in [
+        source("entry.flow.yml"),
+        Parameters(FlowSource {
             yaml: Some(draft().to_string()),
             ..Default::default()
-        }))
-        .unwrap()
-        .0;
-    assert!(inline.valid);
-    let created = server
-        .create_flow(Parameters(CreateFlowArguments {
-            path: "saved.flow.yml".into(),
-            document: serde_json::from_value(draft()).unwrap(),
-            overwrite: false,
-        }))
-        .unwrap()
-        .0;
+        }),
+        Parameters(FlowSource {
+            document: Some(serde_json::from_value(draft()).unwrap()),
+            ..Default::default()
+        }),
+    ] {
+        let result = server.check(input).unwrap().0;
+        assert!(result.valid, "{:?}", result.diagnostics);
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("SYNTHETIC_SECRET_286"));
+        let summary = result.summary.unwrap();
+        assert_eq!(summary.name, "entry");
+        assert_eq!(summary.step_count, 1);
+    }
     assert_eq!(
-        fs::read_to_string(dir.path().join("saved.flow.yml")).unwrap(),
-        created.canonical_yaml
+        fs::read_to_string(dir.path().join("entry.flow.yml")).unwrap(),
+        draft().to_string()
     );
-    assert!(!created.canonical_yaml.contains("includes:"));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
 }
 
 #[test]
@@ -85,7 +75,7 @@ fn unsafe_imports_and_entries_never_escape_the_mcp_root() {
         let mut doc = draft();
         doc["includes"] = json!(path);
         let result = server
-            .validate_flow(Parameters(FlowSource {
+            .check(Parameters(FlowSource {
                 yaml: Some(doc.to_string()),
                 ..Default::default()
             }))
@@ -103,12 +93,12 @@ fn unsafe_imports_and_entries_never_escape_the_mcp_root() {
             dir.path().join("link.flow.yml"),
         )
         .unwrap();
-        assert!(server.validate_flow(source("link.flow.yml")).is_err());
-        assert!(server.validate_flow(source("link/entry.flow.yml")).is_err());
+        assert!(server.check(source("link.flow.yml")).is_err());
+        assert!(server.check(source("link/entry.flow.yml")).is_err());
         let mut doc = draft();
         doc["includes"] = json!("link/common.yml");
         write(dir.path(), "entry.flow.yml", doc);
-        let result = server.validate_flow(source("entry.flow.yml")).unwrap().0;
+        let result = server.check(source("entry.flow.yml")).unwrap().0;
         assert!(!result.valid && result.diagnostics[0].message.contains("symlink"));
     }
 }
@@ -123,7 +113,7 @@ fn imported_compiler_and_syntax_diagnostics_keep_source_and_redaction() {
         "steps.yml",
         json!({"flow":{"steps":[{"id":"state","kind":"iteration_outcome","when":{"eq":[{"step":"absent","output":"n"},{"literal":"SYNTHETIC_SECRET_286"}]}}]}}),
     );
-    let result = server.validate_flow(source("entry.flow.yml")).unwrap().0;
+    let result = server.check(source("entry.flow.yml")).unwrap().0;
     assert!(!result.valid);
     assert_eq!(
         result.diagnostics[0].location.file.as_deref(),
@@ -141,7 +131,7 @@ fn imported_compiler_and_syntax_diagnostics_keep_source_and_redaction() {
         "flow: [SYNTHETIC_SECRET_286\n",
     )
     .unwrap();
-    let result = server.validate_flow(source("entry.flow.yml")).unwrap().0;
+    let result = server.check(source("entry.flow.yml")).unwrap().0;
     assert!(!result.valid);
     assert_eq!(
         result.diagnostics[0].location.file.as_deref(),
@@ -166,7 +156,7 @@ async fn run_uses_flattened_plan_and_existing_sensitive_output_policy() {
     })
     .unwrap();
     let args: RunFlowArguments = serde_json::from_value(json!({"path":"entry.flow.yml"})).unwrap();
-    let result = server.run_flow(Parameters(args)).await.unwrap().0;
+    let result = server.run(Parameters(args)).await.unwrap().0;
     let text = serde_json::to_string(&result).unwrap();
     assert!(!text.contains("SYNTHETIC_SECRET_286"));
     assert!(text.contains("p_state"));

@@ -7,7 +7,7 @@ use std::{
 };
 
 #[test]
-fn stdio_host_exposes_structured_corrections_and_executes_a_saved_sql_plan() {
+fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("flows");
     fs::create_dir(&root).unwrap();
@@ -58,7 +58,7 @@ fn stdio_host_exposes_structured_corrections_and_executes_a_saved_sql_plan() {
     let guide = init["instructions"].as_str().unwrap();
     assert!(guide.contains("Active domains: sql."));
     assert!(guide.contains("7 step definitions"));
-    assert!(guide.contains("run_flow is enabled"));
+    assert!(guide.contains("run is enabled"));
     assert!(guide.contains("4321 ms"));
     assert!(!guide.contains("data.sqlite"));
 
@@ -75,17 +75,29 @@ fn stdio_host_exposes_structured_corrections_and_executes_a_saved_sql_plan() {
     assert_eq!(read["contents"][0]["text"], guide);
     let list = call(&mut input, 4, "tools/list", json!({}));
     let tools = list["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    let mut names: Vec<_> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["check", "run", "schema"]);
     for tool in tools {
         assert!(guide.contains(tool["name"].as_str().unwrap()));
     }
-
-    let schema = call(
+    let example = guide
+        .lines()
+        .find_map(|line| line.strip_prefix("A minimal v2 draft to check is "))
+        .unwrap();
+    let arguments: Value = serde_json::from_str(example.trim_end_matches('.')).unwrap();
+    let checked = call(
         &mut input,
-        5,
+        10,
         "tools/call",
-        json!({"name":"get_dsl_schema"}),
+        json!({"name":"check","arguments":arguments}),
     );
+    assert_eq!(checked["structuredContent"]["valid"], true);
+
+    let schema = call(&mut input, 5, "tools/call", json!({"name":"schema"}));
     assert_eq!(schema["structuredContent"]["schema_version"], 2);
     assert_eq!(schema["structuredContent"]["domains"], json!(["sql"]));
     let mut doc = json!({"schema_version":2,"datasources":{"db":{"dialect":"sqlite"}},"flow":{"name":"stdio","steps":[{"id":"q","kind":"sql","datasource":"db","dialect":"sqlite","sql":"SELECT :missing"}],"outputs":[{"name":"answer","value":{"step":"q","output":"scalar"}}]}});
@@ -93,7 +105,7 @@ fn stdio_host_exposes_structured_corrections_and_executes_a_saved_sql_plan() {
         &mut input,
         6,
         "tools/call",
-        json!({"name":"validate_flow","arguments":{"document":doc}}),
+        json!({"name":"check","arguments":{"document":doc}}),
     );
     assert_eq!(invalid["isError"], false);
     assert_eq!(invalid["structuredContent"]["valid"], false);
@@ -102,18 +114,26 @@ fn stdio_host_exposes_structured_corrections_and_executes_a_saved_sql_plan() {
         "SqlParameters"
     );
     doc["flow"]["steps"][0]["sql"] = json!("SELECT 42");
-    let saved = call(
+    fs::write(root.join("answer.flow.yml"), doc.to_string()).unwrap();
+    let checked = call(
         &mut input,
         7,
         "tools/call",
-        json!({"name":"create_flow","arguments":{"document":doc,"path":"answer.flow.yml"}}),
+        json!({"name":"check","arguments":{"path":"answer.flow.yml"}}),
     );
-    assert_eq!(saved["structuredContent"]["created"], true);
+    assert_eq!(
+        checked["structuredContent"],
+        json!({
+            "valid":true, "summary":{"schema_version":2,"name":"stdio","step_count":1},
+            "diagnostics":[]
+        })
+    );
+    assert!(!temp.path().join("data.sqlite").exists());
     let run = call(
         &mut input,
         8,
         "tools/call",
-        json!({"name":"run_flow","arguments":{"path":"answer.flow.yml"}}),
+        json!({"name":"run","arguments":{"path":"answer.flow.yml"}}),
     );
     assert_eq!(run["structuredContent"]["outcome"], "succeeded");
     assert_eq!(run["structuredContent"]["outputs"]["answer"], 42);

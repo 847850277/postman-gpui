@@ -181,8 +181,9 @@ Flow YAML 以明文保存显式凭据和敏感默认值。运行覆盖值、环�
 在仓库根目录执行 `postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --check`
 可校验内置的 [v1 示例](../crates/postman-flow/examples/flows)，不会发送请求。
 
-[MCP 服务](../crates/postman-flow-mcp/README.md) 提供 Schema、示例、校验和 YAML 生成功能。
-执行流程需要宿主同时提供 `--enable-run` 和 `--policy`。
+[MCP 服务](../crates/postman-flow-mcp/README.md) 提供 `schema`、`check` 和 `run`，分别用于查询 Flow 语法、校验和执行。
+默认可向本机能访问的 HTTP 和 HTTPS 地址发送请求。通过 `--datasources FILE` 配置 SQL 连接，
+用 `--policy FILE` 限制访问范围，或用 `--disable-run` 关闭执行。
 
 ## 从源码构建
 

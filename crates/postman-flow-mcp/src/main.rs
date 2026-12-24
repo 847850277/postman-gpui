@@ -3,7 +3,8 @@ use std::{env, path::PathBuf, process::ExitCode};
 use postman_flow_mcp::{parse_domains, FlowMcpConfig, FlowMcpServer};
 use rmcp::{transport::stdio, ServiceExt};
 
-const USAGE: &str = "Usage: postman-flow-mcp [--root DIRECTORY] [--max-steps N] [--domains http,sql|http|sql|none] [--datasources FILE]... [--enable-run --policy FILE]";
+const USAGE: &str = "Usage: postman-flow-mcp [--root DIRECTORY] [--max-steps N] [--domains http,sql|http|sql|none] [--datasources FILE]... [--policy FILE] [--disable-run]
+HTTP runs by default. Supply SQL connections with --datasources. Use --disable-run for authoring only.";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -46,6 +47,7 @@ async fn run() -> Result<(), String> {
 fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<FlowMcpConfig, String> {
     let mut args = arguments.into_iter();
     let mut config = FlowMcpConfig::default();
+    let mut explicit_run = None;
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -56,7 +58,17 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<FlowMc
             "--root" => config.root = PathBuf::from(value()?),
             "--domains" => config.domains = parse_domains(value()?.split(','))?,
             "--datasources" => config.datasources.push(value()?.into()),
-            "--enable-run" => config.enable_run = true,
+            // Keep accepting the original opt-in flag in existing client configurations.
+            "--enable-run" | "--disable-run" => {
+                let enabled = flag == "--enable-run";
+                if explicit_run
+                    .replace(enabled)
+                    .is_some_and(|old| old != enabled)
+                {
+                    return Err("--enable-run and --disable-run conflict".into());
+                }
+                config.enable_run = enabled;
+            }
             "--policy" => config.policy = Some(value()?.into()),
             "--max-steps" => {
                 config.max_steps = value()?
@@ -69,9 +81,6 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<FlowMc
             _ => return Err(format!("unknown argument\n{USAGE}")),
         }
     }
-    if config.enable_run != config.policy.is_some() {
-        return Err("--enable-run and --policy FILE must be supplied together".into());
-    }
     Ok(config)
 }
 
@@ -80,8 +89,16 @@ mod tests {
     use super::*;
     use postman_flow::DomainSet;
     #[test]
-    fn parses_scopes_flags_and_requires_both_execution_options() {
+    fn execution_defaults_on_and_policy_is_optional() {
         let parse = |args: &[&str]| parse_arguments(args.iter().map(|s| s.to_string()));
+        assert!(parse(&[]).unwrap().enable_run);
+        assert!(parse(&["--policy", "policy"]).unwrap().enable_run);
+        assert!(!parse(&["--disable-run"]).unwrap().enable_run);
+        assert!(
+            !parse(&["--policy", "policy", "--disable-run"])
+                .unwrap()
+                .enable_run
+        );
         let config = parse(&[
             "--root",
             "flows",
@@ -102,9 +119,11 @@ mod tests {
         assert_eq!(config.domains, DomainSet::SQL);
         assert_eq!(config.datasources.len(), 2);
         assert_eq!(config.max_steps, 7);
+        assert!(config.enable_run);
         for args in [
-            &["--enable-run"][..],
-            &["--policy", "policy"],
+            &["--enable-run", "--disable-run"][..],
+            &["--disable-run", "--enable-run"],
+            &["--policy"],
             &["--max-steps", "0"],
             &["--domains", "http,none"],
             &["--root"],

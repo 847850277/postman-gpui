@@ -1,16 +1,16 @@
-//! Stdio MCP authoring tools and host-controlled execution of compiled flows.
-mod examples;
+//! MCP interface to the postman-g Flow compiler and runner.
 mod policy;
 mod run;
 mod transport;
 mod types;
-mod workspace;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
-use postman_flow::multi::{self, CompileOptions, Document, DomainSet, FlowDiagnostic, FlowProblem};
-pub use postman_flow::multi::{FlowSummary, InputSummary, StepSummary};
+use postman_flow::{
+    files::FileLoader,
+    multi::{self, CompileOptions, CompiledFlow, DomainSet, FlowDiagnostic, FlowProblem},
+};
 pub use run::{RunFlowOutput, RunStep};
 pub use transport::PolicyHttpTransport;
 pub use types::*;
@@ -29,21 +29,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const DSL_REFERENCE: &str = include_str!("../../postman-flow/README.md");
 const PROTOCOL_URI: &str = "flow://protocol";
-const WORKFLOW: &str = r#"For existing flows, call validate_flow with {"path":"account.flow.yml"} relative to --root. Use inspect_flow if you only need a summary. Both accept exactly one of path, yaml or document (complete JSON).
+const WORKFLOW: &str = r#"Use schema {} for the active v2 JSON Schema, or schema {"schema_version":1} for legacy HTTP. Edit files with your own editor. Keep includes intact.
 
-For new flows, call get_dsl_schema with {} for v2 or {"schema_version":1} for legacy HTTP. Use list_flow_examples for working documents and get_dsl_reference for syntax as needed.
+Use check {"path":"account.flow.yml"} after edits. This compiles without executing or writing files. If valid=false, fix diagnostics at location.file and location.field using code and hint, then check again.
+A minimal v2 draft to check is {"document":{"schema_version":2,"flow":{"name":"demo","steps":[{"id":"state","kind":"iteration_outcome"}]}}}.
 
-Call validate_flow after edits. If valid=false, use each diagnostic's location, code and hint to fix the source and validate again. Success already includes summary and canonical_yaml.
+Use run only when requested and enabled. For example, run {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Pass only declared inputs. Keep credentials in sensitive runtime inputs. Inspect outcome, steps, outputs and diagnostics before reporting success or retrying.
 
-To save a new file, pass path and document to create_flow. This flattens includes. To preserve a split flow, edit the source files and validate the entry path.
-
-Only run when enabled and requested. Give run_flow one source and optional declared inputs, e.g. {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Keep secrets in sensitive inputs. Check outcome, steps and diagnostics before reporting success or retrying."#;
+Both check and run take exactly one source. Use path relative to --root (.http.yml, .http.yaml, .flow.yml or .flow.yaml), yaml for full YAML text, or document for a complete JSON object."#;
 
 #[derive(Clone)]
 pub struct FlowMcpServer {
-    workspace: Arc<workspace::Workspace>,
+    loader: Arc<FileLoader>,
     options: CompileOptions,
     policy: Option<Arc<HostSecurityPolicy>>,
     #[cfg(feature = "http-client")]
@@ -51,9 +49,6 @@ pub struct FlowMcpServer {
 }
 fn details(problem: &FlowProblem) -> String {
     serde_json::to_string(&problem.diagnostics()).expect("serializable flow diagnostics")
-}
-fn source_details(source: &postman_flow::files::MergedDocument, problem: &FlowProblem) -> String {
-    serde_json::to_string(&source.diagnostics(problem)).expect("serializable flow diagnostics")
 }
 
 impl FlowMcpServer {
@@ -65,34 +60,17 @@ impl FlowMcpServer {
         })
     }
     pub fn with_config(config: FlowMcpConfig) -> Result<Self, String> {
-        if config.enable_run != config.policy.is_some() {
-            return Err("--enable-run and --policy FILE must be supplied together".into());
-        }
         if config.max_steps == 0 {
             return Err("max_steps must be greater than zero".into());
         }
-        let workspace = Arc::new(workspace::Workspace::new(&config.root)?);
-        let mut options = CompileOptions {
-            domains: config.domains,
-            max_steps: Some(config.max_steps),
-            catalog: policy::static_catalog(&config.datasources)?,
+        let loader = Arc::new(FileLoader::new(&config.root)?);
+        let (host, catalog) = HostSecurityPolicy::for_server(&config)?;
+        let options = CompileOptions {
+            domains: config.domains.intersection(host.domains),
+            max_steps: Some(config.max_steps.min(host.budgets.max_steps)),
+            catalog,
         };
-        let policy = config
-            .policy
-            .as_deref()
-            .map(HostSecurityPolicy::load)
-            .transpose()?
-            .map(Arc::new);
-        if let Some(policy) = &policy {
-            options.domains = options.domains.intersection(policy.domains);
-            options.max_steps = Some(config.max_steps.min(policy.budgets.max_steps));
-            let runtime = policy.sql.catalog();
-            if let Some(catalog) = &options.catalog {
-                multi::validate_datasource_catalog(catalog, &runtime).map_err(|p| details(&p))?;
-            } else {
-                options.catalog = Some(runtime);
-            }
-        }
+        let policy = config.enable_run.then(|| Arc::new(host));
         #[cfg(feature = "http-client")]
         let client = policy
             .as_ref()
@@ -102,7 +80,7 @@ impl FlowMcpServer {
         Ok(Self {
             #[cfg(feature = "http-client")]
             client,
-            workspace,
+            loader,
             options,
             policy,
         })
@@ -121,35 +99,54 @@ impl FlowMcpServer {
         let domains = self.active_domains();
         let max_steps = self.options.max_steps.expect("configured step limit");
         let execution = match &self.policy {
-            None => "run_flow is disabled. Stop after authoring or validation.".to_owned(),
+            None => "run is disabled. Stop after check.".to_owned(),
             Some(policy) => {
                 let budgets = &policy.budgets;
-                let mut status = format!(
-                    "run_flow is enabled under host policy. Run timeout {} ms.",
-                    budgets.run_timeout_ms
-                );
+                let mut status =
+                    format!("run is enabled. Run timeout {} ms.", budgets.run_timeout_ms);
                 if self.options.domains.http {
-                    if cfg!(feature = "http-client") && !policy.http_allowlist.is_empty() {
+                    let targets = match policy.http_allowlist.as_deref() {
+                        _ if !cfg!(feature = "http-client") => None,
+                        Some([]) => None,
+                        Some(_) => Some("allowlisted targets"),
+                        None => Some("HTTP and HTTPS URLs"),
+                    };
+                    if let Some(targets) = targets {
                         status.push_str(&format!(
-                            " HTTP requests are limited to allowed targets and {} ms each.",
+                            " Requests to {targets} time out after at most {} ms.",
                             budgets.max_request_timeout_ms
                         ));
                     } else {
                         status.push_str(" HTTP execution is unavailable.");
                     }
                 }
+                if self.options.domains.sql {
+                    if policy.sql.catalog().profiles.is_empty() {
+                        status.push_str(" SQL execution requires host datasource connections via --datasources or --policy.");
+                    } else {
+                        status.push_str(" SQL can run with configured datasources.");
+                    }
+                }
                 status
             }
         };
         format!(
-            "Postman Flow ({PROTOCOL_URI}). Active domains: {domains}. \
+            "postman-g Flow tools ({PROTOCOL_URI}). Active domains: {domains}. \
              At most {max_steps} step definitions including nested steps. {execution}\n\n{WORKFLOW}"
         )
     }
 
     fn source(&self, source: FlowSource) -> Result<(String, String), String> {
         match (source.path, source.document, source.yaml) {
-            (Some(path), None, None) => self.workspace.read(&path).map(|yaml| (yaml, path)),
+            (Some(path), None, None) => {
+                if postman_cli::classify_file(Path::new(&path)) != Some(postman_cli::FileKind::Flow)
+                {
+                    return Err(
+                        "path must end in .http.yml, .http.yaml, .flow.yml or .flow.yaml".into(),
+                    );
+                }
+                self.loader.read(&path).map(|yaml| (yaml, path))
+            }
             (None, Some(doc), None) => serde_json::to_string(&doc)
                 .map(|yaml| (yaml, "<draft>".into()))
                 .map_err(|_| "invalid JSON document".into()),
@@ -158,43 +155,27 @@ impl FlowMcpServer {
         }
     }
 
-    fn resolved(&self, args: FlowSource) -> Result<postman_flow::files::MergedDocument, String> {
-        let (yaml, name) = self.source(args)?;
-        self.workspace
+    fn compile(
+        &self,
+        source: &str,
+        name: &str,
+        options: &CompileOptions,
+    ) -> Result<CompiledFlow, Vec<FlowDiagnostic>> {
+        let merged = self
             .loader
-            .merge(&yaml, &name)
-            .map_err(|p| details(&p))
-    }
-
-    fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
-        let summary = doc.summary();
-        let yaml = multi::write_document_yaml(&doc)?;
-        doc.compile(&self.options)?;
-        let saved = multi::parse_document(&yaml)?;
-        if saved.summary() != summary || multi::write_document_yaml(&saved)? != yaml {
-            return Err(FlowDiagnostic {
-                code: "Serialization".into(),
-                location: multi::FlowDiagnosticLocation {
-                    field: "$".into(),
-                    ..Default::default()
-                },
-                message: "Canonical document did not round-trip".into(),
-                hint: "Check document values and layout.".into(),
-            }
-            .into());
-        }
-        saved.compile(&self.options)?;
-        Ok((summary, yaml))
+            .merge(source, name)
+            .map_err(|p| p.diagnostics())?;
+        postman_cli::compile_flow(&merged.yaml, options).map_err(|p| merged.diagnostics(&p))
     }
 }
 
 #[tool_router]
 impl FlowMcpServer {
     #[tool(
-        name = "get_dsl_schema",
-        description = "Start a new flow with {} for the v2 JSON Schema and active domains. Set schema_version to 1 for legacy HTTP or restrict domains to an enabled subset."
+        name = "schema",
+        description = "Get the Flow JSON Schema and authoring rules. Use {} for v2 with all active domains, schema_version=1 for legacy HTTP, or domains to select a subset."
     )]
-    pub fn get_dsl_schema(
+    pub fn schema(
         &self,
         Parameters(args): Parameters<SchemaArguments>,
     ) -> Result<Json<DslSchemaOutput>, String> {
@@ -217,10 +198,10 @@ impl FlowMcpServer {
             2 => multi::multi_flow_schema_json(domains),
             _ => return Err("unsupported schema_version (expected 1 or 2)".into()),
         };
-        let mut rules=vec![
+        let mut rules = vec![
             "Use declared inputs, loop bindings and exports of earlier visible steps.".into(),
             "Bound for_each and repeat_until. Use collect exports and carry to share results across loop boundaries.".into(),
-            "Validate the draft and correct diagnostics before calling create_flow.".into(),
+            "Use check after edits. Fix diagnostics before requesting a run.".into(),
         ];
         if domains.http {
             rules.push("Use inline HTTP requests or named API bindings. Supply credentials as sensitive runtime inputs.".into());
@@ -237,108 +218,38 @@ impl FlowMcpServer {
     }
 
     #[tool(
-        name = "get_dsl_reference",
-        description = "Look up DSL syntax and semantics in the full v2 and legacy HTTP v1 reference. Includes the host's active domains."
+        name = "check",
+        description = "Compile a flow with postman-g check without executing steps or writing files. Give exactly one of path, yaml or document. Check valid and use diagnostics to fix source fields."
     )]
-    pub fn get_dsl_reference(&self) -> String {
-        format!(
-            "Active domains: {}\n\n{DSL_REFERENCE}",
-            self.active_domains()
-        )
-    }
-    #[tool(
-        name = "list_flow_examples",
-        description = "Get complete example documents that compile on this host. Adapt one and pass it to validate_flow as document."
-    )]
-    pub fn list_flow_examples(&self) -> Result<Json<ExamplesOutput>, String> {
-        examples::list(self).map(Json)
-    }
-
-    #[tool(
-        name = "validate_flow",
-        description = "Check exactly one of path, yaml or document without execution. On valid=false fix diagnostics and revalidate. Success includes summary and flattened canonical_yaml."
-    )]
-    pub fn validate_flow(
+    pub fn check(
         &self,
         Parameters(args): Parameters<FlowSource>,
-    ) -> Result<Json<ValidateFlowOutput>, String> {
+    ) -> Result<Json<CheckOutput>, String> {
         let (source, name) = self.source(args)?;
-        let (schema_version, result) = match self.workspace.loader.merge(&source, &name) {
-            Ok(merged) => {
-                let (version, doc) = multi::parse_versioned_document(&merged.yaml);
-                (
-                    version,
-                    doc.and_then(|d| self.canonical(d))
-                        .map_err(|p| merged.diagnostics(&p)),
-                )
-            }
-            Err(problem) => (
-                multi::parse_versioned_document(&source).0,
-                Err(problem.diagnostics()),
-            ),
-        };
-        let result = match result {
-            Ok((summary, yaml)) => ValidateFlowOutput {
+        let result = match self.compile(&source, &name, &self.options) {
+            Ok(plan) => CheckOutput {
                 valid: true,
-                schema_version,
-                summary: Some(summary),
-                canonical_yaml: Some(yaml),
+                summary: Some(CheckSummary {
+                    schema_version: plan.schema_version(),
+                    name: plan.name().to_owned(),
+                    step_count: plan.step_count(),
+                }),
                 diagnostics: vec![],
             },
-            Err(problem) => ValidateFlowOutput {
+            Err(diagnostics) => CheckOutput {
                 valid: false,
-                schema_version,
                 summary: None,
-                canonical_yaml: None,
-                diagnostics: problem,
+                diagnostics,
             },
         };
         Ok(Json(result))
     }
+
     #[tool(
-        name = "inspect_flow",
-        description = "Get only the compiled summary of steps, loops, checks, exports and inputs without running. Supply exactly one of path, yaml or document."
+        name = "run",
+        description = "Execute a requested flow with postman-g run. Supply exactly one of path, yaml or document and optional declared inputs. HTTP runs by default. SQL requires host connections. Inspect outcome, steps, outputs and diagnostics."
     )]
-    pub fn inspect_flow(
-        &self,
-        Parameters(args): Parameters<FlowSource>,
-    ) -> Result<Json<FlowSummary>, String> {
-        let source = self.resolved(args)?;
-        let doc = multi::parse_document(&source.yaml).map_err(|p| source_details(&source, &p))?;
-        let summary = doc.summary();
-        doc.compile(&self.options)
-            .map_err(|p| source_details(&source, &p))?;
-        Ok(Json(summary))
-    }
-    #[tool(
-        name = "create_flow",
-        description = "Save a complete JSON document at a relative path as validated YAML. Includes are flattened. Set overwrite=true only for an intended replacement."
-    )]
-    pub fn create_flow(
-        &self,
-        Parameters(args): Parameters<CreateFlowArguments>,
-    ) -> Result<Json<CreateFlowOutput>, String> {
-        let source = self.resolved(FlowSource {
-            document: Some(args.document),
-            ..Default::default()
-        })?;
-        let (summary, canonical_yaml) = multi::parse_document(&source.yaml)
-            .and_then(|d| self.canonical(d))
-            .map_err(|p| source_details(&source, &p))?;
-        self.workspace
-            .write(&args.path, &canonical_yaml, args.overwrite)?;
-        Ok(Json(CreateFlowOutput {
-            created: true,
-            path: args.path,
-            summary,
-            canonical_yaml,
-        }))
-    }
-    #[tool(
-        name = "run_flow",
-        description = "Run only when requested and enabled by host policy. Supply exactly one of path, yaml or document plus optional declared inputs. Check outcome, steps and diagnostics."
-    )]
-    pub async fn run_flow(
+    pub async fn run(
         &self,
         Parameters(args): Parameters<RunFlowArguments>,
     ) -> Result<Json<RunFlowOutput>, String> {
@@ -396,6 +307,3 @@ impl ServerHandler for FlowMcpServer {
         Ok(ReadResourceResult::new(vec![guide]).into())
     }
 }
-
-#[cfg(test)]
-mod tests;

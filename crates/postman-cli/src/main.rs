@@ -6,11 +6,11 @@ use std::{
 };
 
 use postman_cli::{
-    parse_http_file, prepare_http_file, run_compiled_flow, run_flow_plan, RunReport, StepStatus,
+    classify_file, parse_http_file, prepare_http_file, run_compiled_flow, run_flow_plan,
+    supported_suffix_list, FileKind, RunReport, StepStatus,
 };
 use postman_flow::{
     files::FileLoader,
-    multi,
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
     FlowInputs, FlowPlan,
 };
@@ -32,31 +32,6 @@ struct RunArguments {
     json: bool,
     check: bool,
     verbose: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum FileKind {
-    Http,
-    Flow,
-}
-
-/// Every file name suffix `postman-g` accepts, with the kind of file it names. Path errors list
-/// them from here, so the messages cannot drift from what `classify_file` accepts.
-const SUPPORTED_SUFFIXES: [(&str, FileKind); 5] = [
-    (".http", FileKind::Http),
-    (".http.yml", FileKind::Flow),
-    (".http.yaml", FileKind::Flow),
-    (".flow.yml", FileKind::Flow),
-    (".flow.yaml", FileKind::Flow),
-];
-
-/// The supported suffixes as prose: `.http, .http.yml, … or .flow.yaml`.
-fn supported_suffix_list() -> String {
-    let suffixes = SUPPORTED_SUFFIXES.map(|(suffix, _)| suffix);
-    let (last, rest) = suffixes
-        .split_last()
-        .expect("at least one suffix is supported");
-    format!("{} or {last}", rest.join(", "))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -309,8 +284,7 @@ fn prepare(
             let merged = FileLoader::new(root)?
                 .load(path.to_str().ok_or("flow path must be UTF-8")?)
                 .map_err(|e| e.to_string())?;
-            let plan = multi::parse_document(&merged.yaml)
-                .and_then(|doc| doc.compile(options))
+            let plan = postman_cli::compile_flow(&merged.yaml, options)
                 .map_err(|e| merged.describe(&e))?;
             if arguments.print_merged {
                 print!("{}", merged.yaml);
@@ -472,14 +446,6 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
         check,
         verbose,
     })
-}
-
-fn classify_file(path: &Path) -> Option<FileKind> {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    SUPPORTED_SUFFIXES
-        .iter()
-        .find(|(suffix, _)| name.ends_with(suffix))
-        .map(|(_, kind)| *kind)
 }
 
 fn discover_files(paths: &[PathBuf]) -> Result<Vec<DiscoveredFile>, String> {

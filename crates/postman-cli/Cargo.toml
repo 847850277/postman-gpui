@@ -12,12 +12,29 @@ readme = "README.md"
 [[bin]]
 name = "postman-g"
 path = "src/main.rs"
+required-features = ["http-client"]
+
+[[test]]
+name = "file_includes_cli"
+required-features = ["http-client"]
+
+[[test]]
+name = "loop_report_cli"
+required-features = ["http-client"]
+
+[[test]]
+name = "multi_domain_cli"
+required-features = ["http-client"]
+
+[features]
+default = ["http-client"]
+http-client = ["dep:postman-request"]
 
 [dependencies]
 futures = "0.3"
 postman-flow = { path = "../postman-flow" }
 postman-http = { path = "../postman-http" }
-postman-request = { path = "../postman-request" }
+postman-request = { path = "../postman-request", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

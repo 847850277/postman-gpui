@@ -16,8 +16,9 @@ The project moves forward on **two complementary legs**:
 
 Because the DSL is declarative and backed by strict JSON schemas and compiler diagnostics,
 humans and AI coding agents speak the exact same contract. With the [`postman-flow-mcp` server](crates/postman-flow-mcp/README.md),
-agents can discover schemas, author flows, and validate YAML out of the box—while live execution
-stays opt-in and explicitly gated behind `--enable-run` and a host `--policy`.
+agents can use `schema`, `check` and `run` to look up the DSL, validate flows and execute them.
+The host supplies SQL connections with `--datasources`, can restrict access with `--policy`
+and can disable execution with `--disable-run`.
 
 **Everyone is welcome to jump in!** Whether you enjoy backend systems, DSL/compiler design,
 CLI ergonomics, testing, native GPUI interfaces, or crisp documentation and examples, there is

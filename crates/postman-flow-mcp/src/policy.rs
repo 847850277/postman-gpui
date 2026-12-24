@@ -1,11 +1,10 @@
 //! Configuration is read at server startup. Only metadata leaves this module.
 use postman_flow::{
-    multi::{DatasourceProfiles, DomainSet},
-    sql::{DatasourceProfileSpec, SqlCompileCatalog, SqlRuntime},
+    multi::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles, DomainSet},
+    sql::{SqlCompileCatalog, SqlRuntime},
 };
 use serde::{de::Error, Deserialize, Deserializer};
 use std::{
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,7 +28,7 @@ impl Default for FlowMcpConfig {
             max_steps: DEFAULT_MAX_STEPS,
             domains: DomainSet::ALL,
             datasources: vec![],
-            enable_run: false,
+            enable_run: true,
             policy: None,
         }
     }
@@ -162,7 +161,9 @@ struct PolicyFile {
 pub struct HostSecurityPolicy {
     pub(crate) secrets: postman_flow::protocol::HttpInspector,
     pub(crate) domains: DomainSet,
-    pub(crate) http_allowlist: Vec<HttpAllowRule>,
+    // Only a server started without a policy has no target list. A policy
+    // with an omitted or empty list must continue to deny all HTTP.
+    pub(crate) http_allowlist: Option<Vec<HttpAllowRule>>,
     pub(crate) sql: SqlRuntime,
     pub(crate) budgets: Budgets,
 }
@@ -189,6 +190,17 @@ impl HostSecurityPolicy {
                 secrets.protect(private)
             })?
             .runtime();
+        Self::check_writes(&sql)?;
+        Ok(Self {
+            secrets,
+            domains: file.domains,
+            http_allowlist: Some(file.http_allowlist),
+            sql,
+            budgets: file.budgets,
+        })
+    }
+
+    fn check_writes(sql: &SqlRuntime) -> Result<(), String> {
         for profile in sql.catalog().profiles.values() {
             let p = &profile.write_policy;
             if (p.insert || p.update || p.delete || p.upsert)
@@ -202,40 +214,45 @@ impl HostSecurityPolicy {
                 );
             }
         }
-        Ok(Self {
-            secrets,
-            domains: file.domains,
-            http_allowlist: file.http_allowlist,
-            sql,
-            budgets: file.budgets,
-        })
+        Ok(())
     }
-}
 
-pub(crate) fn static_catalog(files: &[PathBuf]) -> Result<Option<Arc<SqlCompileCatalog>>, String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct File {
-        datasources: BTreeMap<String, DatasourceProfileSpec>,
-    }
-    if files.is_empty() {
-        return Ok(None);
-    }
-    let mut catalog = SqlCompileCatalog::default();
-    for path in files {
-        let source =
-            fs::read_to_string(path).map_err(|_| "cannot read datasource metadata file")?;
-        // YAML Value rejects duplicate mapping keys before BTreeMap can overwrite them.
-        let wire: yaml_serde::Value =
-            yaml_serde::from_str(&source).map_err(|_| "invalid datasource metadata document")?;
-        let file: File = yaml_serde::from_value(wire).map_err(|_| {
-            "invalid datasource metadata (only dialect, write_policy and sensitive are allowed)"
-        })?;
-        for (name, profile) in file.datasources {
-            if name.trim().is_empty() || catalog.profiles.insert(name, profile).is_some() {
-                return Err("empty or duplicate datasource name in static catalog".into());
-            }
+    pub(crate) fn for_server(
+        config: &FlowMcpConfig,
+    ) -> Result<(Self, Option<Arc<SqlCompileCatalog>>), String> {
+        let mut host = match &config.policy {
+            Some(path) => Self::load(path)?,
+            None => Self {
+                domains: config.domains,
+                http_allowlist: None,
+                sql: SqlRuntime::new(Default::default()),
+                secrets: Default::default(),
+                budgets: Budgets {
+                    max_steps: config.max_steps,
+                    ..Default::default()
+                },
+            },
+        };
+        if config.datasources.is_empty() {
+            // With no host catalog, authors can still validate SQL offline.
+            let catalog = config.policy.as_ref().map(|_| host.sql.catalog());
+            return Ok((host, catalog));
         }
+        let (connections, catalog) =
+            DatasourceConfig::load_catalog(&config.datasources, |value| {
+                host.secrets.protect(value)
+            })?;
+        let runtime = connections.runtime();
+        if config.policy.is_some() {
+            if !runtime.catalog().profiles.is_empty() {
+                return Err("with --policy, put connections in the policy and use --datasources only for metadata".into());
+            }
+            validate_datasource_catalog(&catalog, &host.sql.catalog())
+                .map_err(|p| super::details(&p))?;
+        } else {
+            Self::check_writes(&runtime)?;
+            host.sql = runtime;
+        }
+        Ok((host, Some(Arc::new(catalog))))
     }
-    Ok(Some(Arc::new(catalog)))
 }

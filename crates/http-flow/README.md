@@ -53,7 +53,7 @@ after restoring the standalone definition names. The facade still reexports the
 pure v1 constant under the original name,
 and exposes the editor union as `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
 The MCP server defaults to a dynamic v2 schema with the selected domains, while
-`get_dsl_schema(schema_version: 1)` returns this pure v1 schema only if the server
+`schema` with `{"schema_version":1}` returns this pure v1 schema only if the server
 enables HTTP and the request selects HTTP alone (`domains: ["http"]`, also the v1
 default when omitted). Otherwise the request is rejected, including on a
 `--domains sql` server. V2-only expressions

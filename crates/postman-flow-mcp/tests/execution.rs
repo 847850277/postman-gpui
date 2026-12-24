@@ -78,9 +78,14 @@ fn instructions_report_effective_limits_without_disclosing_host_configuration() 
     let temp = tempfile::tempdir().unwrap();
     let server = FlowMcpServer::new(temp.path(), Some(17)).unwrap();
     let guide = server.get_info().instructions.unwrap();
-    assert!(guide.contains("run_flow is disabled"));
+    assert!(guide.contains("run is enabled"));
     assert!(guide.contains("17 step definitions"));
-    assert!(!guide.contains("Run timeout"));
+    assert!(guide.contains("Run timeout 30000 ms"));
+    assert!(guide.contains("SQL execution requires host datasource connections"));
+    if cfg!(feature = "http-client") {
+        assert!(guide.contains("HTTP and HTTPS URLs"));
+        assert!(guide.contains("10000 ms"));
+    }
 
     let server = configured(
         temp.path(),
@@ -102,11 +107,34 @@ fn instructions_report_effective_limits_without_disclosing_host_configuration() 
 #[tokio::test]
 async fn disabled_gate_precedes_source_io_and_policy_is_host_only() {
     let temp = tempfile::tempdir().unwrap();
-    let server = FlowMcpServer::new(temp.path(), None).unwrap();
-    let result = server
-        .run_flow(Parameters(args(json!({"path":"../missing.flow.yaml"}))))
-        .await;
-    assert!(result.err().unwrap().contains("execution disabled"));
+    for policy in [
+        None,
+        Some(policy_file(temp.path(), &json!({"domains":["http"]}))),
+    ] {
+        let server = FlowMcpServer::with_config(FlowMcpConfig {
+            root: temp.path().into(),
+            enable_run: false,
+            policy,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(server
+            .get_info()
+            .instructions
+            .unwrap()
+            .contains("run is disabled"));
+        let result = server
+            .run(Parameters(args(json!({"path":"../missing.flow.yaml"}))))
+            .await;
+        assert!(result.err().unwrap().contains("execution disabled"));
+        let script = Script::default();
+        let doc = draft(json!([http("https://example.test/")]));
+        assert!(server
+            .run_with_transport(args(json!({"document":doc})), script.clone())
+            .await
+            .is_err());
+        assert_eq!(script.calls(), 0);
+    }
     for bad in [
         json!({"enable_run":true}),
         json!({"policy":"host.yml"}),
@@ -118,16 +146,6 @@ async fn disabled_gate_precedes_source_io_and_policy_is_host_only() {
             .unwrap()
             .extend(bad.as_object().unwrap().clone());
         assert!(serde_json::from_value::<RunFlowArguments>(arg).is_err());
-    }
-    let p = policy_file(temp.path(), &json!({}));
-    for (enabled, policy) in [(true, None), (false, Some(p))] {
-        assert!(FlowMcpServer::with_config(FlowMcpConfig {
-            root: temp.path().into(),
-            enable_run: enabled,
-            policy,
-            ..Default::default()
-        })
-        .is_err());
     }
     for invalid in [
         json!({"http_allowlist":[{"schemes":["https"],"host":"*.test"}]}),
@@ -145,6 +163,155 @@ async fn disabled_gate_precedes_source_io_and_policy_is_host_only() {
         let result = HostSecurityPolicy::load(&policy_file(temp.path(), &invalid));
         assert!(!result.unwrap_err().contains("private-canary"));
     }
+}
+
+#[tokio::test]
+async fn cli_and_mcp_bind_the_same_inputs_without_coercing_json_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let doc = json!({
+        "schema_version": 2,
+        "flow": {
+            "name": "inputs",
+            "inputs": [{"name":"code"}, {"name":"quantity"}],
+            "steps": [{"kind":"iteration_outcome","id":"state"}],
+            "outputs": [
+                {"name":"code","value":{"input":"code"}},
+                {"name":"quantity","value":{"input":"quantity"}}
+            ]
+        }
+    });
+    let cli = postman_cli::run_flow(
+        Script::default(),
+        Path::new("test.flow.yml"),
+        &doc.to_string(),
+        &std::collections::BTreeMap::from([
+            ("code".into(), r#""123""#.into()),
+            ("quantity".into(), "42".into()),
+            ("other_flow".into(), "1".into()),
+        ]),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let run = server
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"code":"123","quantity":42}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    assert!(cli.success);
+    assert_eq!(run.outputs, cli.outputs);
+    assert_eq!(run.outputs["code"], "123");
+    assert_eq!(run.outputs["quantity"], 42);
+    // The CLI accepts inputs for other files in a suite. MCP runs one document.
+    let error = server
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"other_flow":1}})),
+            Script::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("undeclared"));
+}
+
+#[tokio::test]
+async fn default_http_runs_with_bounds_and_explicit_policy_still_restricts_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(temp.path(), None).unwrap();
+    let script = Script::returning(vec![
+        HttpResponse::success("{}".into()),
+        HttpResponse::success("{}".into()),
+    ]);
+    let mut second = http("https://app.test/b");
+    second["id"] = json!("second");
+    let doc = draft(json!([http("http://localhost:8080/a"), second]));
+    let result = server
+        .run_with_transport(args(json!({"document":doc})), script.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(script.calls(), 2);
+    assert!(script
+        .0
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .all(|(_, options)| options.timeout_ms == Some(10_000)));
+
+    let restricted = configured(temp.path(), &json!({}));
+    let result = restricted
+        .run_with_transport(args(json!({"document":doc})), script.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "failed");
+    assert_eq!(script.calls(), 2);
+}
+
+#[tokio::test]
+async fn datasources_enable_sql_without_policy_and_metadata_alone_stays_offline() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("flows");
+    fs::create_dir(&root).unwrap();
+    let file = temp.path().join("datasources.yml");
+    let config = FlowMcpConfig {
+        root,
+        datasources: vec![file.clone()],
+        ..Default::default()
+    };
+    let sql = json!({"id":"q","kind":"sql","dialect":"sqlite","datasource":"db","sql":"SELECT answer FROM t"});
+    let mut doc = draft(json!([http("https://example.test/"), sql]));
+    doc["datasources"] = json!({"db":{"dialect":"sqlite"}});
+    doc["flow"]["outputs"] = json!([{"name":"answer","value":{"step":"q","output":"scalar"}}]);
+    fs::write(&file, "datasources: {db: {dialect: sqlite}}").unwrap();
+    for server in [
+        FlowMcpServer::new(&config.root, None).unwrap(),
+        FlowMcpServer::with_config(config.clone()).unwrap(),
+    ] {
+        let input = args(json!({"document":doc}));
+        assert!(server.check(Parameters(input.source)).unwrap().0.valid);
+        let script = Script::default();
+        let error = server
+            .run_with_transport(args(json!({"document":doc})), script.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("datasource") || error.contains("Datasource"));
+        assert_eq!(script.calls(), 0);
+    }
+    let db = Connection::open(temp.path().join("private.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE t(answer INTEGER); INSERT INTO t VALUES (42)")
+        .unwrap();
+    fs::write(
+        &file,
+        "datasources: {db: {dialect: sqlite, path: private.sqlite}}",
+    )
+    .unwrap();
+    let server = FlowMcpServer::with_config(config.clone()).unwrap();
+    let guide = server.get_info().instructions.unwrap();
+    assert!(guide.contains("SQL can run"));
+    assert!(!guide.contains("private.sqlite"));
+    let script = Script::returning(vec![HttpResponse::success("{}".into())]);
+    let out = server
+        .run_with_transport(args(json!({"document":doc})), script)
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, "succeeded");
+    assert_eq!(out.outputs["answer"], 42);
+
+    let restricted = FlowMcpConfig {
+        policy: Some(policy_file(temp.path(), &json!({}))),
+        ..config.clone()
+    };
+    assert!(FlowMcpServer::with_config(restricted).is_err());
+    fs::write(
+        &file,
+        "datasources: {db: {dialect: sqlite, path: private.sqlite, write_policy: {insert: true}}}",
+    )
+    .unwrap();
+    assert!(FlowMcpServer::with_config(config).is_err());
 }
 
 #[tokio::test]
@@ -265,7 +432,7 @@ async fn target_guards_run_before_each_exchange_and_clamp_request_options() {
 }
 
 #[tokio::test]
-async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() {
+async fn get_checks_and_execution_share_the_typed_kernel() {
     let temp = tempfile::tempdir().unwrap();
     let server = configured(temp.path(), &json!({}));
     let mut doc = draft(json!([{"id":"state","kind":"iteration_outcome"}]));
@@ -275,7 +442,7 @@ async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() 
         {"name":"private_field","value":{"get":{"value":{"input":"private"},"path":["public"]}}}
     ]);
     let checked = server
-        .validate_flow(Parameters(FlowSource {
+        .check(Parameters(FlowSource {
             yaml: Some(doc.to_string()),
             ..Default::default()
         }))
@@ -284,10 +451,7 @@ async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() 
     assert!(checked.valid);
     let mock = Script::default();
     let result = server
-        .run_with_transport(
-            args(json!({"yaml":checked.canonical_yaml.unwrap()})),
-            mock.clone(),
-        )
+        .run_with_transport(args(json!({"document":doc})), mock.clone())
         .await
         .unwrap();
     assert_eq!(result.outcome, "succeeded");
@@ -302,7 +466,7 @@ async fn get_validation_canonicalization_and_execution_share_the_typed_kernel() 
     for number in ["-1", "0.99999999999999999", "-1e-400"] {
         let source = doc.to_string().replace("\"INDEX\"", number);
         let invalid = server
-            .validate_flow(Parameters(FlowSource {
+            .check(Parameters(FlowSource {
                 yaml: Some(source.clone()),
                 ..Default::default()
             }))
@@ -415,7 +579,7 @@ flow:
 }
 
 #[tokio::test]
-async fn merge_validation_canonicalization_and_execution_preserve_types_and_taint() {
+async fn merge_checks_and_execution_preserve_types_and_taint() {
     let temp = tempfile::tempdir().unwrap();
     let server = configured(temp.path(), &json!({}));
     let mut doc = draft(json!([{"id":"state","kind":"iteration_outcome"}]));
@@ -426,7 +590,7 @@ async fn merge_validation_canonicalization_and_execution_preserve_types_and_tain
         {"name":"private","value":{"merge":[{"input":"private"},{"literal":{"value":null}}]}}
     ]);
     let checked = server
-        .validate_flow(Parameters(FlowSource {
+        .check(Parameters(FlowSource {
             yaml: Some(doc.to_string()),
             ..Default::default()
         }))
@@ -435,10 +599,7 @@ async fn merge_validation_canonicalization_and_execution_preserve_types_and_tain
     assert!(checked.valid);
     let mock = Script::default();
     let result = server
-        .run_with_transport(
-            args(json!({"yaml":checked.canonical_yaml.unwrap()})),
-            mock.clone(),
-        )
+        .run_with_transport(args(json!({"document":doc})), mock.clone())
         .await
         .unwrap();
     assert_eq!(result.outcome, "succeeded");
@@ -466,7 +627,7 @@ async fn merge_validation_canonicalization_and_execution_preserve_types_and_tain
         .contains("SYNTHETIC_SECRET_290"));
     doc["flow"]["outputs"][0]["value"] = json!({"merge":false});
     let invalid = server
-        .validate_flow(Parameters(FlowSource {
+        .check(Parameters(FlowSource {
             yaml: Some(doc.to_string()),
             ..Default::default()
         }))
@@ -491,7 +652,7 @@ async fn array_transform_validation_and_execution_share_scopes_types_and_redacti
         {"name":"private","value":{"filter":{"items":{"input":"rows"},"as":"item","max_items":1,"where":{"or":[]}}}}
     ]);
     let checked = server
-        .validate_flow(Parameters(FlowSource {
+        .check(Parameters(FlowSource {
             yaml: Some(doc.to_string()),
             ..Default::default()
         }))
@@ -500,10 +661,7 @@ async fn array_transform_validation_and_execution_share_scopes_types_and_redacti
     assert!(checked.valid);
     let mock = Script::default();
     let result = server
-        .run_with_transport(
-            args(json!({"yaml":checked.canonical_yaml.unwrap()})),
-            mock.clone(),
-        )
+        .run_with_transport(args(json!({"document":doc})), mock.clone())
         .await
         .unwrap();
     assert_eq!(result.outcome, "succeeded");
@@ -534,7 +692,7 @@ async fn array_transform_validation_and_execution_share_scopes_types_and_redacti
     ] {
         doc["flow"]["outputs"][0]["value"] = invalid;
         let checked = server
-            .validate_flow(Parameters(FlowSource {
+            .check(Parameters(FlowSource {
                 yaml: Some(doc.to_string()),
                 ..Default::default()
             }))
@@ -591,7 +749,7 @@ async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
     };
     let server = FlowMcpServer::with_config(config).unwrap();
     assert!(server
-        .get_dsl_schema(Parameters(SchemaArguments::default()))
+        .schema(Parameters(SchemaArguments::default()))
         .unwrap()
         .0
         .domains
@@ -607,7 +765,7 @@ async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
 }
 
 #[tokio::test]
-async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
+async fn invalid_json_templates_are_rejected_before_http_or_sql_writes() {
     let temp = tempfile::tempdir().unwrap();
     let db = Connection::open(temp.path().join("data.sqlite")).unwrap();
     db.execute_batch("CREATE TABLE t(id INTEGER)").unwrap();
@@ -646,7 +804,7 @@ async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
             document: Some(serde_json::from_value(doc.clone()).unwrap()),
             ..Default::default()
         };
-        let validation = server.validate_flow(Parameters(source)).unwrap().0;
+        let validation = server.check(Parameters(source)).unwrap().0;
         assert!(!validation.valid);
         assert_eq!(validation.diagnostics.len(), 1);
         assert_eq!(validation.diagnostics[0].code, "InvalidRequest");
@@ -659,26 +817,15 @@ async fn invalid_json_templates_are_rejected_before_saving_or_sql_writes() {
             .unwrap()
             .contains("private-body-canary"));
 
-        let save_error = server
-            .create_flow(Parameters(CreateFlowArguments {
-                path: "rejected.flow.yaml".into(),
-                document: serde_json::from_value(doc.clone()).unwrap(),
-                overwrite: false,
-            }))
-            .err()
-            .unwrap();
-        assert!(!temp.path().join("rejected.flow.yaml").exists());
         let mock = Script::default();
         let run_error = server
             .run_with_transport(args(json!({"document":doc})), mock.clone())
             .await
             .err()
             .unwrap();
-        for error in [save_error, run_error] {
-            assert!(error.contains("InvalidRequest"));
-            assert!(error.contains(field));
-            assert!(!error.contains("private-body-canary"));
-        }
+        assert!(run_error.contains("InvalidRequest"));
+        assert!(run_error.contains(field));
+        assert!(!run_error.contains("private-body-canary"));
         assert_eq!(mock.calls(), 0);
         assert_eq!(
             db.query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0))
@@ -783,12 +930,25 @@ async fn configured_connection_details_are_redacted_across_profiles_and_display_
     ] {
         assert!(!debug.contains(value));
     }
-    let server = configured(temp.path(), &config);
+    let standalone = FlowMcpServer::with_config(FlowMcpConfig {
+        root: temp.path().into(),
+        datasources: vec![policy_file(temp.path(), &config)],
+        ..Default::default()
+    })
+    .unwrap();
     let doc = json!({"schema_version":2,"flow":{"name":"private-user","inputs":[{"name":"data"}],"steps":[{"kind":"iteration_outcome","id":"private-db.sqlite"}],"outputs":[{"name":"public_value","value":{"input":"data"}}]}});
-    let result=server.run_with_transport(args(json!({"document":doc,"inputs":{"data":["p@ss-canary",temp.path().join("private-db.sqlite")]}})),Script::default()).await.unwrap();
-    assert_eq!(result.outcome, "succeeded");
-    assert_eq!(result.outputs["public_value"], "[REDACTED]");
-    assert_eq!(result.flow_name, "[REDACTED]");
-    assert_eq!(result.steps[0].id, "[REDACTED]");
-    assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+    for server in [standalone, configured(temp.path(), &config)] {
+        let input = args(
+            json!({"document":doc,"inputs":{"data":["p@ss-canary",temp.path().join("private-db.sqlite")]}}),
+        );
+        let result = server
+            .run_with_transport(input, Script::default())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "succeeded");
+        assert_eq!(result.outputs["public_value"], "[REDACTED]");
+        assert_eq!(result.flow_name, "[REDACTED]");
+        assert_eq!(result.steps[0].id, "[REDACTED]");
+        assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+    }
 }

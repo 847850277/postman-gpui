@@ -23,9 +23,9 @@ pub struct RunStep {
 
 impl FlowMcpServer {
     pub(super) fn execution_policy(&self) -> Result<&Arc<HostSecurityPolicy>, String> {
-        self.policy.as_ref().ok_or_else(|| {
-            "execution disabled (host must configure --enable-run and --policy FILE)".into()
-        })
+        self.policy
+            .as_ref()
+            .ok_or_else(|| "execution disabled by the host (--disable-run)".into())
     }
 
     /// The injected transport is still subject to the complete host policy.
@@ -36,30 +36,30 @@ impl FlowMcpServer {
     ) -> Result<RunFlowOutput, String> {
         let policy = self.execution_policy()?;
         let deadline = Instant::now() + Duration::from_millis(policy.budgets.run_timeout_ms);
-        let source = self.resolved(args.source)?;
-        let doc = multi::parse_document(&source.yaml).map_err(|p| source_details(&source, &p))?;
-        let schema_version = doc.schema_version();
-        let compiled = doc
-            .compile(&self.options)
-            .map_err(|p| source_details(&source, &p))?;
-        let mut session = multi::MultiSession {
+        let (source, name) = self.source(args.source)?;
+        let mut options = self.options.clone();
+        // Offline authoring may use just the document's declarations. Execution
+        // must have real connections before the first HTTP or SQL step runs.
+        options.catalog.get_or_insert_with(|| policy.sql.catalog());
+        let compiled = self
+            .compile(&source, &name, &options)
+            .map_err(|diagnostics| {
+                serde_json::to_string(&diagnostics).expect("serializable flow diagnostics")
+            })?;
+        if args
+            .inputs
+            .keys()
+            .any(|name| !compiled.declares_input(name))
+        {
+            return Err("run inputs contain an undeclared input name".into());
+        }
+        let session = multi::MultiSession {
             sql: Some(policy.sql.clone()),
             ..Default::default()
         };
-        for (name, raw) in args.inputs {
-            if !compiled.declares_input(&name) {
-                return Err("run inputs contain an undeclared input name".into());
-            }
-            let value = if schema_version == 1 {
-                kernel::FlowValue::from_legacy_json(raw)
-            } else {
-                multi::input_value(raw).map_err(|_| "invalid typed run input")?
-            };
-            session.inputs.insert(name, value);
-        }
         let transport = PolicyHttpTransport::new(inner, policy.clone());
         let mut out = RunFlowOutput {
-            schema_version,
+            schema_version: compiled.schema_version(),
             flow_name: compiled.name().into(),
             outcome: "failed".into(),
             steps: vec![],
@@ -67,8 +67,8 @@ impl FlowMcpServer {
             redacted_outputs: vec![],
             diagnostics: vec![],
         };
-        let mut stream = multi::execute_document(compiled, transport, session)
-            .map_err(|_| "cannot bind run inputs or datasource profiles")?;
+        let mut stream = postman_cli::start_compiled_flow(transport, compiled, args.inputs, session)
+            .map_err(|_| "cannot bind run inputs or datasource profiles (check host connections in --datasources or --policy)")?;
         let until = tokio::time::sleep_until(deadline);
         tokio::pin!(until);
         let expired = loop {

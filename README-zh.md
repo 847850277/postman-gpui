@@ -20,9 +20,10 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
 - **Git 原生的 HTTP + SQL E2E 测试** — 用 [Flow DSL](crates/postman-flow/README.md) 串联 HTTP 请求与 SQL 断言。
   在 PR 中直接审阅纯文本 `.http` 请求和 `.flow.yaml` 流程，
   用无头 CLI `postman-g` 在 CI 中跑回归测试。
-- **为 AI 协作而设计** — AI 编程智能体可通过 `postman-flow-mcp`
-  按[统一的 JSON Schema](crates/postman-flow/flow-v1.schema.json) 生成并校验 E2E 流程。
-  执行功能默认关闭，宿主须同时提供 `--enable-run` 和 `--policy` 才能启用。
+- **为 AI 协作而设计** — `postman-flow-mcp` 提供 `schema`、`check`、`run` 三个工具，
+  供 AI 查询[统一的 JSON Schema](crates/postman-flow/flow-v1.schema.json)、校验和执行 E2E 流程。
+  HTTP 默认可执行，SQL 通过 `--datasources` 配置连接后即可执行。
+  用 `--policy` 限制访问范围，或用 `--disable-run` 关闭执行。
 
 ## 20 行串起 HTTP → SQL → HTTP
 

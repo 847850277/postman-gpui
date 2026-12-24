@@ -22,11 +22,19 @@ impl<T: HttpTransport> PolicyHttpTransport<T> {
         Self { inner, policy }
     }
     fn allowed(&self, url: &Url) -> Result<bool, HttpError> {
-        if !self.policy.domains.http || !url.username().is_empty() || url.password().is_some() {
+        if !self.policy.domains.http
+            || !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             return Err(denied());
         }
-        self.policy
-            .http_allowlist
+        let Some(rules) = &self.policy.http_allowlist else {
+            // Follow the step's redirect setting, rechecking each destination.
+            return Ok(true);
+        };
+        rules
             .iter()
             .find(|rule| rule.matches(url))
             .map(|rule| rule.allow_redirects)

@@ -239,6 +239,42 @@ impl fmt::Debug for DatasourceConfig {
     }
 }
 impl DatasourceConfig {
+    /// Load distinct host profiles, retaining metadata-only entries for offline checks.
+    /// Only profiles with connection details enter the runtime.
+    pub fn load_catalog(
+        files: &[PathBuf],
+        mut protect: impl FnMut(&str),
+    ) -> Result<(Self, SqlCompileCatalog), String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Entry {
+            Metadata(DatasourceProfileSpec),
+            Connection(Profile),
+        }
+        let mut config = Self::default();
+        let mut catalog = SqlCompileCatalog::default();
+        for path in files {
+            let source =
+                fs::read_to_string(path).map_err(|_| "cannot read datasource configuration")?;
+            let file = read_profiles::<Entry>(&source)?;
+            let base = path.parent().unwrap_or(Path::new("."));
+            for (name, entry) in file {
+                if name.trim().is_empty() || catalog.profiles.contains_key(&name) {
+                    return Err("empty or duplicate datasource name".into());
+                }
+                let spec = match entry {
+                    Entry::Metadata(spec) => spec,
+                    Entry::Connection(profile) => {
+                        config.insert(name.clone(), profile, base, &mut protect)?;
+                        config.profiles[&name].spec().clone()
+                    }
+                };
+                catalog.profiles.insert(name, spec);
+            }
+        }
+        Ok((config, catalog))
+    }
+
     pub fn load(files: &[PathBuf], overrides: &[String]) -> Result<Self, String> {
         let mut config = Self::default();
         for path in files {
@@ -259,17 +295,9 @@ impl DatasourceConfig {
         Ok(config)
     }
     pub fn add_file(&mut self, source: &str, base: &Path) -> Result<(), String> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct File {
-            datasources: BTreeMap<String, Profile>,
-        }
-        let file: File = yaml::read(source)
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .ok_or("invalid datasource configuration")?;
+        let file = read_profiles::<Profile>(source)?;
         let mut next = self.clone();
-        for (name, profile) in file.datasources {
+        for (name, profile) in file {
             next.insert(name, profile, base, &mut |_| {})?;
         }
         *self = next;
@@ -328,6 +356,22 @@ impl DatasourceConfig {
         SqlRuntime::new(self.profiles.clone())
     }
 }
+
+fn read_profiles<T: serde::de::DeserializeOwned>(
+    source: &str,
+) -> Result<BTreeMap<String, T>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File<T> {
+        datasources: BTreeMap<String, T>,
+    }
+    yaml::read(source)
+        .ok()
+        .and_then(|v| serde_json::from_value::<File<T>>(v).ok())
+        .map(|file| file.datasources)
+        .ok_or_else(|| "invalid datasource configuration".into())
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "dialect", rename_all = "snake_case", deny_unknown_fields)]
 enum Profile {

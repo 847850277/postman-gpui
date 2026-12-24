@@ -108,6 +108,14 @@ enum VersionedPlan {
     },
 }
 impl CompiledFlow {
+    pub fn schema_version(&self) -> u64 {
+        match &self.plan {
+            #[cfg(feature = "http")]
+            VersionedPlan::Legacy(_) => 1,
+            VersionedPlan::Multi { .. } => 2,
+        }
+    }
+
     pub fn name(&self) -> &str {
         match &self.plan {
             #[cfg(feature = "http")]

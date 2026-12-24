@@ -1,4 +1,4 @@
-use postman_flow::multi::{self, CompileOptions, DomainSet};
+use postman_flow::multi::{self, DomainSet};
 use postman_flow_mcp::*;
 use rmcp::handler::server::wrapper::Parameters;
 use serde_json::{json, Value};
@@ -24,16 +24,9 @@ fn document(steps: Value) -> Value {
 fn query(text: &str) -> Value {
     json!({"kind":"sql","id":"read","sql":text,"datasource":"db","dialect":"sqlite"})
 }
-fn args(path: &str, draft: &Value) -> Parameters<CreateFlowArguments> {
-    Parameters(CreateFlowArguments {
-        path: path.into(),
-        document: serde_json::from_value(draft.clone()).unwrap(),
-        overwrite: false,
-    })
-}
 
 #[test]
-fn schemas_and_examples_respect_the_host_scope() {
+fn schemas_respect_the_host_scope() {
     let dir = tempfile::tempdir().unwrap();
     for domains in [
         DomainSet::NONE,
@@ -43,7 +36,7 @@ fn schemas_and_examples_respect_the_host_scope() {
     ] {
         let server = server(dir.path(), domains);
         let schema = |version, subset: Option<Vec<&str>>| {
-            server.get_dsl_schema(Parameters(SchemaArguments {
+            server.schema(Parameters(SchemaArguments {
                 schema_version: version,
                 domains: subset.map(|v| v.into_iter().map(String::from).collect()),
             }))
@@ -68,39 +61,18 @@ fn schemas_and_examples_respect_the_host_scope() {
             schema(None, Some(vec![])).unwrap().0.schema,
             multi::multi_flow_schema_json(DomainSet::NONE)
         );
-        let examples = server.list_flow_examples().unwrap().0.examples;
-        let names: Vec<_> = examples.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names.contains(&"sql_scalar"), domains.sql);
-        assert_eq!(names.contains(&"minimal"), domains.http);
-        for name in [
-            "api_db_verification",
-            "binance_price_monitor",
-            "controlled_batch_renewal",
-        ] {
-            assert_eq!(names.contains(&name), domains == DomainSet::ALL);
-        }
-        for example in examples {
-            multi::parse_document(&example.document.to_string())
-                .unwrap()
-                .compile(&CompileOptions {
-                    domains,
-                    ..Default::default()
-                })
-                .unwrap();
-            assert!(
-                server
-                    .validate_flow(source(&example.document))
-                    .unwrap()
-                    .0
-                    .valid
+        if domains.http {
+            let v1 = schema(Some(1), None).unwrap().0;
+            assert_eq!(
+                v1.schema,
+                serde_json::from_str::<Value>(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap()
             );
         }
-        assert!(server.get_dsl_reference().contains("iteration_outcome"));
     }
 }
 
 #[test]
-fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
+fn check_reports_repairable_parse_scope_and_guardrail_errors() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), DomainSet::SQL);
     let mut good = document(json!([query("SELECT :n AS n")]));
@@ -150,51 +122,54 @@ fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
         if bad.get("datasources").is_none() {
             bad["datasources"] = json!({"db":{"dialect":"sqlite","write_policy":{"update":true,"table_allowlist":["t"]}}});
         }
-        let result = server.validate_flow(source(&bad)).unwrap().0;
-        assert!(!result.valid && result.summary.is_none() && result.canonical_yaml.is_none());
-        assert_eq!(result.schema_version, Some(2));
+        let result = server.check(source(&bad)).unwrap().0;
+        assert!(!result.valid && result.summary.is_none());
         let d = &result.diagnostics[0];
         assert_eq!(d.code, code, "{}", d.message);
         assert!(!d.location.field.is_empty() && !d.hint.is_empty() && !d.message.is_empty());
-        for message in [
-            server.inspect_flow(source(&bad)).err().unwrap(),
-            server
-                .create_flow(args("bad.flow.yml", &bad))
-                .err()
-                .unwrap(),
-        ] {
-            assert!(!message.contains("private-canary"));
-            assert_eq!(
-                serde_json::from_str::<Value>(&message).unwrap()[0]["code"],
-                code
-            );
-        }
-        assert!(!dir.path().join("bad.flow.yml").exists());
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("private-canary"));
     }
-    let result = server.validate_flow(source(&good)).unwrap().0;
+    let result = server.check(source(&good)).unwrap().0;
     assert!(result.valid && result.diagnostics.is_empty());
-    let saved = server
-        .create_flow(args("out/valid.flow.yaml", &good))
-        .unwrap()
-        .0;
-    assert_eq!(
-        result.canonical_yaml.as_deref(),
-        Some(saved.canonical_yaml.as_str())
-    );
-    let summary = server
-        .inspect_flow(Parameters(FlowSource {
-            path: Some(saved.path.clone()),
-            ..Default::default()
-        }))
-        .unwrap()
-        .0;
+    let summary = result.summary.unwrap();
     assert_eq!(summary.schema_version, 2);
-    assert_eq!(summary.steps[0].checks, 1);
-    assert_eq!(summary.steps[0].exports, ["n"]);
-    assert_eq!(
-        fs::read_to_string(dir.path().join(saved.path)).unwrap(),
-        saved.canonical_yaml
-    );
+    assert_eq!(summary.step_count, 1);
+    assert_eq!(summary.name, "agent draft");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn datasource_files_accept_mixed_profiles_and_reject_duplicate_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = dir.path().join("one.yml");
+    let two = dir.path().join("two.json");
+    fs::write(
+        &one,
+        "datasources: {db: {dialect: sqlite, path: db.sqlite}, draft: {dialect: mysql}}",
+    )
+    .unwrap();
+    fs::write(
+        &two,
+        r#"{"datasources":{"extra":{"dialect":"sqlite","path":"extra.sqlite"}}}"#,
+    )
+    .unwrap();
+    let config = FlowMcpConfig {
+        root: dir.path().into(),
+        datasources: vec![one, two.clone()],
+        ..Default::default()
+    };
+    FlowMcpServer::with_config(config.clone()).unwrap();
+    assert!(!dir.path().join("db.sqlite").exists());
+    for duplicate in ["db", "draft"] {
+        fs::write(
+            &two,
+            json!({"datasources":{duplicate:{"dialect":"sqlite"}}}).to_string(),
+        )
+        .unwrap();
+        assert!(FlowMcpServer::with_config(config.clone()).is_err());
+    }
 }
 
 #[test]
@@ -206,7 +181,7 @@ fn static_catalog_is_credential_free_and_restricts_all_authoring_tools() {
         datasources: vec![path.clone()],
         ..Default::default()
     };
-    for key in ["url", "url_env", "path", "dsn", "password"] {
+    for key in ["url", "url_env", "dsn", "password"] {
         fs::write(
             &path,
             format!("datasources: {{db: {{dialect: sqlite, {key}: private-canary}}}}"),
@@ -225,25 +200,15 @@ fn static_catalog_is_credential_free_and_restricts_all_authoring_tools() {
         json!({"db":{"dialect":"sqlite","write_policy":{"update":true,"table_allowlist":["t"]}}}),
     ] {
         doc["datasources"] = metadata;
-        assert!(!server.validate_flow(source(&doc)).unwrap().0.valid);
-        assert!(server.inspect_flow(source(&doc)).is_err());
-        assert!(server.create_flow(args("invalid.flow.yml", &doc)).is_err());
+        assert!(!server.check(source(&doc)).unwrap().0.valid);
     }
-    assert!(dir.path().read_dir().unwrap().count() == 1);
-    assert!(server
-        .list_flow_examples()
-        .unwrap()
-        .0
-        .examples
-        .iter()
-        .all(|e| e.name != "api_db_verification"));
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
 }
 
 #[test]
 fn rejects_invalid_invocations_and_confines_every_file_operation() {
     let dir = tempfile::tempdir().unwrap();
     let server = server(dir.path(), DomainSet::NONE);
-    let doc = document(json!([{"id":"s","kind":"iteration_outcome"}]));
     for invalid in [
         FlowSource::default(),
         FlowSource {
@@ -252,7 +217,7 @@ fn rejects_invalid_invocations_and_confines_every_file_operation() {
             ..Default::default()
         },
     ] {
-        assert!(server.validate_flow(Parameters(invalid)).is_err());
+        assert!(server.check(Parameters(invalid)).is_err());
     }
     for path in [
         "",
@@ -262,35 +227,12 @@ fn rejects_invalid_invocations_and_confines_every_file_operation() {
         "/b.http.yaml",
         "C:/b.flow.yaml",
     ] {
-        assert!(server.create_flow(args(path, &doc)).is_err(), "{path}");
         assert!(server
-            .validate_flow(Parameters(FlowSource {
+            .check(Parameters(FlowSource {
                 path: Some(path.into()),
                 ..Default::default()
             }))
             .is_err());
     }
-    let path = "safe.http.yaml";
-    server.create_flow(args(path, &doc)).unwrap();
-    assert!(server.create_flow(args(path, &doc)).is_err());
-    let mut overwrite = args(path, &doc);
-    overwrite.0.overwrite = true;
-    server.create_flow(overwrite).unwrap();
-    #[cfg(unix)]
-    {
-        let outside = tempfile::tempdir().unwrap();
-        std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
-        assert!(server
-            .create_flow(args("escape/sub/file.flow.yaml", &doc))
-            .is_err());
-        assert!(!outside.path().join("sub").exists());
-        std::os::unix::fs::symlink(dir.path().join(path), dir.path().join("link.flow.yaml"))
-            .unwrap();
-        assert!(server
-            .inspect_flow(Parameters(FlowSource {
-                path: Some("link.flow.yaml".into()),
-                ..Default::default()
-            }))
-            .is_err());
-    }
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

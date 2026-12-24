@@ -20,9 +20,10 @@ Check your version’s release notes and build metadata. See the [release runboo
 - **Git-native HTTP + SQL E2E** — Combine HTTP calls and SQL assertions with the [Flow DSL](crates/postman-flow/README.md).
   Review plain-text `.http` requests and `.flow.yaml` workflows in pull requests.
   Run regression suites in CI with the headless `postman-g` CLI.
-- **AI-friendly by design** — `postman-flow-mcp` lets AI coding agents generate and validate
-  E2E flows against the [shared JSON Schema](crates/postman-flow/flow-v1.schema.json).
-  Execution is off by default. The host must supply both `--enable-run` and `--policy`.
+- **AI-friendly by design** — `postman-flow-mcp` exposes `schema`, `check` and `run` for E2E flows.
+  Agents can look up the [shared JSON Schema](crates/postman-flow/flow-v1.schema.json), validate drafts and execute flows.
+  HTTP runs by default. Supply SQL connections with `--datasources`, restrict targets with
+  `--policy`, or use `--disable-run` for authoring only.
 
 ## HTTP → SQL → HTTP in 20 lines
 

@@ -77,8 +77,8 @@ through the same reader. Without `--root`, the entry's parent is the import root
 `--print-merged` requires one YAML file and a successful static check; it cannot be
 combined with `--json`. It exports authored source literals to stdout and never
 resolves runtime inputs or secrets. Normal errors and reports remain sanitized.
-MCP uses its configured `--root` for path, YAML and JSON drafts; `create_flow` saves
-the flattened canonical document. Desktop preserves include-bearing YAML as read-only
+The MCP tools `check` and `run` resolve path, YAML and JSON drafts under the host's
+`--root` and leave source files untouched. Desktop preserves include-bearing YAML as read-only
 source and directs Check/Run to CLI or MCP without reading imports.
 
 This is file composition only: no new runtime step kinds, binding/type system,
@@ -391,7 +391,7 @@ The branches contain no nested `$schema`, `$id` or `$defs` resources.
 `postman_flow::FLOW_DOCUMENT_SCHEMA_JSON` remains the pure v1 HTTP re-export from
 [`http-flow/flow-v1.schema.json`](../http-flow/flow-v1.schema.json).
 `multi_flow_schema_json(DomainSet::ALL)` generates the v2 schema for all compiled domains;
-other domain selections restrict it accordingly. The MCP server's `get_dsl_schema`
+other domain selections restrict it accordingly. The MCP server's `schema`
 defaults to this dynamic v2 schema. It accepts `schema_version: 1` for pure HTTP v1
 only when the server enables HTTP and the request selects HTTP alone. For v1,
 omitting `domains` selects HTTP; an explicit selection must be `["http"]`.
