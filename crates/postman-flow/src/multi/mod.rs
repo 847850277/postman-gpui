@@ -148,3 +148,31 @@ impl CompiledFlow {
         }
     }
 }
+
+/// Compile merged YAML, leaving source locations available for the caller's diagnostics.
+pub fn compile_flow(source: &str, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
+    parse_document(source)?.compile(options)
+}
+
+/// Bind declared JSON inputs with the plan's schema rules and start the event stream.
+/// Ignore unrelated names so callers can share inputs across a suite.
+#[cfg(feature = "http")]
+pub fn start_compiled_flow<'a, T: postman_http::HttpTransport + 'a>(
+    transport: T,
+    plan: CompiledFlow,
+    inputs: impl IntoIterator<Item = (String, serde_json::Value)>,
+    mut session: MultiSession,
+) -> Result<MultiRun<'a>, String> {
+    for (name, raw) in inputs {
+        if !plan.declares_input(&name) {
+            continue;
+        }
+        let value = if plan.schema_version() == 1 {
+            core::FlowValue::from_legacy_json(raw)
+        } else {
+            input_value(raw)?
+        };
+        session.inputs.insert(name, value);
+    }
+    execute_document(plan, transport, session)
+}

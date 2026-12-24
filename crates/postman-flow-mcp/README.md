@@ -1,8 +1,7 @@
 # postman-flow-mcp
 
-This stdio server exposes three tools for YAML flows. It calls the same Rust
-library as [postman-g](../postman-cli/README.md) for compilation, input binding
-and execution. The MCP client needs only the server executable.
+`postman-g mcp` serves three tools for YAML flows over stdio. It uses the same
+Flow compiler, input binding and runtime as [postman-g run](../postman-cli/README.md).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -21,36 +20,44 @@ HTTP or HTTPS address reachable from the host, including local services.
 Use `--policy FILE` to restrict targets or `--disable-run` to disable execution.
 Starting the server and validating flows never send requests.
 
-```sh
-cargo run --locked -p postman-flow-mcp -- --root crates/postman-flow-mcp/examples/workspace
-```
-
 ## Connect an MCP client
 
-Build once with `cargo build --locked -p postman-flow-mcp`. Use absolute paths
-for the executable and [example workspace](examples/workspace/). Both clients
-below start the default HTTP-enabled server.
+Install `postman-g` on macOS or Linux with the command below. On Windows,
+[download the CLI ZIP](../../docs/installation.md#download-prebuilt-binary).
+The prebuilt CLI includes the server.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+Check `postman-g mcp --help` and make sure the client can find `postman-g` on its
+`PATH`. Choose one command and replace `<DIR>` with your absolute Flow directory
+or use `"$PWD"` from that directory in a shell.
+
+```sh
+codex mcp add postman-flow -- postman-g mcp --root <DIR>
+```
+
+```sh
+claude mcp add postman-flow -- postman-g mcp --root <DIR>
+```
+
+For JSON clients, use the absolute path in place of `<DIR>`. In JSON, `$PWD` stays literal.
 
 ```json
 {
   "mcpServers": {
     "postman-flow": {
-      "command": "/path/to/postman-gpui/target/debug/postman-flow-mcp",
-      "args": ["--root", "/path/to/postman-gpui/crates/postman-flow-mcp/examples/workspace"]
+      "command": "postman-g",
+      "args": ["mcp", "--root", "<DIR>"]
     }
   }
 }
 ```
 
-For Codex CLI, add this entry to `~/.codex/config.toml`.
-
-```toml
-[mcp_servers.postman_flow]
-command = "/path/to/postman-gpui/target/debug/postman-flow-mcp"
-args = ["--root", "/path/to/postman-gpui/crates/postman-flow-mcp/examples/workspace"]
-```
-
-Append one of these sets of arguments to either client's `args` and restart the server.
+Existing clients can keep using the standalone `postman-flow-mcp` binary. Both entry
+points accept the same flags. Append any extra flags after `--root <DIR>` or to the
+JSON `args` array and restart the server.
 
 | Mode | Additional arguments |
 | --- | --- |
@@ -65,6 +72,7 @@ usage in `tools/list`.
 
 ## Run the examples
 
+From a checkout, set `<DIR>` to the absolute path of the [example workspace](examples/workspace/).
 All six entry files pass `check` with just `--root`. Paths in tool arguments
 and includes are relative to that workspace. To test the examples offline,
 run `cargo test --locked --offline -p postman-flow-mcp --test examples`.
@@ -288,7 +296,7 @@ and one exact ASCII host or IP. Omitted or empty `ports` uses the scheme default
 A SQLite profile requires `path`. A MySQL profile requires a MySQL connection URL supplied by `url_env` or `url`. Both accept `sensitive` (default false) and `write_policy`. All four write switches default to false and the table list defaults to empty. Enabling writes requires exact table names and the corresponding operation. An overwriting upsert requires insert, update and upsert permission. Grant the database login only the privileges needed by its flows.
 
 ```sh
-cargo run --locked -p postman-flow-mcp -- \
+postman-g mcp \
   --root ./flows --max-steps 100 --domains http,sql \
   --policy /etc/postman-flow/host.yaml
 ```

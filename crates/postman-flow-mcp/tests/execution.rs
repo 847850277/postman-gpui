@@ -166,7 +166,7 @@ async fn disabled_gate_precedes_source_io_and_policy_is_host_only() {
 }
 
 #[tokio::test]
-async fn cli_and_mcp_bind_the_same_inputs_without_coercing_json_strings() {
+async fn mcp_preserves_json_input_types_and_rejects_undeclared_names() {
     let dir = tempfile::tempdir().unwrap();
     let server = FlowMcpServer::new(dir.path(), None).unwrap();
     let doc = json!({
@@ -181,19 +181,6 @@ async fn cli_and_mcp_bind_the_same_inputs_without_coercing_json_strings() {
             ]
         }
     });
-    let cli = postman_cli::run_flow(
-        Script::default(),
-        Path::new("test.flow.yml"),
-        &doc.to_string(),
-        &std::collections::BTreeMap::from([
-            ("code".into(), r#""123""#.into()),
-            ("quantity".into(), "42".into()),
-            ("other_flow".into(), "1".into()),
-        ]),
-        Default::default(),
-    )
-    .await
-    .unwrap();
     let run = server
         .run_with_transport(
             args(json!({"document":doc,"inputs":{"code":"123","quantity":42}})),
@@ -201,8 +188,6 @@ async fn cli_and_mcp_bind_the_same_inputs_without_coercing_json_strings() {
         )
         .await
         .unwrap();
-    assert!(cli.success);
-    assert_eq!(run.outputs, cli.outputs);
     assert_eq!(run.outputs["code"], "123");
     assert_eq!(run.outputs["quantity"], 42);
     // The CLI accepts inputs for other files in a suite. MCP runs one document.

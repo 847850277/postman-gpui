@@ -1,5 +1,4 @@
-//! Static file composition only. The result is ordinary v1/v2 YAML consumed by
-//! the existing parser/compiler; execution never knows about imports.
+//! Classify suite files and resolve static Flow imports before compilation.
 mod merge;
 mod prefix;
 mod reader;
@@ -11,9 +10,42 @@ use common_flow::field_path;
 pub use reader::FileLoader;
 use serde::Serialize;
 use serde_json::Value;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const LIMIT: usize = multi::yaml::LIMIT;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FileKind {
+    Http,
+    Flow,
+}
+
+/// File discovery and path errors share this list.
+const SUPPORTED_SUFFIXES: [(&str, FileKind); 5] = [
+    (".http", FileKind::Http),
+    (".http.yml", FileKind::Flow),
+    (".http.yaml", FileKind::Flow),
+    (".flow.yml", FileKind::Flow),
+    (".flow.yaml", FileKind::Flow),
+];
+
+/// Format the supported suffixes for a path error.
+pub fn supported_suffix_list() -> String {
+    let suffixes = SUPPORTED_SUFFIXES.map(|(suffix, _)| suffix);
+    let (last, rest) = suffixes
+        .split_last()
+        .expect("at least one suffix is supported");
+    format!("{} or {last}", rest.join(", "))
+}
+
+/// Identify plain HTTP requests and YAML flows by file name without reading the file.
+pub fn classify_file(path: &Path) -> Option<FileKind> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    SUPPORTED_SUFFIXES
+        .iter()
+        .find(|(suffix, _)| name.ends_with(suffix))
+        .map(|(_, kind)| *kind)
+}
 
 /// Expanded source plus a small, source-only diagnostic map (never runtime values).
 pub struct MergedDocument {

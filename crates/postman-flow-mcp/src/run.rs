@@ -67,7 +67,7 @@ impl FlowMcpServer {
             redacted_outputs: vec![],
             diagnostics: vec![],
         };
-        let mut stream = postman_cli::start_compiled_flow(transport, compiled, args.inputs, session)
+        let mut stream = multi::start_compiled_flow(transport, compiled, args.inputs, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles (check host connections in --datasources or --policy)")?;
         let until = tokio::time::sleep_until(deadline);
         tokio::pin!(until);

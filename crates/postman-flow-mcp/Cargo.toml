@@ -19,7 +19,6 @@ http-client = ["dep:postman-request"]
 [dependencies]
 futures = "0.3"
 futures-timer = "3"
-postman-cli = { path = "../postman-cli", default-features = false }
 postman-http = { path = "../postman-http" }
 postman-request = { path = "../postman-request", optional = true }
 postman-flow = { path = "../postman-flow", features = ["schemars"] }

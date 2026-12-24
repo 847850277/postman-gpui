@@ -1,4 +1,5 @@
 //! MCP interface to the postman-g Flow compiler and runner.
+mod cli;
 mod policy;
 mod run;
 mod transport;
@@ -6,9 +7,10 @@ mod types;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
+pub use cli::run_cli;
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::{
-    files::FileLoader,
+    files::{classify_file, FileKind, FileLoader},
     multi::{self, CompileOptions, CompiledFlow, DomainSet, FlowDiagnostic, FlowProblem},
 };
 pub use run::{RunFlowOutput, RunStep};
@@ -139,8 +141,7 @@ impl FlowMcpServer {
     fn source(&self, source: FlowSource) -> Result<(String, String), String> {
         match (source.path, source.document, source.yaml) {
             (Some(path), None, None) => {
-                if postman_cli::classify_file(Path::new(&path)) != Some(postman_cli::FileKind::Flow)
-                {
+                if classify_file(Path::new(&path)) != Some(FileKind::Flow) {
                     return Err(
                         "path must end in .http.yml, .http.yaml, .flow.yml or .flow.yaml".into(),
                     );
@@ -165,7 +166,7 @@ impl FlowMcpServer {
             .loader
             .merge(source, name)
             .map_err(|p| p.diagnostics())?;
-        postman_cli::compile_flow(&merged.yaml, options).map_err(|p| merged.diagnostics(&p))
+        multi::compile_flow(&merged.yaml, options).map_err(|p| merged.diagnostics(&p))
     }
 }
 

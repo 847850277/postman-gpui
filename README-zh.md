@@ -20,7 +20,7 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
 - **Git 原生的 HTTP + SQL E2E 测试** — 用 [Flow DSL](crates/postman-flow/README.md) 串联 HTTP 请求与 SQL 断言。
   在 PR 中直接审阅纯文本 `.http` 请求和 `.flow.yaml` 流程，
   用无头 CLI `postman-g` 在 CI 中跑回归测试。
-- **为 AI 协作而设计** — `postman-flow-mcp` 提供 `schema`、`check`、`run` 三个工具，
+- **为 AI 协作而设计** — `postman-g mcp` 提供 `schema`、`check`、`run` 三个工具，
   供 AI 查询[统一的 JSON Schema](crates/postman-flow/flow-v1.schema.json)、校验和执行 E2E 流程。
   HTTP 默认可执行，SQL 通过 `--datasources` 配置连接后即可执行。
   用 `--policy` 限制访问范围，或用 `--disable-run` 关闭执行。
@@ -58,6 +58,28 @@ flow:
 ```sh
 postman-g check checkout.flow.yaml
 ```
+
+## 接入 MCP 客户端
+
+macOS 和 Linux 可用以下命令安装，Windows 请[下载 CLI 压缩包](docs/installation.md#download-prebuilt-binary)。
+预编译的 CLI 已包含 stdio 服务。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+确认客户端能在 `PATH` 中找到 `postman-g`，进入 Flow 所在目录，按客户端选择一条命令。
+
+```sh
+codex mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+```sh
+claude mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+其他客户端可参考 [JSON 配置和服务参数](crates/postman-flow-mcp/README.md#connect-an-mcp-client)。
+原有的独立 `postman-flow-mcp` 配置仍然可用。
 
 ---
 

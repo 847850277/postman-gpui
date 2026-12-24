@@ -23,16 +23,21 @@ name = "loop_report_cli"
 required-features = ["http-client"]
 
 [[test]]
+name = "mcp_cli"
+required-features = ["http-client"]
+
+[[test]]
 name = "multi_domain_cli"
 required-features = ["http-client"]
 
 [features]
 default = ["http-client"]
-http-client = ["dep:postman-request"]
+http-client = ["dep:postman-request", "dep:postman-flow-mcp"]
 
 [dependencies]
 futures = "0.3"
 postman-flow = { path = "../postman-flow" }
+postman-flow-mcp = { path = "../postman-flow-mcp", optional = true }
 postman-http = { path = "../postman-http" }
 postman-request = { path = "../postman-request", optional = true }
 serde = { version = "1", features = ["derive"] }

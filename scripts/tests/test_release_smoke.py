@@ -226,6 +226,49 @@ class ArchiveTests(unittest.TestCase):
         self.assertNotIn("build", report)
 
 
+class McpTests(unittest.TestCase):
+    def test_requires_mcp_help_before_startup(self):
+        for code, text in [(0, "Usage: postman-g check"), (1, "Usage: postman-g mcp [FLAGS]")]:
+            with self.subTest(code=code), mock.patch.object(smoke.subprocess, "Popen") as start:
+                with mock.patch.object(smoke.subprocess, "run", return_value=subprocess.CompletedProcess([], code, text)):
+                    with self.assertRaisesRegex(smoke.SmokeError, "--help"):
+                        smoke.check_mcp(Path("cli"), Path("root"))
+                start.assert_not_called()
+
+    def exchange(self, names, *, prefix="", exit_code=0, cursor=None):
+        init = {"jsonrpc": "2.0", "id": 1, "result": {"capabilities": {"tools": {}}}}
+        listing = {"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": name} for name in names]}}
+        if cursor:
+            listing["result"]["nextCursor"] = cursor
+        help_result = subprocess.CompletedProcess([], 0, "Usage: postman-g mcp [FLAGS]")
+        with mock.patch.object(smoke.subprocess, "run", return_value=help_result) as run, \
+                mock.patch.object(smoke.subprocess, "Popen") as start:
+            child = start.return_value.__enter__.return_value
+            child.stdout = io.StringIO(prefix + json.dumps(init) + "\n" + json.dumps(listing) + "\n")
+            child.wait.return_value = exit_code
+            tools = smoke.check_mcp(Path("cli"), Path("root"))
+            self.assertEqual(run.call_args.args[0], ["cli", "mcp", "--help"])
+            self.assertEqual(start.call_args.args[0], ["cli", "mcp", "--root", "root"])
+            frames = [json.loads(call.args[0]) for call in child.stdin.write.call_args_list]
+            self.assertEqual([frame["method"] for frame in frames],
+                             ["initialize", "notifications/initialized", "tools/list"])
+            return tools
+
+    def test_discovers_only_the_three_tools_without_calling_them(self):
+        self.assertEqual(self.exchange(["schema", "check", "run"]), ["check", "run", "schema"])
+        with self.assertRaises(smoke.SmokeError):
+            self.exchange(["schema", "check", "run"], cursor="more")
+        for names in (["schema", "check"], ["schema", "check", "run", "extra"], ["check", "run", "run"]):
+            with self.subTest(names=names), self.assertRaises(smoke.SmokeError):
+                self.exchange(names)
+
+    def test_rejects_non_protocol_stdout_and_failed_shutdown(self):
+        with self.assertRaisesRegex(smoke.SmokeError, "initialize"):
+            self.exchange(["schema", "check", "run"], prefix="log message\n")
+        with self.assertRaisesRegex(smoke.SmokeError, "shut down"):
+            self.exchange(["schema", "check", "run"], exit_code=1)
+
+
 class RunnerTests(unittest.TestCase):
     def test_child_environment_removes_only_http_proxy_variables(self):
         settings = {key: "http://127.0.0.1:1" for key in
@@ -351,6 +394,7 @@ class RealCliProxyTests(unittest.TestCase):
             report = json.loads(output.read_text())
             self.assertTrue(report["success"])
             self.assertEqual(report["body_cases"], 35)
+            self.assertEqual(report["mcp_tools"], ["check", "run", "schema"])
             self.assertEqual(len(report["flows"]), 3)
             self.assertTrue(all(flow["check_no_requests"] for flow in report["flows"]))
             self.assertEqual(len(report["requests"]), 40)

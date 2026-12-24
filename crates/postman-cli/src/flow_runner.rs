@@ -5,8 +5,10 @@ use std::{
 
 use futures::StreamExt;
 use postman_flow::{
-    execute_flow, kernel,
-    multi::{self, CompileOptions, CompiledFlow, FlowProblem, MultiEvent, MultiRun, MultiSession},
+    execute_flow,
+    multi::{
+        compile_flow, start_compiled_flow, CompileOptions, CompiledFlow, MultiEvent, MultiSession,
+    },
     FlowInputs, FlowPlan, FlowSessionEnvironment,
 };
 use postman_http::{request::RequestOptions, HttpTransport};
@@ -70,11 +72,6 @@ pub fn prepare_flow(
     compile_flow(source, options).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Compile merged YAML, leaving source locations available for the caller's diagnostics.
-pub fn compile_flow(source: &str, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
-    multi::parse_document(source)?.compile(options)
-}
-
 pub async fn run_compiled_flow<T: HttpTransport>(
     transport: T,
     plan: CompiledFlow,
@@ -94,28 +91,6 @@ pub async fn run_compiled_flow<T: HttpTransport>(
         }
     }
     Ok(report.finish())
-}
-
-/// Start the same run for CLI reports and clients that consume events directly.
-/// A CLI suite can share inputs across files, so bind only declared names.
-pub fn start_compiled_flow<'a, T: HttpTransport + 'a>(
-    transport: T,
-    plan: CompiledFlow,
-    inputs: impl IntoIterator<Item = (String, Value)>,
-    mut session: MultiSession,
-) -> Result<MultiRun<'a>, String> {
-    for (name, raw) in inputs {
-        if !plan.declares_input(&name) {
-            continue;
-        }
-        let value = if plan.schema_version() == 1 {
-            kernel::FlowValue::from_legacy_json(raw)
-        } else {
-            multi::input_value(raw)?
-        };
-        session.inputs.insert(name, value);
-    }
-    multi::execute_document(plan, transport, session)
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(

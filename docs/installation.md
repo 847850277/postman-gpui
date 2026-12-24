@@ -73,7 +73,8 @@ sudo apt install build-essential clang cmake libasound2-dev libfontconfig1-dev \
 ## Postman CLI (`postman-g`)
 
 Use [postman-g](../crates/postman-cli/README.md) to check and run `.http` requests and YAML
-workflows without a desktop session.
+workflows or [connect an MCP client](#connect-an-mcp-client) without a desktop session.
+All three prebuilt CLI archives include the Flow MCP server.
 
 ### One-line installer (macOS & Linux)
 
@@ -122,6 +123,38 @@ cargo install --path crates/postman-cli --bin postman-g --locked
 | Windows x86_64 | `postman-g-windows-x86_64.zip` |
 
 Verify the archive, extract it and put `postman-g` or `postman-g.exe` on your `PATH`.
+
+### Connect an MCP client
+
+Check that `postman-g --help` lists `mcp` and the client can find `postman-g` on its
+`PATH`. If you have an older CLI, upgrade to a release that includes `mcp`. Choose one
+command and replace `<DIR>` with the absolute path to your Flow directory. Quote paths
+containing spaces.
+
+```sh
+codex mcp add postman-flow -- postman-g mcp --root <DIR>
+```
+
+```sh
+claude mcp add postman-flow -- postman-g mcp --root <DIR>
+```
+
+For clients that read JSON, use the same directory in `args`.
+
+```json
+{
+  "mcpServers": {
+    "postman-flow": {
+      "command": "postman-g",
+      "args": ["mcp", "--root", "<DIR>"]
+    }
+  }
+}
+```
+
+The client starts the stdio server. HTTP execution is enabled by default.
+Append `--disable-run` for authoring only. The standalone `postman-flow-mcp` binary
+remains compatible and accepts the same [server options](../crates/postman-flow-mcp/README.md#host-configuration).
 
 ## Verify a download
 
