@@ -36,8 +36,9 @@ corpus count and the final run count in the target job.
 
 The [workflow](../.github/workflows/fuzz.yml) also supports an opt-in nightly
 run. Set the repository Actions variable `FUZZ_NIGHTLY` to `true` for the full
-matrix at 03:17 UTC daily with the default budget. Unset it to skip scheduled
-jobs. Pull requests, pushes and releases never trigger or depend on fuzzing.
+matrix at 01:00 UTC (09:00 UTC+8) daily with the default budget. Unset it to
+skip scheduled jobs. Pull requests, pushes and releases never trigger or depend
+on fuzzing.
 
 Each Ubuntu job builds one target in `fuzz/` using `nightly-2026-10-01` and
 `cargo-fuzz` 0.13.2. The 60-minute job limit includes installation and build.
