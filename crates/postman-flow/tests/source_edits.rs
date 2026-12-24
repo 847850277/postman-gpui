@@ -114,3 +114,54 @@ fn include_named_binding_is_ordinary_data() {
     .unwrap();
     assert_eq!(edited, source.replace("42", "43"));
 }
+
+#[test]
+fn comments_are_recognized_between_tokens_for_all_yaml_line_breaks() {
+    for eol in ["\n", "\r\n", "\r", "\u{85}", "\u{2028}", "\u{2029}"] {
+        let source = "flow:\n  inputs:\n    - name: n\n      default:\n        n: 1 # preserve\n        k: 2\n  steps: [{id: check}]\n".replace('\n', eol);
+        let error = edit_source(
+            &source,
+            "flow.inputs[0].default",
+            Replace(&json!({"n":2,"k":2})),
+        )
+        .unwrap_err();
+        assert!(error.contains("comment"), "{eol:?}: {error}");
+        let field = edit_source(&source, "flow.inputs[0].default.n", Replace(&json!(3))).unwrap();
+        assert_eq!(field, source.replace("1 # preserve", "3 # preserve"));
+    }
+}
+
+#[test]
+fn hashes_in_scalar_tokens_are_not_comments() {
+    for url in [
+        "https://example.invalid/#section",
+        "\"https://example.invalid/#section\"",
+        "'a # b'",
+    ] {
+        let source =
+            format!("flow:\n  steps:\n    - id: first\n      url: {url}\n    - id: kept\n");
+        assert_eq!(
+            edit_source(&source, "flow.steps[0]", RemoveStep).unwrap(),
+            "flow:\n  steps:\n    - id: kept\n"
+        );
+    }
+    let mapping = "flow:\n  name: test\n  params:\n    '#key': '#value'\n    other: 2\n";
+    assert!(edit_source(mapping, "flow.params", Replace(&json!({"a":"b"}))).is_ok());
+}
+
+#[test]
+fn json_offsets_preserve_escaped_unicode_strings_and_decode_keys() {
+    let text = r#"{"flow":{"name":"\ud83d\ude00","steps":[{"\u0069d":"first","n":-2.1e+3,"data":"\"\\\u1234"},{"id":"last"}]}}"#;
+    let changed = edit_source(text, "flow.steps[0].id", Replace(&json!("next"))).unwrap();
+    assert_eq!(changed, text.replace("first", "next"));
+    let added = edit_source(text, "flow.steps[1]", InsertStep(&json!({"id":"inserted"}))).unwrap();
+    assert_eq!(
+        edit_source(&added, "flow.steps[1]", RemoveStep).unwrap(),
+        text
+    );
+    let escaped_key = r#"{"flow":{"params":{"\ud83d\ude00":42}}}"#;
+    assert_eq!(
+        edit_source(escaped_key, "flow.params.😀", Replace(&json!(7))).unwrap(),
+        escaped_key.replace("42", "7")
+    );
+}

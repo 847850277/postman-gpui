@@ -14,6 +14,10 @@ pub fn read(source: &str) -> Result<Value, FlowProblem> {
     read_fragment(source, 2)
 }
 
+fn is_json(source: &str) -> bool {
+    serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok()
+}
+
 pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowProblem> {
     let at = Location::at("$");
     if source.len() > LIMIT {
@@ -27,7 +31,7 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
     }
     // JSON is also a supported document format. In particular, JSON surrogate
     // pairs must be decoded by serde_json, rather than libyaml's string reader.
-    if serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok() {
+    if is_json(source) {
         return read_json(source, version);
     }
     // Value's mapping visitor rejects duplicates before a map can overwrite them.

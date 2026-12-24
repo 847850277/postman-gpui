@@ -254,3 +254,146 @@ fn incomplete_import_or_changed_destination_blocks_apply() {
     );
     host.finish();
 }
+
+#[test]
+fn file_aliases_block_preview_and_rechecked_apply() {
+    let (root, mut host) = setup();
+    let target = root.path().join("steps.yml");
+    let alias = root.path().join("second.yml");
+    let entry = ENTRY.replace(
+        "include: steps.yml\n      prefix:",
+        "include: second.yml\n      prefix:",
+    );
+    fs::write(root.path().join("entry.flow.yml"), &entry).unwrap();
+    fs::write(&alias, STEPS).unwrap();
+    let args = patch(&read(&mut host));
+    // Independent files with equal content are distinct. Change only identity.
+    let preview = metadata(&mut host, "patch_flow", args.clone());
+    fs::remove_file(&alias).unwrap();
+    fs::hard_link(&target, &alias).unwrap();
+    denied(&mut host, "patch_flow", args.clone());
+    denied(&mut host, "patch_flow", approved(args, &preview));
+    assert_eq!(fs::read_to_string(&target).unwrap(), STEPS);
+    assert_eq!(fs::read_to_string(&alias).unwrap(), STEPS);
+    if root.path().join("STEPS.yml").exists() {
+        fs::write(
+            root.path().join("entry.flow.yml"),
+            entry.replace("second.yml", "STEPS.yml"),
+        )
+        .unwrap();
+        let info = read(&mut host);
+        assert_eq!(info["valid"], true);
+        denied(&mut host, "patch_flow", patch(&info));
+    }
+    host.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_fragment_preserves_its_access_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, mut host) = setup();
+    let file = root.path().join("steps.yml");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    let args = patch(&read(&mut host));
+    let preview = metadata(&mut host, "patch_flow", args.clone());
+    metadata(&mut host, "patch_flow", approved(args, &preview));
+    assert_eq!(
+        fs::metadata(file).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    host.finish();
+}
+
+#[test]
+fn nested_fragment_preview_reports_each_distinct_outer_use() {
+    let (root, mut host) = setup();
+    fs::write(
+        root.path().join("entry.flow.yml"),
+        ENTRY.replace("steps.yml", "wrapper.yml"),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("wrapper.yml"),
+        "flow: {steps: [{include: middle.yml, prefix: inner}]}",
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("middle.yml"),
+        "flow: {steps: [{include: steps.yml}]}",
+    )
+    .unwrap();
+    let info = read(&mut host);
+    assert_eq!(info["valid"], true, "{info}");
+    let args = patch(&info);
+    let preview = metadata(&mut host, "patch_flow", args.clone());
+    let uses = preview["affected_uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 2);
+    assert_ne!(uses[0], uses[1]);
+    for (i, site) in uses.iter().enumerate() {
+        assert_eq!(site["location"]["file"], "middle.yml");
+        let chain = site["ancestors"].as_array().unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0]["location"]["file"], "entry.flow.yml");
+        assert_eq!(chain[0]["location"]["field"], format!("flow.steps[{i}]"));
+        assert_eq!(chain[1]["prefix"], "inner");
+        assert_eq!(chain[1]["location"]["file"], "wrapper.yml");
+    }
+    assert!(uses[0]["ancestors"][0]["prefix"].is_null());
+    assert_eq!(uses[1]["ancestors"][0]["prefix"], "again");
+    let result = metadata(&mut host, "patch_flow", approved(args, &preview));
+    assert_eq!(result["affected_uses"], preview["affected_uses"]);
+    assert_eq!(result["revision"], read(&mut host)["revision"]);
+    host.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn publishing_respects_a_workspace_lock_held_by_another_process() {
+    let (root, mut host) = setup();
+    let args = patch(&read(&mut host));
+    let lock = fs::File::open(root.path()).unwrap();
+    lock.lock().unwrap();
+    // Preview remains read-only while the parent process owns the lock.
+    let preview = metadata(&mut host, "patch_flow", args.clone());
+    let apply = approved(args, &preview);
+    denied(&mut host, "patch_flow", apply.clone());
+    check_files(&root, COMMON, STEPS);
+    drop(lock);
+    metadata(&mut host, "patch_flow", apply);
+    host.finish();
+}
+
+#[test]
+fn independent_mcp_processes_cannot_both_publish_from_one_revision() {
+    let (root, mut first) = setup();
+    let mut second = Host::start(&mut command(root.path()));
+    let first_args = patch(&read(&mut first));
+    let mut second_args = first_args.clone();
+    second_args["operations"][0]["value"] = json!(202);
+    let a = metadata(&mut first, "patch_flow", first_args.clone());
+    let b = metadata(&mut second, "patch_flow", second_args.clone());
+    let barrier = std::sync::Barrier::new(2);
+    let apply = |host: &mut Host, args: Value| {
+        barrier.wait();
+        host.call("tools/call", json!({"name":"patch_flow","arguments":args}))
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| apply(&mut first, approved(first_args, &a)));
+        let b = scope.spawn(|| apply(&mut second, approved(second_args, &b)));
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_ne!(left["isError"], right["isError"], "{left} {right}");
+    let saved = if left["isError"] == false {
+        left
+    } else {
+        right
+    };
+    assert_eq!(saved["structuredContent"]["applied"], true);
+    assert_eq!(
+        saved["structuredContent"]["revision"],
+        read(&mut first)["revision"]
+    );
+    first.finish();
+    second.finish();
+}

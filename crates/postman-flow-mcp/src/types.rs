@@ -345,6 +345,15 @@ pub struct PatchChange {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
+pub struct PatchUse {
+    #[serde(flatten)]
+    pub site: FlowInclude,
+    /// Outer include sites from the owning entry down to the immediate parent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<FlowInclude>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct PatchFlowOutput {
     pub applied: bool,
     pub path: String,
@@ -357,5 +366,5 @@ pub struct PatchFlowOutput {
     /// Source coordinates only. No old or new values.
     pub changes: Vec<PatchChange>,
     /// Each occurrence of the selected fragment within this entry.
-    pub affected_uses: Vec<FlowInclude>,
+    pub affected_uses: Vec<PatchUse>,
 }

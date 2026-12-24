@@ -47,11 +47,7 @@ pub fn edit_source(source: &str, field: &str, edit: SourceEdit<'_>) -> Result<St
             }
             let (node, slot) = root.find(&mut expected, field)?;
             let range = node.span();
-            let raw = source.get(range.clone()).ok_or(UNSUPPORTED)?;
-            if raw.is_empty()
-                || node.has_block_scalar()
-                || (raw.contains('\n') && raw.contains('#'))
-            {
+            if range.is_empty() || node.contains_comments_or_block_scalars(source)? {
                 return Err(
                     "cannot replace an implicit value, block scalar or commented subtree".into(),
                 );
@@ -169,8 +165,26 @@ impl<'a> Node<'a> {
         self.first().start..end
     }
 
-    fn has_block_scalar(self) -> bool {
-        self.0.iter().any(|e| matches!(e.kind, Kind::BlockScalar))
+    // Scalar byte ranges include literal hashes. Only the spaces between
+    // tokens can contain comments, independent of the YAML line separator.
+    fn contains_comments_or_block_scalars(self, source: &str) -> Result<bool, String> {
+        let range = self.span();
+        let mut cursor = range.start;
+        for event in self.0 {
+            if event.start >= range.end {
+                break;
+            }
+            if matches!(event.kind, Kind::BlockScalar)
+                || source
+                    .get(cursor..event.start)
+                    .ok_or(UNSUPPORTED)?
+                    .contains('#')
+            {
+                return Ok(true);
+            }
+            cursor = event.end;
+        }
+        Ok(false)
     }
 
     fn children(self) -> Result<Vec<Self>, String> {
@@ -252,8 +266,7 @@ type Splice = (Range<usize>, String);
 
 fn removable(source: &str, item: Node<'_>) -> Result<Range<usize>, String> {
     let range = item.span();
-    let raw = source.get(range.clone()).ok_or(UNSUPPORTED)?;
-    if item.has_block_scalar() || (raw.contains('\n') && raw.contains('#')) {
+    if item.contains_comments_or_block_scalars(source)? {
         return Err("cannot remove a step containing comments or block scalars".into());
     }
     Ok(range)

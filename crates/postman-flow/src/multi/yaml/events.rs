@@ -3,6 +3,8 @@
 use libyaml_rs as sys;
 use std::{ffi::CStr, mem::MaybeUninit, ptr};
 
+const MAX_EVENTS: usize = 131_072;
+
 struct Parser(*mut sys::yaml_parser_t);
 impl Drop for Parser {
     fn drop(&mut self) {
@@ -32,9 +34,49 @@ pub(super) fn validate_tags(source: &str) -> Result<(), String> {
 /// Record byte marks using the same scanner that decodes the DSL. Do not
 /// infer boundaries from indentation or scalar text (which can be repeated).
 pub(crate) fn positions(source: &str) -> Result<Vec<Event>, String> {
+    if super::is_json(source) {
+        return json_positions(source);
+    }
     let mut events = Vec::new();
     scan(source, Some(&mut events))?;
     Ok(events)
+}
+
+/// The complete document has already passed the JSON decoder. Let serde_json
+/// consume individual scalars too, so surrogate pairs and escaped quotes stay
+/// in their original byte spans while mapping keys use decoded strings.
+fn json_positions(source: &str) -> Result<Vec<Event>, String> {
+    use serde_json::{value::RawValue, Deserializer};
+    let mut out = Vec::new();
+    let mut end = 0;
+    while let Some(&byte) = source.as_bytes().get(end) {
+        let start = end;
+        end += 1;
+        let kind = match byte {
+            b':' | b',' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            b'{' => Kind::Map,
+            b'[' => Kind::List { inline: true },
+            b'}' | b']' => Kind::End,
+            _ => {
+                let mut scalar = Deserializer::from_str(&source[start..]).into_iter::<&RawValue>();
+                let raw = scalar
+                    .next()
+                    .and_then(Result::ok)
+                    .ok_or("invalid JSON scalar")?;
+                end = start + raw.get().len();
+                Kind::Scalar(if byte == b'"' {
+                    serde_json::from_str(raw.get()).map_err(|_| "invalid JSON string")?
+                } else {
+                    String::new()
+                })
+            }
+        };
+        if out.len() >= MAX_EVENTS {
+            return Err("too many JSON events to patch".into());
+        }
+        out.push(Event { kind, start, end });
+    }
+    Ok(out)
 }
 
 fn scan(source: &str, mut events: Option<&mut Vec<Event>>) -> Result<(), String> {
@@ -97,7 +139,7 @@ unsafe fn record(
     out: &mut Vec<Event>,
 ) -> Result<(), String> {
     let unsupported = "edit a plain YAML source without aliases, anchors or explicit tags";
-    if tagged || out.len() >= 131_072 {
+    if tagged || out.len() >= MAX_EVENTS {
         return Err(if tagged {
             unsupported
         } else {

@@ -23,6 +23,8 @@ const PATH_BUDGET: usize = 16 * 1024 * 1024;
 /// One occurrence in the original source, in depth-first expansion order.
 /// The same file may have several uses with different prefixes.
 pub struct IncludeSite {
+    /// Index of the containing include occurrence, or None for an entry import.
+    pub parent: Option<usize>,
     pub file: Arc<str>,
     pub field: String,
     pub path: String,

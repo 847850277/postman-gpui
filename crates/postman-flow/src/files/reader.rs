@@ -99,6 +99,31 @@ impl FileLoader {
         self.read_limited(name, &mut ReadBudget::new(super::LIMIT + 1))
     }
 
+    /// A path-keyed edit cannot safely model two names for one physical file.
+    /// Keep the handles open for the comparison and use the normal workspace
+    /// resolver, including its no-symlink and host-file checks.
+    pub fn check_distinct_sources(&self, files: &BTreeMap<String, String>) -> Result<(), String> {
+        let Source::Workspace(root) = &self.0 else {
+            return Ok(());
+        };
+        let mut seen = std::collections::HashSet::new();
+        for name in files.keys() {
+            if self.is_excluded(name) {
+                return Err("file is unavailable".into());
+            }
+            let (file, _) = root.open(relative(name)?)?;
+            let handle =
+                same_file::Handle::from_file(file).map_err(|_| "cannot identify flow file")?;
+            if !seen.insert(handle) {
+                return Err(
+                    "ambiguous source aliases, use one path per physical file and reread the entry"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn read_limited(
         &self,
         name: &str,
@@ -155,7 +180,7 @@ impl Workspace {
         })
     }
 
-    fn read(&self, path: &Path, budget: &mut ReadBudget) -> Result<String, String> {
+    fn open(&self, path: &Path) -> Result<(File, u64), String> {
         #[cfg(unix)]
         let file = {
             use rustix::fs::{openat, Mode, OFlags};
@@ -218,7 +243,12 @@ impl Workspace {
                 return Err("file is unavailable".into());
             }
         }
-        let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+        Ok((file, metadata.len()))
+    }
+
+    fn read(&self, path: &Path, budget: &mut ReadBudget) -> Result<String, String> {
+        let (file, length) = self.open(path)?;
+        let size = usize::try_from(length).unwrap_or(usize::MAX);
         check_size(size)?;
         budget.check(size)?;
         let mut bytes = Vec::new();

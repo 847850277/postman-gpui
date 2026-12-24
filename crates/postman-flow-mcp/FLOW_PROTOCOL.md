@@ -88,7 +88,8 @@ validation preview. Saving it via `create_flow` would flatten the includes.
    ```
 
 3. Confirm `applied` is false. Check the changes and every affected include
-   site and prefix in this entry. On approval, resend the same request with
+   site and prefix in this entry. Read nested uses' `ancestors` in order
+   from the entry down to the parent. On approval, resend the same request with
    `apply` true and its `preview_revision`. Keep the new revisions only after
    `applied` is true. To add or remove a step, use `insert_step` with a
    `step` object or `remove_step`, both with a field like `flow.steps[1]`.
@@ -134,8 +135,10 @@ exactly once. Set that field to the following object.
   and follow the diagnostic file and field. A malformed fragment can
   have its own line and column. Missing imports point to the include site.
   Treat an incomplete graph as unsuitable for editing.
-- **Patch rejected.** Reread the entry and selected source on a stale
-  revision, then preview again. For a missing or unsupported target,
+- **Patch rejected.** If a revision is stale or the workspace is busy,
+  reread the entry and selected source, then preview again. If multiple
+  paths refer to one physical file, use a single path before retrying.
+  For a missing or unsupported target,
   inspect the source coordinates or stop for manual editing. Never fall
   back to overwriting with `create_flow`. It saves flattened YAML.
 - **Execution failure.** Check `diagnostics` even after `on_error: continue`.
@@ -177,6 +180,9 @@ Seeing `run_flow` in the tool list grants no permission. Require
 Use workspace-relative paths with a suffix from `file_suffixes`. Overwrite
 only with explicit approval. Preserve existing includes by editing their
 source files. A flattened save can discard the original file structure.
+MCP writers coordinate through a workspace lock. External editors that
+ignore it can still change a file between the final check and replacement.
+Avoid simultaneous edits and reread the entry if a conflict is suspected.
 Never automatically retry a potentially side-effecting run. Even a timed-out
 run may have sent requests or committed writes.
 

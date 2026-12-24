@@ -2,7 +2,9 @@
 //! rebuilds the same candidate from a fresh, complete workspace snapshot.
 use super::*;
 use discovery::{include_site, public, revision, source_revision, READ_BYTES};
-use postman_flow::files::{edit_source, FileLoader, ReadBudget, SourceEdit, SourceSnapshot};
+use postman_flow::files::{
+    edit_source, FileLoader, IncludeSite, ReadBudget, SourceEdit, SourceSnapshot,
+};
 
 const STALE: &str = "stale or incomplete source graph, reread with read_flow and preview again";
 const PREVIEW: &str = "preview this patch first, then supply its preview_revision with apply=true";
@@ -40,12 +42,11 @@ pub(super) fn run(
         );
     }
 
-    let affected_uses = snapshot
-        .includes
-        .iter()
-        .filter(|site| site.path == args.source_path)
-        .map(|site| include_site(server, site).ok_or("cannot preview a protected include site"))
-        .collect::<Result<Vec<_>, _>>()?;
+    server
+        .workspace
+        .loader
+        .check_distinct_sources(&snapshot.files)?;
+    let affected_uses = affected_uses(server, &snapshot.includes, &args.source_path)?;
     let (edited, changes) = edit(server, source, &args.operations)?;
     if edited == *source {
         return Err("patch would leave the source unchanged".into());
@@ -76,6 +77,10 @@ pub(super) fn run(
             return Err(PREVIEW.into());
         }
         server.workspace.replace(&args.source_path, proposed, || {
+            server
+                .workspace
+                .loader
+                .check_distinct_sources(&candidate.files)?;
             // All imports are unchanged in the candidate. Compare their exact
             // bytes, then check the destination last, immediately before rename.
             // Do not expand or compile the graph inside the publication lock.
@@ -108,8 +113,34 @@ pub(super) fn run(
 }
 
 // Inserting a step may shift a later include's index, but never its identity.
-fn import(site: &postman_flow::files::IncludeSite) -> (&str, &str, Option<&str>) {
-    (&site.file, &site.path, site.prefix.as_deref())
+fn import(site: &IncludeSite) -> (Option<usize>, &str, &str, Option<&str>) {
+    (site.parent, &site.file, &site.path, site.prefix.as_deref())
+}
+
+fn affected_uses(
+    server: &FlowMcpServer,
+    sites: &[IncludeSite],
+    target: &str,
+) -> Result<Vec<PatchUse>, String> {
+    let visible = |site: &IncludeSite| {
+        include_site(server, site).ok_or("cannot preview a protected include site")
+    };
+    let mut uses = Vec::new();
+    for site in sites.iter().filter(|s| s.path == target) {
+        let mut ancestors = Vec::new();
+        let mut parent = site.parent;
+        while let Some(index) = parent {
+            let outer = &sites[index];
+            ancestors.push(visible(outer)?);
+            parent = outer.parent;
+        }
+        ancestors.reverse();
+        uses.push(PatchUse {
+            site: visible(site)?,
+            ancestors,
+        });
+    }
+    Ok(uses)
 }
 
 fn edit(

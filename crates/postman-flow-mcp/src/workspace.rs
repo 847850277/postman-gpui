@@ -131,6 +131,42 @@ impl Workspace {
         })
     }
 
+    // Hold a stable object across both verification and rename. Locking the
+    // destination itself would leave later writers locking a different inode.
+    fn lock_publication(&self) -> Result<fs::File, String> {
+        #[cfg(unix)]
+        let lock = {
+            use rustix::fs::{openat, Mode, OFlags};
+            // Open a fresh description so dropping this file releases the lock
+            // independently of our long-lived workspace descriptor.
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+            fs::File::from(
+                openat(&self.directory, ".", flags, Mode::empty())
+                    .map_err(|_| "cannot open workspace for locking")?,
+            )
+        };
+        #[cfg(not(unix))]
+        let lock = {
+            use sha2::{Digest, Sha256};
+            // Windows file locks need a regular file. Never unlink a lock
+            // file while another process might still have its handle open.
+            let key = Sha256::digest(self.root.to_string_lossy().to_lowercase().as_bytes());
+            let path = std::env::temp_dir().join(format!("postman-flow-mcp-{key:x}.lock"));
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|_| "cannot open workspace lock")?
+        };
+        lock.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => "workspace is busy, reread the source before retrying",
+            fs::TryLockError::Error(_) => "cannot lock workspace for publication",
+        })?;
+        Ok(lock)
+    }
+
     fn publish(
         &self,
         path: &Path,
@@ -143,6 +179,7 @@ impl Workspace {
             .publication
             .lock()
             .map_err(|_| "workspace writer unavailable")?;
+        let _writer = self.lock_publication()?;
         self.check_ancestors(path)?;
         let recheck = || {
             self.check_ancestors(path)?;

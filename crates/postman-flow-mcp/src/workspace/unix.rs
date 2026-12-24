@@ -45,13 +45,16 @@ pub(super) fn write(
     let create = mode != WriteMode::ReplaceExisting;
     let dir = directory(root, path.parent().expect("relative filename"), create)?;
     let name = path.file_name().expect("relative filename");
-    match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+    let permissions = match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {
             return Err("expected a regular flow file".into())
         }
         Err(e) if !create || e != Errno::NOENT => return Err("cannot inspect destination".into()),
-        _ => (),
-    }
+        Ok(stat) if mode == WriteMode::ReplaceExisting => {
+            Some(Mode::from_raw_mode(stat.st_mode & 0o777))
+        }
+        _ => None,
+    };
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let stage = format!(
@@ -70,8 +73,12 @@ pub(super) fn write(
     );
     let result = (|| -> Result<(), String> {
         file.write_all(yaml.as_bytes())
-            .and_then(|_| file.sync_all())
             .map_err(|_| "cannot save flow file")?;
+        if let Some(permissions) = permissions {
+            rustix::fs::fchmod(&file, permissions)
+                .map_err(|_| "cannot preserve flow file permissions")?;
+        }
+        file.sync_all().map_err(|_| "cannot save flow file")?;
         recheck()?;
         if overwrite {
             renameat(&dir, stage.as_str(), &dir, name)

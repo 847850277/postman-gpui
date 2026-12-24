@@ -63,6 +63,7 @@ pub(super) fn expand(
         trace,
         version,
         stack: vec![root.origin.file.clone()],
+        parent: None,
         loads: 1,
         scanning: true,
         remaining,
@@ -84,6 +85,7 @@ struct Merger<'a, 'budget> {
     trace: Option<&'a mut Trace<'budget>>,
     version: u64,
     stack: Vec<Arc<str>>,
+    parent: Option<usize>,
     loads: usize,
     scanning: bool,
     remaining: usize,
@@ -144,9 +146,12 @@ impl Merger<'_, '_> {
         self.loads += 1;
         // Only the discovery pass visits the original, unprefixed import
         // sites. Record uses even on cache hits, without re-reading the file.
+        let parent = self.parent;
         if self.scanning {
             if let Some(trace) = &mut self.trace {
+                self.parent = Some(trace.includes.len());
                 trace.includes.push(IncludeSite {
+                    parent,
                     file: spec.origin.file.clone(),
                     field: spec.origin.field.clone(),
                     path: path.clone(),
@@ -178,6 +183,7 @@ impl Merger<'_, '_> {
         let node = Node::build(tree, at, &mut self.remaining)?;
         let mut node = self.document(node)?;
         self.stack.pop();
+        self.parent = parent;
         if !self.scanning {
             if let Some(prefix) = prefix {
                 let mut visible = self.inputs.clone();
