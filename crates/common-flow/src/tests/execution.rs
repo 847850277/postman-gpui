@@ -220,6 +220,7 @@ async fn repeat_carry_success_limits_failure_condition_and_virtual_timeout() {
     }
     let (_, report) = run(&definition(vec![timeout]), environment()).await;
     assert_eq!(report.failures[0].code, "Timeout");
+    assert_eq!(report.failures[0].kind, StepErrorKind::Timeout);
     let pending = mock("pending", BTreeMap::new(), &[], |_| {
         Box::pin(futures::future::pending())
     });
@@ -230,6 +231,7 @@ async fn repeat_carry_success_limits_failure_condition_and_virtual_timeout() {
     .await;
     assert_eq!(report.outcome, RunOutcome::Failed);
     assert_eq!(report.failures[0].code, "Timeout");
+    assert_eq!(report.failures[0].kind, StepErrorKind::Timeout);
     assert_eq!(report.elapsed_ms, 100);
 }
 #[tokio::test]

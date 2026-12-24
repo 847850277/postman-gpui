@@ -566,13 +566,19 @@ struct Runner {
     redactor: Redactor,
 }
 struct ExecutionError {
-    error: Option<StepError>,
+    error: Option<Box<StepError>>,
     reason: LoopFinishReason,
 }
 impl ExecutionError {
     fn new(code: &str, message: &str, reason: LoopFinishReason) -> Self {
+        let kind = match code {
+            "Timeout" => StepErrorKind::Timeout,
+            "InvalidItems" => StepErrorKind::InvalidItems,
+            "UnavailableInput" => StepErrorKind::UnavailableInput,
+            _ => StepErrorKind::Failure,
+        };
         Self {
-            error: Some(StepError::new(code, message)),
+            error: Some(Box::new(StepError::new(code, message).with_kind(kind))),
             reason,
         }
     }
@@ -759,6 +765,8 @@ impl Runner {
         };
         let failure = IterationFailure {
             origin,
+            kind: error.kind,
+            assertion_index: error.assertion_index,
             iteration: self.path.clone(),
             failed_step: step.into(),
             code,
@@ -859,19 +867,21 @@ impl Runner {
         })
         .await;
         self.check_cancelled()?;
+        // A loop can propagate a child's failure without recording its own.
+        // Never replay the same step ID's failure from an earlier iteration.
+        let failure_start = self.failures.len();
         let result = if deadline.is_some_and(|d| self.context.clock.monotonic_ms() >= d) {
             Err(ExecutionError::timeout())
         } else {
             self.action(step, sensitive, deadline).await
         };
         if let Err(error) = &result {
-            if let Some(error) = &error.error {
+            if let Some(error) = error.error.as_deref() {
                 self.failure(FailureOrigin::Step, &step.id, error.clone(), sensitive);
             }
         }
         if result.is_err() {
-            if let Some(failure) = self
-                .failures
+            if let Some(failure) = self.failures[failure_start..]
                 .iter()
                 .rev()
                 .find(|f| f.failed_step == step.id)
@@ -905,20 +915,17 @@ impl Runner {
                     if executor.lazy_reads() {
                         break;
                     }
-                    let value =
-                        value
-                            .evaluate(&self.context)
-                            .map_err(|message| ExecutionError {
-                                error: Some(StepError::new(
-                                    "UnavailableInput",
-                                    crate::expression::at_expression(
-                                        &self.context,
-                                        &format!("reads.{name}"),
-                                        message,
-                                    ),
-                                )),
-                                reason: LoopFinishReason::StepFailed,
-                            })?;
+                    let value = value.evaluate(&self.context).map_err(|message| {
+                        ExecutionError::new(
+                            "UnavailableInput",
+                            &crate::expression::at_expression(
+                                &self.context,
+                                &format!("reads.{name}"),
+                                message,
+                            ),
+                            LoopFinishReason::StepFailed,
+                        )
+                    })?;
                     taint |= value.is_sensitive();
                     bindings.insert(name.clone(), value);
                 }
@@ -974,7 +981,8 @@ impl Runner {
                             Err(StepError::new(
                                 "Timeout",
                                 "step exceeded the repeat_until deadline",
-                            ))
+                            )
+                            .with_kind(StepErrorKind::Timeout))
                         }
                     }
                 } else {
@@ -1253,10 +1261,10 @@ impl Runner {
                 if self.context.legacy {
                     if let Err(error) = &mut result {
                         if error.reason != LoopFinishReason::MaxIterations {
-                            error.error = Some(StepError::new(
+                            error.error = Some(Box::new(StepError::new(
                                 "IterationFailed",
                                 "for_each iteration failed",
-                            ));
+                            )));
                         }
                     }
                 }
@@ -1351,10 +1359,10 @@ impl Runner {
                     if let Err(error) = body {
                         let mut error = error;
                         if self.context.legacy {
-                            error.error = Some(StepError::new(
+                            error.error = Some(Box::new(StepError::new(
                                 "IterationFailed",
                                 "repeat_until body failed",
-                            ));
+                            )));
                         }
                         result = Err(error);
                         break;
@@ -1398,6 +1406,8 @@ impl Runner {
                         }) {
                             vec![IterationFailure {
                                 origin: FailureOrigin::Step,
+                                kind: StepErrorKind::Failure,
+                                assertion_index: None,
                                 iteration: self.path.clone(),
                                 failed_step: step.id.clone(),
                                 code: "ConditionFailed".into(),

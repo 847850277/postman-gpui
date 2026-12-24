@@ -6,6 +6,7 @@ use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use common_flow::{
     DiagnosticLocation, DomainStep, FlowInputs, FlowOutputs, FlowValue, FlowValueKind, StepError,
+    StepErrorKind,
 };
 use std::{cmp::Ordering, collections::BTreeMap};
 
@@ -20,7 +21,13 @@ pub(crate) fn resolve_bindings<'a>(
 ) -> Result<FlowInputs, StepError> {
     let mut reads = FlowInputs::new();
     for name in names {
-        let value = resolve(name).map_err(|message| StepError::new("UnavailableInput", message))?;
+        let value = resolve(name).map_err(|message| {
+            let mut error = StepError::new("UnavailableInput", message)
+                .with_kind(StepErrorKind::UnavailableInput);
+            // The compiler names assertion reads independently of SQL parameters.
+            error.assertion_index = name.strip_prefix("assert_").and_then(|n| n.parse().ok());
+            error
+        })?;
         *sensitive = *sensitive || value.is_sensitive() || contains_secret(&value);
         reads.insert(name.clone(), value);
     }
@@ -169,10 +176,15 @@ impl QueryData {
         inputs: &FlowInputs,
     ) -> Result<FlowOutputs, StepError> {
         for (index, assertion) in definition.assertions.iter().enumerate() {
-            let actual = self.project(&assertion.actual)?;
+            let at_assertion = |mut error: StepError| {
+                error.assertion_index = Some(index);
+                error
+            };
+            let actual = self.project(&assertion.actual).map_err(at_assertion)?;
             let expected = inputs
                 .get(&format!("assert_{index}"))
-                .ok_or_else(type_error)?;
+                .ok_or_else(type_error)
+                .map_err(at_assertion)?;
             let order = compare(actual.value(), expected.value());
             let equal = actual.value() == expected.value() || order == Some(Ordering::Equal);
             let pass = match assertion.predicate {
@@ -184,7 +196,10 @@ impl QueryData {
                 Predicate::Lte => matches!(order, Some(Ordering::Less | Ordering::Equal)),
             };
             if !pass {
-                return Err(error("SqlAssertion", "SQL result assertion failed; inspect redacted step inputs and the assertion definition"));
+                return Err(at_assertion(error(
+                    "SqlAssertion",
+                    "SQL result assertion failed; inspect redacted step inputs and the assertion definition",
+                )));
             }
         }
         let mut outputs = BTreeMap::new();
@@ -530,7 +545,13 @@ mod tests {
         assert!(outputs.values().all(FlowValue::is_sensitive));
         let mismatch = project(&reads, "different").unwrap_err();
         assert_eq!(mismatch.code, "SqlAssertion");
+        assert_eq!(mismatch.kind, StepErrorKind::AssertionMismatch);
+        assert_eq!(mismatch.assertion_index, Some(0));
         assert!(mismatch.message.is_sensitive());
+        let unbound = project(&FlowInputs::new(), "ok").unwrap_err();
+        assert_eq!(unbound.code, "UnavailableInput");
+        assert_eq!(unbound.kind, StepErrorKind::UnavailableInput);
+        assert_eq!(unbound.assertion_index, Some(0));
         reads.remove("param_0");
         let missing = project(&reads, "ok").unwrap_err();
         assert_eq!(missing.code, "UnavailableInput");

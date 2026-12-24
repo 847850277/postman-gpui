@@ -115,7 +115,7 @@ pub mod protocol {
     pub use crate::model::validate_signature_param;
     pub use crate::plan::CompiledCheck;
     pub use crate::runtime::{
-        evaluate_check, evaluate_error_check, evaluate_json_check, inspect_check, sign_request,
-        CheckResult,
+        evaluate_check, evaluate_error_check, evaluate_json_check, execute_flow_with_inspector,
+        inspect_check, sign_request, CheckResult,
     };
 }

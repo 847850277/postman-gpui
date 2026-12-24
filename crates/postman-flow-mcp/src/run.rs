@@ -5,21 +5,8 @@ use postman_http::HttpTransport;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct RunFlowOutput {
-    pub outcome: String,
-    pub schema_version: u64,
-    pub flow_name: String,
-    pub steps: Vec<RunStep>,
-    pub outputs: BTreeMap<String, Value>,
-    pub redacted_outputs: Vec<String>,
-    pub diagnostics: Vec<FlowDiagnostic>,
-}
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct RunStep {
-    pub id: String,
-    pub outcome: String,
-}
+mod report;
+pub use report::{FailureCategory, RunDiagnostic, RunFlowOutput, RunStep};
 
 impl FlowMcpServer {
     pub(super) fn execution_policy(&self) -> Result<&Arc<HostSecurityPolicy>, String> {
@@ -57,16 +44,18 @@ impl FlowMcpServer {
             };
             session.inputs.insert(name, value);
         }
+        let mut out = RunFlowOutput::new(schema_version, compiled.name());
+        let mut inputs = postman_flow::protocol::HttpInspector::default();
+        if let Some((index, name)) = compiled.inspect_run_inputs(&session.inputs, &mut inputs) {
+            out.missing_input(index, name);
+            out.finish(&source, |label| {
+                let text = Value::from(label);
+                policy.secrets.is_sensitive("", &text) || inputs.is_sensitive("", &text)
+            });
+            return Ok(out);
+        }
         let transport = PolicyHttpTransport::new(inner, policy.clone());
-        let mut out = RunFlowOutput {
-            schema_version,
-            flow_name: compiled.name().into(),
-            outcome: "failed".into(),
-            steps: vec![],
-            outputs: BTreeMap::new(),
-            redacted_outputs: vec![],
-            diagnostics: vec![],
-        };
+        let mut report = report::Report::new(out, &compiled, transport.failure.clone());
         let mut stream = multi::execute_document(compiled, transport, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles")?;
         let until = tokio::time::sleep_until(deadline);
@@ -79,26 +68,21 @@ impl FlowMcpServer {
             let event = tokio::select! {
                 biased;
                 _ = &mut until => break true,
-                event = stream.next() => event,
+                event = stream.next_with_failure_kind() => event,
             };
             match event {
                 None => break false,
                 Some(Err(_)) => {
-                    out.failure(
-                        "RunFailed",
-                        None,
-                        "Flow execution failed",
-                        "Check declared inputs and step results.",
-                    );
+                    report.interrupted("RunFailed", FailureCategory::Execution);
                     break false;
                 }
-                Some(Ok(event)) => {
+                Some(Ok((event, kind))) => {
                     let finished = matches!(
                         event,
                         multi::MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { .. })
                             | multi::MultiEvent::Http(HttpEvent::FlowFinished { .. })
                     );
-                    out.observe(event, &stream, policy);
+                    report.observe(event, kind, &stream, &policy.secrets);
                     if finished {
                         break false;
                     }
@@ -115,151 +99,16 @@ impl FlowMcpServer {
                 while stream.next().await.is_some() {}
             })
             .await;
-            out.outcome = "timed_out".into();
-            out.failure(
-                "RunTimeout",
-                None,
-                "Run exceeded the host wall-clock budget",
-                "Reduce the work performed by this flow.",
-            );
+            report.out.outcome = "timed_out".into();
+            report.interrupted("RunTimeout", FailureCategory::Timeout);
         }
-        out.redact_labels(|label| {
+        report.out.finish(&source, |label| {
             let text = Value::from(label);
-            policy.secrets.is_sensitive("", &text) || stream.is_sensitive_output("", &text)
+            policy.secrets.is_sensitive("", &text)
+                || inputs.is_sensitive("", &text)
+                || stream.is_sensitive_output("", &text)
         });
-        Ok(out)
-    }
-}
-
-impl RunFlowOutput {
-    fn redact_labels(&mut self, protected: impl Fn(&str) -> bool) {
-        let redact = |label: &mut String| {
-            if protected(label) {
-                *label = "[REDACTED]".into();
-            }
-        };
-        redact(&mut self.flow_name);
-        for step in &mut self.steps {
-            redact(&mut step.id);
-        }
-        for d in &mut self.diagnostics {
-            if let Some(id) = &mut d.location.step_id {
-                redact(id);
-            }
-        }
-        for name in &mut self.redacted_outputs {
-            redact(name);
-        }
-        self.outputs = std::mem::take(&mut self.outputs)
-            .into_iter()
-            .map(|(mut name, value)| {
-                redact(&mut name);
-                (name, value)
-            })
-            .collect();
-    }
-    fn failure(&mut self, code: &str, step_id: Option<String>, message: &str, hint: &str) {
-        self.diagnostics.push(FlowDiagnostic {
-            code: code.into(),
-            location: multi::FlowDiagnosticLocation {
-                field: if step_id.is_some() {
-                    "flow.steps"
-                } else {
-                    "flow"
-                }
-                .into(),
-                step_id,
-                ..Default::default()
-            },
-            message: message.into(),
-            hint: hint.into(),
-        });
-    }
-    fn step(&mut self, id: String, outcome: &str) {
-        self.steps.push(RunStep {
-            id,
-            outcome: outcome.into(),
-        });
-    }
-    fn output(&mut self, name: String, value: Value, sensitive: bool) {
-        if sensitive {
-            self.redacted_outputs.push(name.clone());
-            self.outputs.insert(name, Value::from("[REDACTED]"));
-        } else {
-            self.outputs.insert(name, value);
-        }
-    }
-    fn observe(
-        &mut self,
-        event: multi::MultiEvent,
-        stream: &multi::MultiRun<'_>,
-        policy: &HostSecurityPolicy,
-    ) {
-        use kernel::FlowEvent as K;
-        use multi::MultiEvent::{Http, Kernel};
-        match event {
-            Kernel(K::StepFinished { step_id, success }) => {
-                self.step(step_id, if success { "succeeded" } else { "failed" })
-            }
-            Kernel(K::StepSkipped { step_id }) | Http(HttpEvent::StepSkipped { step_id, .. }) => {
-                self.step(step_id, "skipped")
-            }
-            Http(HttpEvent::StepFinished { step_id, outcome }) => {
-                if matches!(outcome, StepOutcome::Succeeded) {
-                    self.step(step_id, "succeeded");
-                } else {
-                    self.failure(
-                        "HttpStepFailed",
-                        Some(step_id.clone()),
-                        "HTTP step failed",
-                        "Check the host allowlist, request and response checks.",
-                    );
-                    self.step(step_id, "failed");
-                }
-            }
-            Kernel(K::FlowFinished { report }) => {
-                self.outcome = match report.outcome {
-                    kernel::RunOutcome::Succeeded => "succeeded",
-                    kernel::RunOutcome::Failed => "failed",
-                    kernel::RunOutcome::CompletedWithErrors => "completed_with_errors",
-                    kernel::RunOutcome::Cancelled => "cancelled",
-                }
-                .into();
-                for f in report.failures {
-                    self.failure(
-                        &f.code,
-                        Some(f.failed_step),
-                        "Flow execution failed",
-                        "Check step inputs, assertions and host permissions.",
-                    );
-                }
-                for (name, value) in report.outputs {
-                    let inspected = value.inspection();
-                    let sensitive = value.is_sensitive()
-                        || policy.secrets.is_sensitive(&name, &inspected)
-                        || stream.is_sensitive_output(&name, &inspected);
-                    self.output(name, inspected, sensitive);
-                }
-            }
-            Http(HttpEvent::FlowFinished { success, outputs }) => {
-                self.outcome = if success { "succeeded" } else { "failed" }.into();
-                for (name, value) in outputs {
-                    let preview = value.inspection();
-                    let sensitive = value.is_sensitive()
-                        || preview
-                            .value()
-                            .is_some_and(|v| policy.secrets.is_sensitive(&name, v))
-                        || preview.is_truncated()
-                        || !preview.redacted_paths().is_empty();
-                    self.output(
-                        name,
-                        preview.value().cloned().unwrap_or_default(),
-                        sensitive,
-                    );
-                }
-            }
-            _ => (),
-        }
+        Ok(report.out)
     }
 }
 
