@@ -1,6 +1,5 @@
 //! Static file composition only. The result is ordinary v1/v2 YAML consumed by
 //! the existing parser/compiler; execution never knows about imports.
-mod edit;
 mod merge;
 mod prefix;
 mod reader;
@@ -9,41 +8,12 @@ use crate::multi::{
     self, diagnostic::safe_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
 };
 use common_flow::field_path;
-pub use edit::{edit_source, SourceEdit};
-pub use reader::{relative as relative_path, FileLoader, ReadBudget};
+pub use reader::FileLoader;
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 
 const LIMIT: usize = multi::yaml::LIMIT;
-// A long map key is repeated in every descendant's source and expanded path.
-// Bound each index independently of the serialized document size.
-const PATH_BUDGET: usize = 16 * 1024 * 1024;
-
-/// One occurrence in the original source, in depth-first expansion order.
-/// The same file may have several uses with different prefixes.
-pub struct IncludeSite {
-    /// Index of the containing include occurrence, or None for an entry import.
-    pub parent: Option<usize>,
-    pub file: Arc<str>,
-    pub field: String,
-    pub path: String,
-    pub prefix: Option<String>,
-}
-
-/// The exact bytes seen by a single expansion, including any malformed
-/// fragment read before an error. Source text is deliberately not serializable.
-pub struct SourceSnapshot {
-    pub files: BTreeMap<String, String>,
-    pub includes: Vec<IncludeSite>,
-    pub merged: Result<MergedDocument, FlowProblem>,
-}
-
-struct Trace<'a> {
-    files: BTreeMap<String, String>,
-    includes: Vec<IncludeSite>,
-    budget: &'a mut ReadBudget,
-}
 
 /// Expanded source plus a small, source-only diagnostic map (never runtime values).
 pub struct MergedDocument {
@@ -53,13 +23,9 @@ pub struct MergedDocument {
 }
 
 impl MergedDocument {
-    pub fn has_includes(&self) -> bool {
-        self.expanded
-    }
-
     /// Return the original file and field for an exact path in the merged YAML.
     /// Escape punctuation inside map keys, e.g. `editor.nodes.a\.b.x`.
-    /// Compiler-only subfields and data inside literal payloads have no entry.
+    /// Compiler-only subfields have no entry of their own.
     pub fn field_origin(&self, field: &str) -> Option<(&str, &str)> {
         let origin = self.origins.get(field)?;
         Some((&origin.file, &origin.field))
@@ -68,13 +34,25 @@ impl MergedDocument {
     /// Attribute existing parser/compiler diagnostics to their original file and field.
     pub fn diagnostics(&self, problem: &FlowProblem) -> Vec<FlowDiagnostic> {
         let diagnostics = problem.diagnostics();
+        // V1 uses quoted map keys in compiler paths. Recover only identifier-shaped
+        // keys for source lookup; arbitrary keys or source values remain redacted.
+        #[cfg(feature = "http")]
+        let diagnostics = {
+            let mut diagnostics = diagnostics;
+            if let FlowProblem::LegacyCompile(legacy) = problem {
+                for (diagnostic, original) in diagnostics.iter_mut().zip(legacy) {
+                    diagnostic.location.field = compiler_field(&original.location.field);
+                }
+            }
+            diagnostics
+        };
         diagnostics
             .into_iter()
             .map(|mut d| {
                 let field = &d.location.field;
                 if let Some((len, origin)) = lookup_origin(field, |path| self.origins.get(path)) {
                     d.location.file = Some(origin.file.to_string());
-                    d.location.field = format!("{}{}", safe_path(&origin.field), &field[len..]);
+                    d.location.field = format!("{}{}", origin.field, &field[len..]);
                 } else {
                     d.location.file = Some(self.origins["$"].file.to_string());
                 }
@@ -112,6 +90,26 @@ fn lookup_origin<'a>(
         .find_map(|path| get(path).map(|origin| (path.len(), origin)))
 }
 
+#[cfg(feature = "http")]
+fn compiler_field(field: &str) -> String {
+    let mut rest = field;
+    let mut path = String::new();
+    while let Some((before, after)) = rest.split_once("[\"") {
+        let Some((key, after)) = after.split_once("\"]") else {
+            return "$".into();
+        };
+        if multi::diagnostic::safe_id(key).is_none() {
+            return "$".into();
+        }
+        path.push_str(before);
+        path.push('.');
+        path.push_str(key);
+        rest = after;
+    }
+    path.push_str(rest);
+    safe_path(&path)
+}
+
 #[derive(Clone)]
 struct Origin {
     file: Arc<str>,
@@ -128,7 +126,7 @@ impl Origin {
         };
         Self {
             file: self.file.clone(),
-            field,
+            field: safe_path(&field),
         }
     }
     fn error(&self, code: &str, message: impl Into<String>) -> FlowProblem {
@@ -136,7 +134,7 @@ impl Origin {
             code: code.into(),
             location: FlowDiagnosticLocation {
                 file: Some(self.file.to_string()),
-                field: safe_path(&self.field),
+                field: self.field.clone(),
                 ..Default::default()
             },
             message: message.into(),
@@ -161,77 +159,27 @@ enum Data {
     Object(BTreeMap<String, Node>),
 }
 impl Node {
-    fn charge(path: &str, origin: &Origin, remaining: &mut usize) -> Result<(), FlowProblem> {
-        *remaining = remaining.checked_sub(path.len()).ok_or_else(|| {
-            origin.error(
-                "DocumentTooLarge",
-                "Source paths exceed the indexing budget",
-            )
-        })?;
-        Ok(())
-    }
-
-    fn build(value: Value, origin: Origin, remaining: &mut usize) -> Result<Self, FlowProblem> {
-        Self::index(value, origin, remaining, false)
-    }
-
-    fn index(
-        value: Value,
-        origin: Origin,
-        remaining: &mut usize,
-        named_keys: bool,
-    ) -> Result<Self, FlowProblem> {
-        Self::charge(&origin.field, &origin, remaining)?;
+    fn new(value: Value, origin: Origin) -> Self {
         let value = match value {
             Value::Array(items) => Data::Array(
                 items
                     .into_iter()
                     .enumerate()
-                    .map(|(i, v)| Self::build(v, origin.child(&format!("[{i}]")), remaining))
-                    .collect::<Result<_, _>>()?,
+                    .map(|(i, v)| Self::new(v, origin.child(&format!("[{i}]"))))
+                    .collect(),
             ),
-            Value::Object(fields) => {
-                // Data within a literal or input default cannot contain DSL
-                // references. Index its root once, even for very wide arrays.
-                // A user-defined key called "literal" is not an operator.
-                let single = fields.len() == 1 && !named_keys;
-                let input = origin.field.starts_with("flow.inputs[") && origin.field.ends_with(']');
-                Data::Object(
-                    fields
-                        .into_iter()
-                        .map(|(k, v)| {
-                            let at = origin.child(&field_path::key(&k));
-                            let node = if (input && k == "default")
-                                || (single && matches!(k.as_str(), "literal" | "typed"))
-                            {
-                                Self::charge(&at.field, &at, remaining)?;
-                                Node {
-                                    value: Data::Scalar(v),
-                                    origin: at,
-                                }
-                            } else {
-                                let names = !named_keys
-                                    && matches!(
-                                        k.as_str(),
-                                        "object"
-                                            | "params"
-                                            | "bindings"
-                                            | "apis"
-                                            | "datasources"
-                                            | "nodes"
-                                            | "exports"
-                                            | "column_types"
-                                    );
-                                Self::index(v, at, remaining, names)?
-                            };
-                            Ok((k, node))
-                        })
-                        .collect::<Result<_, FlowProblem>>()?,
-                )
-            }
+            Value::Object(fields) => Data::Object(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| {
+                        let n = Self::new(v, origin.child(&field_path::key(&k)));
+                        (k, n)
+                    })
+                    .collect(),
+            ),
             scalar => Data::Scalar(scalar),
         };
-        Ok(Self { value, origin })
+        Self { value, origin }
     }
     fn object(&mut self) -> Result<&mut BTreeMap<String, Node>, FlowProblem> {
         match &mut self.value {
@@ -283,13 +231,7 @@ impl Node {
             _ => false,
         }
     }
-    fn origins(
-        &self,
-        field: &str,
-        out: &mut BTreeMap<String, Origin>,
-        remaining: &mut usize,
-    ) -> Result<(), FlowProblem> {
-        Self::charge(field, &self.origin, remaining)?;
+    fn origins(&self, field: &str, out: &mut BTreeMap<String, Origin>) {
         out.insert(field.into(), self.origin.clone());
         match &self.value {
             Data::Object(fields) => {
@@ -302,40 +244,20 @@ impl Node {
                             format!("{field}.{key}")
                         },
                         out,
-                        remaining,
-                    )?;
+                    );
                 }
             }
             Data::Array(items) => {
                 for (i, node) in items.iter().enumerate() {
-                    node.origins(&format!("{field}[{i}]"), out, remaining)?;
+                    node.origins(&format!("{field}[{i}]"), out);
                 }
             }
             Data::Scalar(_) => (),
         }
-        Ok(())
     }
 }
 
 impl FileLoader {
-    /// Resolve an owning entry once. Charge unique source reads, including
-    /// fragments and invalid UTF-8, against a caller's shared byte allowance.
-    pub fn snapshot(&self, path: &str, budget: &mut ReadBudget) -> Result<SourceSnapshot, String> {
-        let source = self.read_limited(path, budget)?;
-        let mut trace = Trace {
-            files: BTreeMap::new(),
-            includes: Vec::new(),
-            budget,
-        };
-        let merged = self.merge_inner(&source, path, Some(&mut trace));
-        trace.files.insert(path.into(), source);
-        Ok(SourceSnapshot {
-            files: trace.files,
-            includes: trace.includes,
-            merged,
-        })
-    }
-
     pub fn load(&self, path: &str) -> Result<MergedDocument, FlowProblem> {
         reader::relative(path).map_err(|e| origin("<entry>").error("IncludeRead", e))?;
         let source = self
@@ -347,19 +269,9 @@ impl FileLoader {
     /// Resolve an in-memory draft against the same workspace as path-based sources.
     /// `name` is diagnostic context, not a new filesystem root.
     pub fn merge(&self, source: &str, name: &str) -> Result<MergedDocument, FlowProblem> {
-        self.merge_inner(source, name, None)
-    }
-
-    fn merge_inner(
-        &self,
-        source: &str,
-        name: &str,
-        trace: Option<&mut Trace<'_>>,
-    ) -> Result<MergedDocument, FlowProblem> {
         let at = origin(name);
         let tree = multi::yaml::read(source).map_err(|p| attach_file(p, &at))?;
-        let mut remaining = PATH_BUDGET;
-        let mut root = Node::build(tree, at, &mut remaining)?;
+        let mut root = Node::new(tree, at);
         let expanded = merge::has_includes(&root);
         if expanded {
             let version = match root.get("schema_version").map(|v| &v.value) {
@@ -373,7 +285,7 @@ impl FileLoader {
                         .error("UnsupportedVersion", "Expected schema_version 1 or 2"))
                 }
             };
-            root = merge::expand(self, root, version, remaining, trace)?;
+            root = merge::expand(self, root, version)?;
         }
         let yaml = if expanded {
             merge::serialize(&root)?
@@ -381,8 +293,7 @@ impl FileLoader {
             source.to_owned()
         };
         let mut origins = BTreeMap::new();
-        let mut remaining = PATH_BUDGET;
-        root.origins("$", &mut origins, &mut remaining)?;
+        root.origins("$", &mut origins);
         Ok(MergedDocument {
             yaml,
             origins,

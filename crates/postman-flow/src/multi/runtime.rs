@@ -1,6 +1,6 @@
 use super::{CompiledFlow, VersionedPlan};
 use common_flow as core;
-use futures::{future::BoxFuture, stream::BoxStream, Stream, StreamExt};
+use futures::{future::BoxFuture, Stream, StreamExt};
 use std::{
     pin::Pin,
     sync::Arc,
@@ -57,82 +57,19 @@ pub enum MultiEvent {
     #[cfg(feature = "http")]
     Http(http_flow::FlowEvent),
 }
-type ClassifiedEvent = (MultiEvent, Option<core::StepErrorKind>);
-
-fn classify(event: MultiEvent) -> ClassifiedEvent {
-    let kind = match &event {
-        MultiEvent::Kernel(core::FlowEvent::StepFailed { failure }) => Some(failure.kind),
-        _ => None,
-    };
-    (event, kind)
-}
-
 pub struct MultiRun<'a> {
-    events: BoxStream<'a, Result<ClassifiedEvent, String>>,
+    events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
     token: Option<core::CancellationToken>,
     #[cfg(feature = "http")]
-    inspector: Arc<Mutex<http_flow::protocol::HttpInspector>>,
+    inspector: Option<Arc<Mutex<http_flow::protocol::HttpInspector>>>,
 }
-#[cfg(feature = "http")]
-impl CompiledFlow {
-    /// Identify the first missing declaration before starting execution. Observe
-    /// all other bindings so even a preflight diagnostic can redact echoed values.
-    pub fn inspect_run_inputs(
-        &self,
-        inputs: &core::FlowInputs,
-        inspector: &mut http_flow::protocol::HttpInspector,
-    ) -> Option<(usize, &str)> {
-        let mut missing = None;
-        match &self.plan {
-            VersionedPlan::Legacy(plan) => {
-                for (index, spec) in plan.inputs().iter().enumerate() {
-                    let provided = inputs.get(&spec.name);
-                    let value = provided.map(core::FlowValue::to_legacy_json);
-                    if let Some(value) = value.as_ref().or(spec.default.as_ref()) {
-                        inspector.observe(
-                            value,
-                            spec.sensitive
-                                || core::sensitive_name(&spec.name)
-                                || provided.is_some_and(core::FlowValue::is_sensitive),
-                        );
-                    } else {
-                        missing.get_or_insert((index, spec.name.as_str()));
-                    }
-                }
-            }
-            VersionedPlan::Multi { plan, .. } => {
-                for (index, spec) in plan.inputs().iter().enumerate() {
-                    if let Some(value) = inputs.get(&spec.name).or(spec.default.as_ref()) {
-                        inspector.observe(
-                            &super::http::wire_value(value),
-                            spec.sensitive
-                                || core::sensitive_name(&spec.name)
-                                || value.is_sensitive(),
-                        );
-                    } else {
-                        missing.get_or_insert((index, spec.name.as_str()));
-                    }
-                }
-            }
-        }
-        missing
-    }
-}
-
 impl MultiRun<'_> {
-    /// Like StreamExt::next, with the failure kind for a v1 StepFinished or
-    /// v2 StepFailed. A loop propagating a child failure may have no kind of its own.
-    pub async fn next_with_failure_kind(&mut self) -> Option<Result<ClassifiedEvent, String>> {
-        self.events.next().await
-    }
-
     /// Classify kernel outputs against credentials observed in HTTP exchanges during this run.
     #[cfg(feature = "http")]
     pub fn is_sensitive_output(&self, name: &str, value: &serde_json::Value) -> bool {
         self.inspector
-            .lock()
-            .expect("HTTP inspection")
-            .is_sensitive(name, value)
+            .as_ref()
+            .is_some_and(|i| i.lock().expect("HTTP inspection").is_sensitive(name, value))
     }
 
     pub fn cancellation_token(&self) -> Option<core::CancellationToken> {
@@ -142,10 +79,7 @@ impl MultiRun<'_> {
 impl Stream for MultiRun<'_> {
     type Item = Result<MultiEvent, String>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.events
-            .as_mut()
-            .poll_next(cx)
-            .map(|next| next.map(|result| result.map(|(event, _)| event)))
+        self.events.as_mut().poll_next(cx)
     }
 }
 
@@ -252,7 +186,7 @@ pub fn execute_document(
     )?;
     Ok(MultiRun {
         token: Some(kernel.cancellation_token()),
-        events: Box::pin(kernel.map(|e| Ok(classify(MultiEvent::Kernel(e))))),
+        events: Box::pin(kernel.map(|e| Ok(MultiEvent::Kernel(e)))),
     })
 }
 
@@ -319,21 +253,14 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let inspector = Arc::new(Mutex::new(http_flow::protocol::HttpInspector::default()));
-            let (token, events) = http_flow::protocol::execute_flow_with_inspector(
-                plan,
-                transport,
-                env,
-                inspector.clone(),
-            )
-            .map_err(|e| e.to_string())?;
+            let (token, events) = http_flow::execute_flow_with_cancellation(plan, transport, env)
+                .map_err(|e| e.to_string())?;
             Ok(MultiRun {
                 token: Some(token),
-                inspector,
-                events: Box::pin(events.map(|r| {
-                    r.map(|(event, kind)| (MultiEvent::Http(event), kind))
-                        .map_err(|e| e.to_string())
-                })),
+                inspector: None,
+                events: Box::pin(
+                    events.map(|r| r.map(MultiEvent::Http).map_err(|e| e.to_string())),
+                ),
             })
         }
         VersionedPlan::Multi {
@@ -348,7 +275,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 options: session.request_options,
                 inspector: Default::default(),
             };
-            let inspector = http.inspector.clone();
+            let inspector = Some(http.inspector.clone());
             let kernel = start(
                 session,
                 plan,
@@ -388,7 +315,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                             }
                         }
                     };
-                    Some((Ok(classify(event)), (kernel, rx, transport)))
+                    Some((Ok(event), (kernel, rx, transport)))
                 },
             );
             Ok(MultiRun {

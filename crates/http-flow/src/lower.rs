@@ -8,7 +8,6 @@ pub(crate) fn compile(
     inputs: &[FlowInputSpec],
     steps: &[HttpStepPlan],
     outputs: &[FlowOutputSpec],
-    info: Option<&mut core::authoring::AuthoringInfo>,
 ) -> Result<core::FlowPlan, Vec<Diagnostic>> {
     let definition = core::FlowDefinition {
         name: name.into(),
@@ -29,12 +28,7 @@ pub(crate) fn compile(
             })
             .collect(),
     };
-    let env = core::CompileEnvironment::default();
-    match info {
-        Some(info) => core::compile_for_authoring(&definition, &env, true, info),
-        None => core::compile_legacy_flow(&definition, &env),
-    }
-    .map_err(|errors| {
+    core::compile_legacy_flow(&definition, &core::CompileEnvironment::default()).map_err(|errors| {
         errors
             .into_iter()
             .map(|error| Diagnostic {
@@ -190,9 +184,10 @@ impl core::DomainStep for HttpDomain {
     ) -> Result<core::StepContract, Vec<core::Diagnostic>> {
         let mut reads = BTreeMap::new();
         let r = &self.request.template;
-        let shared = self.request.bindings.as_ref().map(|bindings| {
-            Arc::new(
-                bindings
+        let scope = |value| match &self.request.bindings {
+            None => value,
+            Some(bindings) => core::ValueReference::Scope {
+                bindings: bindings
                     .iter()
                     .map(|(k, v)| {
                         (
@@ -207,12 +202,6 @@ impl core::DomainStep for HttpDomain {
                         )
                     })
                     .collect(),
-            )
-        });
-        let scope = |value| match &shared {
-            None => value,
-            Some(bindings) => core::ValueReference::SharedScope {
-                bindings: Arc::clone(bindings),
                 value: Box::new(value),
             },
         };

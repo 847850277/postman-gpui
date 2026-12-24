@@ -1,5 +1,5 @@
 use postman_flow::{
-    files::{FileLoader, MergedDocument, ReadBudget},
+    files::{FileLoader, MergedDocument},
     multi::{self, CompileOptions, DomainSet},
 };
 use serde_json::{json, Value};
@@ -43,71 +43,6 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
     fs::write(dir.path().join("entry.flow.yml"), source).unwrap();
     let merged = load(dir.path());
     assert_eq!(merged.yaml, source);
-    assert_eq!(compile(&merged).step_count(), 1);
-}
-
-#[test]
-fn snapshot_charges_each_loaded_file_once_and_never_parses_a_partial_fragment() {
-    let root = tempfile::tempdir().unwrap();
-    let main =
-        entry(json!([{"include":"part.yml"},{"include":"part.yml","prefix":"again"}])).to_string();
-    let part = json!({"flow":{"steps":[step("inner")]}}).to_string();
-    fs::write(root.path().join("entry.flow.yml"), &main).unwrap();
-    fs::write(root.path().join("part.yml"), &part).unwrap();
-    let disk = FileLoader::new(root.path()).unwrap();
-    let memory = FileLoader::from_memory(
-        [
-            ("entry.flow.yml".into(), main.clone()),
-            ("part.yml".into(), part.clone()),
-        ]
-        .into(),
-    );
-    for loader in [disk, memory] {
-        let mut bytes = ReadBudget::new(main.len() + part.len());
-        let result = loader.snapshot("entry.flow.yml", &mut bytes).unwrap();
-        assert_eq!(bytes.remaining(), 0);
-        assert!(!bytes.exceeded());
-        assert_eq!(result.files.len(), 2);
-        assert_eq!(result.includes.len(), 2);
-        assert_eq!(result.includes[1].prefix.as_deref(), Some("again"));
-        assert_eq!(compile(&result.merged.unwrap()).step_count(), 2);
-
-        let mut short = ReadBudget::new(main.len() + part.len() - 1);
-        let result = loader.snapshot("entry.flow.yml", &mut short).unwrap();
-        assert!(short.exceeded());
-        assert_eq!(short.remaining(), part.len() - 1);
-        assert_eq!(result.files.len(), 1);
-        assert_eq!(
-            result.merged.err().unwrap().diagnostics()[0].code,
-            "IncludeRead"
-        );
-    }
-}
-
-#[test]
-fn wide_literals_are_opaque_but_keys_named_literal_still_have_origins() {
-    let dir = tempfile::tempdir().unwrap();
-    let large = json!({"literal":{("k".repeat(16_700)):vec![1;1024]}});
-    let fragment = json!({"flow":{
-        "inputs":[{"name":"payload","default":large}],
-        "steps":[step("local")],
-        "outputs":[{"name":"out","value":{"object":{"literal":{"step":"local","output":"failure_count"}}}}]
-    }});
-    write(dir.path(), "part.yml", fragment);
-    write(
-        dir.path(),
-        "entry.flow.yml",
-        entry(json!([{"include":"part.yml","prefix":"p"}])),
-    );
-    let merged = load(dir.path());
-    let doc = value(&merged);
-    assert_eq!(doc["flow"]["inputs"][0]["default"], large);
-    let field = "flow.outputs[0].value.object.literal";
-    assert_eq!(merged.field_origin(field), Some(("part.yml", field)));
-    assert_eq!(
-        doc["flow"]["outputs"][0]["value"]["object"]["literal"]["step"],
-        "p_local"
-    );
     assert_eq!(compile(&merged).step_count(), 1);
 }
 

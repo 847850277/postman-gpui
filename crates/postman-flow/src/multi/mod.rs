@@ -11,21 +11,16 @@ mod schema;
 mod sql;
 pub(crate) mod yaml;
 
-pub use diagnostic::{
-    safe_path as safe_field_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
-};
+pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
 pub use document::summary::{FlowSummary, InputSummary, StepSummary};
 pub use document::{
-    input_value, parse_document, parse_for_authoring, parse_versioned_document,
-    write_document_yaml, Document, Layout, MultiDocument, Position,
+    input_value, parse_document, parse_versioned_document, write_document_yaml, Document, Layout,
+    MultiDocument, Position,
 };
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
-pub use sql::{
-    apply_datasource_catalog, validate_datasource_catalog, DatasourceConfig, DatasourceProfiles,
-};
-pub use yaml::read as read_document_tree;
+pub use sql::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles};
 
 use common_flow as core;
 use serde::Serialize;
@@ -81,7 +76,6 @@ pub struct CompileOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum StepKind {
     Http,
     Sql,
@@ -93,20 +87,9 @@ pub enum StepKind {
 
 #[derive(Clone, Debug)]
 pub struct StepInfo {
-    /// Step location in the expanded v1 or v2 source, including enclosing loops.
-    pub field: String,
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
-}
-
-/// One-based iteration in a CLI or MCP report. Kernel event indices are zero-based.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub struct LoopIteration {
-    pub step_id: String,
-    pub iteration: usize,
-    pub limit: usize,
 }
 
 #[derive(Clone)]

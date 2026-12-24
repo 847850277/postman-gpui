@@ -6,7 +6,7 @@ use crate::{
 };
 use common_flow::{
     DirtyResource, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource, StepContext,
-    StepError, StepErrorKind, StepExecutor,
+    StepError, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -235,11 +235,7 @@ fn state(bag: &mut ResourceBag) -> Result<&mut RunState, StepError> {
     })
 }
 pub(crate) fn error(code: &'static str, message: &'static str) -> StepError {
-    StepError::new(code, message).with_kind(match code {
-        "SqlAssertion" => StepErrorKind::AssertionMismatch,
-        "SqlWriteDenied" | "SqlTableDenied" => StepErrorKind::PolicyDenied,
-        _ => StepErrorKind::Failure,
-    })
+    StepError::new(code, message)
 }
 pub(crate) fn driver_error() -> StepError {
     error(
@@ -533,10 +529,6 @@ mod tests {
             if let Some(code) = expected {
                 assert_eq!(report.outcome, RunOutcome::Failed);
                 assert_eq!(report.failures[0].code, code);
-                assert_eq!(
-                    report.failures[0].assertion_index,
-                    (code == "SqlAssertion").then_some(0)
-                );
                 assert_eq!(report.failures[0].message, "[REDACTED]");
             } else {
                 assert_eq!(report.outcome, RunOutcome::Succeeded);

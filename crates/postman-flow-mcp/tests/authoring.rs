@@ -49,19 +49,6 @@ fn schemas_and_examples_respect_the_host_scope() {
             }))
         };
         let default = schema(None, None).unwrap().0;
-        let caps = server.get_capabilities().0;
-        assert_eq!(caps.domains, default.domains);
-        assert_eq!(
-            caps.schema_versions,
-            if domains.http { vec![1, 2] } else { vec![2] }
-        );
-        assert!(!caps.execution_enabled);
-        assert!(matches!(caps.http_execution, HttpExecution::Disabled));
-        assert!(matches!(
-            (domains.sql, caps.datasources),
-            (true, DatasourceCapabilities::FlowDeclared)
-                | (false, DatasourceCapabilities::Disabled)
-        ));
         assert_eq!(default.schema_version, 2);
         assert_eq!(default.schema, multi::multi_flow_schema_json(domains));
         assert_eq!(default.domains.contains(&"http".into()), domains.http);
@@ -190,7 +177,10 @@ fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
         .create_flow(args("out/valid.flow.yaml", &good))
         .unwrap()
         .0;
-    assert_eq!(result.canonical_yaml, saved.canonical_yaml);
+    assert_eq!(
+        result.canonical_yaml.as_deref(),
+        Some(saved.canonical_yaml.as_str())
+    );
     let summary = server
         .inspect_flow(Parameters(FlowSource {
             path: Some(saved.path.clone()),
@@ -203,7 +193,7 @@ fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
     assert_eq!(summary.steps[0].exports, ["n"]);
     assert_eq!(
         fs::read_to_string(dir.path().join(saved.path)).unwrap(),
-        saved.canonical_yaml.unwrap()
+        saved.canonical_yaml
     );
 }
 
@@ -225,22 +215,8 @@ fn static_catalog_is_credential_free_and_restricts_all_authoring_tools() {
         let e = FlowMcpServer::with_config(config.clone()).err().unwrap();
         assert!(!e.contains("private-canary"));
     }
-    fs::write(&path, "datasources: {}").unwrap();
-    let empty = FlowMcpServer::with_config(config.clone()).unwrap();
-    assert_eq!(
-        serde_json::to_value(empty.get_capabilities().0.datasources).unwrap(),
-        json!({"mode":"restricted","profiles":{}})
-    );
     fs::write(&path, "datasources: {db: {dialect: sqlite}}").unwrap();
     let server = FlowMcpServer::with_config(config).unwrap();
-    let caps = server.get_capabilities().0;
-    assert!(!caps.execution_enabled);
-    assert_eq!(
-        serde_json::to_value(caps.datasources).unwrap(),
-        json!({"mode":"restricted","profiles":{"db":{
-            "dialect":"sqlite","sensitive":false,"allowed_operations":["select"]
-        }}})
-    );
     let mut doc = document(json!([query("SELECT 1")]));
     for metadata in [
         json!({"absent":{"dialect":"sqlite"}}),

@@ -1,5 +1,5 @@
 use super::{
-    diagnostic::{decode, diagnostic, from_core, safe_api_id},
+    diagnostic::{decode, diagnostic, from_core, safe_id},
     expr::Expr,
     runtime::HttpSession,
     FlowDiagnosticLocation as Location, FlowProblem,
@@ -30,7 +30,6 @@ use std::{
 pub(super) struct Api {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parameters: Vec<String>,
-    #[serde(deserialize_with = "common_flow::named::object")]
     request: Template,
 }
 #[derive(Serialize)]
@@ -62,23 +61,17 @@ struct Template {
     method: String,
     url: Expr,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[serde(deserialize_with = "common_flow::named::list")]
     headers: Vec<Header>,
     #[serde(default, skip_serializing_if = "Body::is_none")]
-    #[serde(deserialize_with = "common_flow::named::object")]
     body: Body,
     #[serde(
         default,
-        deserialize_with = "present_auth",
+        deserialize_with = "super::document::present",
         skip_serializing_if = "Option::is_none"
     )]
     auth: Option<Auth>,
     #[serde(default, skip_serializing_if = "Options::is_empty")]
-    #[serde(deserialize_with = "common_flow::named::object")]
     options: Options,
-}
-fn present_auth<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Auth>, D::Error> {
-    core::named::object(d).map(Some)
 }
 fn uppercase_method<S: serde::Serializer>(method: &str, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&method.to_ascii_uppercase())
@@ -239,20 +232,11 @@ pub(super) fn read_field(read: &str, api_call: bool) -> Option<String> {
     }
 }
 
-pub(super) fn validate_apis(
-    apis: &BTreeMap<String, Api>,
-    diagnostic_limit: Option<std::num::NonZeroUsize>,
-) -> Result<(), FlowProblem> {
+pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProblem> {
     // Compile unused entries too, in their own parameter scope.
     for (id, api) in apis {
-        let api_id = safe_api_id(id);
-        let mut at = Location::at("apis").child(
-            &api_id
-                .as_deref()
-                .map(core::field_path::key)
-                .unwrap_or("[key]".into()),
-        );
-        at.api_id = api_id;
+        let mut at = Location::at("apis").child(safe_id(id).as_deref().unwrap_or("[key]"));
+        at.api_id = safe_id(id);
         http_flow::validate_definition_name(id).map_err(|_| diagnostic("InvalidName", &at))?;
         let domain = Http {
             source: Source::Inline(Box::new(api.request.clone())),
@@ -270,16 +254,7 @@ pub(super) fn validate_apis(
             id,
             core::StepAction::Domain(domain),
         ));
-        let result = if diagnostic_limit.is_some() {
-            let mut facts = core::authoring::AuthoringInfo {
-                diagnostic_limit,
-                ..Default::default()
-            };
-            core::compile_for_authoring(&definition, &Default::default(), false, &mut facts)
-        } else {
-            core::compile_flow(&definition, &Default::default())
-        };
-        result.map_err(|e| {
+        core::compile_flow(&definition, &Default::default()).map_err(|e| {
             let original = &e[0];
             let mut d = from_core(original);
             d.location = if original.location.field.starts_with("flow.inputs") {
@@ -307,19 +282,9 @@ impl Http {
     ) -> Result<Self, FlowProblem> {
         let checks = fields
             .remove("checks")
-            .map(|v| {
-                decode::<Vec<core::named::Named<Check>>>(v, &at.child("checks"))
-                    .map(|values| values.into_iter().map(|v| v.0).collect())
-            })
+            .map(|v| decode(v, &at.child("checks")))
             .transpose()?
             .unwrap_or_default();
-        if let Some(index) = fields
-            .get("exports")
-            .and_then(Value::as_array)
-            .and_then(|entries| entries.iter().position(|entry| !entry.is_object()))
-        {
-            return Err(diagnostic("Schema", &at.child(&format!("exports[{index}]"))).into());
-        }
         let exports = fields
             .remove("exports")
             .map(|v| decode(v, &at.child("exports")))
@@ -367,12 +332,12 @@ impl Http {
                 }
                 (
                     api.request.clone(),
-                    Some(Arc::new(
+                    Some(
                         call.bindings
                             .into_iter()
                             .map(|(k, v)| (k, v.into_ref()))
                             .collect::<BTreeMap<_, _>>(),
-                    )),
+                    ),
                 )
             }
         };
@@ -380,7 +345,7 @@ impl Http {
         let mut bind = |name: String, expr: ValueReference| {
             let v = match &bindings {
                 None => expr,
-                Some(b) => ValueReference::SharedScope {
+                Some(b) => ValueReference::Scope {
                     bindings: b.clone(),
                     value: Box::new(expr),
                 },
@@ -396,7 +361,7 @@ impl Http {
         })?;
         if let Body::JsonTemplate { value } = &template.body {
             let value = match &bindings {
-                Some(bindings) => ValueReference::SharedScope {
+                Some(bindings) => ValueReference::Scope {
                     bindings: bindings.clone(),
                     value: Box::new(value.clone().into_ref()),
                 },
@@ -817,8 +782,7 @@ impl core::StepExecutor for Executable {
                 })
                 .await?;
             if !self.checks(&mut session, Ok(&response), &mut cx).await? {
-                return Err(StepError::new("HttpCheck", "HTTP response check failed")
-                    .with_kind(core::StepErrorKind::AssertionMismatch));
+                return Err(StepError::new("HttpCheck", "HTTP response check failed"));
             }
             outputs
         })

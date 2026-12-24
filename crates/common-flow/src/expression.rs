@@ -5,7 +5,6 @@ use crate::{
 use bigdecimal::BigDecimal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 mod budget;
 mod get;
@@ -48,12 +47,6 @@ pub enum ValueReference {
     /// parameters and built-ins are visible to the inner expression.
     Scope {
         bindings: BTreeMap<String, ValueReference>,
-        value: Box<ValueReference>,
-    },
-    /// Like Scope, but all request fields of an API call share the same
-    /// immutable argument expressions. Evaluation is still lazy per use.
-    SharedScope {
-        bindings: Arc<BTreeMap<String, ValueReference>>,
         value: Box<ValueReference>,
     },
 }
@@ -368,9 +361,36 @@ impl Analysis {
                 })?;
                 self.reference(Reference::Output(step_id.clone(), name.clone()))?;
             }
-            ValueReference::Scope { bindings, value } => self.scope(bindings, value, depth)?,
-            ValueReference::SharedScope { bindings, value } => {
-                self.scope(bindings, value, depth)?
+            ValueReference::Scope { bindings, value } => {
+                Self::depth(self.scope_depth + 1)?;
+                self.scope_depth += 1;
+                for binding in bindings.values() {
+                    self.value(binding, 0)?;
+                }
+                let mut inner = self.child();
+                inner.value(value, depth)?;
+                self.scope_depth -= 1;
+                self.sensitive |= inner.sensitive;
+                self.iteration_failures |= inner.iteration_failures;
+                self.transforms |= inner.transforms;
+                for reference in inner.references {
+                    self.account(|budget| budget.operations(1))?;
+                    match &reference {
+                        Reference::Input(name) | Reference::Symbol(name)
+                            if bindings.contains_key(name) => {}
+                        Reference::Input(name) | Reference::Symbol(name)
+                            if crate::is_builtin_variable(name) =>
+                        {
+                            self.reference(reference)?;
+                        }
+                        _ => {
+                            return Err(
+                                "scoped expression must use declared parameters or built-ins"
+                                    .into(),
+                            )
+                        }
+                    }
+                }
             }
             ValueReference::IterationFailures => self.iteration_failures = true,
             ValueReference::Map(map) => {
@@ -427,42 +447,6 @@ impl Analysis {
                     self.account(|budget| budget.analysis_bytes(key.len()))?;
                     self.sensitive |= crate::inspection::sensitive_name(key);
                     self.value(value, depth + 1)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    fn scope(
-        &mut self,
-        bindings: &BTreeMap<String, ValueReference>,
-        value: &ValueReference,
-        depth: usize,
-    ) -> Result<(), String> {
-        Self::depth(self.scope_depth + 1)?;
-        self.scope_depth += 1;
-        for binding in bindings.values() {
-            self.value(binding, 0)?;
-        }
-        let mut inner = self.child();
-        inner.value(value, depth)?;
-        self.scope_depth -= 1;
-        self.sensitive |= inner.sensitive;
-        self.iteration_failures |= inner.iteration_failures;
-        self.transforms |= inner.transforms;
-        for reference in inner.references {
-            self.account(|budget| budget.operations(1))?;
-            match &reference {
-                Reference::Input(name) | Reference::Symbol(name) if bindings.contains_key(name) => {
-                }
-                Reference::Input(name) | Reference::Symbol(name)
-                    if crate::is_builtin_variable(name) =>
-                {
-                    self.reference(reference)?;
-                }
-                _ => {
-                    return Err(
-                        "scoped expression must use declared parameters or built-ins".into(),
-                    )
                 }
             }
         }
@@ -613,10 +597,6 @@ impl ValueReference {
                     .map_err(|e| format!("get.value: {e}"))?;
                 get::evaluate(&value, path, default.as_deref(), context)?
             }
-            Self::SharedScope { bindings, value } => value.evaluate(&ScopedResolver {
-                bindings,
-                parent: context,
-            })?,
             Self::Scope { bindings, value } => value.evaluate(&ScopedResolver {
                 bindings,
                 parent: context,

@@ -82,8 +82,7 @@ mod validation;
 
 pub use catalog::{ApiCatalog, ApiDefinition};
 pub use compiler::{
-    compile_flow, compile_with_info, CompileEnvironment, Diagnostic, DiagnosticCode,
-    DiagnosticLocation,
+    compile_flow, CompileEnvironment, Diagnostic, DiagnosticCode, DiagnosticLocation,
 };
 pub use document::{
     parse_body_expression, parse_condition_expression, parse_flow_yaml, parse_header_expressions,
@@ -115,7 +114,7 @@ pub mod protocol {
     pub use crate::model::validate_signature_param;
     pub use crate::plan::CompiledCheck;
     pub use crate::runtime::{
-        evaluate_check, evaluate_error_check, evaluate_json_check, execute_flow_with_inspector,
-        inspect_check, sign_request, CheckResult,
+        evaluate_check, evaluate_error_check, evaluate_json_check, inspect_check, sign_request,
+        CheckResult,
     };
 }

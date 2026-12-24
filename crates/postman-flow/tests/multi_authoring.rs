@@ -608,37 +608,3 @@ fn input_condition_and_kernel_errors_have_repair_hints() {
         assert!(!e.to_string().contains("private-canary"));
     }
 }
-
-#[cfg(feature = "http")]
-#[test]
-fn invalid_unused_api_keeps_only_current_compiler_facts() {
-    let mut info = postman_flow::kernel::authoring::AuthoringInfo {
-        position: Some("flow.steps[1]".into()),
-        ..Default::default()
-    };
-    let mut doc = draft(outcome());
-    doc["flow"]["inputs"] = json!([{"name":"unrelated"}]);
-    doc["apis"] = json!({"unused":{"request":{"method":"GET","url":{"input":"missing"}}}});
-    let parse = |d: &Value| multi::parse_document(&d.to_string()).unwrap();
-    let options = CompileOptions::default();
-    let baseline = parse(&doc).compile(&options).err().unwrap().diagnostics();
-    let error = parse(&doc)
-        .compile_with_info(&options, Some(&mut info))
-        .err()
-        .unwrap();
-    assert_eq!(error.diagnostics(), baseline);
-    assert_eq!(baseline[0].code, "UnknownInput");
-    assert_eq!(info.inputs, [("unrelated".into(), false)]);
-    assert!(info.steps["state"].writes.contains_key("failure_count"));
-    let visible = info.visible.as_ref().unwrap();
-    assert!(visible.inputs.contains("unrelated"));
-    assert!(visible
-        .outputs
-        .contains(&("state".into(), "failure_count".into())));
-    parse(&draft(http()))
-        .compile_with_info(&options, Some(&mut info))
-        .unwrap();
-    assert!(info.inputs.is_empty());
-    assert!(!info.steps.contains_key("state"));
-    assert!(info.visible.as_ref().unwrap().outputs.is_empty());
-}

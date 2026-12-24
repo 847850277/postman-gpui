@@ -95,9 +95,9 @@ impl FlowProblem {
             Self::LegacyCompile(ds) => ds
                 .iter()
                 .map(|d| {
-                    let mut at = FlowDiagnosticLocation::at(&compiler_field(&d.location.field));
+                    let mut at = FlowDiagnosticLocation::at(&safe_path(&d.location.field));
                     at.step_id = d.location.step_id.as_deref().and_then(safe_id);
-                    at.api_id = d.location.api_id.as_deref().and_then(safe_api_id);
+                    at.api_id = d.location.api_id.as_deref().and_then(safe_id);
                     let code=format!("{:?}", d.code);
                     // Legacy InvalidRequest covers several field-specific repairs.
                     let hint=match d.message.as_str() {
@@ -141,45 +141,14 @@ impl fmt::Display for FlowProblem {
 impl std::error::Error for FlowProblem {}
 
 // Report identifiers and field paths, never an arbitrary quoted key, URL or SQL fragment.
-fn identifier(s: &str) -> bool {
-    !s.is_empty()
+pub(crate) fn safe_id(s: &str) -> Option<String> {
+    (!s.is_empty()
         && s.len() <= 128
         && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
+    .then(|| s.into())
 }
-
-pub(crate) fn safe_id(s: &str) -> Option<String> {
-    identifier(s).then(|| s.into())
-}
-
-pub(super) fn safe_api_id(s: &str) -> Option<String> {
-    (s.len() <= 128 && s.split('.').all(identifier)).then(|| s.into())
-}
-
-// Legacy compiler paths quote map keys. Convert only safe identifiers into
-// escaped source fields, before attributing them to included files.
-#[cfg(feature = "http")]
-fn compiler_field(field: &str) -> String {
-    let mut rest = field;
-    let mut path = String::new();
-    while let Some((before, after)) = rest.split_once("[\"") {
-        let Some((key, after)) = after.split_once("\"]") else {
-            return "$".into();
-        };
-        if !(identifier(key) || before == "apis" && safe_api_id(key).is_some()) {
-            return "$".into();
-        }
-        path.push_str(before);
-        path.push('.');
-        path.push_str(&core::field_path::key(key));
-        rest = after;
-    }
-    path.push_str(rest);
-    safe_path(&path)
-}
-
-/// Bound a source field and omit unsafe key text from authoring responses.
-pub fn safe_path(s: &str) -> String {
+pub(crate) fn safe_path(s: &str) -> String {
     if s.len() > 512 {
         return "$".into();
     }
@@ -384,12 +353,8 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
     serde_path_to_error::deserialize(value).map_err(|e| {
         let field = serde_field(e.path());
         let mut location = at.child(&field);
-        if location.field.starts_with("apis.") {
-            location.api_id = e
-                .path()
-                .iter()
-                .nth(1)
-                .and_then(|key| safe_api_id(&key.to_string()));
+        if let Some(path) = location.field.strip_prefix("apis.") {
+            location.api_id = path.split('.').next().and_then(safe_id);
         }
         schema_error(&location, &e.inner().to_string(), "Schema").into()
     })

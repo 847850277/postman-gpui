@@ -86,25 +86,15 @@ pub fn compile_flow(
     api_catalog: &ApiCatalog,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
-    compile_with_info(source, api_catalog, environment, None)
-}
-
-/// Optional static inspection uses the same lowering and kernel contracts as execution.
-pub fn compile_with_info(
-    source: &FlowDefinition,
-    api_catalog: &ApiCatalog,
-    environment: &CompileEnvironment,
-    mut info: Option<&mut common_flow::authoring::AuthoringInfo>,
-) -> Result<FlowPlan, Vec<Diagnostic>> {
-    if let Some(info) = &mut info {
-        info.clear();
-    }
-    let mut compiler = Compiler {
-        authoring: info.is_some(),
-        diagnostic_limit: info.as_ref().and_then(|i| i.diagnostic_limit),
-        ..Default::default()
-    };
+    let mut compiler = Compiler::default();
     compiler.name(&source.name, &DiagnosticLocation::root("flow.name"));
+    if source.steps.is_empty() {
+        compiler.error(
+            DiagnosticCode::EmptyFlow,
+            &DiagnosticLocation::root("flow.steps"),
+            "flow must contain at least one step",
+        );
+    }
     let mut inputs = HashSet::new();
     for (index, input) in source.inputs.iter().enumerate() {
         compiler.unique(
@@ -128,14 +118,8 @@ pub fn compile_with_info(
         compiler.unique(&output.name, &mut output_names, &at.child("name"));
         compiler.value_reference(&output.value, &inputs, &available, &at.child("value"));
     }
-    // The lowerer requires structurally validated expressions. Unresolved
-    // references alone are safe to lower for names, never for execution.
-    if !compiler.errors.is_empty() && (!compiler.authoring || compiler.structural_error) {
-        return Err(compiler.errors);
-    }
-    let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs, info);
     if compiler.errors.is_empty() {
-        let kernel = kernel?;
+        let kernel = crate::lower::compile(&source.name, &source.inputs, &steps, &source.outputs)?;
         Ok(FlowPlan {
             kernel,
             name: source.name.clone(),
@@ -150,9 +134,6 @@ pub fn compile_with_info(
 
 #[derive(Default)]
 struct Compiler {
-    authoring: bool,
-    diagnostic_limit: Option<std::num::NonZeroUsize>,
-    structural_error: bool,
     errors: Vec<Diagnostic>,
     step_count: usize,
     max_steps: Option<usize>,
@@ -523,27 +504,6 @@ impl Compiler {
         location: &DiagnosticLocation,
         message: impl Into<String>,
     ) {
-        let structural = |code| {
-            !matches!(
-                code,
-                DiagnosticCode::UnknownInput
-                    | DiagnosticCode::UnavailableOutput
-                    | DiagnosticCode::EmptyFlow
-            )
-        };
-        self.structural_error |= structural(code);
-        if self
-            .diagnostic_limit
-            .is_some_and(|limit| self.errors.len() >= limit.get())
-        {
-            if !structural(code) {
-                return;
-            }
-            let Some(index) = self.errors.iter().rposition(|d| !structural(d.code)) else {
-                return;
-            };
-            self.errors.remove(index);
-        }
         self.errors.push(Diagnostic {
             code,
             location: location.clone(),
@@ -1013,9 +973,7 @@ impl Compiler {
             &HashSet::new(),
             &api_at.child("request"),
         );
-        // A reference error must not remove a declaration and shift all later
-        // source slots. The outer error gate still rejects the executable plan.
-        if self.errors.len() != start && (!self.authoring || self.structural_error) {
+        if self.errors.len() != start {
             return None;
         }
         self.request_literals(

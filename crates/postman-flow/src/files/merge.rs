@@ -12,22 +12,10 @@ fn step_includes(steps: &Node) -> bool {
     matches!(&steps.value, Data::Array(items) if items.iter().any(|s| s.get("include").is_some() || s.get("steps").is_some_and(step_includes)))
 }
 
-// Unindexed literal payloads still count towards the merged nesting limit.
-fn fits_depth(value: &Value, depth: usize) -> bool {
-    if depth > 96 {
-        return false;
-    }
-    match value {
-        Value::Object(values) => values.values().all(|v| fits_depth(v, depth + 1)),
-        Value::Array(values) => values.iter().all(|v| fits_depth(v, depth + 1)),
-        _ => true,
-    }
-}
-
 pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
     let mut pending = vec![(node, 0)];
     while let Some((node, depth)) = pending.pop() {
-        if depth > 96 || matches!(&node.value, Data::Scalar(v) if !fits_depth(v, depth)) {
+        if depth > 96 {
             return Err(node.origin.error(
                 "NestingLimit",
                 "Merged document exceeds 96 levels of nesting",
@@ -51,22 +39,13 @@ pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
     Ok(yaml)
 }
 
-pub(super) fn expand(
-    loader: &FileLoader,
-    root: Node,
-    version: u64,
-    remaining: usize,
-    trace: Option<&mut Trace<'_>>,
-) -> Result<Node, FlowProblem> {
+pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<Node, FlowProblem> {
     let mut merger = Merger {
         loader,
-        trace,
         version,
         stack: vec![root.origin.file.clone()],
-        parent: None,
         loads: 1,
         scanning: true,
-        remaining,
         sources: BTreeMap::new(),
         inputs: BTreeSet::new(),
         locals: BTreeSet::new(),
@@ -77,23 +56,19 @@ pub(super) fn expand(
     merger.document(root.clone())?;
     merger.scanning = false;
     merger.loads = 1;
-    merger.remaining = remaining;
     merger.document(root)
 }
-struct Merger<'a, 'budget> {
+struct Merger<'a> {
     loader: &'a FileLoader,
-    trace: Option<&'a mut Trace<'budget>>,
     version: u64,
     stack: Vec<Arc<str>>,
-    parent: Option<usize>,
     loads: usize,
     scanning: bool,
-    remaining: usize,
     sources: BTreeMap<String, Value>,
     inputs: BTreeSet<String>,
     locals: BTreeSet<String>,
 }
-impl Merger<'_, '_> {
+impl Merger<'_> {
     fn include(&mut self, mut spec: Node, key: &str) -> Result<Node, FlowProblem> {
         let (path, prefix) = if key == "path" && spec.text().is_some() {
             (spec.text().unwrap().to_owned(), None)
@@ -144,46 +119,22 @@ impl Merger<'_, '_> {
             ));
         }
         self.loads += 1;
-        // Only the discovery pass visits the original, unprefixed import
-        // sites. Record uses even on cache hits, without re-reading the file.
-        let parent = self.parent;
-        if self.scanning {
-            if let Some(trace) = &mut self.trace {
-                self.parent = Some(trace.includes.len());
-                trace.includes.push(IncludeSite {
-                    parent,
-                    file: spec.origin.file.clone(),
-                    field: spec.origin.field.clone(),
-                    path: path.clone(),
-                    prefix: prefix.clone(),
-                });
-            }
-        }
         let at = origin(&path);
         let tree = if let Some(tree) = self.sources.get(&path) {
             tree.clone()
         } else {
-            let source = match &mut self.trace {
-                Some(trace) => self.loader.read_limited(&path, trace.budget),
-                None => self.loader.read(&path),
-            }
-            .map_err(|e| {
+            let source = self.loader.read(&path).map_err(|e| {
                 spec.origin
                     .error("IncludeRead", format!("{}: {e}", at.file))
             })?;
-            let parsed = multi::yaml::read_fragment(&source, self.version);
-            if let Some(trace) = &mut self.trace {
-                trace.files.insert(path.clone(), source);
-            }
-            let tree = parsed.map_err(|p| attach_file(p, &at))?;
+            let tree = multi::yaml::read_fragment(&source, self.version)
+                .map_err(|p| attach_file(p, &at))?;
             self.sources.insert(path, tree.clone());
             tree
         };
         self.stack.push(at.file.clone());
-        let node = Node::build(tree, at, &mut self.remaining)?;
-        let mut node = self.document(node)?;
+        let mut node = self.document(Node::new(tree, at))?;
         self.stack.pop();
-        self.parent = parent;
         if !self.scanning {
             if let Some(prefix) = prefix {
                 let mut visible = self.inputs.clone();
@@ -351,8 +302,7 @@ fn conflict(a: &Node, b: &Node) -> FlowProblem {
         "IncludeConflict",
         format!(
             "Conflicting definition; first defined in {} at {}",
-            a.origin.file,
-            safe_path(&a.origin.field)
+            a.origin.file, a.origin.field
         ),
     )
 }

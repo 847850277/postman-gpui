@@ -14,7 +14,7 @@ on:
         required: true
         default: 300
   schedule:
-    - cron: '0 1 * * *'
+    - cron: '17 3 * * *'
 
 permissions:
   contents: read

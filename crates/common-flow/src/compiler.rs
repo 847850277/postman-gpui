@@ -1,5 +1,4 @@
 use crate::{
-    authoring::{AuthoringInfo, VisibleNames},
     expression::{Analysis, Reference},
     inspection::sensitive_name,
     plan::{ActionPlan, StepPlan},
@@ -23,18 +22,6 @@ pub enum DiagnosticCode {
     ExpressionTooDeep,
     InvalidLoop,
     Domain(String),
-}
-impl DiagnosticCode {
-    /// These failures allow editor scope recovery, but still reject execution.
-    pub fn allows_scope_recovery(&self) -> bool {
-        matches!(
-            self,
-            Self::UnknownInput
-                | Self::UnavailableOutput
-                | Self::EmptyFlow
-                | Self::InvalidExpression
-        )
-    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiagnosticLocation {
@@ -77,8 +64,7 @@ struct Scope {
     outputs: BTreeMap<(String, String), bool>,
 }
 #[derive(Default)]
-struct Compiler<'a> {
-    authoring: Option<&'a mut AuthoringInfo>,
+struct Compiler {
     legacy: bool,
     errors: Vec<Diagnostic>,
     ids: BTreeSet<String>,
@@ -92,7 +78,7 @@ pub fn compile_flow(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
-    compile(source, environment, false, None)
+    compile(source, environment, false)
 }
 
 /// Compile through the same kernel with JSON v1 compatibility: explicit taint,
@@ -102,27 +88,14 @@ pub fn compile_legacy_flow(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
-    compile(source, environment, true, None)
-}
-/// Compile through the normal entry point while capturing static metadata.
-/// A position at the length of a step group means insertion at its end.
-pub fn compile_for_authoring(
-    source: &FlowDefinition,
-    environment: &CompileEnvironment,
-    legacy: bool,
-    info: &mut AuthoringInfo,
-) -> Result<FlowPlan, Vec<Diagnostic>> {
-    info.clear();
-    compile(source, environment, legacy, Some(info))
+    compile(source, environment, true)
 }
 fn compile(
     source: &FlowDefinition,
     environment: &CompileEnvironment,
     legacy: bool,
-    authoring: Option<&mut AuthoringInfo>,
 ) -> Result<FlowPlan, Vec<Diagnostic>> {
     let mut c = Compiler {
-        authoring,
         legacy,
         max_steps: environment.max_steps,
         ..Default::default()
@@ -143,9 +116,6 @@ fn compile(
         let sensitive = input.sensitive
             || sensitive_name(&input.name)
             || input.default.as_ref().is_some_and(FlowValue::is_sensitive);
-        if let Some(info) = &mut c.authoring {
-            info.inputs.push((input.name.clone(), sensitive));
-        }
         if scope.inputs.insert(input.name.clone(), sensitive).is_some() {
             c.duplicate(&at);
         }
@@ -161,10 +131,6 @@ fn compile(
     if !legacy && c.errors.is_empty() {
         scope.outputs.clear();
         refresh_steps(&mut steps, &mut scope, false);
-    }
-    c.capture("flow.outputs", &scope);
-    if let Some(info) = &mut c.authoring {
-        info.record(&steps, legacy);
     }
     let mut names = BTreeSet::new();
     let mut outputs = Vec::new();
@@ -186,40 +152,7 @@ fn compile(
         Err(c.errors)
     }
 }
-impl Compiler<'_> {
-    fn retain_diagnostic(&mut self, code: &DiagnosticCode) -> bool {
-        let limit = self
-            .authoring
-            .as_ref()
-            .and_then(|info| info.diagnostic_limit);
-        if limit.is_some_and(|limit| self.errors.len() >= limit.get()) {
-            // Prefer structural errors without losing a blocker for scope recovery.
-            let priority = |c: &DiagnosticCode| match c {
-                DiagnosticCode::UnknownInput | DiagnosticCode::UnavailableOutput => 0,
-                _ if c.allows_scope_recovery() => 1,
-                _ => 2,
-            };
-            let Some(index) = (0..priority(code))
-                .find_map(|rank| self.errors.iter().rposition(|e| priority(&e.code) == rank))
-            else {
-                return false;
-            };
-            self.errors.remove(index);
-        }
-        true
-    }
-
-    fn capture(&mut self, position: &str, scope: &Scope) {
-        if let Some(info) = &mut self.authoring {
-            if info.position.as_deref() == Some(position) {
-                info.visible = Some(VisibleNames {
-                    inputs: scope.inputs.keys().cloned().collect(),
-                    outputs: scope.outputs.keys().cloned().collect(),
-                });
-            }
-        }
-    }
-
+impl Compiler {
     fn error(
         &mut self,
         code: DiagnosticCode,
@@ -227,9 +160,6 @@ impl Compiler<'_> {
         message: impl Into<String>,
         hint: impl Into<String>,
     ) {
-        if !self.retain_diagnostic(&code) {
-            return;
-        }
         self.errors.push(Diagnostic {
             code,
             location: at.clone(),
@@ -397,7 +327,6 @@ impl Compiler<'_> {
                 field: format!("{}[{index}]", at.field),
                 step_id: Some(step.id.clone()),
             };
-            self.capture(&at.field, scope);
             self.count += 1;
             if self.max_steps.is_some_and(|n| self.count > n) {
                 self.error(
@@ -429,11 +358,7 @@ impl Compiler<'_> {
                                     "return at least one diagnostic",
                                 );
                             }
-                            for error in errors {
-                                if self.retain_diagnostic(&error.code) {
-                                    self.errors.push(error);
-                                }
-                            }
+                            self.errors.extend(errors);
                             continue;
                         }
                     };
@@ -577,9 +502,6 @@ impl Compiler<'_> {
                 sensitive: taint,
                 action,
             }));
-        }
-        if self.authoring.is_some() {
-            self.capture(&format!("{}[{}]", at.field, source.len()), scope);
         }
         plans
     }

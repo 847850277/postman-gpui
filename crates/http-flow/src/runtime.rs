@@ -10,7 +10,7 @@ pub use core::is_builtin_variable;
 use futures::{
     channel::{mpsc, oneshot},
     future::{select, BoxFuture, Either},
-    stream, SinkExt, Stream, StreamExt, TryStreamExt,
+    stream, SinkExt, Stream, StreamExt,
 };
 use postman_http::{
     request::{Request, RequestBody, RequestOptions},
@@ -66,7 +66,7 @@ enum Operation {
 #[derive(Clone)]
 struct Session {
     sender: mpsc::Sender<Operation>,
-    inspection: Arc<Mutex<crate::inspection::HttpInspector>>,
+    inspection: Arc<Mutex<crate::inspection::Redactor>>,
     options: RequestOptions,
     scope: Arc<Mutex<Vec<(String, core::FlowValue)>>>,
 }
@@ -102,7 +102,7 @@ impl core::RunHooks for Session {
 }
 impl Session {
     fn inspect_value(&self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
-        let mut inspection = self.inspection.lock().expect("inspection lock").0.clone();
+        let mut inspection = self.inspection.lock().expect("inspection lock").clone();
         for (name, value) in self.scope.lock().expect("inspection scope lock").iter() {
             let raw = value.to_legacy_json();
             if value.is_legacy_sensitive() || crate::inspection::sensitive_name(name) {
@@ -157,34 +157,7 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
     ),
     FlowError,
 > {
-    execute_flow_with_inspector(
-        plan,
-        http_transport,
-        session_environment,
-        Default::default(),
-    )
-    .map(|(token, events)| (token, events.map_ok(|(event, _)| event)))
-}
-
-type ProjectedEvent = (FlowEvent, Option<core::StepErrorKind>);
-
-/// Share the v1 run's credential classifier with a reporting host so that
-/// identifiers can also be checked against secrets learned later in the run.
-/// Attach the kernel failure kind to the corresponding failed StepFinished
-/// without changing the stable v1 event or exposing the raw error code.
-pub fn execute_flow_with_inspector<T: HttpTransport>(
-    plan: FlowPlan,
-    http_transport: T,
-    session_environment: FlowSessionEnvironment,
-    inspector: Arc<Mutex<crate::inspection::HttpInspector>>,
-) -> Result<
-    (
-        core::CancellationToken,
-        impl Stream<Item = Result<ProjectedEvent, FlowError>> + Send,
-    ),
-    FlowError,
-> {
-    let mut inspection = inspector.lock().expect("inspection lock");
+    let mut inspection = crate::inspection::Redactor::default();
     let mut inputs = core::FlowInputs::new();
     for name in session_environment.inputs.values.keys() {
         if !plan.inputs.iter().any(|v| &v.name == name) {
@@ -204,21 +177,20 @@ pub fn execute_flow_with_inspector<T: HttpTransport>(
             })?;
         let sensitive =
             input.sensitive || session_environment.inputs.sensitive.contains(&input.name);
-        inspection.observe(
-            &value,
-            sensitive || crate::inspection::sensitive_name(&input.name),
-        );
+        if sensitive || crate::inspection::sensitive_name(&input.name) {
+            inspection.remember(&value);
+        }
+        inspection.discover(&value);
         let mut value = core::FlowValue::from_legacy_json(value);
         if sensitive {
             value = value.sensitive();
         }
         inputs.insert(input.name.clone(), value);
     }
-    drop(inspection);
     let (sender, receiver) = mpsc::channel(0);
     let session = Session {
         sender,
-        inspection: inspector,
+        inspection: Arc::new(Mutex::new(inspection)),
         options: session_environment.request_options,
         scope: Default::default(),
     };
@@ -268,7 +240,7 @@ pub fn execute_flow_with_inspector<T: HttpTransport>(
             let event = match select(state.kernel.next(), state.receiver.next()).await {
                 Either::Left((event, _)) => event?,
                 Either::Right((Some(Operation::Event(event)), _)) => {
-                    return Some((Ok((event, None)), state))
+                    return Some((Ok(event), state))
                 }
                 Either::Right((
                     Some(Operation::Request {
@@ -308,14 +280,13 @@ struct Pump<T> {
     transport: T,
     session: Session,
     metadata: BTreeMap<String, (String, bool)>,
-    errors: BTreeMap<String, (String, core::StepErrorKind)>,
+    errors: BTreeMap<String, String>,
     total_steps: usize,
     finished: bool,
 }
 impl<T> Pump<T> {
-    fn project(&mut self, event: core::FlowEvent) -> Option<Result<ProjectedEvent, FlowError>> {
-        let mut failure_kind = None;
-        let event = match event {
+    fn project(&mut self, event: core::FlowEvent) -> Option<Result<FlowEvent, FlowError>> {
+        Some(Ok(match event {
             core::FlowEvent::FlowStarted { name } => FlowEvent::FlowStarted {
                 name,
                 total_steps: self.total_steps,
@@ -333,22 +304,19 @@ impl<T> Pump<T> {
                 reason: "condition evaluated to false".into(),
             },
             core::FlowEvent::StepFailed { failure } => {
-                self.errors
-                    .insert(failure.failed_step, (failure.message, failure.kind));
+                self.errors.insert(failure.failed_step, failure.message);
                 return None;
             }
             core::FlowEvent::StepFinished { step_id, success } => FlowEvent::StepFinished {
                 outcome: if success {
                     StepOutcome::Succeeded
                 } else {
-                    let message = match self.errors.remove(&step_id) {
-                        Some((message, kind)) => {
-                            failure_kind = Some(kind);
-                            message
-                        }
-                        None => "step failed".into(),
-                    };
-                    StepOutcome::Failed { message }
+                    StepOutcome::Failed {
+                        message: self
+                            .errors
+                            .remove(&step_id)
+                            .unwrap_or_else(|| "step failed".into()),
+                    }
                 },
                 step_id,
             },
@@ -466,8 +434,7 @@ impl<T> Pump<T> {
                 FlowEvent::FlowFinished { success, outputs }
             }
             core::FlowEvent::Log { .. } => return None,
-        };
-        Some(Ok((event, failure_kind)))
+        }))
     }
 }
 fn loop_reason(r: core::LoopFinishReason) -> LoopFinishReason {
@@ -508,7 +475,7 @@ impl HttpDomain {
         let failure = |message| core::StepError::new("HttpStepFailed", message);
         let request = self.prepare(cx).map_err(failure)?;
         let snapshot = {
-            let r = &mut session.inspection.lock().expect("inspection lock").0;
+            let mut r = session.inspection.lock().expect("inspection lock");
             r.url(&request.url);
             r.headers(&request.headers);
             r.body(&request.body);
@@ -605,7 +572,7 @@ impl HttpDomain {
             tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(&response.body),"response body");
         }
         let snapshot = {
-            let r = &mut session.inspection.lock().expect("inspection lock").0;
+            let mut r = session.inspection.lock().expect("inspection lock");
             r.headers(&response.headers);
             if let Ok(body) = serde_json::from_str::<Value>(&response.body) {
                 r.discover(&body);
@@ -654,7 +621,7 @@ impl HttpDomain {
             .collect::<Result<Vec<_>, _>>()
             .map_err(failure)?;
         {
-            let r = &mut session.inspection.lock().expect("inspection lock").0;
+            let mut r = session.inspection.lock().expect("inspection lock");
             for (e, v) in &staged {
                 if e.sensitive || crate::inspection::sensitive_name(&e.name) {
                     r.remember(v);

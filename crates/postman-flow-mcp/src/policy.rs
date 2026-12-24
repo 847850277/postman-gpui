@@ -1,8 +1,7 @@
 //! Configuration is read at server startup. Only metadata leaves this module.
-use crate::{DatasourceCapabilities, DatasourceCapability};
 use postman_flow::{
-    multi::{CompileOptions, DatasourceProfiles, DomainSet},
-    sql::{DatasourceProfileSpec, SqlCompileCatalog, SqlDialect, SqlRuntime},
+    multi::{DatasourceProfiles, DomainSet},
+    sql::{DatasourceProfileSpec, SqlCompileCatalog, SqlRuntime},
 };
 use serde::{de::Error, Deserialize, Deserializer};
 use std::{
@@ -20,7 +19,6 @@ pub struct FlowMcpConfig {
     pub max_steps: usize,
     pub domains: DomainSet,
     pub datasources: Vec<PathBuf>,
-    pub allow_source_read: bool,
     pub enable_run: bool,
     pub policy: Option<PathBuf>,
 }
@@ -31,7 +29,6 @@ impl Default for FlowMcpConfig {
             max_steps: DEFAULT_MAX_STEPS,
             domains: DomainSet::ALL,
             datasources: vec![],
-            allow_source_read: false,
             enable_run: false,
             policy: None,
         }
@@ -61,65 +58,6 @@ pub(crate) fn names(set: DomainSet) -> Vec<String> {
         .map(|(_, s)| s.to_owned())
         .collect()
 }
-
-// A path or connection string is never a public datasource alias.
-pub(crate) fn disclose_profile(name: &str, policy: Option<&HostSecurityPolicy>) -> bool {
-    !name.contains(['/', '\\', ':', '@'])
-        && !name.chars().any(char::is_control)
-        && !policy.is_some_and(|p| p.secrets.is_sensitive("", &serde_json::Value::from(name)))
-}
-
-pub(crate) fn datasource_capabilities(
-    options: &CompileOptions,
-    policy: Option<&HostSecurityPolicy>,
-) -> DatasourceCapabilities {
-    if !options.domains.sql {
-        return DatasourceCapabilities::Disabled;
-    }
-    // A static catalog can be narrower than the runtime catalog, even for the same name.
-    let Some(catalog) = &options.catalog else {
-        return DatasourceCapabilities::FlowDeclared;
-    };
-    let mut profiles = BTreeMap::new();
-    for (name, spec) in &catalog.profiles {
-        if !disclose_profile(name, policy) {
-            continue;
-        }
-        profiles.insert(name.clone(), DatasourceCapability::from(spec));
-    }
-    DatasourceCapabilities::Restricted {
-        truncated: profiles.len() < catalog.profiles.len(),
-        profiles,
-    }
-}
-
-impl From<&DatasourceProfileSpec> for DatasourceCapability {
-    fn from(spec: &DatasourceProfileSpec) -> Self {
-        let writes = &spec.write_policy;
-        let mut allowed_operations = vec!["select"];
-        if !writes.table_allowlist.is_empty() {
-            for (allowed, operation) in [
-                (writes.insert, "insert"),
-                (writes.update, "update"),
-                (writes.delete, "delete"),
-                (writes.insert && writes.update && writes.upsert, "upsert"),
-            ] {
-                if allowed {
-                    allowed_operations.push(operation);
-                }
-            }
-        }
-        Self {
-            dialect: match spec.dialect {
-                SqlDialect::Sqlite => "sqlite",
-                SqlDialect::MySql => "mysql",
-            },
-            sensitive: spec.sensitive,
-            allowed_operations,
-        }
-    }
-}
-
 fn policy_domains<'de, D: Deserializer<'de>>(d: D) -> Result<DomainSet, D::Error> {
     let names = Vec::<String>::deserialize(d)?;
     parse_domains(names.iter().map(String::as_str)).map_err(D::Error::custom)

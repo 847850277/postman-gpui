@@ -8,14 +8,8 @@ use yaml_serde::Value as Yaml;
 pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_DEPTH: usize = 96;
 
-/// Parse a bounded syntax tree even if the DSL schema is invalid. The tree
-/// contains original values and must not be exposed in metadata responses.
-pub fn read(source: &str) -> Result<Value, FlowProblem> {
+pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     read_fragment(source, 2)
-}
-
-fn is_json(source: &str) -> bool {
-    serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok()
 }
 
 pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowProblem> {
@@ -31,7 +25,7 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
     }
     // JSON is also a supported document format. In particular, JSON surrogate
     // pairs must be decoded by serde_json, rather than libyaml's string reader.
-    if is_json(source) {
+    if serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok() {
         return read_json(source, version);
     }
     // Value's mapping visitor rejects duplicates before a map can overwrite them.
@@ -54,7 +48,7 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
             diagnostic("Syntax", &at)
         }
     })?;
-    if source.contains('!') && events::validate_tags(source).is_err() {
+    if source.contains('!') && tags::validate(source).is_err() {
         return Err(tag_error(&at).into());
     }
     let mut value = json(root, 0, &at)?;
@@ -141,4 +135,4 @@ mod get_paths;
 mod json;
 pub(crate) use json::{read as read_json, read_value};
 #[allow(unsafe_code)]
-pub(crate) mod events;
+mod tags;

@@ -1,67 +1,45 @@
 use super::*;
 use crate::multi::outcome::IterationOutcome;
-use common_flow::{
-    authoring::AuthoringInfo, FlowDefinition, FlowInputSpec, FlowOutputSpec, StepAction,
-    StepDefinition,
-};
+use common_flow::{FlowDefinition, FlowInputSpec, FlowOutputSpec, StepAction, StepDefinition};
 use std::sync::Arc;
 
 impl Document {
     pub fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
-        self.compile_with_info(options, None)
-    }
-
-    /// Capture the compiler's visible names and domain contracts without
-    /// changing the normal compile result or exposing a partial plan.
-    pub fn compile_with_info(
-        self,
-        options: &CompileOptions,
-        mut info: Option<&mut AuthoringInfo>,
-    ) -> Result<CompiledFlow, FlowProblem> {
-        if let Some(info) = &mut info {
-            info.clear();
-        }
         match self {
             #[cfg(feature = "http")]
             Self::V1(d) => {
                 if !options.domains.http {
                     return Err(disabled("HTTP domain", &Location::at("schema_version")));
                 }
-                let plan = http_flow::compile_with_info(
+                let plan = http_flow::compile_flow(
                     &d.flow,
                     &d.apis,
                     &http_flow::CompileEnvironment {
                         max_steps: options.max_steps,
                     },
-                    info,
                 )
                 .map_err(FlowProblem::LegacyCompile)?;
                 let mut steps = BTreeMap::new();
-                legacy_steps(&d.flow.steps, "flow.steps", &mut steps);
+                legacy_steps(&d.flow.steps, &mut steps);
                 Ok(CompiledFlow {
                     plan: VersionedPlan::Legacy(plan),
                     steps,
                 })
             }
-            Self::V2(d) => d.compile(options, info),
+            Self::V2(d) => d.compile(options),
         }
     }
 }
 #[cfg(feature = "http")]
-fn legacy_steps(
-    source: &[http_flow::HttpStepDefinition],
-    base: &str,
-    steps: &mut BTreeMap<String, StepInfo>,
-) {
-    for (index, step) in source.iter().enumerate() {
-        let field = format!("{base}[{index}]");
+fn legacy_steps(source: &[http_flow::HttpStepDefinition], steps: &mut BTreeMap<String, StepInfo>) {
+    for step in source {
         let (kind, limit) = match &step.request {
             http_flow::HttpRequestSource::ForEach(l) => {
-                legacy_steps(&l.steps, &format!("{field}.steps"), steps);
+                legacy_steps(&l.steps, steps);
                 (StepKind::ForEach, Some(l.max_iterations))
             }
             http_flow::HttpRequestSource::RepeatUntil(l) => {
-                legacy_steps(&l.steps, &format!("{field}.steps"), steps);
+                legacy_steps(&l.steps, steps);
                 (StepKind::RepeatUntil, Some(l.max_iterations))
             }
             _ => (StepKind::Http, None),
@@ -69,7 +47,6 @@ fn legacy_steps(
         steps.insert(
             step.id.clone(),
             StepInfo {
-                field,
                 name: step.name.clone(),
                 kind,
                 limit,
@@ -97,11 +74,6 @@ impl ReadLocations {
             let Some(field) = self.field(id, read) else {
                 continue;
             };
-            // Diagnostics have a narrower disclosure policy than source lookups.
-            let field = match field.strip_prefix("params.") {
-                Some(name) if safe_id(name).is_none() => "params",
-                _ => &field,
-            };
             error.location.field = format!("{base}.{field}");
         }
     }
@@ -115,6 +87,7 @@ impl ReadLocations {
                 return Some(match self.named_params.get(_id) {
                     Some(names) => names
                         .get(i)
+                        .and_then(|s| safe_id(s))
                         .map(|key| format!("params.{key}"))
                         .unwrap_or_else(|| "params".into()),
                     None => format!("params[{i}]"),
@@ -146,11 +119,7 @@ struct Compiler {
     info: BTreeMap<String, StepInfo>,
 }
 impl MultiDocument {
-    fn compile(
-        self,
-        options: &CompileOptions,
-        info: Option<&mut AuthoringInfo>,
-    ) -> Result<CompiledFlow, FlowProblem> {
+    fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
         let source = self.source;
         #[cfg(feature = "sql")]
         let catalog = {
@@ -164,13 +133,13 @@ impl MultiDocument {
             {
                 return Err(diagnostic("InvalidName", &Location::at("datasources")).into());
             }
-            let mut catalog = sql_flow::SqlCompileCatalog {
+            let catalog = Arc::new(sql_flow::SqlCompileCatalog {
                 profiles: source.datasources.unwrap_or_default(),
-            };
+            });
             if let Some(runtime) = &options.catalog {
-                sql::apply_datasource_catalog(&mut catalog, runtime)?;
+                sql::validate_datasource_catalog(&catalog, runtime)?;
             }
-            Arc::new(catalog)
+            catalog
         };
         #[cfg(feature = "http")]
         if source.apis.is_some() && !options.domains.http {
@@ -187,19 +156,7 @@ impl MultiDocument {
             info: BTreeMap::new(),
         };
         #[cfg(feature = "http")]
-        let api_problem = match http::validate_apis(
-            &compiler.apis,
-            info.as_ref().and_then(|i| i.diagnostic_limit),
-        ) {
-            Ok(()) => None,
-            Err(FlowProblem::Document(d))
-                if info.is_some()
-                    && matches!(d.code.as_str(), "UnknownInput" | "UnavailableOutput") =>
-            {
-                Some(FlowProblem::Document(d))
-            }
-            Err(problem) => return Err(problem),
-        };
+        http::validate_apis(&compiler.apis)?;
         let definition = FlowDefinition {
             name: source.flow.name,
             inputs: source
@@ -223,36 +180,13 @@ impl MultiDocument {
                 })
                 .collect(),
         };
-        let env = core::CompileEnvironment {
-            max_steps: options.max_steps,
-        };
-        let result = match info {
-            None => core::compile_flow(&definition, &env),
-            Some(info) => {
-                let result = core::compile_for_authoring(&definition, &env, false, info);
-                for (id, step) in &mut info.steps {
-                    step.reads = step
-                        .reads
-                        .iter()
-                        .filter_map(|key| compiler.reads.field(id, key))
-                        .collect();
-                }
-                result
-            }
-        };
-        // An invalid API never produces a runnable plan. Capture independent
-        // declarations first, even if no step calls the broken entry.
-        #[cfg(feature = "http")]
-        if let Some(problem) = api_problem {
-            if result
-                .as_ref()
-                .err()
-                .is_none_or(|errors| errors.iter().all(|e| e.code.allows_scope_recovery()))
-            {
-                return Err(problem);
-            }
-        }
-        let plan = result.map_err(|mut errors| {
+        let plan = core::compile_flow(
+            &definition,
+            &core::CompileEnvironment {
+                max_steps: options.max_steps,
+            },
+        )
+        .map_err(|mut errors| {
             compiler.reads.translate(&mut errors);
             FlowProblem::Compile(errors)
         })?;
@@ -405,7 +339,6 @@ impl Compiler {
         self.info.insert(
             id.clone(),
             StepInfo {
-                field: at.field.clone(),
                 name: name.clone(),
                 kind,
                 limit,
