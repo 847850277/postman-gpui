@@ -124,6 +124,47 @@ The default `http-client` feature supplies the live RequestClient. A build with 
 - The run result contains the outcome, flow name, version, step outcomes, inspected outputs, redacted output names and categorical diagnostics. Sensitive values appear as `[REDACTED]`. It omits raw requests, headers, driver errors and SQL text. Use sensitive inputs for credentials. Canonical YAML returned by authoring tools contains the literals supplied by its author.
 - Tool file paths are relative to `--root` and end in `.http.yml`, `.http.yaml`, `.flow.yml` or `.flow.yaml`. The server rejects dot components, absolute or prefixed paths and symlinked ancestors or destinations. It validates the directory chain around directory creation and publication. Successful saves publish a complete file atomically. Replacing an existing flow requires `overwrite: true`.
 
+### Diagnose a run
+
+`run_flow` returns a structured result even when a required input is missing.
+Check `outcome` and `diagnostics` before using the outputs. Invalid source,
+undeclared inputs, compilation failures and disabled execution still produce
+tool errors. A run that continues after a failure can have later successful steps.
+
+- Each step retains `id` and `outcome` and adds `kind` and `loop_path`. HTTP
+  responses provide numeric `status` and `elapsed_ms`, including when a check
+  fails. These fields are absent if there was no response.
+- Each diagnostic retains `code`, `message`, `hint` and `location`. Use
+  `location.step_id`, `step_kind` and `loop_path` to identify the invocation.
+  An empty path means top level. Paths run from outermost to innermost loop.
+  For example, `[{"step_id":"batch","iteration":2,"limit":3}]` identifies
+  the second iteration, using the CLI's **one-based** numbering.
+- `location.field` uses **zero-based** source indices. For a file source,
+  `location.file` and the field refer to the original entry or included
+  fragment. Step IDs keep their include prefixes. Sensitive labels and
+  output values are masked. The stdio server suppresses legacy HTTP debug
+  traces that can contain request details.
+
+| Diagnostic category | What to inspect |
+| --- | --- |
+| `missing_input` | Supply `input_name` in `inputs`. The location identifies the first missing declaration. Execution has not started. |
+| `assertion_mismatch` | Inspect the SQL `assertion_index` or HTTP `check_index`. Both start at zero. Each failed HTTP check has a separate diagnostic. |
+| `policy_denied` | Stop and ask the host operator about the denied operation. |
+| `transport` | Check the HTTP target and service availability. |
+| `timeout` | Check request, loop and host deadlines. A host deadline gives `outcome: timed_out` and `code: RunTimeout`. |
+| `execution` | Inspect the indicated step or flow field and its bindings. |
+
+In the [account example](../postman-flow/examples/multi_domain/api_db_verification.flow.yaml),
+an unexpected database state gives `SqlAssertion` at
+`flow.steps[1].assertions[2]` on `persisted`. Check the fixture before
+rerunning. A corrected run returns the public account fields and a masked
+`token`. To reproduce this case with a temporary SQLite database and a
+loopback HTTP server, run the following command from the repository root.
+
+```sh
+cargo test --locked -p postman-flow-mcp --test stdio run::
+```
+
 ## Discover host capabilities
 
 Call `get_capabilities` first, with `{}` or no arguments. It reads the effective settings

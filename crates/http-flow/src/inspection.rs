@@ -383,7 +383,7 @@ mod tests;
 
 /// Run-local inspection with sanitized defaults and explicit local-only originals.
 #[derive(Default, Debug, Clone)]
-pub struct HttpInspector(Redactor);
+pub struct HttpInspector(pub(crate) Redactor);
 impl HttpInspector {
     /// Apply host-known secrets to event inspections without changing execution
     /// values, restoring omitted data, or enabling original-value retention.

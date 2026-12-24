@@ -69,13 +69,7 @@ pub struct AssertionReport {
     pub message: Option<String>,
 }
 
-/// A one-based iteration number identifying an enclosing loop invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LoopIteration {
-    pub step_id: String,
-    pub iteration: usize,
-    pub limit: usize,
-}
+pub use postman_flow::multi::LoopIteration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationReport {

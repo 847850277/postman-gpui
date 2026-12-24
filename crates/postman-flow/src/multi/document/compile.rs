@@ -37,7 +37,7 @@ impl Document {
                 )
                 .map_err(FlowProblem::LegacyCompile)?;
                 let mut steps = BTreeMap::new();
-                legacy_steps(&d.flow.steps, &mut steps);
+                legacy_steps(&d.flow.steps, "flow.steps", &mut steps);
                 Ok(CompiledFlow {
                     plan: VersionedPlan::Legacy(plan),
                     steps,
@@ -48,15 +48,20 @@ impl Document {
     }
 }
 #[cfg(feature = "http")]
-fn legacy_steps(source: &[http_flow::HttpStepDefinition], steps: &mut BTreeMap<String, StepInfo>) {
-    for step in source {
+fn legacy_steps(
+    source: &[http_flow::HttpStepDefinition],
+    base: &str,
+    steps: &mut BTreeMap<String, StepInfo>,
+) {
+    for (index, step) in source.iter().enumerate() {
+        let field = format!("{base}[{index}]");
         let (kind, limit) = match &step.request {
             http_flow::HttpRequestSource::ForEach(l) => {
-                legacy_steps(&l.steps, steps);
+                legacy_steps(&l.steps, &format!("{field}.steps"), steps);
                 (StepKind::ForEach, Some(l.max_iterations))
             }
             http_flow::HttpRequestSource::RepeatUntil(l) => {
-                legacy_steps(&l.steps, steps);
+                legacy_steps(&l.steps, &format!("{field}.steps"), steps);
                 (StepKind::RepeatUntil, Some(l.max_iterations))
             }
             _ => (StepKind::Http, None),
@@ -64,6 +69,7 @@ fn legacy_steps(source: &[http_flow::HttpStepDefinition], steps: &mut BTreeMap<S
         steps.insert(
             step.id.clone(),
             StepInfo {
+                field,
                 name: step.name.clone(),
                 kind,
                 limit,
@@ -399,6 +405,7 @@ impl Compiler {
         self.info.insert(
             id.clone(),
             StepInfo {
+                field: at.field.clone(),
                 name: name.clone(),
                 kind,
                 limit,

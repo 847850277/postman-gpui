@@ -61,15 +61,62 @@ pub struct MultiRun<'a> {
     events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
     token: Option<core::CancellationToken>,
     #[cfg(feature = "http")]
-    inspector: Option<Arc<Mutex<http_flow::protocol::HttpInspector>>>,
+    inspector: Arc<Mutex<http_flow::protocol::HttpInspector>>,
 }
+#[cfg(feature = "http")]
+impl CompiledFlow {
+    /// Identify the first missing declaration before starting execution. Observe
+    /// all other bindings so even a preflight diagnostic can redact echoed values.
+    pub fn inspect_run_inputs(
+        &self,
+        inputs: &core::FlowInputs,
+        inspector: &mut http_flow::protocol::HttpInspector,
+    ) -> Option<(usize, &str)> {
+        let mut missing = None;
+        match &self.plan {
+            VersionedPlan::Legacy(plan) => {
+                for (index, spec) in plan.inputs().iter().enumerate() {
+                    let provided = inputs.get(&spec.name);
+                    let value = provided.map(core::FlowValue::to_legacy_json);
+                    if let Some(value) = value.as_ref().or(spec.default.as_ref()) {
+                        inspector.observe(
+                            value,
+                            spec.sensitive
+                                || core::sensitive_name(&spec.name)
+                                || provided.is_some_and(core::FlowValue::is_sensitive),
+                        );
+                    } else {
+                        missing.get_or_insert((index, spec.name.as_str()));
+                    }
+                }
+            }
+            VersionedPlan::Multi { plan, .. } => {
+                for (index, spec) in plan.inputs().iter().enumerate() {
+                    if let Some(value) = inputs.get(&spec.name).or(spec.default.as_ref()) {
+                        inspector.observe(
+                            &super::http::wire_value(value),
+                            spec.sensitive
+                                || core::sensitive_name(&spec.name)
+                                || value.is_sensitive(),
+                        );
+                    } else {
+                        missing.get_or_insert((index, spec.name.as_str()));
+                    }
+                }
+            }
+        }
+        missing
+    }
+}
+
 impl MultiRun<'_> {
     /// Classify kernel outputs against credentials observed in HTTP exchanges during this run.
     #[cfg(feature = "http")]
     pub fn is_sensitive_output(&self, name: &str, value: &serde_json::Value) -> bool {
         self.inspector
-            .as_ref()
-            .is_some_and(|i| i.lock().expect("HTTP inspection").is_sensitive(name, value))
+            .lock()
+            .expect("HTTP inspection")
+            .is_sensitive(name, value)
     }
 
     pub fn cancellation_token(&self) -> Option<core::CancellationToken> {
@@ -253,11 +300,17 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let (token, events) = http_flow::execute_flow_with_cancellation(plan, transport, env)
-                .map_err(|e| e.to_string())?;
+            let inspector = Arc::new(Mutex::new(http_flow::protocol::HttpInspector::default()));
+            let (token, events) = http_flow::protocol::execute_flow_with_inspector(
+                plan,
+                transport,
+                env,
+                inspector.clone(),
+            )
+            .map_err(|e| e.to_string())?;
             Ok(MultiRun {
                 token: Some(token),
-                inspector: None,
+                inspector,
                 events: Box::pin(
                     events.map(|r| r.map(MultiEvent::Http).map_err(|e| e.to_string())),
                 ),
@@ -275,7 +328,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 options: session.request_options,
                 inspector: Default::default(),
             };
-            let inspector = Some(http.inspector.clone());
+            let inspector = http.inspector.clone();
             let kernel = start(
                 session,
                 plan,

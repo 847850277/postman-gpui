@@ -66,7 +66,7 @@ enum Operation {
 #[derive(Clone)]
 struct Session {
     sender: mpsc::Sender<Operation>,
-    inspection: Arc<Mutex<crate::inspection::Redactor>>,
+    inspection: Arc<Mutex<crate::inspection::HttpInspector>>,
     options: RequestOptions,
     scope: Arc<Mutex<Vec<(String, core::FlowValue)>>>,
 }
@@ -102,7 +102,7 @@ impl core::RunHooks for Session {
 }
 impl Session {
     fn inspect_value(&self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
-        let mut inspection = self.inspection.lock().expect("inspection lock").clone();
+        let mut inspection = self.inspection.lock().expect("inspection lock").0.clone();
         for (name, value) in self.scope.lock().expect("inspection scope lock").iter() {
             let raw = value.to_legacy_json();
             if value.is_legacy_sensitive() || crate::inspection::sensitive_name(name) {
@@ -157,7 +157,29 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
     ),
     FlowError,
 > {
-    let mut inspection = crate::inspection::Redactor::default();
+    execute_flow_with_inspector(
+        plan,
+        http_transport,
+        session_environment,
+        Default::default(),
+    )
+}
+
+/// Share the v1 run's credential classifier with a reporting host so that
+/// identifiers can also be checked against secrets learned later in the run.
+pub fn execute_flow_with_inspector<T: HttpTransport>(
+    plan: FlowPlan,
+    http_transport: T,
+    session_environment: FlowSessionEnvironment,
+    inspector: Arc<Mutex<crate::inspection::HttpInspector>>,
+) -> Result<
+    (
+        core::CancellationToken,
+        impl Stream<Item = Result<FlowEvent, FlowError>> + Send,
+    ),
+    FlowError,
+> {
+    let mut inspection = inspector.lock().expect("inspection lock");
     let mut inputs = core::FlowInputs::new();
     for name in session_environment.inputs.values.keys() {
         if !plan.inputs.iter().any(|v| &v.name == name) {
@@ -177,20 +199,21 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
             })?;
         let sensitive =
             input.sensitive || session_environment.inputs.sensitive.contains(&input.name);
-        if sensitive || crate::inspection::sensitive_name(&input.name) {
-            inspection.remember(&value);
-        }
-        inspection.discover(&value);
+        inspection.observe(
+            &value,
+            sensitive || crate::inspection::sensitive_name(&input.name),
+        );
         let mut value = core::FlowValue::from_legacy_json(value);
         if sensitive {
             value = value.sensitive();
         }
         inputs.insert(input.name.clone(), value);
     }
+    drop(inspection);
     let (sender, receiver) = mpsc::channel(0);
     let session = Session {
         sender,
-        inspection: Arc::new(Mutex::new(inspection)),
+        inspection: inspector,
         options: session_environment.request_options,
         scope: Default::default(),
     };
@@ -475,7 +498,7 @@ impl HttpDomain {
         let failure = |message| core::StepError::new("HttpStepFailed", message);
         let request = self.prepare(cx).map_err(failure)?;
         let snapshot = {
-            let mut r = session.inspection.lock().expect("inspection lock");
+            let r = &mut session.inspection.lock().expect("inspection lock").0;
             r.url(&request.url);
             r.headers(&request.headers);
             r.body(&request.body);
@@ -572,7 +595,7 @@ impl HttpDomain {
             tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(&response.body),"response body");
         }
         let snapshot = {
-            let mut r = session.inspection.lock().expect("inspection lock");
+            let r = &mut session.inspection.lock().expect("inspection lock").0;
             r.headers(&response.headers);
             if let Ok(body) = serde_json::from_str::<Value>(&response.body) {
                 r.discover(&body);
@@ -621,7 +644,7 @@ impl HttpDomain {
             .collect::<Result<Vec<_>, _>>()
             .map_err(failure)?;
         {
-            let mut r = session.inspection.lock().expect("inspection lock");
+            let r = &mut session.inspection.lock().expect("inspection lock").0;
             for (e, v) in &staged {
                 if e.sensitive || crate::inspection::sensitive_name(&e.name) {
                     r.remember(v);

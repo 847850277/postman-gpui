@@ -84,12 +84,23 @@ exactly once. Set that field to the following object.
   review its direct dependencies. On `AnalysisLimit`, simplify large templates
   and repeated bindings. A draft with diagnostics still needs validation
   even when the editor can suggest names.
-- **Missing input.** Check `inspect_flow` for required names. Obtain the
-  value and supply it in `inputs` when authorized to run.
-- **Policy denial.** Stop and report the restriction to the host operator.
-- **Failed assertion.** Inspect the failed step and expected result. Report
-  unexpected behavior. If the expectation itself is wrong, correct the draft
-  and revalidate.
+- **Missing input.** A `missing_input` diagnostic points to the declaration
+  in `flow.inputs`. Supply `input_name` (for example `host`) as a key in
+  `inputs` when authorized. No step ran.
+- **Execution failure.** Check `diagnostics` even after `on_error: continue`.
+  Match `location.step_id` and `loop_path` to a step's `id` and `loop_path`.
+  Each path lists enclosing loops from outer to inner. As in the CLI,
+  `iteration` starts at 1 and `limit` is the configured maximum. HTTP steps
+  include `status` and `elapsed_ms` when a response arrived.
+- **Failed assertion.** For `category: assertion_mismatch`, follow
+  `location.file` when present and `location.field`. Source array indices,
+  `assertion_index` (SQL) and `check_index` (HTTP) start at 0.
+  For example, `flow.steps[1].assertions[2]` identifies the third assertion
+  of the second step. Check the fixture and the expectation before editing.
+- **Other categories.** Stop on `policy_denied` and report the restriction.
+  For `transport` or `timeout`, check service availability and budgets.
+  For `execution`, follow the diagnostic hint. Never assume a failed run
+  had no side effects.
 
 ## 5. Execution permissions and sensitive data
 

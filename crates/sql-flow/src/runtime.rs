@@ -529,6 +529,10 @@ mod tests {
             if let Some(code) = expected {
                 assert_eq!(report.outcome, RunOutcome::Failed);
                 assert_eq!(report.failures[0].code, code);
+                assert_eq!(
+                    report.failures[0].assertion_index,
+                    (code == "SqlAssertion").then_some(0)
+                );
                 assert_eq!(report.failures[0].message, "[REDACTED]");
             } else {
                 assert_eq!(report.outcome, RunOutcome::Succeeded);

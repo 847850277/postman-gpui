@@ -14,7 +14,7 @@ pub use analysis::types::*;
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::multi::{self, CompileOptions, Document, DomainSet, FlowDiagnostic, FlowProblem};
 pub use postman_flow::multi::{FlowSummary, InputSummary, StepSummary};
-pub use run::{RunFlowOutput, RunStep};
+pub use run::{FailureCategory, RunDiagnostic, RunFlowOutput, RunStep};
 pub use transport::PolicyHttpTransport;
 pub use types::*;
 
@@ -398,7 +398,7 @@ impl FlowMcpServer {
     }
     #[tool(
         name = "run_flow",
-        description = "Execute a compiled flow only when the host has enabled execution with a security policy. Accepts declared inputs and returns sanitized results."
+        description = "Execute a compiled flow only when the host has enabled execution with a security policy. Supply declared inputs. Inspect outcome, step kinds, loop paths and field-specific diagnostics in the sanitized result."
     )]
     pub async fn run_flow(
         &self,

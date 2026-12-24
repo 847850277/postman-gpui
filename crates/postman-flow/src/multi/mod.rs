@@ -80,6 +80,7 @@ pub struct CompileOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub enum StepKind {
     Http,
     Sql,
@@ -91,9 +92,20 @@ pub enum StepKind {
 
 #[derive(Clone, Debug)]
 pub struct StepInfo {
+    /// Step location in the expanded v1 or v2 source, including enclosing loops.
+    pub field: String,
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
+}
+
+/// One-based iteration in a CLI or MCP report. Kernel event indices are zero-based.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct LoopIteration {
+    pub step_id: String,
+    pub iteration: usize,
+    pub limit: usize,
 }
 
 #[derive(Clone)]
