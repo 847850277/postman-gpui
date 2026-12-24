@@ -5,7 +5,7 @@ use multi::FlowDiagnosticLocation;
 use postman_flow::files::{relative_path, ReadBudget, SourceSnapshot};
 use sha2::{Digest, Sha256};
 
-const READ_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const READ_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CANDIDATES: usize = 256;
 const MAX_LOCATIONS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 32;
@@ -14,7 +14,7 @@ fn protected(server: &FlowMcpServer, label: &str) -> bool {
     label.contains("://") || server.protected_text(label)
 }
 
-fn public(server: &FlowMcpServer, label: &str) -> bool {
+pub(super) fn public(server: &FlowMcpServer, label: &str) -> bool {
     label.len() <= workspace::MAX_PATH
         && !label.chars().any(char::is_control)
         && !protected(server, label)
@@ -208,7 +208,7 @@ fn visit_steps(steps: &Value, field: &str, visit: &mut impl FnMut(&Value, &str))
 
 // Frame each path and byte sequence separately. The ordered set of original
 // sources changes even on comment-only edits to a shared fragment.
-fn revision(path: &str, files: &BTreeMap<String, String>) -> String {
+pub(super) fn revision(path: &str, files: &BTreeMap<String, String>) -> String {
     let mut hash = Sha256::new();
     for part in
         std::iter::once(path).chain(files.iter().flat_map(|(p, s)| [p.as_str(), s.as_str()]))
@@ -217,6 +217,32 @@ fn revision(path: &str, files: &BTreeMap<String, String>) -> String {
         hash.update(part.as_bytes());
     }
     format!("sha256:{:x}", hash.finalize())
+}
+
+pub(super) fn source_revision(source: &str) -> String {
+    format!("sha256:{:x}", Sha256::digest(source.as_bytes()))
+}
+
+pub(super) fn include_site(
+    server: &FlowMcpServer,
+    site: &postman_flow::files::IncludeSite,
+) -> Option<FlowInclude> {
+    if server.workspace.loader.is_excluded(&site.path)
+        || !public(server, &site.file)
+        || !public(server, &site.path)
+        || site.prefix.as_deref().is_some_and(|p| !public(server, p))
+    {
+        return None;
+    }
+    Some(FlowInclude {
+        path: site.path.clone(),
+        prefix: site.prefix.clone(),
+        location: FlowDiagnosticLocation {
+            file: Some(site.file.to_string()),
+            field: multi::safe_field_path(&site.field),
+            ..Default::default()
+        },
+    })
 }
 
 pub(super) fn read(
@@ -273,23 +299,11 @@ pub(super) fn read(
     sanitize_diagnostics(server, &mut validation.diagnostics);
     let mut includes = vec![];
     for site in &snapshot.includes {
-        if server.workspace.loader.is_excluded(&site.path)
-            || !public(server, &site.file)
-            || !public(server, &site.path)
-            || site.prefix.as_deref().is_some_and(|p| !public(server, p))
-        {
+        if let Some(info) = include_site(server, site) {
+            includes.push(info);
+        } else {
             truncated = true;
-            continue;
         }
-        includes.push(FlowInclude {
-            path: site.path.clone(),
-            prefix: site.prefix.clone(),
-            location: FlowDiagnosticLocation {
-                file: Some(site.file.to_string()),
-                field: multi::safe_field_path(&site.field),
-                ..Default::default()
-            },
-        });
     }
     let mut locations = vec![];
     if let Ok(merged) = &snapshot.merged {
@@ -322,7 +336,7 @@ pub(super) fn read(
         truncated,
         diagnostics: validation.diagnostics,
         revision,
-        source_revision: format!("sha256:{:x}", Sha256::digest(source.as_bytes())),
+        source_revision: source_revision(source),
         source_path,
         source_yaml: args.include_source.then(|| source.clone()),
         merged_yaml: validation.canonical_yaml.filter(|_| args.include_source),
@@ -331,7 +345,7 @@ pub(super) fn read(
 
 // Only return categorical errors and source coordinates. Parser and compiler
 // messages can contain quoted data or the text of an include chain.
-fn sanitize_diagnostics(server: &FlowMcpServer, diagnostics: &mut [FlowDiagnostic]) {
+pub(super) fn sanitize_diagnostics(server: &FlowMcpServer, diagnostics: &mut [FlowDiagnostic]) {
     for d in diagnostics {
         let loc = &mut d.location;
         loc.file.take_if(|file| !public(server, file));

@@ -141,3 +141,52 @@ fn rejects_symlink_escape() {
     assert!(error.contains("symlinked path"));
     assert!(!outside.path().join("escape.http.yml").exists());
 }
+
+#[test]
+fn concurrent_applies_of_one_preview_publish_exactly_once() {
+    let directory = tempdir().unwrap();
+    let file = directory.path().join("entry.flow.yml");
+    let source =
+        "schema_version: 2\nflow: {name: old, steps: [{id: s, kind: iteration_outcome}]} # keep\n";
+    fs::write(&file, source).unwrap();
+    let server = FlowMcpServer::new(directory.path(), None).unwrap();
+    let info = server
+        .read_flow(Parameters(ReadFlowArguments {
+            path: "entry.flow.yml".into(),
+            fragment: None,
+            include_source: false,
+        }))
+        .unwrap()
+        .0;
+    let mut args = json!({"path":info.info.path,"source_path":info.source_path,
+        "revision":info.revision, "source_revision":info.source_revision,
+        "operations":[{"op":"replace","field":"flow.name","value":"new"}]});
+    let preview = server
+        .patch_flow(Parameters(serde_json::from_value(args.clone()).unwrap()))
+        .unwrap()
+        .0;
+    args["apply"] = json!(true);
+    args["preview_revision"] = json!(preview.preview_revision);
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let apply = || {
+            let request = Parameters(serde_json::from_value(args.clone()).unwrap());
+            barrier.wait();
+            server.patch_flow(request).map(|r| r.0.revision)
+        };
+        let first = scope.spawn(apply);
+        let second = scope.spawn(apply);
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .any(|r| r.as_ref().is_err_and(|e| e.contains("stale"))));
+        assert!(results.contains(&Ok(preview.preview_revision.clone())));
+    });
+    assert_eq!(
+        fs::read_to_string(file).unwrap(),
+        source.replace("old", "\"new\"")
+    );
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}

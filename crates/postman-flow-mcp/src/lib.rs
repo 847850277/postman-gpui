@@ -3,6 +3,7 @@ mod analysis;
 mod discovery;
 mod examples;
 mod help;
+mod patch;
 mod policy;
 mod run;
 mod transport;
@@ -364,6 +365,23 @@ impl FlowMcpServer {
         Parameters(args): Parameters<ReadFlowArguments>,
     ) -> Result<Json<ReadFlowOutput>, String> {
         discovery::read(self, args).map(Json)
+    }
+
+    #[tool(
+        name = "patch_flow",
+        description = "Preview edits to one original source using read_flow revisions. Review affected uses, then repeat with apply=true and preview_revision. Never fall back to create_flow on failure.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub fn patch_flow(
+        &self,
+        Parameters(args): Parameters<PatchFlowArguments>,
+    ) -> Result<Json<PatchFlowOutput>, String> {
+        patch::run(self, args).map(Json)
     }
 
     #[tool(
