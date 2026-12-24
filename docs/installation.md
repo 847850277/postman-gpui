@@ -87,7 +87,7 @@ or export them before running the pipeline.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh \
-  | POSTMAN_VERSION=v0.1.4 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
+  | POSTMAN_VERSION=v0.1.7 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
 ```
 
 - `POSTMAN_VERSION` accepts `vX.Y.Z` or `vX.Y.Z-prerelease`. By default the script resolves
@@ -108,7 +108,7 @@ Choose a release tag or install from a local checkout. Direct Cargo commands use
 installation root and ignore the installer variables above.
 
 ```bash
-cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.4 \
+cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.7 \
   postman-cli --bin postman-g --locked
 
 cargo install --path crates/postman-cli --bin postman-g --locked

@@ -5,13 +5,47 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-24
+
+### Added
+
+- [Connect an MCP client](docs/installation.md#connect-an-mcp-client) with `postman-g mcp`.
+  The macOS, Windows and Linux CLI archives include the stdio server. The standalone
+  `postman-flow-mcp` binary still accepts the same flags. Refs #362, #363.
+- Read the active domains, step limit and execution settings in the MCP initialization
+  instructions or the `flow://protocol` resource.
+- Try six [Flow MCP examples](crates/postman-flow-mcp/README.md#run-the-examples) covering
+  HTTP, SQLite, transactions, includes and legacy v1 flows. Offline tests compare the
+  documented calls and results with the server. Release smoke tests verify MCP tool discovery.
+- Follow the [cursor pagination example](crates/postman-cli/examples/cursor-pagination.http)
+  to reuse the latest cursor across requests. An offline test checks all three pages. Refs #355.
+- Regression tests cover method and body changes across chained redirects. Documentation
+  checks now cover local links and headings in crate READMEs. Refs #354, #356.
+
 ### Changed
 
-- The MCP tools are now `schema`, `check` and `run`. Update clients to use these names.
-  Edit flow files in the client. The server returns a compact check result and source diagnostics.
-- `postman-flow-mcp` now permits HTTP(S) requests by default. Existing authoring-only
-  setups should add `--disable-run`. Use `--datasources FILE` for SQL connections
-  or `--policy FILE` for a restricted host. Existing policies still apply.
+- The MCP server now exposes only `schema`, `check` and `run`. Update clients to use
+  these names and edit Flow files locally. The server leaves source files untouched.
+  `check` no longer returns flattened YAML. It reports a compact summary on success
+  or source locations and repair hints on failure.
+- **MCP `run` now permits HTTP(S) requests by default**, including requests to local services.
+  Add `--disable-run` for authoring only. Use `--datasources FILE` for SQL connections
+  or `--policy FILE` to restrict access. Existing `--enable-run --policy FILE` setups still work.
+- macOS CI uses Intel runners for pushes and pull requests and runs native Apple Silicon
+  checks nightly. Cargo build caches are separate per job and architecture. Nightly Flow
+  fuzzing now starts at 01:00 UTC.
+
+### Fixed
+
+- Report a missing value for `--root`, `--datasource` or `--datasources` when the next
+  argument is another recognized CLI flag. Refs #352.
+- Reject `.http` header and body assertions that omit whitespace between `contains`
+  and the expected value. Refs #353.
+
+### Known limitations
+
+- Full clean-install and native input checks across all supported desktops remain pending.
+  See [current limitations](docs/guide.md#current-limitations) for editor and response viewer limits.
 
 ## [0.1.6] - 2026-12-22
 
@@ -316,7 +350,8 @@ All notable changes to Postman GPUI are documented in this file. The project fol
   streaming progress are not implemented.
 - Unsigned candidate packages can trigger macOS Gatekeeper or Windows SmartScreen warnings.
 
-[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.7...HEAD
+[0.1.7]: https://github.com/847850277/postman-gpui/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/847850277/postman-gpui/compare/v0.1.5...v0.1.6
 [0.1.1]: https://github.com/847850277/postman-gpui/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/847850277/postman-gpui/compare/v0.1.0-rc.4...v0.1.0

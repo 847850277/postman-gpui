@@ -23,7 +23,7 @@ To select a release and destination (including paths with spaces):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh \
-  | POSTMAN_VERSION=v0.1.3 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
+  | POSTMAN_VERSION=v0.1.7 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
 ```
 
 When omitted, the version is resolved once from the latest release. The default destination
@@ -40,7 +40,7 @@ for dependencies and details.
 
 ```bash
 # Install a specific release from GitHub
-cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.3 \
+cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.7 \
   postman-cli --bin postman-g --locked
 
 # Or install from local workspace
