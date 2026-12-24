@@ -190,10 +190,7 @@ fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
         .create_flow(args("out/valid.flow.yaml", &good))
         .unwrap()
         .0;
-    assert_eq!(
-        result.canonical_yaml.as_deref(),
-        Some(saved.canonical_yaml.as_str())
-    );
+    assert_eq!(result.canonical_yaml, saved.canonical_yaml);
     let summary = server
         .inspect_flow(Parameters(FlowSource {
             path: Some(saved.path.clone()),
@@ -206,7 +203,7 @@ fn agent_can_repair_parse_scope_and_guardrail_errors_before_saving() {
     assert_eq!(summary.steps[0].exports, ["n"]);
     assert_eq!(
         fs::read_to_string(dir.path().join(saved.path)).unwrap(),
-        saved.canonical_yaml
+        saved.canonical_yaml.unwrap()
     );
 }
 

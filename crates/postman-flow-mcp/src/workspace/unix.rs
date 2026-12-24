@@ -5,19 +5,18 @@ use rustix::{
     io::Errno,
 };
 use std::{
-    ffi::OsStr,
     fs::File,
     io::Write,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-fn parent<'a>(root: &File, path: &'a Path, create: bool) -> Result<(File, &'a OsStr), String> {
+pub(super) fn directory(root: &File, path: &Path, create: bool) -> Result<File, String> {
     let mut dir = root
         .try_clone()
         .map_err(|_| "cannot access workspace root")?;
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    for component in path.parent().expect("relative filename").components() {
+    for component in path.components() {
         let name = component.as_os_str();
         let mut child = openat(&dir, name, flags, Mode::empty());
         if matches!(child, Err(Errno::NOENT)) && create {
@@ -31,7 +30,7 @@ fn parent<'a>(root: &File, path: &'a Path, create: bool) -> Result<(File, &'a Os
             .map(File::from)
             .map_err(|_| "cannot open workspace directory without following symlinks")?;
     }
-    Ok((dir, path.file_name().expect("relative filename")))
+    Ok(dir)
 }
 
 pub(super) fn write(
@@ -41,7 +40,8 @@ pub(super) fn write(
     overwrite: bool,
     recheck: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
-    let (dir, name) = parent(root, path, true)?;
+    let dir = directory(root, path.parent().expect("relative filename"), true)?;
+    let name = path.file_name().expect("relative filename");
     recheck()?;
     match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile => {

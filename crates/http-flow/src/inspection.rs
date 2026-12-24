@@ -448,6 +448,11 @@ impl HttpInspector {
         self.0.remember_text(private);
         self.0.url(private);
     }
+    /// Check a source buffer for host-protected text without interpreting
+    /// the buffer as a request URL or an encoded HTTP response.
+    pub fn contains_protected_text(&self, text: &str) -> bool {
+        self.0.exhausted || self.0.contains_secret(text)
+    }
     /// Classify a full export independently of the bounded visual preview.
     pub fn is_sensitive(&self, name: &str, value: &Value) -> bool {
         if self.0.exhausted || sensitive_name(name) {

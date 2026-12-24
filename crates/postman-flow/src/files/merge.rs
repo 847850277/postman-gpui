@@ -56,9 +56,11 @@ pub(super) fn expand(
     root: Node,
     version: u64,
     remaining: usize,
+    trace: Option<&mut Trace<'_>>,
 ) -> Result<Node, FlowProblem> {
     let mut merger = Merger {
         loader,
+        trace,
         version,
         stack: vec![root.origin.file.clone()],
         loads: 1,
@@ -77,8 +79,9 @@ pub(super) fn expand(
     merger.remaining = remaining;
     merger.document(root)
 }
-struct Merger<'a> {
+struct Merger<'a, 'budget> {
     loader: &'a FileLoader,
+    trace: Option<&'a mut Trace<'budget>>,
     version: u64,
     stack: Vec<Arc<str>>,
     loads: usize,
@@ -88,7 +91,7 @@ struct Merger<'a> {
     inputs: BTreeSet<String>,
     locals: BTreeSet<String>,
 }
-impl Merger<'_> {
+impl Merger<'_, '_> {
     fn include(&mut self, mut spec: Node, key: &str) -> Result<Node, FlowProblem> {
         let (path, prefix) = if key == "path" && spec.text().is_some() {
             (spec.text().unwrap().to_owned(), None)
@@ -139,16 +142,35 @@ impl Merger<'_> {
             ));
         }
         self.loads += 1;
+        // Only the discovery pass visits the original, unprefixed import
+        // sites. Record uses even on cache hits, without re-reading the file.
+        if self.scanning {
+            if let Some(trace) = &mut self.trace {
+                trace.includes.push(IncludeSite {
+                    file: spec.origin.file.clone(),
+                    field: spec.origin.field.clone(),
+                    path: path.clone(),
+                    prefix: prefix.clone(),
+                });
+            }
+        }
         let at = origin(&path);
         let tree = if let Some(tree) = self.sources.get(&path) {
             tree.clone()
         } else {
-            let source = self.loader.read(&path).map_err(|e| {
+            let source = match &mut self.trace {
+                Some(trace) => self.loader.read_limited(&path, trace.budget),
+                None => self.loader.read(&path),
+            }
+            .map_err(|e| {
                 spec.origin
                     .error("IncludeRead", format!("{}: {e}", at.file))
             })?;
-            let tree = multi::yaml::read_fragment(&source, self.version)
-                .map_err(|p| attach_file(p, &at))?;
+            let parsed = multi::yaml::read_fragment(&source, self.version);
+            if let Some(trace) = &mut self.trace {
+                trace.files.insert(path.clone(), source);
+            }
+            let tree = parsed.map_err(|p| attach_file(p, &at))?;
             self.sources.insert(path, tree.clone());
             tree
         };

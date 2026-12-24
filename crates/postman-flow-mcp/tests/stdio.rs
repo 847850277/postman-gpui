@@ -7,6 +7,8 @@ mod discovery;
 mod run;
 #[path = "stdio/snippets.rs"]
 mod snippets;
+#[path = "stdio/workspace.rs"]
+mod workspace;
 
 use serde_json::{json, Value};
 use std::{
@@ -274,6 +276,7 @@ fn default_host_advertises_read_only_discovery_before_execution() {
             "schema_versions": [1, 2],
             "domains": ["http", "sql"],
             "execution_enabled": false,
+            "source_read_enabled": false,
             "budgets": {"max_steps":256, "run_timeout_ms":null, "max_request_timeout_ms":null},
             "file_suffixes": [".http.yml", ".http.yaml", ".flow.yml", ".flow.yaml"],
             "http_execution": "disabled",

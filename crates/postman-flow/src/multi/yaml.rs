@@ -8,7 +8,9 @@ use yaml_serde::Value as Yaml;
 pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_DEPTH: usize = 96;
 
-pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
+/// Parse a bounded syntax tree even if the DSL schema is invalid. The tree
+/// contains original values and must not be exposed in metadata responses.
+pub fn read(source: &str) -> Result<Value, FlowProblem> {
     read_fragment(source, 2)
 }
 

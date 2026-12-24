@@ -43,7 +43,7 @@ fn creates_canonical_yaml_inside_root() {
     assert_eq!(output.summary.name, "generated");
     assert_eq!(output.summary.step_count, 1);
     let saved = fs::read_to_string(directory.path().join(&output.path)).unwrap();
-    assert_eq!(saved, output.canonical_yaml);
+    assert_eq!(saved, output.canonical_yaml.unwrap());
     multi::parse_document(&saved).unwrap();
 }
 

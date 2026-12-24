@@ -4,7 +4,7 @@ All authoring and execution tools use the shared static
 [file pre-merge](../postman-flow/README.md#local-file-composition-v1-and-v2).
 `includes` and step-position `include` paths in files, YAML and JSON drafts resolve
 under the host's existing `--root`, with the same traversal, symlink and size limits.
-Validation returns flattened canonical YAML; `create_flow` saves that document.
+Validation can return flattened canonical YAML. `create_flow` saves that document.
 Diagnostics retain source files and fields. Execution policy, domain selection,
 sensitivity and runtime behavior are unchanged.
 
@@ -42,6 +42,7 @@ services or running flows. Use `tools/list` for full tool schemas and
 | `--max-steps N` | Maximum number of step definitions including nested steps. Positive integer, default 256. |
 | `--domains LIST` | `http`, `sql`, `http,sql` (default), or `none`. Kernel steps remain available in v2. Version 1 requires HTTP. |
 | `--datasources FILE` | Optional YAML or JSON compile catalog. Repeat to load multiple files with distinct profile names. |
+| `--allow-source-read` | Permit explicit requests for original workspace YAML and enable workspace validation previews. Off by default, independent of execution. |
 | `--enable-run` | Enable the execution tool together with an explicit host policy. |
 | `--policy FILE` | YAML or JSON host policy for execution. Supplying either execution flag alone fails startup. |
 
@@ -180,6 +181,7 @@ The default host returns this `structuredContent`.
   "schema_versions": [1, 2],
   "domains": ["http", "sql"],
   "execution_enabled": false,
+  "source_read_enabled": false,
   "budgets": {
     "max_steps": 256,
     "run_timeout_ms": null,
@@ -195,6 +197,7 @@ The default host returns this `structuredContent`.
   An empty list permits kernel steps in v2. Version 1 is available only with HTTP.
 - `execution_enabled` tells you whether the host has enabled `run_flow`. The tool remains
   listed when disabled. Each run must still pass compilation and policy checks.
+- `source_read_enabled` controls workspace YAML disclosure. Metadata is available in both modes.
 - `max_steps` includes nested definitions and uses the smaller CLI and policy limit.
   `run_timeout_ms` is null without execution. `max_request_timeout_ms` gives the host's
   HTTP cap when execution and the HTTP domain are enabled, otherwise null.
@@ -212,6 +215,61 @@ The default host returns this `structuredContent`.
   A static catalog can narrow the runtime catalog. Writes still require an approved table
   and an explicit declaration in the flow. Runtime redaction may be stricter.
   Connection details, table lists and aliases resembling paths or protected values are omitted.
+
+## Find and read workspace flows
+
+1. Check `get_capabilities`. Call `list_flows` with `{}` or filters such as
+   `{"directory":"orders","query":"refund","limit":10}`. The directory is
+   relative to the workspace root. Search matches a case-insensitive substring
+   of a relative path or flow name. Only entry suffixes in `file_suffixes`
+   qualify. The list never includes YAML. Names over 1,024 UTF-8 bytes or
+   containing line breaks or tabs can match a query even when omitted
+   from the result. Protected names and URLs are excluded from name search.
+   An omitted name sets `truncated` on both listing and reading.
+2. Follow `next_offset` as `offset` with unchanged filters until it is null.
+   Entries are sorted by relative path. The offset counts candidates before
+   matching, so an empty page can have a continuation. Restart after filesystem
+   changes. Each page defaults to 25 results and accepts 1 through 100.
+3. Call `read_flow` with the selected entry, e.g. `{"path":"entry.flow.yml"}`.
+   In the [split example](../postman-flow/examples/includes/entry.flow.yml),
+   `includes` lists both uses of `steps.yml` and their original include sites.
+   The expanded IDs `state` and `again_state` in `locations` point to the same
+   `source_field` in that fragment. Include paths are workspace-relative.
+4. If authorized, request `{"path":"entry.flow.yml","fragment":"steps.yml","include_source":true}`.
+   Omit `fragment` for the entry. Only a file loaded through that entry can
+   be selected. `source_yaml` preserves comments and line endings. For a valid
+   entry, `merged_yaml` matches the canonical `validate_flow` preview.
+   Keep the original sources for editing. Saving the preview would flatten them.
+
+`source_revision` hashes the exact selected file bytes. `revision` covers the
+entry path and every distinct loaded file's path and bytes, including comments.
+Treat both as opaque values. If expansion fails, the include map may be
+partial. The response sets `truncated: true` and `revision: null` and keeps
+`source_revision` for the selected file. Reread the entry after repair.
+
+With source access disabled, requesting YAML is a tool error.
+`validate_flow` withholds canonical YAML for paths. Both `validate_flow`
+and `create_flow` return `canonical_yaml: null` for drafts importing workspace
+files when access is disabled or the preview contains protected host data.
+The saved file still contains the complete flattened document.
+Self-contained drafts still return a preview.
+Grant source access only to trusted clients because comments and literal
+values can be sensitive. Host configuration files are excluded from reads.
+
+Discovery never runs the flow. Each call reads at most 8 MiB including
+imports, with the loader's 2 MiB limit per file, 16 nested files and 64
+total loads. Listing visits up to 4,096 directory entries, 12 directory
+levels and 256 candidate flows per request. Paths and search terms are
+limited to 1,024 UTF-8 bytes. A read returns up to 128 step locations and
+32 diagnostics. If `truncated` is true, resume when possible, narrow the
+directory or reduce the graph before relying on the result.
+
+Inaccessible directories contribute to `inaccessible`. Unreadable, oversized
+or non-UTF-8 entries have `valid: null` and `error_code: SourceUnavailable`.
+Analysis limits can also leave validity unknown. Malformed entries have
+`valid: false` with whatever metadata was recoverable. A missing import
+points to the owning include site. Syntax errors in loaded fragments point
+to the fragment itself, even if the last file exactly fits the byte allowance.
 
 ## Focused DSL help and examples
 
@@ -354,6 +412,6 @@ and any datasource profiles. Use the returned file suffixes when choosing a path
    }
    ```
 
-4. Revise the field and validate again. A valid result includes the summary and verified canonical YAML. `inspect_flow` returns a validated summary with ordered nested steps, check or assertion counts, exports, inputs and outputs. `step_count` counts top-level steps.
+4. Revise the field and validate again. A valid result includes the summary and, when permitted, verified canonical YAML. `inspect_flow` returns a validated summary with ordered nested steps, check or assertion counts, exports, inputs and outputs. `step_count` counts top-level steps.
 5. Call `create_flow` with `path`, `document` and optional `overwrite`. Compilation and a canonical round trip must succeed before a file is written.
 6. On an execution-enabled host call `run_flow` with one flow source and optional `inputs`, for example `{"path":"account.flow.yaml","inputs":{"customer":"Ada"}}`. Host policy, budgets and connection details come exclusively from the server configuration.

@@ -1,5 +1,5 @@
 use postman_flow::{
-    files::{FileLoader, MergedDocument},
+    files::{FileLoader, MergedDocument, ReadBudget},
     multi::{self, CompileOptions, DomainSet},
 };
 use serde_json::{json, Value};
@@ -44,6 +44,44 @@ fn single_file_is_byte_identical_and_uses_the_existing_compiler() {
     let merged = load(dir.path());
     assert_eq!(merged.yaml, source);
     assert_eq!(compile(&merged).step_count(), 1);
+}
+
+#[test]
+fn snapshot_charges_each_loaded_file_once_and_never_parses_a_partial_fragment() {
+    let root = tempfile::tempdir().unwrap();
+    let main =
+        entry(json!([{"include":"part.yml"},{"include":"part.yml","prefix":"again"}])).to_string();
+    let part = json!({"flow":{"steps":[step("inner")]}}).to_string();
+    fs::write(root.path().join("entry.flow.yml"), &main).unwrap();
+    fs::write(root.path().join("part.yml"), &part).unwrap();
+    let disk = FileLoader::new(root.path()).unwrap();
+    let memory = FileLoader::from_memory(
+        [
+            ("entry.flow.yml".into(), main.clone()),
+            ("part.yml".into(), part.clone()),
+        ]
+        .into(),
+    );
+    for loader in [disk, memory] {
+        let mut bytes = ReadBudget::new(main.len() + part.len());
+        let result = loader.snapshot("entry.flow.yml", &mut bytes).unwrap();
+        assert_eq!(bytes.remaining(), 0);
+        assert!(!bytes.exceeded());
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.includes.len(), 2);
+        assert_eq!(result.includes[1].prefix.as_deref(), Some("again"));
+        assert_eq!(compile(&result.merged.unwrap()).step_count(), 2);
+
+        let mut short = ReadBudget::new(main.len() + part.len() - 1);
+        let result = loader.snapshot("entry.flow.yml", &mut short).unwrap();
+        assert!(short.exceeded());
+        assert_eq!(short.remaining(), part.len() - 1);
+        assert_eq!(result.files.len(), 1);
+        assert_eq!(
+            result.merged.err().unwrap().diagnostics()[0].code,
+            "IncludeRead"
+        );
+    }
 }
 
 #[test]
