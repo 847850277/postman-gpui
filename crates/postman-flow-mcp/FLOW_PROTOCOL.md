@@ -23,6 +23,7 @@ Read structured results in `structuredContent` and the DSL reference in `content
 | First connection | `get_capabilities` | Omit or pass {} | Check `schema_versions`, `domains`, `datasources` and `execution_enabled` to choose a workflow. |
 | Find an existing flow | `list_flows` | Optional `directory`, `query`, `offset` (default 0), `limit` | Search relative paths and flow names. Pass `next_offset` with unchanged filters until null. |
 | Locate the source to edit | `read_flow` | Entry `path`, optional `fragment`, `include_source` (default false) | Inspect `revision`, `locations`, `includes` and `diagnostics`. Check `source_read_enabled` before requesting YAML. |
+| Edit an existing source | `patch_flow` | `path`, `source_path`, `revision`, `source_revision`, `operations`, `apply` (default false), optional `preview_revision` | Review `changes` and all `affected_uses`. Repeat with explicit approval, the same inputs, `apply` true and the returned `preview_revision`. |
 | Choose a structure | `get_dsl_schema` | Optional `schema_version` and `domains` | Draft from `schema` and `rules`. Defaults to v2 and active domains. V1 requires HTTP alone. |
 | Look up a feature | `get_dsl_help` | Optional `topic`, `schema_version` and `domains` | Omit the key to list topics. Defaults to v2 and active domains. Read the snippet and follow `topic.example_ids` to compatible flows. |
 | Read the full language reference | `get_dsl_reference` | None | Check broader rules for both versions when focused help is insufficient. |
@@ -71,6 +72,28 @@ validation preview. Saving it via `create_flow` would flatten the includes.
    on an authoring-only host. If authorized, pass the returned `path` to
    `run_flow`. Expect `outcome` to be `succeeded` and `outputs.value` to be 42.
 
+### Edit an existing split flow
+
+1. Read the entry, then call `read_flow` with the same `path` and the target
+   `fragment` from `locations[].file`. Omit `fragment` for the entry itself.
+   Use that read's `path`, `source_path`, `revision` and `source_revision`.
+   Stop if the revision is missing or the target is ambiguous.
+2. Pass those four fields to `patch_flow` with an `operations` array. Use
+   original `source_field` coordinates, never prefixed IDs or expanded
+   indices. For a fragment whose first step checks a status, for example,
+   preview the following operations.
+
+   ```json
+   [{"op":"replace","field":"flow.steps[0].checks[0].equals","value":201}]
+   ```
+
+3. Confirm `applied` is false. Check the changes and every affected include
+   site and prefix in this entry. On approval, resend the same request with
+   `apply` true and its `preview_revision`. Keep the new revisions only after
+   `applied` is true. To add or remove a step, use `insert_step` with a
+   `step` object or `remove_step`, both with a field like `flow.steps[1]`.
+   Insertion precedes the index. The list length appends.
+
 ## 4. Error handling and recovery
 
 A tool error (`isError` true) can indicate bad arguments. Check the schema
@@ -111,6 +134,10 @@ exactly once. Set that field to the following object.
   and follow the diagnostic file and field. A malformed fragment can
   have its own line and column. Missing imports point to the include site.
   Treat an incomplete graph as unsuitable for editing.
+- **Patch rejected.** Reread the entry and selected source on a stale
+  revision, then preview again. For a missing or unsupported target,
+  inspect the source coordinates or stop for manual editing. Never fall
+  back to overwriting with `create_flow`. It saves flattened YAML.
 - **Execution failure.** Check `diagnostics` even after `on_error: continue`.
   Choose the recovery action by `category` since `code` can be partially masked.
   Match `location.step_id` and `loop_path` to a step's `id` and `loop_path`.

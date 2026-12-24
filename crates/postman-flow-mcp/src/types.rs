@@ -305,3 +305,57 @@ pub struct ReadFlowOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merged_yaml: Option<String>,
 }
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PatchFlowArguments {
+    /// Owning entry, even for a fragment edit.
+    pub path: String,
+    /// Exact source_path selected with read_flow, never an expanded step ID.
+    pub source_path: String,
+    /// Complete graph revision returned by read_flow.
+    pub revision: String,
+    /// Revision of source_path from the same read.
+    pub source_revision: String,
+    /// One to 16 operations in source order. Each sees preceding edits.
+    #[schemars(length(min = 1, max = 16))]
+    pub operations: Vec<PatchOperation>,
+    /// Default is a dry run. Only true publishes the verified edit.
+    #[serde(default)]
+    pub apply: bool,
+    /// Required on apply. Copy from a preview of the same edit.
+    pub preview_revision: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PatchOperation {
+    /// An existing source field, e.g. flow.steps[0].params.n.literal.
+    Replace { field: String, value: Value },
+    /// Insert before the source step index. The list length appends.
+    InsertStep { field: String, step: Value },
+    /// Remove an existing concrete step, e.g. flow.steps[1].
+    RemoveStep { field: String },
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PatchChange {
+    pub op: &'static str,
+    pub field: String,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PatchFlowOutput {
+    pub applied: bool,
+    pub path: String,
+    pub source_path: String,
+    /// Current on-disk revisions. Unchanged during preview.
+    pub revision: String,
+    pub source_revision: String,
+    /// Expected graph revision after applying this proposal.
+    pub preview_revision: String,
+    /// Source coordinates only. No old or new values.
+    pub changes: Vec<PatchChange>,
+    /// Each occurrence of the selected fragment within this entry.
+    pub affected_uses: Vec<FlowInclude>,
+}

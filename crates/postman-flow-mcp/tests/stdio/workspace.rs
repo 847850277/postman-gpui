@@ -1,13 +1,13 @@
 use super::*;
 use std::path::Path;
 
-fn command(root: &Path) -> Command {
+pub(super) fn command(root: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-flow-mcp"));
     cmd.arg("--root").arg(root);
     cmd
 }
 
-fn metadata(host: &mut Host, tool: &str, args: Value) -> Value {
+pub(super) fn metadata(host: &mut Host, tool: &str, args: Value) -> Value {
     let mut reply = host.call("tools/call", json!({"name":tool,"arguments":args}));
     assert!(
         !reply.to_string().contains("CANARY"),
@@ -17,7 +17,7 @@ fn metadata(host: &mut Host, tool: &str, args: Value) -> Value {
     reply["structuredContent"].take()
 }
 
-fn denied(host: &mut Host, tool: &str, args: Value) {
+pub(super) fn denied(host: &mut Host, tool: &str, args: Value) {
     let reply = host.call("tools/call", json!({"name":tool,"arguments":args}));
     assert_eq!(reply["isError"], true, "{reply}");
     assert!(!reply.to_string().contains("CANARY"));

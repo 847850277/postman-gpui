@@ -3,6 +3,8 @@
 mod analysis;
 #[path = "stdio/discovery.rs"]
 mod discovery;
+#[path = "stdio/patch.rs"]
+mod patch;
 #[path = "stdio/run.rs"]
 mod run;
 #[path = "stdio/snippets.rs"]

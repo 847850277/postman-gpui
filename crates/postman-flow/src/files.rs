@@ -1,5 +1,6 @@
 //! Static file composition only. The result is ordinary v1/v2 YAML consumed by
 //! the existing parser/compiler; execution never knows about imports.
+mod edit;
 mod merge;
 mod prefix;
 mod reader;
@@ -8,6 +9,7 @@ use crate::multi::{
     self, diagnostic::safe_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
 };
 use common_flow::field_path;
+pub use edit::{edit_source, SourceEdit};
 pub use reader::{relative as relative_path, FileLoader, ReadBudget};
 use serde::Serialize;
 use serde_json::Value;

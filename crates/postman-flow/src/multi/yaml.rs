@@ -50,7 +50,7 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
             diagnostic("Syntax", &at)
         }
     })?;
-    if source.contains('!') && tags::validate(source).is_err() {
+    if source.contains('!') && events::validate_tags(source).is_err() {
         return Err(tag_error(&at).into());
     }
     let mut value = json(root, 0, &at)?;
@@ -137,4 +137,4 @@ mod get_paths;
 mod json;
 pub(crate) use json::{read as read_json, read_value};
 #[allow(unsafe_code)]
-mod tags;
+pub(crate) mod events;

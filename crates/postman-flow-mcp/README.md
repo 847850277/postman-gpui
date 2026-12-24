@@ -5,6 +5,7 @@ All authoring and execution tools use the shared static
 `includes` and step-position `include` paths in files, YAML and JSON drafts resolve
 under the host's existing `--root`, with the same traversal, symlink and size limits.
 Validation can return flattened canonical YAML. `create_flow` saves that document.
+Use [`patch_flow`](#patch-one-original-source) to edit an existing source in place.
 Diagnostics retain source files and fields. Execution policy, domain selection,
 sensitivity and runtime behavior are unchanged.
 
@@ -270,6 +271,66 @@ Analysis limits can also leave validity unknown. Malformed entries have
 `valid: false` with whatever metadata was recoverable. A missing import
 points to the owning include site. Syntax errors in loaded fragments point
 to the fragment itself, even if the last file exactly fits the byte allowance.
+
+## Patch one original source
+
+Use `patch_flow` for an existing flow. It works with execution and raw source
+access disabled. Only the named entry and its already loaded files take part
+in validation. A shared fragment can affect other entries too. Review those
+separately before approving the write.
+
+1. Call `read_flow` with `{"path":"entry.flow.yml"}`. Find the step in
+   `locations`. Use its `file` and original `source_field` even when the
+   expanded step ID has a prefix. For a fragment, read again with
+   `{"path":"entry.flow.yml","fragment":"steps.yml"}`. Use all four path
+   and revision fields from this last response. An incomplete expansion
+   cannot be patched. A complete graph with a compilation error can be repaired.
+2. For example, if the fragment's first HTTP step checks a status, send
+   these arguments to `patch_flow`, substituting the two revisions.
+
+   ```json
+   {
+     "path": "entry.flow.yml",
+     "source_path": "steps.yml",
+     "revision": "<graph revision>",
+     "source_revision": "<selected file revision>",
+     "operations": [
+       {"op":"replace","field":"flow.steps[0].checks[0].equals","value":201}
+     ]
+   }
+   ```
+
+3. The dry run recomposes and compiles the entry in memory. It returns
+   `applied: false`, the current revisions, the proposed `preview_revision`,
+   `changes` with field coordinates and operation names, and `affected_uses`
+   with each include location and prefix. The entry itself has no include
+   sites. Review the proposed inputs alongside this metadata. Responses omit
+   old and new values, comments and raw compiler messages.
+4. After approval, repeat the request with `"apply":true` and
+   `"preview_revision"` copied from the dry run. The server reconstructs the
+   proposal, checks every source again before atomic publication and replaces
+   one existing file. On success `applied` is true, `revision` matches the
+   preview and `source_revision` identifies the new file. After a conflict,
+   reread, review the changes and preview again. Never retry a rejected patch
+   with `create_flow`. Its canonical save would flatten the includes.
+
+Use 1–16 operations in order. Each sees the results of earlier operations.
+`replace` needs an existing field and a JSON `value`. For `insert_step`,
+supply a `step` object and a field like `flow.steps[1]`. This inserts before
+index 1, or appends if the length is 1. `remove_step` takes the same field
+and removes a concrete step. Indices are zero-based and can refer to nested
+step lists. New values use JSON flow style. Bytes outside the edit stay intact.
+
+The compact operations must fit in 64 KiB. The graph read and accumulated
+source sizes across edits each have an 8 MiB budget. Each file is limited
+to 2 MiB and the editor accepts at most 131,072 YAML parser events per pass.
+Use ordinary YAML or JSON without aliases, anchors, explicit tags or a BOM.
+Editing an include, changing the schema version, replacing a whole step list,
+or deleting a subtree that would lose comments or block scalars is unsupported.
+Use a smaller field or edit the file manually if the layout cannot be preserved.
+
+Run the split-flow example and conflict tests with
+`cargo test --locked -p postman-flow-mcp --test stdio patch::`.
 
 ## Focused DSL help and examples
 
