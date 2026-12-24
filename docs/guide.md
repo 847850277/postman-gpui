@@ -193,8 +193,10 @@ Use [postman-g](../crates/postman-cli/README.md) to check or run `.http` files a
 Check a [v1 example](../crates/postman-flow/examples/flows) offline from the repository root
 with `postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --check`.
 
-The [MCP server](../crates/postman-flow-mcp/README.md) provides `schema`, `check` and `run`
-for Flow schema lookup, validation and execution. HTTP flows can reach any HTTP(S) host by default. Use `--datasources FILE`
+[Install the CLI and connect a client](installation.md#connect-an-mcp-client) with
+`postman-g mcp --root <DIR>`. The client starts the [stdio server](../crates/postman-flow-mcp/README.md)
+and can call `schema`, `check` and `run`. Existing `postman-flow-mcp` configurations still work.
+HTTP flows can reach any HTTP(S) host by default. Use `--datasources FILE`
 for SQL connections, `--policy FILE` to restrict access, or `--disable-run` to turn off execution.
 
 ## Build from source

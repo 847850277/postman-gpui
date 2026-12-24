@@ -313,6 +313,61 @@ def observed(records: list[dict]) -> list[tuple[str, str, bytes]]:
     return [(r["method"], r["path"], base64.b64decode(r["body_base64"])) for r in records]
 
 
+def check_mcp(binary: Path, directory: Path) -> list[str]:
+    """Discover the installed server's tools over stdio without calling any of them."""
+    command = [str(binary), "mcp"]
+    help_result = subprocess.run([*command, "--help"], capture_output=True, encoding="utf-8", timeout=15)
+    if help_result.returncode or not help_result.stdout.startswith("Usage: postman-g mcp "):
+        raise SmokeError("postman-g mcp --help failed or returned the wrong usage")
+
+    with subprocess.Popen([*command, "--root", str(directory)], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, encoding="utf-8") as child:
+        def send(**frame):
+            child.stdin.write(json.dumps({"jsonrpc": "2.0", **frame}) + "\n")
+            child.stdin.flush()
+
+        def request(number, method, params):
+            send(id=number, method=method, params=params)
+            try:
+                reply = json.loads(child.stdout.readline())
+            except ValueError as error:
+                raise SmokeError(f"Invalid MCP response to {method}") from error
+            if (not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != number
+                    or "error" in reply or not isinstance(reply.get("result"), dict)):
+                raise SmokeError(f"MCP {method} failed")
+            return reply["result"]
+
+        # Bound blocking pipe reads on all three platforms, including Windows.
+        deadline = threading.Timer(15, child.kill)
+        deadline.start()
+        try:
+            init = request(1, "initialize", {
+                "protocolVersion": "2025-11-25", "capabilities": {},
+                "clientInfo": {"name": "release-smoke", "version": "1"},
+            })
+            capabilities = init.get("capabilities")
+            if not isinstance(capabilities, dict) or not isinstance(capabilities.get("tools"), dict):
+                raise SmokeError("MCP initialize did not advertise tools")
+            send(method="notifications/initialized")
+            listing = request(2, "tools/list", {})
+            tools = listing.get("tools")
+            if not isinstance(tools, list) or not all(
+                isinstance(tool, dict) and isinstance(tool.get("name"), str) for tool in tools
+            ):
+                raise SmokeError("Invalid MCP tools/list result")
+            names = sorted(tool["name"] for tool in tools)
+            if listing.get("nextCursor") is not None or names != ["check", "run", "schema"]:
+                raise SmokeError("Expected exactly the schema, check and run MCP tools")
+            child.stdin.close()
+            if child.stdout.read() or child.wait():
+                raise SmokeError("MCP server did not shut down cleanly")
+            return names
+        finally:
+            deadline.cancel()
+            if child.poll() is None:
+                child.kill()
+
+
 def check_cli(binary: Path, directory: Path) -> dict:
     """Compare actual request bytes and Flow hops, and prove Check sends no requests."""
     matrix, expected = body_matrix(directory)
@@ -337,7 +392,8 @@ def check_cli(binary: Path, directory: Path) -> dict:
         polling = records[len(expected) + 3:]
         if [(r["method"], r["path"]) for r in polling] != [("GET", "/anything/health?status=ready")] * 2:
             raise SmokeError("Polling did not stop after pending then ready")
-        return {"success": True, "body_cases": len(expected), "requests": records, "flows": reports}
+    return {"success": True, "body_cases": len(expected), "requests": records, "flows": reports,
+            "mcp_tools": check_mcp(binary, directory)}
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -401,7 +457,8 @@ def main(argv: list[str] | None = None) -> int:
         args.output.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if not report["success"]:
             raise SmokeError(report["error"])
-        print(f"CLI smoke passed: {report['body_cases']} body cases, 2 Flow fixtures; evidence: {args.output}")
+        print(f"CLI smoke passed with {report['body_cases']} body cases, 2 Flow fixtures and MCP discovery. "
+              f"Report saved to {args.output}")
         return 0
     except (SmokeError, OSError, ValueError, tarfile.TarError, zipfile.BadZipFile) as error:
         print(f"release smoke error: {error}", file=sys.stderr)

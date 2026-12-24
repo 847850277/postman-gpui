@@ -1,5 +1,8 @@
 //! Exercise the published files and compare the tool results with the README.
-use postman_flow::DomainSet;
+use postman_flow::{
+    files::{classify_file, FileKind},
+    DomainSet,
+};
 use postman_flow_mcp::{
     FlowMcpConfig, FlowMcpServer, FlowSource, HostSecurityPolicy, RunFlowArguments, RunFlowOutput,
 };
@@ -65,7 +68,7 @@ fn check_entries(server: &FlowMcpServer, root: &Path, directory: &Path) -> usize
         let file = entry.path();
         if entry.file_type().unwrap().is_dir() {
             count += check_entries(server, root, &file);
-        } else if postman_cli::classify_file(&file) == Some(postman_cli::FileKind::Flow) {
+        } else if classify_file(&file) == Some(FileKind::Flow) {
             let path = file
                 .strip_prefix(root)
                 .unwrap()

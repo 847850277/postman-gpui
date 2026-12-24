@@ -5,7 +5,7 @@
 Postman GPUI pairs a **native, cross-platform API client built with Rust + GPUI**
 with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) tests**.
 
-[Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [中文](README-zh.md)
+[Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [MCP Quick Start](#connect-an-mcp-client) · [中文](README-zh.md)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-en-static.svg">
@@ -20,7 +20,7 @@ Check your version’s release notes and build metadata. See the [release runboo
 - **Git-native HTTP + SQL E2E** — Combine HTTP calls and SQL assertions with the [Flow DSL](crates/postman-flow/README.md).
   Review plain-text `.http` requests and `.flow.yaml` workflows in pull requests.
   Run regression suites in CI with the headless `postman-g` CLI.
-- **AI-friendly by design** — `postman-flow-mcp` exposes `schema`, `check` and `run` for E2E flows.
+- **AI-friendly by design** — `postman-g mcp` exposes `schema`, `check` and `run` for E2E flows.
   Agents can look up the [shared JSON Schema](crates/postman-flow/flow-v1.schema.json), validate drafts and execute flows.
   HTTP runs by default. Supply SQL connections with `--datasources`, restrict targets with
   `--policy`, or use `--disable-run` for authoring only.
@@ -58,6 +58,49 @@ Save as `checkout.flow.yaml` and check all three steps without sending requests 
 ```sh
 postman-g check checkout.flow.yaml
 ```
+
+## Connect an MCP client
+
+Install the CLI on macOS or Linux, or [download the Windows ZIP](docs/installation.md#download-prebuilt-binary).
+The prebuilt CLI includes the stdio server.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+Check that `postman-g --help` lists `mcp` and your client can find `postman-g` on its `PATH`.
+For Codex or Claude Code, run the matching command from your Flow directory.
+
+```sh
+codex mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+```sh
+claude mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+<details>
+<summary>Cursor and other MCP clients (JSON)</summary>
+
+For Cursor, use `.cursor/mcp.json` in your project. For other clients, add `postman-flow` under `mcpServers`.
+Replace `<DIR>` with the absolute path to your Flow directory. On Windows, use forward slashes, e.g. `C:/work/flows`.
+
+```json
+{
+  "mcpServers": {
+    "postman-flow": {
+      "type": "stdio",
+      "command": "postman-g",
+      "args": ["mcp", "--root", "<DIR>"]
+    }
+  }
+}
+```
+
+</details>
+
+See [server options](crates/postman-flow-mcp/README.md#host-configuration).
+Existing `postman-flow-mcp` configurations still work.
 
 ---
 

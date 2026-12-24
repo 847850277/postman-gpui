@@ -18,7 +18,9 @@ use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::RequestClient;
 use serde::Serialize;
 
-const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json] [--root DIR] [--print-merged]\n       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]";
+const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json] [--root DIR] [--print-merged]
+       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]
+       postman-g mcp [FLAGS...]  (see postman-g mcp --help)";
 
 struct RunArguments {
     paths: Vec<PathBuf>,
@@ -55,7 +57,11 @@ struct FileReport<R = RunReport> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match execute(env::args().skip(1).collect()).await {
+    let mut args = env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "mcp").is_some() {
+        return postman_flow_mcp::run_cli("postman-g mcp", args).await;
+    }
+    match execute(args.collect()).await {
         Ok(success) if success => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(1),
         Err(error) => {

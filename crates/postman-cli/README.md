@@ -7,7 +7,9 @@ authored literal values, so store it like the source files. `run` uses the same
 merge and compiler. `--root` requires explicit relative file paths and protects
 both entries and imports; without it, each entry's parent is its import root.
 
-`postman-g` runs plain HTTP files, HTTP v1 documents and multi-domain v2 flows. All domain compilation and execution use the shared flow library. [Multi-domain DSL and reference flows](../postman-flow/README.md)
+`postman-g` runs plain HTTP files, HTTP v1 documents and multi-domain v2 flows. It also
+[serves Flow tools over MCP](#connect-an-mcp-client). All three commands use the
+[shared Flow library](../postman-flow/README.md).
 
 ## Installation
 
@@ -51,6 +53,25 @@ Direct Cargo commands use Cargo's installation root; `POSTMAN_VERSION` and
 ### Prebuilt binaries
 
 Download standalone `postman-g` binaries from [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+
+## Connect an MCP client
+
+The same binary serves `schema`, `check` and `run` over stdio. Put `postman-g` on the
+client's `PATH` and choose one command from your Flow directory.
+
+```sh
+codex mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+```sh
+claude mcp add postman-flow -- postman-g mcp --root "$PWD"
+```
+
+HTTP runs by default. Append `--disable-run` for authoring only. See `postman-g mcp --help`
+or the [JSON configuration and server options](../postman-flow-mcp/README.md#connect-an-mcp-client).
+Existing standalone `postman-flow-mcp` configurations remain supported.
+
+## Run files
 
 Run one or more files/directories and override a binding:
 
