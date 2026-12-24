@@ -9,6 +9,48 @@ use std::{
 /// process working directory.
 pub struct FileLoader(Source);
 
+/// Byte allowance shared by entry and include reads. An exact fit consumes
+/// the last byte without rejecting a read.
+pub struct ReadBudget {
+    remaining: usize,
+    exceeded: bool,
+}
+
+impl ReadBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self {
+            remaining: bytes,
+            exceeded: false,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    fn reject(&mut self) -> String {
+        self.exceeded = true;
+        "source read budget exhausted".into()
+    }
+
+    fn check(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > self.remaining {
+            return Err(self.reject());
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        self.check(bytes)?;
+        self.remaining -= bytes;
+        Ok(())
+    }
+}
+
 enum Source {
     Workspace(Workspace),
     Memory(BTreeMap<String, String>),
@@ -54,34 +96,28 @@ impl FileLoader {
 
     /// Bounded UTF-8 read, shared by entry files and imports. No symlinks or special files.
     pub fn read(&self, name: &str) -> Result<String, String> {
-        let mut remaining = super::LIMIT + 1;
-        self.read_limited(name, &mut remaining)
+        self.read_limited(name, &mut ReadBudget::new(super::LIMIT + 1))
     }
 
-    pub(super) fn read_limited(&self, name: &str, remaining: &mut usize) -> Result<String, String> {
+    pub(super) fn read_limited(
+        &self,
+        name: &str,
+        budget: &mut ReadBudget,
+    ) -> Result<String, String> {
         let path = relative(name)?;
         if self.is_excluded(name) {
             return Err("file is unavailable".into());
         }
         match &self.0 {
-            Source::Workspace(root) => root.read(path, remaining),
+            Source::Workspace(root) => root.read(path, budget),
             Source::Memory(files) => {
                 let source = files.get(name).ok_or("missing virtual flow file")?;
                 check_size(source.len())?;
-                charge(remaining, source.len())?;
+                budget.charge(source.len())?;
                 Ok(source.clone())
             }
         }
     }
-}
-
-fn charge(remaining: &mut usize, bytes: usize) -> Result<(), String> {
-    let Some(left) = remaining.checked_sub(bytes) else {
-        *remaining = 0;
-        return Err("source read budget exhausted".into());
-    };
-    *remaining = left;
-    Ok(())
 }
 
 fn check_size(len: usize) -> Result<(), String> {
@@ -119,7 +155,7 @@ impl Workspace {
         })
     }
 
-    fn read(&self, path: &Path, remaining: &mut usize) -> Result<String, String> {
+    fn read(&self, path: &Path, budget: &mut ReadBudget) -> Result<String, String> {
         #[cfg(unix)]
         let file = {
             use rustix::fs::{openat, Mode, OFlags};
@@ -184,19 +220,17 @@ impl Workspace {
         }
         let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
         check_size(size)?;
-        if size > *remaining {
-            *remaining = 0;
-            return Err("source read budget exhausted".into());
-        }
+        budget.check(size)?;
         let mut bytes = Vec::new();
-        let limit = (*remaining).min(super::LIMIT + 1);
+        let limit = budget.remaining().min(super::LIMIT + 1);
         let read = (&file).take(limit as u64).read_to_end(&mut bytes);
-        charge(remaining, bytes.len())?;
+        budget.charge(bytes.len())?;
         read.map_err(|_| "cannot read flow file")?;
-        if bytes.len() == limit && file.metadata().is_ok_and(|m| m.len() > limit as u64) {
-            return Err("source read budget exhausted".into());
-        }
         check_size(bytes.len())?;
+        if bytes.len() == limit && file.metadata().is_ok_and(|m| m.len() > limit as u64) {
+            // The file grew between the size check and the bounded read.
+            return Err(budget.reject());
+        }
         String::from_utf8(bytes).map_err(|_| "flow file must contain UTF-8".into())
     }
 }

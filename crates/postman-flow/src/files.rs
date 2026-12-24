@@ -8,7 +8,7 @@ use crate::multi::{
     self, diagnostic::safe_path, FlowDiagnostic, FlowDiagnosticLocation, FlowProblem,
 };
 use common_flow::field_path;
-pub use reader::{relative as relative_path, FileLoader};
+pub use reader::{relative as relative_path, FileLoader, ReadBudget};
 use serde::Serialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -35,10 +35,10 @@ pub struct SourceSnapshot {
     pub merged: Result<MergedDocument, FlowProblem>,
 }
 
-struct Trace {
+struct Trace<'a> {
     files: BTreeMap<String, String>,
     includes: Vec<IncludeSite>,
-    remaining: usize,
+    budget: &'a mut ReadBudget,
 }
 
 /// Expanded source plus a small, source-only diagnostic map (never runtime values).
@@ -316,15 +316,14 @@ impl Node {
 impl FileLoader {
     /// Resolve an owning entry once. Charge unique source reads, including
     /// fragments and invalid UTF-8, against a caller's shared byte allowance.
-    pub fn snapshot(&self, path: &str, remaining: &mut usize) -> Result<SourceSnapshot, String> {
-        let source = self.read_limited(path, remaining)?;
+    pub fn snapshot(&self, path: &str, budget: &mut ReadBudget) -> Result<SourceSnapshot, String> {
+        let source = self.read_limited(path, budget)?;
         let mut trace = Trace {
             files: BTreeMap::new(),
             includes: Vec::new(),
-            remaining: *remaining,
+            budget,
         };
         let merged = self.merge_inner(&source, path, Some(&mut trace));
-        *remaining = trace.remaining;
         trace.files.insert(path.into(), source);
         Ok(SourceSnapshot {
             files: trace.files,
@@ -351,7 +350,7 @@ impl FileLoader {
         &self,
         source: &str,
         name: &str,
-        trace: Option<&mut Trace>,
+        trace: Option<&mut Trace<'_>>,
     ) -> Result<MergedDocument, FlowProblem> {
         let at = origin(name);
         let tree = multi::yaml::read(source).map_err(|p| attach_file(p, &at))?;

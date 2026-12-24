@@ -459,10 +459,191 @@ fn scan_limits_depth_and_resumes_before_a_partially_loaded_entry() {
     assert_eq!(next["flows"][0]["valid"], true);
     assert_eq!(next["truncated"], true);
     assert!(next["next_offset"].is_null());
+    // When a non-UTF-8 entry ends exactly on the budget boundary, report
+    // that entry once and resume at the next candidate.
+    fs::write(root.path().join("3.flow.yml"), &full).unwrap();
+    let exact = metadata(&mut host, "list_flows", json!({}));
+    assert_eq!(exact["inaccessible"], 4);
+    assert_eq!(exact["flows"][3]["error_code"], "SourceUnavailable");
+    assert_eq!(exact["next_offset"], 4);
     denied(
         &mut host,
         "list_flows",
         json!({"directory":deep.trim_end_matches('/')}),
     );
+    host.finish();
+}
+
+#[test]
+fn create_preview_obeys_the_same_source_permission_as_validation() {
+    let root = tempfile::tempdir().unwrap();
+    let doc = json!({"schema_version":2,"flow":{"name":"save","steps":[{"include":"steps.yml"}]}});
+    fs::write(
+        root.path().join("steps.yml"),
+        "flow:\n  inputs: [{name: region, default: CANARY_REGION}]\n  steps: [{id: state, kind: iteration_outcome}]",
+    )
+    .unwrap();
+    for enabled in [false, true] {
+        let mut cmd = command(root.path());
+        if enabled {
+            cmd.arg("--allow-source-read");
+        }
+        let mut host = Host::start(&mut cmd);
+        let path = format!("saved-{enabled}.flow.yml");
+        let args = json!({"path":path,"document":doc});
+        let saved = if enabled {
+            host.tool("create_flow", args)
+        } else {
+            metadata(&mut host, "create_flow", args)
+        };
+        assert_eq!(saved["created"], true);
+        let disk = fs::read_to_string(root.path().join(path)).unwrap();
+        assert!(disk.contains("CANARY_REGION"));
+        assert!(!disk.contains("include:"));
+        let checked = host.tool("validate_flow", json!({"document":doc}));
+        assert_eq!(saved["canonical_yaml"], checked["canonical_yaml"]);
+        assert_eq!(
+            saved["canonical_yaml"].as_str(),
+            enabled.then_some(disk.as_str())
+        );
+        host.finish();
+    }
+}
+
+#[test]
+fn exact_byte_budget_preserves_the_last_fragments_syntax_error() {
+    let root = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        (
+            "entry.flow.yml",
+            "schema_version: 2\nincludes: [a.yml, b.yml, c.yml]\nflow: {name: demo}",
+        ),
+        ("a.yml", "flow: {}"),
+        ("b.yml", "flow: {}"),
+        ("c.yml", "flow: ["),
+    ] {
+        let padded = format!(
+            "{body}\n#{}\n",
+            "x".repeat(2 * 1024 * 1024 - body.len() - 3)
+        );
+        fs::write(root.path().join(name), padded).unwrap();
+    }
+    let mut host = Host::start(&mut command(root.path()));
+    let args = json!({"path":"entry.flow.yml"});
+    let checked = metadata(&mut host, "validate_flow", args.clone());
+    let read = metadata(&mut host, "read_flow", args);
+    assert_eq!(read["valid"], false);
+    assert_eq!(read["error_code"], "Syntax");
+    assert_eq!(
+        read["diagnostics"][0]["location"],
+        checked["diagnostics"][0]["location"]
+    );
+    assert_eq!(read["diagnostics"][0]["location"]["file"], "c.yml");
+    let list = metadata(&mut host, "list_flows", json!({}));
+    assert_eq!(list["flows"][0]["valid"], false);
+    assert_eq!(list["flows"][0]["error_code"], "Syntax");
+    assert!(list["next_offset"].is_null());
+
+    // A genuine rejection must still be reported as an analysis limit.
+    let fragment = "includes: tail.yml\n#";
+    fs::write(
+        root.path().join("c.yml"),
+        format!("{fragment}{}", "x".repeat(2 * 1024 * 1024 - fragment.len())),
+    )
+    .unwrap();
+    fs::write(root.path().join("tail.yml"), "flow: {}").unwrap();
+    let limited = metadata(&mut host, "read_flow", json!({"path":"entry.flow.yml"}));
+    assert_eq!(limited["error_code"], "AnalysisLimit");
+    assert!(limited["valid"].is_null());
+    assert!(limited["revision"].is_null());
+    assert_eq!(limited["truncated"], true);
+    host.finish();
+}
+
+#[test]
+fn interrupted_import_walk_never_publishes_a_partial_graph_revision() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = json!({"schema_version":2,"flow":{"name":"entry","steps":[
+        {"include":"missing.yml"},{"include":"later.yml"}
+    ]}});
+    fs::write(root.path().join("entry.flow.yml"), entry.to_string()).unwrap();
+    let mut host = Host::start(&mut command(root.path()));
+    let args = json!({"path":"entry.flow.yml"});
+    for id in ["first", "second"] {
+        fs::write(
+            root.path().join("later.yml"),
+            format!("flow: {{steps: [{{id: {id}, kind: iteration_outcome}}]}}"),
+        )
+        .unwrap();
+        let partial = metadata(&mut host, "read_flow", args.clone());
+        assert_eq!(partial["error_code"], "IncludeRead");
+        assert_eq!(partial["truncated"], true);
+        assert!(partial["revision"].is_null());
+        assert!(partial["source_revision"].is_string());
+    }
+    fs::write(
+        root.path().join("missing.yml"),
+        "flow: {steps: [{id: start, kind: iteration_outcome}]}",
+    )
+    .unwrap();
+    let complete = metadata(&mut host, "read_flow", args);
+    assert_eq!(complete["truncated"], false);
+    assert!(complete["revision"].is_string());
+    assert_eq!(complete["locations"][1]["step_id"], "second");
+    // Compiling can fail after a complete walk. Keep that graph's revision.
+    fs::write(
+        root.path().join("later.yml"),
+        "flow: {steps: [{id: second, kind: unknown}]}",
+    )
+    .unwrap();
+    let invalid = metadata(&mut host, "read_flow", json!({"path":"entry.flow.yml"}));
+    assert_eq!(invalid["valid"], false);
+    assert!(invalid["revision"].is_string());
+    assert_ne!(complete["revision"], invalid["revision"]);
+    host.finish();
+}
+
+#[test]
+fn omitted_names_signal_truncation_and_only_public_names_are_searchable() {
+    let root = tempfile::tempdir().unwrap();
+    let policy = root.path().join("host.yml");
+    fs::write(
+        &policy,
+        "datasources: {db: {dialect: sqlite, path: CANARY_PRIVATE.sqlite}}",
+    )
+    .unwrap();
+    let mut host = Host::start(
+        command(root.path())
+            .args(["--enable-run", "--policy"])
+            .arg(policy),
+    );
+    for (name, query, found) in [
+        (format!("{}LateMatch", "界".repeat(350)), "latematch", true),
+        ("Weekly\nInventory".to_string(), "weekly", true),
+        (
+            "https://example.invalid/CANARY_URL".to_string(),
+            "example",
+            false,
+        ),
+        (
+            format!("{}CANARY_PRIVATE.sqlite", "x".repeat(1100)),
+            "private",
+            false,
+        ),
+    ] {
+        let doc = json!({"schema_version":2,"flow":{"name":name,"steps":[{"id":"seed","kind":"iteration_outcome"}]}});
+        fs::write(root.path().join("entry.flow.yml"), doc.to_string()).unwrap();
+        let info = metadata(&mut host, "read_flow", json!({"path":"entry.flow.yml"}));
+        assert_eq!(info["valid"], true);
+        assert!(info["flow_name"].is_null());
+        assert_eq!(info["truncated"], true);
+        let page = metadata(&mut host, "list_flows", json!({"query":query}));
+        assert_eq!(page["truncated"], true);
+        assert_eq!(page["flows"].as_array().unwrap().len(), usize::from(found));
+        let by_path = metadata(&mut host, "list_flows", json!({"query":"entry.flow"}));
+        assert_eq!(by_path["flows"].as_array().unwrap().len(), 1);
+        assert!(by_path["flows"][0]["flow_name"].is_null());
+        assert_eq!(by_path["truncated"], true);
+    }
     host.finish();
 }

@@ -85,10 +85,10 @@ impl Workspace {
     pub fn snapshot(
         &self,
         name: &str,
-        remaining: &mut usize,
+        budget: &mut postman_flow::files::ReadBudget,
     ) -> Result<postman_flow::files::SourceSnapshot, String> {
         self.path(name)?;
-        self.loader.snapshot(name, remaining)
+        self.loader.snapshot(name, budget)
     }
     pub fn write(&self, name: &str, yaml: &str, overwrite: bool) -> Result<(), String> {
         let path = self.path(name)?;

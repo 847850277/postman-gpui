@@ -193,6 +193,12 @@ impl FlowMcpServer {
         }
     }
 
+    /// Saving a composed document and returning its contents are separate decisions.
+    fn canonical_preview(&self, yaml: String, workspace_source: bool) -> Option<String> {
+        (!workspace_source || (self.allow_source_read && !self.protected_text(&yaml)))
+            .then_some(yaml)
+    }
+
     fn canonical(&self, doc: Document) -> Result<(FlowSummary, String), FlowProblem> {
         let summary = doc.summary();
         let yaml = multi::write_document_yaml(&doc)?;
@@ -372,15 +378,9 @@ impl FlowMcpServer {
         let merged = self.workspace.loader.merge(&source, &name);
         let workspace_source = name != "<draft>" || merged.as_ref().is_ok_and(|m| m.has_includes());
         let mut result = self.validate_merged(&source, &merged);
-        if workspace_source
-            && (!self.allow_source_read
-                || result
-                    .canonical_yaml
-                    .as_deref()
-                    .is_some_and(|text| self.protected_text(text)))
-        {
-            result.canonical_yaml = None;
-        }
+        result.canonical_yaml = result
+            .canonical_yaml
+            .and_then(|yaml| self.canonical_preview(yaml, workspace_source));
         Ok(Json(result))
     }
     #[tool(
@@ -443,7 +443,7 @@ impl FlowMcpServer {
             created: true,
             path: args.path,
             summary,
-            canonical_yaml,
+            canonical_yaml: self.canonical_preview(canonical_yaml, source.has_includes()),
         }))
     }
     #[tool(

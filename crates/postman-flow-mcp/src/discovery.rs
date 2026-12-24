@@ -2,7 +2,7 @@
 //! messages as metadata. The only source-bearing fields are opt-in YAML.
 use super::*;
 use multi::FlowDiagnosticLocation;
-use postman_flow::files::{relative_path, SourceSnapshot};
+use postman_flow::files::{relative_path, ReadBudget, SourceSnapshot};
 use sha2::{Digest, Sha256};
 
 const READ_BYTES: usize = 8 * 1024 * 1024;
@@ -10,11 +10,14 @@ const MAX_CANDIDATES: usize = 256;
 const MAX_LOCATIONS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 32;
 
+fn protected(server: &FlowMcpServer, label: &str) -> bool {
+    label.contains("://") || server.protected_text(label)
+}
+
 fn public(server: &FlowMcpServer, label: &str) -> bool {
     label.len() <= workspace::MAX_PATH
-        && !label.contains("://")
         && !label.chars().any(char::is_control)
-        && !server.protected_text(label)
+        && !protected(server, label)
 }
 
 impl FlowMcpServer {
@@ -45,11 +48,15 @@ pub(super) fn list(
         truncated: scan.truncated || scan.inaccessible != 0,
         inaccessible: scan.inaccessible,
     };
-    let mut remaining = READ_BYTES;
+    let mut budget = ReadBudget::new(READ_BYTES);
     // The offset counts sorted candidates, including non-matches. This lets a
     // sparse name query resume without opening all preceding files again.
     for (index, path) in scan.paths.into_iter().enumerate().skip(args.offset) {
-        if out.flows.len() == limit || index - args.offset >= MAX_CANDIDATES || remaining == 0 {
+        if out.flows.len() == limit
+            || index - args.offset >= MAX_CANDIDATES
+            || budget.remaining() == 0
+            || budget.exceeded()
+        {
             out.next_offset = Some(index);
             out.truncated |= out.flows.len() != limit;
             break;
@@ -58,29 +65,34 @@ pub(super) fn list(
             out.truncated = true;
             continue;
         }
-        let before = remaining;
-        let info = match server.workspace.snapshot(&path, &mut remaining) {
+        let path_matches = query.is_empty() || path.to_lowercase().contains(&query);
+        let before = budget.remaining();
+        let info = match server.workspace.snapshot(&path, &mut budget) {
             // A partial graph at a page boundary may fit on a fresh page.
             // Retry only if earlier candidates consumed part of the budget.
-            Ok(snapshot) if before < READ_BYTES && remaining == 0 && snapshot.merged.is_err() => {
+            Ok(_) if before < READ_BYTES && budget.exceeded() => {
                 out.truncated = true;
                 out.next_offset = Some(index);
                 break;
             }
             Ok(snapshot) => {
-                let entry = inspect(server, &path, &snapshot, remaining);
-                if entry.info.valid.is_none() {
-                    out.truncated = true;
+                let entry = inspect(server, &path, &snapshot, &budget);
+                out.truncated |= entry.info.valid.is_none() || entry.name_omitted();
+                if !path_matches && !entry.matches_name(server, &query) {
+                    continue;
                 }
                 entry.info
             }
-            Err(_) if remaining == 0 => {
+            Err(_) if budget.exceeded() => {
                 out.truncated = true;
                 out.next_offset = Some(index);
                 break;
             }
             Err(_) => {
                 out.inaccessible += 1;
+                if !path_matches {
+                    continue;
+                }
                 WorkspaceFlow {
                     path,
                     schema_version: None,
@@ -91,15 +103,7 @@ pub(super) fn list(
                 }
             }
         };
-        if query.is_empty()
-            || info.path.to_lowercase().contains(&query)
-            || info
-                .flow_name
-                .as_ref()
-                .is_some_and(|n| n.to_lowercase().contains(&query))
-        {
-            out.flows.push(info);
-        }
+        out.flows.push(info);
     }
     Ok(out)
 }
@@ -110,17 +114,35 @@ struct Inspection {
     validation: ValidateFlowOutput,
 }
 
+impl Inspection {
+    fn name_omitted(&self) -> bool {
+        self.info.flow_name.is_none() && self.tree["flow"]["name"].is_string()
+    }
+
+    fn matches_name(&self, server: &FlowMcpServer, query: &str) -> bool {
+        // Long or multiline names can match without being displayed. Check
+        // the entire name for protected text before testing any substring.
+        self.tree["flow"]["name"].as_str().is_some_and(|name| {
+            !protected(server, name)
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+                && name.to_lowercase().contains(query)
+        })
+    }
+}
+
 fn inspect(
     server: &FlowMcpServer,
     path: &str,
     snapshot: &SourceSnapshot,
-    remaining: usize,
+    budget: &ReadBudget,
 ) -> Inspection {
     let entry = &snapshot.files[path];
     let text = snapshot.merged.as_ref().map_or(entry, |m| &m.yaml);
     // Even a schema error can leave a useful name, version and domain set.
     let tree = multi::read_document_tree(text).unwrap_or_default();
-    let limited = !analysis::budget::fits(&tree) || (remaining == 0 && snapshot.merged.is_err());
+    let limited = budget.exceeded() || !analysis::budget::fits(&tree);
     let validation = if limited {
         ValidateFlowOutput {
             valid: false,
@@ -209,8 +231,8 @@ pub(super) fn read(
     if !public(server, &args.path) {
         return Err("entry path is unavailable".into());
     }
-    let mut remaining = READ_BYTES;
-    let snapshot = server.workspace.snapshot(&args.path, &mut remaining)?;
+    let mut budget = ReadBudget::new(READ_BYTES);
+    let snapshot = server.workspace.snapshot(&args.path, &mut budget)?;
     let source_path = match args.fragment {
         Some(fragment)
             if fragment != args.path
@@ -223,11 +245,19 @@ pub(super) fn read(
         Some(_) => return Err("fragment must be a loaded include of the specified entry".into()),
         None => args.path.clone(),
     };
+    let inspection = inspect(server, &args.path, &snapshot, &budget);
+    // The loader stops at the first import error. A digest over the visited
+    // prefix cannot identify later siblings for a revision-bound edit.
+    let revision = snapshot
+        .merged
+        .is_ok()
+        .then(|| revision(&args.path, &snapshot.files));
+    let mut truncated = revision.is_none() || inspection.name_omitted();
     let Inspection {
         info,
         tree,
         mut validation,
-    } = inspect(server, &args.path, &snapshot, remaining);
+    } = inspection;
     let source = &snapshot.files[&source_path];
     if args.include_source
         && (server.protected_text(source)
@@ -238,12 +268,7 @@ pub(super) fn read(
     {
         return Err("source contains protected host data".into());
     }
-    let mut truncated = info.valid.is_none()
-        || matches!(
-            info.error_code.as_deref(),
-            Some("IncludeLimit" | "DocumentTooLarge")
-        )
-        || validation.diagnostics.len() > MAX_DIAGNOSTICS;
+    truncated |= info.valid.is_none() || validation.diagnostics.len() > MAX_DIAGNOSTICS;
     validation.diagnostics.truncate(MAX_DIAGNOSTICS);
     sanitize_diagnostics(server, &mut validation.diagnostics);
     let mut includes = vec![];
@@ -296,7 +321,7 @@ pub(super) fn read(
         locations,
         truncated,
         diagnostics: validation.diagnostics,
-        revision: revision(&args.path, &snapshot.files),
+        revision,
         source_revision: format!("sha256:{:x}", Sha256::digest(source.as_bytes())),
         source_path,
         source_yaml: args.include_source.then(|| source.clone()),

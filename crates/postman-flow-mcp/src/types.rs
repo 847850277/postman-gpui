@@ -227,7 +227,8 @@ pub struct CreateFlowOutput {
     pub created: bool,
     pub path: String,
     pub summary: FlowSummary,
-    pub canonical_yaml: String,
+    /// The saved YAML, or null when workspace source disclosure is disabled.
+    pub canonical_yaml: Option<String>,
 }
 
 #[derive(Default, Deserialize, JsonSchema)]
@@ -287,8 +288,8 @@ pub struct FlowInclude {
 pub struct ReadFlowOutput {
     #[serde(flatten)]
     pub info: WorkspaceFlow,
-    /// Revision of the entry and every distinct source loaded for this composition.
-    pub revision: String,
+    /// Whole-graph revision, or null if source expansion did not finish.
+    pub revision: Option<String>,
     pub source_path: String,
     /// Revision of the selected file alone.
     pub source_revision: String,

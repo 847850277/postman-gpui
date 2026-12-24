@@ -1,5 +1,5 @@
 use postman_flow::{
-    files::{FileLoader, MergedDocument},
+    files::{FileLoader, MergedDocument, ReadBudget},
     multi::{self, CompileOptions, DomainSet},
 };
 use serde_json::{json, Value};
@@ -63,17 +63,19 @@ fn snapshot_charges_each_loaded_file_once_and_never_parses_a_partial_fragment() 
         .into(),
     );
     for loader in [disk, memory] {
-        let mut bytes = main.len() + part.len();
+        let mut bytes = ReadBudget::new(main.len() + part.len());
         let result = loader.snapshot("entry.flow.yml", &mut bytes).unwrap();
-        assert_eq!(bytes, 0);
+        assert_eq!(bytes.remaining(), 0);
+        assert!(!bytes.exceeded());
         assert_eq!(result.files.len(), 2);
         assert_eq!(result.includes.len(), 2);
         assert_eq!(result.includes[1].prefix.as_deref(), Some("again"));
         assert_eq!(compile(&result.merged.unwrap()).step_count(), 2);
 
-        let mut short = main.len() + part.len() - 1;
+        let mut short = ReadBudget::new(main.len() + part.len() - 1);
         let result = loader.snapshot("entry.flow.yml", &mut short).unwrap();
-        assert_eq!(short, 0);
+        assert!(short.exceeded());
+        assert_eq!(short.remaining(), part.len() - 1);
         assert_eq!(result.files.len(), 1);
         assert_eq!(
             result.merged.err().unwrap().diagnostics()[0].code,

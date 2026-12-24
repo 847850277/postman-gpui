@@ -222,7 +222,10 @@ The default host returns this `structuredContent`.
    `{"directory":"orders","query":"refund","limit":10}`. The directory is
    relative to the workspace root. Search matches a case-insensitive substring
    of a relative path or flow name. Only entry suffixes in `file_suffixes`
-   qualify. The list never includes YAML.
+   qualify. The list never includes YAML. Names over 1,024 UTF-8 bytes or
+   containing line breaks or tabs can match a query even when omitted
+   from the result. Protected names and URLs are excluded from name search.
+   An omitted name sets `truncated` on both listing and reading.
 2. Follow `next_offset` as `offset` with unchanged filters until it is null.
    Entries are sorted by relative path. The offset counts candidates before
    matching, so an empty page can have a continuation. Restart after filesystem
@@ -240,9 +243,16 @@ The default host returns this `structuredContent`.
 
 `source_revision` hashes the exact selected file bytes. `revision` covers the
 entry path and every distinct loaded file's path and bytes, including comments.
-Treat both as opaque values. With source access disabled, requesting YAML is
-a tool error. `validate_flow` withholds canonical YAML for paths and drafts
-that import workspace files. Self-contained drafts still return a preview.
+Treat both as opaque values. If expansion fails, the include map may be
+partial. The response sets `truncated: true` and `revision: null` and keeps
+`source_revision` for the selected file. Reread the entry after repair.
+
+With source access disabled, requesting YAML is a tool error.
+`validate_flow` withholds canonical YAML for paths. Both `validate_flow`
+and `create_flow` return `canonical_yaml: null` for drafts importing workspace
+files when access is disabled or the preview contains protected host data.
+The saved file still contains the complete flattened document.
+Self-contained drafts still return a preview.
 Grant source access only to trusted clients because comments and literal
 values can be sensitive. Host configuration files are excluded from reads.
 
@@ -259,7 +269,7 @@ or non-UTF-8 entries have `valid: null` and `error_code: SourceUnavailable`.
 Analysis limits can also leave validity unknown. Malformed entries have
 `valid: false` with whatever metadata was recoverable. A missing import
 points to the owning include site. Syntax errors in loaded fragments point
-to the fragment itself. A failed expansion can yield a partial include graph.
+to the fragment itself, even if the last file exactly fits the byte allowance.
 
 ## Focused DSL help and examples
 
@@ -402,6 +412,6 @@ and any datasource profiles. Use the returned file suffixes when choosing a path
    }
    ```
 
-4. Revise the field and validate again. A valid result includes the summary and verified canonical YAML. `inspect_flow` returns a validated summary with ordered nested steps, check or assertion counts, exports, inputs and outputs. `step_count` counts top-level steps.
+4. Revise the field and validate again. A valid result includes the summary and, when permitted, verified canonical YAML. `inspect_flow` returns a validated summary with ordered nested steps, check or assertion counts, exports, inputs and outputs. `step_count` counts top-level steps.
 5. Call `create_flow` with `path`, `document` and optional `overwrite`. Compilation and a canonical round trip must succeed before a file is written.
 6. On an execution-enabled host call `run_flow` with one flow source and optional `inputs`, for example `{"path":"account.flow.yaml","inputs":{"customer":"Ada"}}`. Host policy, budgets and connection details come exclusively from the server configuration.

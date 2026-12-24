@@ -43,6 +43,9 @@ with a relative directory or a case-insensitive query. Pass a result's
 in `locations`. Follow each include occurrence and prefix separately.
 Keep the entry `path` and add `fragment` to select one of its loaded files.
 Record the whole graph's `revision` and the selected file's `source_revision`.
+If expansion stops early, `truncated` is true and `revision` is null.
+Use `source_revision` only for the selected file. Repair the import and
+reread the entry before relying on a whole-graph revision.
 When authorized, explicitly set `include_source` to true to read `source_yaml`
 with comments and original line endings. Use `merged_yaml` only as a
 validation preview. Saving it via `create_flow` would flatten the includes.
@@ -100,6 +103,8 @@ exactly once. Set that field to the following object.
   in `flow.inputs`. Supply `input_name` (for example `host`) as a key in
   `inputs` when authorized. No step ran.
 - **Incomplete discovery.** Follow `next_offset` even on an empty page.
+  An omitted flow name also sets `truncated`. Long or multiline names can
+  match a query. Protected names cannot. Use the relative path when known.
   If `truncated` persists, narrow the directory or reduce the file graph.
   `inaccessible` counts unreadable entries or directories. A null `valid`
   means validation was unavailable. For `valid: false`, read the entry
@@ -135,9 +140,10 @@ Seeing `run_flow` in the tool list grants no permission. Require
 - Declare credentials as sensitive inputs and supply their values at run time.
   Canonical YAML preserves literals. Keep secrets out of drafts and reports.
 - Discovery is read-only and works without execution or source access.
-  If `source_read_enabled` is false, omit `include_source`. Workspace
-  validation withholds canonical YAML in this mode. Never echo source
-  comments, credentials or literals into a report.
+  If `source_read_enabled` is false, omit `include_source`. Both `validate_flow`
+  and `create_flow` return `canonical_yaml: null` for workspace imports in
+  this mode. Check `created` and `path` to confirm a save. Never echo
+  source comments, credentials or literals into a report.
 
 ## 6. Agent operating rules
 

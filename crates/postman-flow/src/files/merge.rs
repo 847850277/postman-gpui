@@ -56,7 +56,7 @@ pub(super) fn expand(
     root: Node,
     version: u64,
     remaining: usize,
-    trace: Option<&mut Trace>,
+    trace: Option<&mut Trace<'_>>,
 ) -> Result<Node, FlowProblem> {
     let mut merger = Merger {
         loader,
@@ -79,9 +79,9 @@ pub(super) fn expand(
     merger.remaining = remaining;
     merger.document(root)
 }
-struct Merger<'a> {
+struct Merger<'a, 'budget> {
     loader: &'a FileLoader,
-    trace: Option<&'a mut Trace>,
+    trace: Option<&'a mut Trace<'budget>>,
     version: u64,
     stack: Vec<Arc<str>>,
     loads: usize,
@@ -91,7 +91,7 @@ struct Merger<'a> {
     inputs: BTreeSet<String>,
     locals: BTreeSet<String>,
 }
-impl Merger<'_> {
+impl Merger<'_, '_> {
     fn include(&mut self, mut spec: Node, key: &str) -> Result<Node, FlowProblem> {
         let (path, prefix) = if key == "path" && spec.text().is_some() {
             (spec.text().unwrap().to_owned(), None)
@@ -159,7 +159,7 @@ impl Merger<'_> {
             tree.clone()
         } else {
             let source = match &mut self.trace {
-                Some(trace) => self.loader.read_limited(&path, &mut trace.remaining),
+                Some(trace) => self.loader.read_limited(&path, trace.budget),
                 None => self.loader.read(&path),
             }
             .map_err(|e| {
