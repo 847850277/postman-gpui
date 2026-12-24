@@ -128,23 +128,25 @@ Verify the archive, extract it and put `postman-g` or `postman-g.exe` on your `P
 
 Check that `postman-g --help` lists `mcp` and the client can find `postman-g` on its
 `PATH`. If you have an older CLI, upgrade to a release that includes `mcp`. Choose one
-command and replace `<DIR>` with the absolute path to your Flow directory. Quote paths
-containing spaces.
+command and replace `<DIR>` with the absolute path to your Flow directory, keeping the quotes.
 
 ```sh
-codex mcp add postman-flow -- postman-g mcp --root <DIR>
+codex mcp add postman-flow -- postman-g mcp --root "<DIR>"
 ```
 
 ```sh
-claude mcp add postman-flow -- postman-g mcp --root <DIR>
+claude mcp add postman-flow -- postman-g mcp --root "<DIR>"
 ```
 
-For clients that read JSON, use the same directory in `args`.
+For Cursor, use `.cursor/mcp.json` in your project. For other clients, add `postman-flow`
+under `mcpServers`. Replace `<DIR>` with the same absolute path. On Windows, use forward
+slashes in JSON, e.g. `C:/work/flows`.
 
 ```json
 {
   "mcpServers": {
     "postman-flow": {
+      "type": "stdio",
       "command": "postman-g",
       "args": ["mcp", "--root", "<DIR>"]
     }

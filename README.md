@@ -5,7 +5,7 @@
 Postman GPUI pairs a **native, cross-platform API client built with Rust + GPUI**
 with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) tests**.
 
-[Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [中文](README-zh.md)
+[Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [MCP Quick Start](#connect-an-mcp-client) · [中文](README-zh.md)
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-en-static.svg">
@@ -68,7 +68,8 @@ The prebuilt CLI includes the stdio server.
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
 ```
 
-With `postman-g` on your client's `PATH`, run one command from your Flow directory.
+Check that `postman-g --help` lists `mcp` and your client can find `postman-g` on its `PATH`.
+For Codex or Claude Code, run the matching command from your Flow directory.
 
 ```sh
 codex mcp add postman-flow -- postman-g mcp --root "$PWD"
@@ -78,7 +79,27 @@ codex mcp add postman-flow -- postman-g mcp --root "$PWD"
 claude mcp add postman-flow -- postman-g mcp --root "$PWD"
 ```
 
-See [JSON configuration and server options](crates/postman-flow-mcp/README.md#connect-an-mcp-client).
+<details>
+<summary>Cursor and other MCP clients (JSON)</summary>
+
+For Cursor, use `.cursor/mcp.json` in your project. For other clients, add `postman-flow` under `mcpServers`.
+Replace `<DIR>` with the absolute path to your Flow directory. On Windows, use forward slashes, e.g. `C:/work/flows`.
+
+```json
+{
+  "mcpServers": {
+    "postman-flow": {
+      "type": "stdio",
+      "command": "postman-g",
+      "args": ["mcp", "--root", "<DIR>"]
+    }
+  }
+}
+```
+
+</details>
+
+See [server options](crates/postman-flow-mcp/README.md#host-configuration).
 Existing `postman-flow-mcp` configurations still work.
 
 ---

@@ -30,24 +30,27 @@ The prebuilt CLI includes the server.
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
 ```
 
-Check `postman-g mcp --help` and make sure the client can find `postman-g` on its
-`PATH`. Choose one command and replace `<DIR>` with your absolute Flow directory
-or use `"$PWD"` from that directory in a shell.
+Check that `postman-g --help` lists `mcp` and the client can find `postman-g` on its
+`PATH`. Choose one command and replace `<DIR>` with the absolute path to your Flow
+directory, keeping the quotes. From that directory, you can also use `"$PWD"`.
 
 ```sh
-codex mcp add postman-flow -- postman-g mcp --root <DIR>
+codex mcp add postman-flow -- postman-g mcp --root "<DIR>"
 ```
 
 ```sh
-claude mcp add postman-flow -- postman-g mcp --root <DIR>
+claude mcp add postman-flow -- postman-g mcp --root "<DIR>"
 ```
 
-For JSON clients, use the absolute path in place of `<DIR>`. In JSON, `$PWD` stays literal.
+For Cursor, use `.cursor/mcp.json` in your project. For other clients, add `postman-flow`
+under `mcpServers`. Replace `<DIR>` with the absolute path. In JSON, `$PWD` stays literal.
+On Windows, use forward slashes, e.g. `C:/work/flows`.
 
 ```json
 {
   "mcpServers": {
     "postman-flow": {
+      "type": "stdio",
       "command": "postman-g",
       "args": ["mcp", "--root", "<DIR>"]
     }
@@ -56,7 +59,7 @@ For JSON clients, use the absolute path in place of `<DIR>`. In JSON, `$PWD` sta
 ```
 
 Existing clients can keep using the standalone `postman-flow-mcp` binary. Both entry
-points accept the same flags. Append any extra flags after `--root <DIR>` or to the
+points accept the same flags. Append any extra flags after `--root "<DIR>"` or to the
 JSON `args` array and restart the server.
 
 | Mode | Additional arguments |
