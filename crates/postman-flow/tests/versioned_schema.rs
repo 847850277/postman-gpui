@@ -264,3 +264,19 @@ fn v1_still_rejects_v2_syntax_and_unknown_versions_never_match() {
     missing.as_object_mut().unwrap().remove("schema_version");
     assert!(!validator.is_valid(&missing));
 }
+
+#[test]
+fn postgres_is_v2_only_and_uses_named_params() {
+    let schema = schema();
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    let mut doc: Value =
+        yaml_serde::from_str(include_str!("../examples/multi_domain/accounts.flow.yaml")).unwrap();
+    assert!(validator.is_valid(&doc));
+    doc["flow"]["steps"][1]["params"] = json!([{"literal":1}]);
+    assert!(!validator.is_valid(&doc));
+    doc["flow"]["steps"][1] = json!({"kind":"sql_transaction","id":"persisted","dialect":"postgres","transaction":"t","action":"begin","datasource":"accounts"});
+    assert!(validator.is_valid(&doc));
+    doc["datasources"]["accounts"]["url_env"] = json!("ACCOUNTS_DATABASE_URL");
+    assert!(!validator.is_valid(&doc));
+    assert!(!schema["oneOf"][0].to_string().contains("postgres"));
+}

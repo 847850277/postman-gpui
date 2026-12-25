@@ -12,6 +12,7 @@ pub enum SqlDialect {
     Sqlite,
     #[serde(rename = "mysql")]
     MySql,
+    Postgres,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -24,6 +25,7 @@ pub enum ExecutionMode {
 
 /// Deny by default. Entries match the complete write target, including any schema.
 /// SQLite ignores ASCII case. MySQL requires exact case for each identifier.
+/// PostgreSQL folds unquoted SQL names to lowercase before exact comparison.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WritePolicy {
@@ -313,7 +315,7 @@ pub(crate) fn schema() -> serde_json::Value {
         "required": ["datasource", "dialect", "sql"],
         "properties": {
             "datasource": {"type":"string", "minLength":1},
-            "dialect": {"enum":["sqlite", "mysql"]},
+            "dialect": {"enum":["sqlite", "mysql", "postgres"]},
             "sql": {"type":"string", "minLength":1, "description":"One statement; bind values through params; {{ interpolation is forbidden."},
             "mode": {"enum":["read_only","write"],"default":"read_only"},
             "dry_run": {"type":"boolean","default":false},
@@ -324,6 +326,10 @@ pub(crate) fn schema() -> serde_json::Value {
             "exports":{"type":"object","additionalProperties":{"type":"object","required":["projection"],"additionalProperties":false,"properties":{"projection":{"$ref":"#/$defs/sqlProjection"},"sensitive":{"type":"boolean"}}}},
             "assertions":{"type":"array","items":{"type":"object","required":["actual","predicate","expected"],"additionalProperties":false,"properties":{"actual":{"$ref":"#/$defs/sqlProjection"},"predicate":{"enum":["eq","ne","gt","gte","lt","lte"]},"expected":{"$ref":"#/$defs/sqlValueRef"}}}}
         },
+        "allOf": [{
+            "if":{"properties":{"dialect":{"const":"postgres"}}},
+            "then":{"properties":{"params":{"type":"object"}}}
+        }],
         "$defs": {
             "sqlValueRef":{"oneOf":[
                 {"type":"object","required":["input"],"additionalProperties":false,"properties":{"input":{"type":"string"}}},

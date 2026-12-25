@@ -125,7 +125,9 @@ impl FlowMcpServer {
         }
         out.redact_labels(|label| {
             let text = Value::from(label);
-            policy.secrets.is_sensitive("", &text) || stream.is_sensitive_output("", &text)
+            policy.sql.contains_secret(&kernel::FlowValue::from(label))
+                || policy.secrets.is_sensitive("", &text)
+                || stream.is_sensitive_output("", &text)
         });
         Ok(out)
     }
@@ -236,6 +238,7 @@ impl RunFlowOutput {
                 for (name, value) in report.outputs {
                     let inspected = value.inspection();
                     let sensitive = value.is_sensitive()
+                        || policy.sql.contains_secret(&value)
                         || policy.secrets.is_sensitive(&name, &inspected)
                         || stream.is_sensitive_output(&name, &inspected);
                     self.output(name, inspected, sensitive);

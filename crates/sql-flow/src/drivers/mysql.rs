@@ -1,4 +1,4 @@
-use super::{lock, PoolState, QueryRequest};
+use super::{lock, value_contains, PoolState, QueryRequest};
 use crate::{
     model::{ExecutionMode, IsolationLevel},
     runtime::{driver_error, error, type_error, PoolSnapshot, SensitiveString},
@@ -71,26 +71,6 @@ impl MySqlPool {
             in_transaction: false,
             poisoned: false,
         })
-    }
-}
-fn value_contains(value: &FlowValue, secret: &str) -> bool {
-    match value.value() {
-        FlowValueKind::String(text) => text.contains(secret),
-        FlowValueKind::Bytes(bytes) => bytes
-            .windows(secret.len())
-            .any(|part| part == secret.as_bytes()),
-        FlowValueKind::Array(values) => values.iter().any(|v| value_contains(v, secret)),
-        FlowValueKind::Object(values) => values
-            .iter()
-            .any(|(name, v)| name.contains(secret) || value_contains(v, secret)),
-        FlowValueKind::Int(n) => n.to_string().contains(secret),
-        FlowValueKind::Decimal(n) => n.to_string().contains(secret),
-        FlowValueKind::Bool(b) => b.to_string().contains(secret),
-        FlowValueKind::Timestamp { value, timezone } => {
-            value.to_rfc3339().contains(secret)
-                || timezone.as_ref().is_some_and(|zone| zone.contains(secret))
-        }
-        FlowValueKind::Null => false,
     }
 }
 pub(crate) struct MySqlLease<C = Conn> {

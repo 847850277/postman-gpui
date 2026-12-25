@@ -43,6 +43,7 @@ fn schemas_respect_the_host_scope() {
         };
         let default = schema(None, None).unwrap().0;
         assert_eq!(default.schema_version, 2);
+        assert_eq!(default.schema.to_string().contains("postgres"), domains.sql);
         assert_eq!(default.schema, multi::multi_flow_schema_json(domains));
         assert_eq!(default.domains.contains(&"http".into()), domains.http);
         assert_eq!(default.domains.contains(&"sql".into()), domains.sql);
@@ -63,6 +64,7 @@ fn schemas_respect_the_host_scope() {
         );
         if domains.http {
             let v1 = schema(Some(1), None).unwrap().0;
+            assert!(!v1.schema.to_string().contains("postgres"));
             assert_eq!(
                 v1.schema,
                 serde_json::from_str::<Value>(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap()

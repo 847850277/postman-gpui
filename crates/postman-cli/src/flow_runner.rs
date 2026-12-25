@@ -5,10 +5,11 @@ use std::{
 
 use futures::StreamExt;
 use postman_flow::{
-    execute_flow,
     multi::{
         compile_flow, start_compiled_flow, CompileOptions, CompiledFlow, MultiEvent, MultiSession,
     },
+    protocol::execute_flow_with_host_secrets,
+    sql::SqlRuntime,
     FlowInputs, FlowPlan, FlowSessionEnvironment,
 };
 use postman_http::{request::RequestOptions, HttpTransport};
@@ -79,7 +80,7 @@ pub async fn run_compiled_flow<T: HttpTransport>(
     session: MultiSession,
     mut progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::new(&plan);
+    let mut report = ReportBuilder::new(&plan, session.sql.clone());
     let inputs = variables
         .iter()
         .map(|(name, value)| (name.clone(), parse_flow_input_value(value)));
@@ -99,25 +100,18 @@ pub async fn run_flow_plan<T: HttpTransport>(
     inputs: FlowInputs,
     options: RequestOptions,
 ) -> Result<RunReport, String> {
-    execute_plan(
-        transport,
-        plan,
-        inputs,
-        options,
-        ReportBuilder::default(),
-        |_| {},
-    )
-    .await
+    run_flow_plan_with_datasources(transport, plan, inputs, options, None).await
 }
 
-async fn execute_plan<T: HttpTransport>(
+/// Plain HTTP files in a mixed suite share the host's credential redaction.
+pub async fn run_flow_plan_with_datasources<T: HttpTransport>(
     transport: T,
     plan: FlowPlan,
     inputs: FlowInputs,
     options: RequestOptions,
-    mut report: ReportBuilder,
-    mut progress: impl FnMut(LoopProgress<'_>),
+    sql: Option<SqlRuntime>,
 ) -> Result<RunReport, String> {
+    let mut report = ReportBuilder::with_datasources(sql.clone());
     let declared: HashSet<&str> = plan
         .inputs()
         .iter()
@@ -125,12 +119,15 @@ async fn execute_plan<T: HttpTransport>(
         .collect();
     let inputs = inputs.declared_only(|name| declared.contains(name));
     let session = FlowSessionEnvironment::new(inputs).with_request_options(options);
-    let events = execute_flow(plan, transport, session)
-        .map_err(|error| format!("failed to start flow: {error}"))?;
+    let (_, events) = execute_flow_with_host_secrets(plan, transport, session, move |value| {
+        sql.as_ref()
+            .is_some_and(|runtime| runtime.contains_secret(value))
+    })
+    .map_err(|error| format!("failed to start flow: {error}"))?;
     let mut events = std::pin::pin!(events);
 
     while let Some(event) = events.next().await {
-        report.record(event.map_err(|error| error.to_string())?, &mut progress);
+        report.record(event.map_err(|error| error.to_string())?, &mut |_| {});
     }
     Ok(report.finish())
 }

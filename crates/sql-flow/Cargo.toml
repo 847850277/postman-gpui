@@ -6,11 +6,12 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Parameterized SQL flow domain with explicit transactions and guarded SQLite/MySQL execution"
+description = "Parameterized SQL flow domain with explicit transactions and guarded SQLite, MySQL and PostgreSQL execution"
 
 [dependencies]
 common-flow = { path = "../common-flow" }
 bigdecimal = "0.4.10"
+bytes = "1"
 chrono = "0.4"
 futures = "0.3"
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "column_decltype", "hooks"] }
@@ -19,8 +20,15 @@ serde_json = "1"
 sqlparser = { version = "=0.53.0", features = ["visitor"] }
 mysql_async = { version = "=0.36.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 tokio = { version = "1", features = ["rt", "sync"] }
+tokio-postgres = { version = "0.7.19", features = ["with-chrono-0_4", "with-uuid-1"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+webpki-roots = "1"
+url = "2"
+uuid = "1"
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
 yaml_serde = "0.10.7"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }

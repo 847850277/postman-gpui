@@ -19,6 +19,7 @@ fn diagnostic(secret: &FlowValue, dialect: SqlDialect) {
     let name = match dialect {
         SqlDialect::Sqlite => "sqlite",
         SqlDialect::MySql => "mysql",
+        SqlDialect::Postgres => "postgres",
     };
     let source = json!({"schema_version":2, "datasources":{"demo":{"dialect":name}},
         "flow":{"name":"failed","steps":[{"id":"s","kind":"sql","datasource":"demo",
@@ -107,10 +108,10 @@ pub(super) fn check_outputs(
 
 pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     let flags = data.first().copied().unwrap_or(0);
-    let dialect = if flags & 1 == 0 {
-        SqlDialect::Sqlite
-    } else {
-        SqlDialect::MySql
+    let dialect = match flags % 3 {
+        0 => SqlDialect::Sqlite,
+        1 => SqlDialect::MySql,
+        _ => SqlDialect::Postgres,
     };
     diagnostic(secret, dialect);
     let visible = FlowValue::from(PUBLIC);
@@ -129,7 +130,7 @@ pub(super) fn bindings(secret: &FlowValue, case: &str, data: &[u8]) {
     let arg = SqlValueRef::Typed(TypedRef {
         typed: binding.to_typed_json(),
     });
-    let (sql, params) = if flags & 2 == 0 {
+    let (sql, params) = if flags & 2 == 0 || dialect == SqlDialect::Postgres {
         (
             "SELECT item FROM Items WHERE label = :item",
             SqlParams::Named([("item".into(), arg)].into()),

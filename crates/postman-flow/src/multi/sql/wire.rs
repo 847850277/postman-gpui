@@ -9,6 +9,7 @@ enum Dialect {
     Sqlite,
     #[serde(rename = "mysql")]
     MySql,
+    Postgres,
 }
 
 #[derive(Serialize)]

@@ -67,6 +67,74 @@ fn request(body: Value) -> Value {
     json!({"kind": "http", "id": "send", "method": "POST", "url": "http://fixture.test", "body": body})
 }
 
+#[cfg(feature = "sql")]
+#[tokio::test]
+async fn datasource_credentials_are_hidden_in_both_http_snapshots() {
+    struct Echo;
+    impl HttpTransport for Echo {
+        async fn execute(
+            &self,
+            req: Request,
+            _: RequestOptions,
+        ) -> Result<HttpResponse, HttpError> {
+            let postman_http::request::RequestBody::Json(body) = req.body else {
+                panic!("expected a JSON request")
+            };
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["message"],
+                "db-SYNTH"
+            );
+            Ok(HttpResponse::new(
+                200,
+                vec![("X-Note".into(), "echo db-SYNTH".into())],
+                r#"{"message":"db-\u0053YNTH","ok":42,"nested":{"db-SYNTH":"value"}}"#.into(),
+            ))
+        }
+    }
+    let sql = multi::DatasourceConfig::load(
+        &[],
+        &["db={dialect: postgres, url: 'postgres://reader:db-SYNTH@host.invalid/db'}".into()],
+    )
+    .unwrap()
+    .runtime();
+    let body = json!({"kind":"json","value":{"literal":{"message":"db-SYNTH","ok":42}}});
+    let legacy = json!({"schema_version":1, "flow":{"name":"legacy","steps":[{
+        "id":"send","request":{"kind":"http","method":"POST",
+            "url":{"literal":"http://fixture.test/?note=db-SYNTH"},"body":body}
+    }]}});
+    for doc in [legacy, flow(request(body))] {
+        let mut events = multi::execute_document(
+            compile(&doc).unwrap(),
+            Echo,
+            MultiSession {
+                sql: Some(sql.clone()),
+                retain_local_http_originals: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut count = 0;
+        while let Some(event) = events.next().await {
+            let MultiEvent::Http(
+                FlowEvent::RequestPrepared { inspection, .. }
+                | FlowEvent::ResponseReceived { inspection, .. },
+            ) = event.unwrap()
+            else {
+                continue;
+            };
+            count += 1;
+            let value = inspection.value().unwrap();
+            assert_eq!(value["body"]["value"]["message"], "[REDACTED]");
+            assert_eq!(value["body"]["value"]["ok"], 42);
+            assert!(!value.to_string().contains("SYNTH"));
+            assert!(!inspection.json().unwrap().contains("SYNTH"));
+            assert!(!format!("{inspection:?}").contains("SYNTH"));
+            assert!(inspection.original_json().unwrap().contains("db-SYNTH"));
+        }
+        assert_eq!(count, 2);
+    }
+}
+
 #[tokio::test]
 async fn legacy_session_sensitivity_survives_requests_and_returns() {
     let doc = json!({"schema_version": 1, "flow": {

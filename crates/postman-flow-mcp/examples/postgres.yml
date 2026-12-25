@@ -1,0 +1,5 @@
+# Pass this host file separately from the accounts flow, outside --root.
+datasources:
+  accounts:
+    dialect: postgres
+    url_env: ACCOUNTS_DATABASE_URL

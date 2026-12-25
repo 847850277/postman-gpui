@@ -21,19 +21,34 @@ pub async fn run_cli(command: &str, args: impl Iterator<Item = String>) -> ExitC
     }
 }
 
+/// Install the same stderr logging policy for the CLI and both MCP entry points.
+/// The parser logs SQL tokens, the driver logs prepared statements and rmcp
+/// logs complete tool arguments at debug level. Keep these out of the host's
+/// logs even when RUST_LOG selects a more specific module.
+pub fn init_cli_tracing(filter: tracing_subscriber::EnvFilter) {
+    use tracing_subscriber::{filter::filter_fn, prelude::*};
+
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(filter_fn(|meta| {
+            let target = meta.target().split("::").next().unwrap_or_default();
+            !matches!(target, "sqlparser" | "tokio_postgres")
+                && (target != "rmcp" || *meta.level() <= tracing::Level::WARN)
+        }))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .try_init();
+}
+
 async fn run(command: &str, args: Vec<String>) -> Result<(), String> {
     if args.iter().any(|s| matches!(s.as_str(), "--help" | "-h")) {
         println!("{}", usage(command));
         return Ok(());
     }
     let config = parse_arguments(command, args)?;
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .with_writer(std::io::stderr)
-        .try_init();
+    init_cli_tracing(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+    );
 
     let server = FlowMcpServer::with_config(config)?;
     let service = server

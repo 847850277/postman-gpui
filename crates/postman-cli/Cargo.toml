@@ -48,3 +48,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 [dev-dependencies]
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 tempfile = "3"
+tokio-postgres = "0.7.19"
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }

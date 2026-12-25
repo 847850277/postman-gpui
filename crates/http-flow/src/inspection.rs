@@ -68,8 +68,11 @@ impl InspectionValue {
     }
 }
 
+pub(crate) type HostSecret = dyn Fn(&common_flow::FlowValue) -> bool + Send + Sync;
+
 #[derive(Clone, Default)]
 pub(crate) struct Redactor {
+    host_secret: Option<Arc<HostSecret>>,
     secrets: BTreeSet<String>,
     bytes: usize,
     exhausted: bool,
@@ -83,6 +86,13 @@ impl std::fmt::Debug for Redactor {
 }
 pub(crate) use common_flow::sensitive_name;
 impl Redactor {
+    pub(crate) fn with_host_secret(check: Arc<HostSecret>) -> Self {
+        Self {
+            host_secret: Some(check),
+            ..Self::default()
+        }
+    }
+
     fn remember_text(&mut self, text: &str) {
         if text.is_empty() || self.exhausted {
             return;
@@ -325,7 +335,7 @@ impl Redactor {
             }
             value => {
                 let text = value.to_string();
-                if self.secrets.contains(&text) {
+                if self.secrets.contains(&text) || self.host_sensitive(value) {
                     return Some(redact(paths));
                 }
                 budget.consume(text.len())?;
@@ -360,12 +370,21 @@ impl Redactor {
             Ok(Value::String(decoded)) => {
                 self.contains_secret(&decoded) || self.encoded_sensitive(&decoded, depth + 1)
             }
-            Ok(value) => protected(&value),
+            Ok(value) => protected(&value) || (text.contains('\\') && self.host_sensitive(&value)),
             _ => false,
         }
     }
     fn contains_secret(&self, text: &str) -> bool {
         self.secrets.iter().any(|s| text.contains(s))
+            || self
+                .host_secret
+                .as_ref()
+                .is_some_and(|check| check(&text.into()))
+    }
+    fn host_sensitive(&self, value: &Value) -> bool {
+        self.host_secret
+            .as_ref()
+            .is_some_and(|check| check(&common_flow::FlowValue::from_legacy_json(value.clone())))
     }
 }
 struct Budget {
@@ -385,6 +404,14 @@ mod tests;
 #[derive(Default, Debug, Clone)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
+    /// Check host credentials while building sanitized previews, before keys
+    /// become JSON pointers. Explicit local originals keep their own policy.
+    pub fn with_host_secrets(
+        check: impl Fn(&common_flow::FlowValue) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self(Redactor::with_host_secret(Arc::new(check)))
+    }
+
     /// Apply host-known secrets to event inspections without changing execution
     /// values, restoring omitted data, or enabling original-value retention.
     pub fn redact_event(&self, mut event: crate::FlowEvent) -> crate::FlowEvent {
@@ -459,7 +486,7 @@ impl HttpInspector {
                 .any(|(key, v)| self.0.contains_secret(key) || self.is_sensitive(key, v)),
             Value::Array(items) => items.iter().any(|v| self.is_sensitive("", v)),
             Value::String(text) => self.0.sensitive_text(text),
-            scalar => self.0.secrets.contains(&scalar.to_string()),
+            scalar => self.0.secrets.contains(&scalar.to_string()) || self.0.host_sensitive(scalar),
         }
     }
     pub fn request(&mut self, request: &postman_http::request::Request) -> InspectionValue {

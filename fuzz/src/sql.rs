@@ -7,7 +7,7 @@ use sql_flow::{
 use std::sync::Arc;
 
 const LIMIT: usize = 256;
-const DIALECTS: [SqlDialect; 2] = [SqlDialect::Sqlite, SqlDialect::MySql];
+const DIALECTS: [SqlDialect; 3] = [SqlDialect::Sqlite, SqlDialect::MySql, SqlDialect::Postgres];
 
 pub(super) fn step(definition: SqlStepDefinition, profile: DatasourceProfileSpec) -> SqlStep {
     let catalog = SqlCompileCatalog {
@@ -82,6 +82,7 @@ fn known_write(dialect: SqlDialect, variant: u8, flags: u8) {
     let qualified = variant & 4 != 0;
     let case_change = variant & 8 != 0;
     let quote = |name: &str| match (variant >> 4 & 3, dialect) {
+        (_, SqlDialect::Postgres) => format!("\"{name}\""),
         (0, _) => name.to_owned(),
         (1, SqlDialect::Sqlite) => format!("[{name}]"),
         (2, SqlDialect::Sqlite) => format!("\"{name}\""),
@@ -103,7 +104,7 @@ fn known_write(dialect: SqlDialect, variant: u8, flags: u8) {
         2 => (format!("DELETE FROM {table}{predicate}"), 4),
         _ => {
             let clause = match dialect {
-                SqlDialect::Sqlite => "ON CONFLICT (id) DO UPDATE SET n = 2",
+                SqlDialect::Sqlite | SqlDialect::Postgres => "ON CONFLICT (id) DO UPDATE SET n = 2",
                 SqlDialect::MySql => "ON DUPLICATE KEY UPDATE n = 2",
             };
             (

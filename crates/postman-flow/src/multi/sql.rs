@@ -313,6 +313,7 @@ impl DatasourceConfig {
         if name.trim().is_empty() {
             return Err("empty datasource name".into());
         }
+        let postgres = matches!(profile, Profile::Postgres(_));
         let (p, sensitive) = match profile {
             Profile::Sqlite {
                 path,
@@ -328,24 +329,25 @@ impl DatasourceConfig {
                 protect(&path.to_string_lossy());
                 (DatasourceProfile::sqlite(path, write_policy), sensitive)
             }
-            Profile::Mysql {
-                url,
-                url_env,
-                write_policy,
-                sensitive,
-            } => {
-                let url = match (url, url_env) {
+            Profile::Mysql(connection) | Profile::Postgres(connection) => {
+                let url = match (connection.url, connection.url_env) {
                     (Some(url), None) => url,
                     (None, Some(var)) => std::env::var(&var)
                         .map_err(|_| "datasource environment variable is unavailable")?,
-                    _ => return Err("MySQL profile requires exactly one of url or url_env".into()),
+                    _ => {
+                        return Err("database profile requires exactly one of url or url_env".into())
+                    }
                 };
-                validate_mysql_url(&url)?;
                 protect(&url);
-                (
-                    DatasourceProfile::mysql(SensitiveString::new(url), write_policy),
-                    sensitive,
-                )
+                let policy = connection.write_policy;
+                let profile = if postgres {
+                    DatasourceProfile::postgres(SensitiveString::new(url), policy)
+                        .map_err(|_| "invalid PostgreSQL datasource URL")?
+                } else {
+                    validate_mysql_url(&url)?;
+                    DatasourceProfile::mysql(SensitiveString::new(url), policy)
+                };
+                (profile, connection.sensitive)
             }
         };
         self.profiles
@@ -382,15 +384,21 @@ enum Profile {
         #[serde(default)]
         sensitive: bool,
     },
-    Mysql {
-        #[serde(default, deserialize_with = "explicit_url")]
-        url: Option<String>,
-        url_env: Option<String>,
-        #[serde(default)]
-        write_policy: WritePolicy,
-        #[serde(default)]
-        sensitive: bool,
-    },
+    Mysql(ServerProfile),
+    Postgres(ServerProfile),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerProfile {
+    #[serde(default, deserialize_with = "explicit_url")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "explicit_url")]
+    url_env: Option<String>,
+    #[serde(default)]
+    write_policy: WritePolicy,
+    #[serde(default)]
+    sensitive: bool,
 }
 fn validate_mysql_url(v: &str) -> Result<(), &'static str> {
     if url::Url::parse(v).is_ok_and(|u| u.scheme() == "mysql" && u.host().is_some()) {

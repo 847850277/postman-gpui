@@ -5,8 +5,8 @@ use crate::{
     values::{protect_result, resolve_bindings},
 };
 use common_flow::{
-    DirtyResource, FlowOutputs, ResourceBag, RunHooks, RunOutcome, RunResource, StepContext,
-    StepError, StepExecutor,
+    DirtyResource, FlowOutputs, FlowValue, ResourceBag, RunHooks, RunOutcome, RunResource,
+    StepContext, StepError, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -70,6 +70,17 @@ impl DatasourceProfile {
             pool: DriverPool::mysql(url),
         }
     }
+    /// Validate the host URL now. Network access is deferred until checkout.
+    pub fn postgres(url: SensitiveString, policy: WritePolicy) -> Result<Self, StepError> {
+        Ok(Self {
+            spec: DatasourceProfileSpec {
+                dialect: SqlDialect::Postgres,
+                write_policy: policy,
+                sensitive: false,
+            },
+            pool: DriverPool::postgres(url)?,
+        })
+    }
     pub fn sensitive(mut self) -> Self {
         self.spec.sensitive = true;
         self
@@ -112,6 +123,14 @@ impl SqlRuntime {
             profiles: Arc::new(profiles),
         }
     }
+    /// Check final host outputs too. A credential can be echoed by another
+    /// datasource or by an HTTP step without passing through the SQL adapter.
+    pub fn contains_secret(&self, value: &FlowValue) -> bool {
+        self.profiles
+            .values()
+            .any(|p| p.pool.contains_secret(value))
+    }
+
     pub fn catalog(&self) -> Arc<SqlCompileCatalog> {
         Arc::new(SqlCompileCatalog {
             profiles: self

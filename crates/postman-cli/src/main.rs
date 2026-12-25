@@ -6,8 +6,8 @@ use std::{
 };
 
 use postman_cli::{
-    classify_file, parse_http_file, prepare_http_file, run_compiled_flow, run_flow_plan,
-    supported_suffix_list, FileKind, RunReport, StepStatus,
+    classify_file, parse_http_file, prepare_http_file, run_compiled_flow,
+    run_flow_plan_with_datasources, supported_suffix_list, FileKind, RunReport, StepStatus,
 };
 use postman_flow::{
     files::FileLoader,
@@ -82,17 +82,11 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
 
     let arguments = parse_arguments(arguments)?;
     if arguments.verbose {
-        let env_filter =
-            tracing_subscriber::EnvFilter::new("postman_flow=debug,postman_cli=debug,info");
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(env_filter)
-            .with_writer(std::io::stderr)
-            .try_init();
+        postman_flow_mcp::init_cli_tracing(tracing_subscriber::EnvFilter::new(
+            "postman_flow=debug,postman_cli=debug,info",
+        ));
     } else if env::var_os("RUST_LOG").is_some() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_writer(std::io::stderr)
-            .try_init();
+        postman_flow_mcp::init_cli_tracing(tracing_subscriber::EnvFilter::from_default_env());
     }
     let files = if arguments.root.is_some() {
         arguments
@@ -202,7 +196,14 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         let mut progress_started = false;
         let report = match plan {
             Prepared::Http(plan, inputs) => {
-                run_flow_plan(client.clone(), plan, inputs, options).await
+                run_flow_plan_with_datasources(
+                    client.clone(),
+                    plan,
+                    inputs,
+                    options,
+                    Some(runtime.clone()),
+                )
+                .await
             }
             Prepared::Flow(plan) => {
                 run_compiled_flow(

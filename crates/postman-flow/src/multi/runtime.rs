@@ -241,6 +241,13 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
     transport: T,
     session: MultiSession,
 ) -> Result<MultiRun<'a>, String> {
+    #[cfg(feature = "sql")]
+    let host_secret = {
+        let sql = session.sql.clone();
+        move |value: &core::FlowValue| sql.as_ref().is_some_and(|sql| sql.contains_secret(value))
+    };
+    #[cfg(not(feature = "sql"))]
+    let host_secret = |_: &core::FlowValue| false;
     match compiled.plan {
         VersionedPlan::Legacy(plan) => {
             let mut inputs = http_flow::FlowInputs::new();
@@ -253,8 +260,13 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let (token, events) = http_flow::execute_flow_with_cancellation(plan, transport, env)
-                .map_err(|e| e.to_string())?;
+            let (token, events) = http_flow::protocol::execute_flow_with_host_secrets(
+                plan,
+                transport,
+                env,
+                host_secret,
+            )
+            .map_err(|e| e.to_string())?;
             Ok(MultiRun {
                 token: Some(token),
                 inspector: None,
@@ -273,7 +285,9 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 retain_local_originals: session.retain_local_http_originals,
                 tx,
                 options: session.request_options,
-                inspector: Default::default(),
+                inspector: Arc::new(Mutex::new(
+                    http_flow::protocol::HttpInspector::with_host_secrets(host_secret),
+                )),
             };
             let inspector = Some(http.inspector.clone());
             let kernel = start(

@@ -335,6 +335,17 @@ fn full_datasource_template_loads_and_disabled_run_is_a_tool_error() {
     assert!(receive()["result"]["capabilities"]["tools"].is_object());
     let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
     writeln!(input, "{ready}").unwrap();
+    let list = json!({"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}});
+    writeln!(input, "{list}").unwrap();
+    let response = receive();
+    let mut names = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(names, ["check", "run", "schema"]);
     let params = readme_call("run", Some("minimal_http.flow.yml"));
     let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":params});
     writeln!(input, "{call}").unwrap();
@@ -343,4 +354,24 @@ fn full_datasource_template_loads_and_disabled_run_is_a_tool_error() {
     assert!(child.wait().unwrap().success());
     assert_eq!(result["isError"], true);
     assert_documented(result);
+}
+
+#[test]
+fn postgres_template_matches_the_offline_accounts_example() {
+    let profile: Value = yaml_serde::from_str(include_str!("../examples/postgres.yml")).unwrap();
+    assert_eq!(
+        profile,
+        json!({"datasources":{"accounts":{"dialect":"postgres","url_env":"ACCOUNTS_DATABASE_URL"}}})
+    );
+    let yaml = include_str!("../../postman-flow/examples/multi_domain/accounts.flow.yaml");
+    let host = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(host.path(), None).unwrap();
+    let check = server
+        .check(Parameters(
+            serde_json::from_value(json!({"yaml":yaml})).unwrap(),
+        ))
+        .unwrap()
+        .0;
+    assert!(check.valid);
+    assert!(include_str!("../README.md").contains("examples/postgres.yml"));
 }

@@ -111,7 +111,7 @@ postman-g run flows/controlled_batch_renewal.flow.yaml --datasources profiles.ya
 
 Check mode accepts the document's credential-free datasource declarations on their own. A runtime profile must match the declared dialect, permit every declared write operation and table, and preserve any required sensitivity. A shared profile can grant additional permissions or mark more data sensitive. Each flow still enforces its own write policy. Run mode requires a profile for every declared datasource. The CLI compiles the whole suite before sending any requests or queries.
 
-Runtime configuration accepts YAML or JSON. Relative SQLite paths resolve against the configuration file's directory. MySQL accepts `url_env` or a literal `url`, held as a sensitive string. Profile files are applied in command-line order, followed by repeatable `--datasource 'name={profile}'` overrides. Later definitions replace earlier definitions of the same name. SQLite paths in inline overrides resolve against the working directory.
+Runtime configuration accepts YAML or JSON. Relative SQLite paths resolve against the configuration file's directory. MySQL and PostgreSQL require exactly one of `url_env` (preferred) or a literal `url`, held as a sensitive string. Profile files are applied in command-line order, followed by repeatable `--datasource 'name={profile}'` overrides. Later definitions replace earlier definitions of the same name. SQLite paths in inline overrides resolve against the working directory.
 
 ```yaml
 datasources:
@@ -133,6 +133,18 @@ datasources:
 ```
 
 Write permissions default to deny. A policy can specify `insert`, `update`, `delete`, `upsert` and `table_allowlist`. The v2 per-file JSON report includes `outcome`, step statuses and loop paths, sanitized failures, outputs and redacted output names. Recovered iteration failures yield `completed_with_errors` and retain the declared outputs. Exit code 0 indicates a successful check or execution, 1 an execution failure, partial completion or cancellation, and 2 an argument, configuration, file or static compilation error.
+
+### PostgreSQL account verification
+
+Copy [accounts.flow.yaml](../postman-flow/examples/multi_domain/accounts.flow.yaml) into your flow directory. The API must return an ID and token from `POST /accounts`, store `id`, `name` and `state` in the `accounts` table, and accept `POST /verify`. Supply a `postgres://` or `postgresql://` URL in the host environment variable `ACCOUNTS_DATABASE_URL`. Use a read-only role with a trusted search path and `sslmode=require` for remote connections.
+
+```sh
+postman-g check accounts.flow.yaml
+postman-g run accounts.flow.yaml --input host=http://127.0.0.1:8080 \
+  --datasource 'accounts={dialect: postgres, url_env: ACCOUNTS_DATABASE_URL}' --json
+```
+
+Alternatively, pass `--datasources` with the [PostgreSQL host file](../postman-flow-mcp/examples/postgres.yml). The query binds `:id::bigint` to the registration result. A failed SQL assertion cannot roll back the HTTP registration.
 
 ## Supported `.http` subset
 

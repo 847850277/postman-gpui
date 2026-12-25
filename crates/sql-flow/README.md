@@ -1,7 +1,7 @@
 # sql-flow
 
-SQL domain adapter for `common-flow` (Issue #270 / Epic #267). SQLite and MySQL
-8.4 are built in. There are no HTTP, UI, OpenSSL, or native TLS dependencies.
+SQL domain adapter for `common-flow` (Issue #270 / Epic #267). SQLite, MySQL 8.4
+and PostgreSQL are built in. There are no HTTP, UI, OpenSSL, or native TLS dependencies.
 The crate forbids unsafe code. Compilation is synchronous, pure, and performs no
 connection or credential lookup.
 
@@ -67,7 +67,7 @@ schema. Unknown fields (including credential fields) are rejected.
 
 ```yaml
 datasource: analytics
-dialect: sqlite                 # sqlite | mysql; must match catalog and runtime
+dialect: sqlite                 # sqlite | mysql | postgres
 sql: SELECT id, amount FROM invoices WHERE customer_id = :customer
 params:
   customer: {input: customer_id}
@@ -85,7 +85,7 @@ assertions:
     expected: {literal: 1}
 ```
 
-Named parameters use `:name`, `@name` or `$name`, with ASCII letters/underscore
+SQLite and MySQL named parameters use `:name`, `@name` or `$name`, with ASCII letters/underscore
 followed by letters/digits/underscore. All three prefixes refer to the same name.
 Repeated names bind repeatedly in SQL occurrence order. A mapping supplies each
 unique name once. Positional `?` uses a params array in occurrence order. Mixing
@@ -94,6 +94,12 @@ rejected. Rewriting preserves quoted literals/identifiers and removes comments;
 quoted parameter-like text is never rewritten. Executable/nested comments and
 ambiguous backslash quoting are rejected. Use bound values for escaped strings.
 Raw `{{...}}` markers are rejected even in literals/comments.
+
+PostgreSQL accepts a map of `:name` bindings. For example, `id = :id::bigint OR
+parent_id = :id` becomes `id = $1::bigint OR parent_id = $2`. Both positions receive
+the same bound value. Raw `$1`, `?`, `@name` and positional arrays are rejected.
+Single quotes, double quotes, dollar-quoted strings and comments protect their
+contents. Use an explicit cast when the server cannot infer a parameter type.
 
 Value objects are `{input: name}`, `{step: earlier_id, output: name}`,
 `{literal: <ordinary JSON>}`, `{typed: <common-flow typed JSON>}`,
@@ -124,7 +130,8 @@ are rejected. Scalar/aggregate functions have a conservative built-in allowlist
 in `compiler.rs`; arbitrary UDFs and table functions are not accepted.
 
 DB enforcement is independent: SQLite uses `PRAGMA query_only = ON` in a scoped
-transaction; MySQL uses `START TRANSACTION READ ONLY`. Tests bypass AST validation
+transaction. MySQL uses `START TRANSACTION READ ONLY`. PostgreSQL starts a
+`READ ONLY` transaction even for an individual read. Tests bypass AST validation
 to verify the engine rejects writes. Read-only SQL steps cannot enlist in a write
 transaction: their mode must match the begin step, preserving both enforcement
 layers. SELECT in a write transaction therefore also declares `mode: write`.
@@ -144,13 +151,20 @@ Each allowlist entry matches the complete target name, including any schema.
 SQLite ignores ASCII case. MySQL requires exact case for both schema and table,
 so an entry of `App.Items` permits only that spelling, including when quoted.
 System schema names and the `sqlite_` prefix are blocked in every ASCII case
-in both dialects. A dot inside a quoted identifier is also blocked.
+for writes. A dot inside a quoted identifier is also blocked.
+PostgreSQL folds unquoted identifiers to lowercase. The policy lists the resulting
+names without SQL quoting. For example, `app.items` matches `App.Items` and
+`"app"."items"` but excludes `app."Items"`, `"app.items"` and bare `items`.
+PostgreSQL reads and writes reject `pg_catalog`, `information_schema`, `pg_toast`
+and `pg_temp*`, including nested and quoted references. The guard also rejects
+unqualified `pg_*` names and identifiers over 63 bytes. `COPY`, `DO`, writable
+CTEs and session changes are outside the supported subset.
 UPDATE/DELETE must target a single table and include WHERE. Joins, multi-target
 writes, and wildcard permissions are unsupported.
 A WHERE clause is a supplementary check and can still match every row.
 
 Plain INSERT fails on a conflict. SQLite `INSERT OR IGNORE` / `ON CONFLICT DO
-NOTHING` and MySQL `INSERT IGNORE` provide no-overwrite behavior. MySQL IGNORE
+NOTHING`, PostgreSQL `ON CONFLICT DO NOTHING` (insert permission) and MySQL `INSERT IGNORE` provide no-overwrite behavior. MySQL IGNORE
 also has its server-defined warning/coercion semantics; use a suitable SQL mode.
 `ON DUPLICATE KEY UPDATE` / `ON CONFLICT DO UPDATE` can overwrite data and require
 all of `insert`, `update`, and `upsert`. Even a self-assignment upsert requires
@@ -233,6 +247,12 @@ handles temporarily outside the bag during begin, query, or finish awaits.
   closing the transport asynchronously, and the server rolls back its open
   transaction on disconnect. A COMMIT already accepted by the server is durable.
 
+* PostgreSQL checks idle clients before reuse. The guarded lease owns both
+  the client and the task polling its socket. Cancellation during a command,
+  unread rows or direct stream drop discard the lease and abort that task.
+  The server rolls back open transactions on disconnect. Give the database role
+  a statement timeout and a lock timeout to bound work until disconnect is detected.
+
 When cancellation arrives between steps, graceful cleanup rolls back the open
 transaction and returns its healthy connection to the pool. Pool snapshots count
 clean returns and discards separately.
@@ -273,7 +293,7 @@ SQLite RFC3339 preserves the fixed offset but not an optional IANA zone label.
 
 Connection configuration is wrapped in redacting types. Debug/Display never show
 URLs, userinfo, paths, or passwords. Driver/parser errors are replaced with fixed
-codes/messages; raw errors are never logged or exported. MySQL checks parameters,
+codes/messages; raw errors are never logged or exported. MySQL and PostgreSQL check parameters,
 assertion expectations, and outputs for runtime credentials, including numeric
 echoes. A sensitive or credential-matching binding taints all outputs, including
 counts, and redacts subsequent step errors. Profile and per-export sensitivity
@@ -283,6 +303,41 @@ remain explicit authorized access; Debug/Serialize/events use redacted inspectio
 
 ## Dependencies and tests
 
+### PostgreSQL connections and values
+
+Build `DatasourceProfile::postgres(SensitiveString::from_env("ACCOUNTS_DATABASE_URL")?, policy)?`.
+The profile validates a single TCP endpoint in a `postgres://` or `postgresql://` URL
+offline. `tokio-postgres` uses rustls with ring and WebPKI roots. Use
+`sslmode=require` for remote databases to require TLS with certificate and host
+verification. The driver's default `prefer` allows plaintext when the server
+declines TLS. Reserve `disable` for isolated local fixtures. No libpq is required.
+For direct TLS on PostgreSQL 17 or newer, use
+`sslmode=require&sslnegotiation=direct`. The client advertises `postgresql`
+via ALPN and rejects direct negotiation without required TLS at profile load.
+
+Grant only the necessary privileges. Configure a trusted `search_path` for the
+role and revoke untrusted schema creation privileges. Use qualified table names
+for writes. PostgreSQL supports `serializable` (default), `repeatable_read` and
+`read_committed`. A dry run rolls back its local transaction, including an
+explicit commit inside a dry-run scope. Rollback cannot undo sequence increments,
+HTTP effects, independent autocommits or a commit already accepted by the server.
+
+| PostgreSQL type | Flow representation |
+| --- | --- |
+| NULL, BOOL, INT2/4/8 | Null, Bool, Int with checked integer binds |
+| NUMERIC / DECIMAL | BigDecimal with exact precision and scale from PostgreSQL's base-10000 digits |
+| FLOAT4/8 | Decimal from the shortest round-trip string for that width. Non-finite numbers fail with `SqlType` |
+| TEXT / VARCHAR, BYTEA | String, Bytes |
+| JSON / JSONB | JSON text as returned by PostgreSQL, preserving numeric digits |
+| UUID, TIME | Canonical UUID string, time-of-day string with six fractional digits |
+| DATE, TIMESTAMP, TIMESTAMPTZ | Timestamp at midnight UTC, naive timestamp interpreted as UTC, or UTC instant |
+
+Timestamp and time binds reject sub-microsecond truncation. Use scalar columns
+or explicit SQL conversions for unsupported types. PostgreSQL still applies the
+declared precision and scale of destination columns and explicit casts.
+
+### MySQL connections
+
 `mysql_async = 0.36.1` uses `default-features = false` with `minimal-rust`,
 `rustls-tls`, `ring`, and `tls12`. Compression uses the Rust backend; Decimal
 conversion uses this crate's BigDecimal 0.4, with no driver BigDecimal feature.
@@ -290,6 +345,9 @@ TLS is configured in the runtime URL (`require_ssl=true`, with CA/hostname check
 on by default). Use TLS for remote deployments. Local test URLs may omit TLS.
 No pkg-config or OpenSSL development package is needed by this crate.
 `sqlparser = 0.53.0` is pinned with its AST visitor feature.
+
+See the [PostgreSQL fixture instructions](tests/README.md#postgresql) for
+`SQL_FLOW_TEST_POSTGRES_URL`, including the CLI and MCP loopback test.
 
 SQLite tests are offline and create isolated temporary files. The MySQL tests
 always compile and print a skip note when `SQL_FLOW_TEST_MYSQL_URL` is unset.
