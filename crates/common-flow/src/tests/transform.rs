@@ -148,6 +148,23 @@ async fn nested_bindings_shadow_like_for_each_and_only_apply_to_the_body() {
         outer.constant_value().unwrap().to_json(),
         json!([[[3, 1]], [[4, 1]]])
     );
+
+    // The inner source reads the outer entry. Only its body shadows "item",
+    // and the outer index remains visible when the inner map has no index.
+    let nested = map(
+        literal(json!({"a":{"x":1}, "b":{"y":2}})),
+        V::map(
+            entry_field("item", "value"),
+            "item",
+            None,
+            1,
+            V::array([entry_field("item", "key"), V::input("index")]),
+        ),
+    );
+    assert_eq!(
+        nested.constant_value().unwrap().to_json(),
+        json!([[["x", 0]], [["y", 1]]])
+    );
 }
 
 #[tokio::test]
@@ -308,7 +325,12 @@ async fn max_items_checks_the_input_before_filtering_and_never_truncates() {
 
 #[tokio::test]
 async fn transforms_keep_source_and_external_dependency_taint_even_when_empty() {
-    for items in [json!([]), json!([{"ordinary":1}])] {
+    for items in [
+        json!([]),
+        json!([{"ordinary":1}]),
+        json!({}),
+        json!({"a":1}),
+    ] {
         for sensitive_source in [true, false] {
             let input = FlowValue::from_json(items.clone()).taint(sensitive_source);
             let external = FlowValue::from("transform-secret-canary").sensitive();

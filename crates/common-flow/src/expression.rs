@@ -29,9 +29,9 @@ pub enum ValueReference {
     Object(BTreeMap<String, ValueReference>),
     /// Shallow, left-to-right object merge. Empty input produces an empty object.
     Merge(Vec<ValueReference>),
-    /// Ordered array mapping with lexical item/index bindings in `value` only.
+    /// Map array elements or object entries with item/index bindings in `value` only.
     Map(Box<MapExpression>),
-    /// Ordered array filtering. A failed predicate fails the whole expression.
+    /// Filter array elements or object entries. A predicate error fails the expression.
     Filter(Box<FilterExpression>),
     /// Read a static object/array path, preserving the selected value's type.
     /// The default handles missing keys and indices only, and is evaluated lazily.
@@ -51,7 +51,7 @@ pub enum ValueReference {
     },
 }
 
-/// Array mapping configuration, boxed to keep ordinary expressions and plans compact.
+/// Mapping configuration, boxed to keep ordinary expressions and plans compact.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapExpression {
     pub items: ValueReference,
@@ -61,7 +61,7 @@ pub struct MapExpression {
     pub value: ValueReference,
 }
 
-/// Array filtering configuration with a lexical item binding in the predicate.
+/// Filtering configuration with a lexical item binding in the predicate.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilterExpression {
     pub items: ValueReference,
@@ -217,7 +217,7 @@ pub(crate) struct Analysis {
 }
 
 // Only structural facts are cached. Resolving their sensitivity must still use
-// the current lexical bindings, which can differ on every array iteration.
+// the current lexical bindings, which can differ on every iteration.
 struct AnalyzedValue {
     references: BTreeSet<Reference>,
     sensitive: bool,

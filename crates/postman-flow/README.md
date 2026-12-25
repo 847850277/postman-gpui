@@ -154,9 +154,8 @@ operation from executing.
 This syntax is available throughout the shared **v2** expressions used by CLI,
 MCP and the desktop YAML editor, including API bindings, requests, conditions,
 loop inputs, SQL parameters and flow outputs. The v1 DSL/schema are unchanged
-and do not accept `get`; v1 response exports continue to use JSONPath. Pure
-`map` / `filter` expressions remain part of the separate array-transformation
-enhancement.
+and do not accept `get`. V1 response exports continue to use JSONPath. For
+iteration, see [array and object filtering and mapping](#array-and-object-filtering-and-mapping-v2).
 
 The [cart example](examples/multi_domain/json_get.flow.yaml) reads a cart response
 and constructs an order through API bindings. It uses a fixture hostname;
@@ -261,7 +260,7 @@ only `where` / `value` sees the new bindings. Outer locals remain visible in
 nested transforms, and no binding leaks into sibling or outer expressions.
 API expressions still see only declared parameters and built-ins, plus their
 own transform locals. Static checks visit all bodies and branches, even when
-an array is empty or a condition/default is never evaluated.
+the source is empty or a condition/default is never evaluated.
 
 `max_items` accepts exact positive integer numbers, including `1.0` and `1e2`,
 up to the host's `usize::MAX`. Both document parsing and public JSON

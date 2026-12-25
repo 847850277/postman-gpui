@@ -2,6 +2,7 @@
 use super::{
     budget::Budget, ConditionExpr, FlowValue, FlowValueKind, Reference, Resolver, ValueReference,
 };
+use std::borrow::Cow;
 
 pub(super) enum Body<'a> {
     Map(&'a ValueReference),
@@ -51,11 +52,10 @@ pub(super) fn evaluate(
         if let Some(budget) = context.budget() {
             budget.evaluation_operations(1).map_err(at)?;
         }
-        let entry;
         let item = match (members.as_mut(), source.value()) {
             (Some(members), _) => {
                 let (key, value) = members.next().expect("member count checked above");
-                entry = FlowValue::new(FlowValueKind::Object(
+                let entry = FlowValue::new(FlowValueKind::Object(
                     [
                         ("key".to_string(), FlowValue::from(key.as_str())),
                         ("value".to_string(), value.clone()),
@@ -68,15 +68,15 @@ pub(super) fn evaluate(
                         .result(&entry)
                         .map_err(|e| format!("{kind}.items: {e}"))?;
                 }
-                &entry
+                Cow::Owned(entry)
             }
-            (None, FlowValueKind::Array(items)) => &items[index],
+            (None, FlowValueKind::Array(items)) => Cow::Borrowed(&items[index]),
             (None, _) => unreachable!("non-object source is an array"),
         };
         let local = LocalResolver {
             parent: context,
             names,
-            item,
+            item: &item,
             index: FlowValue::from(index as i128).taint(source.is_sensitive()),
             sensitive: source.is_sensitive(),
         };
@@ -85,9 +85,10 @@ pub(super) fn evaluate(
             Body::Filter(condition) => {
                 if condition.evaluate(&local).map_err(at)? {
                     if let Some(budget) = context.budget() {
-                        budget.result(item).map_err(at)?;
+                        budget.result(&item).map_err(at)?;
                     }
-                    result.push(item.clone());
+                    // Move the pair we just built. Only borrowed array elements need a clone.
+                    result.push(item.into_owned());
                 }
             }
         }
