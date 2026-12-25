@@ -528,7 +528,7 @@ async fn transformed_sql_values_preserve_types_and_errors_prevent_acquisition() 
         sql: Some(runtime.clone()),
         inputs: [(
             "rows".into(),
-            FlowValue::new(FlowValueKind::Array(vec![row])),
+            FlowValue::new(FlowValueKind::Array(vec![row.clone()])),
         )]
         .into(),
         ..Default::default()
@@ -557,6 +557,40 @@ async fn transformed_sql_values_preserve_types_and_errors_prevent_acquisition() 
         assert_eq!(result.failures[0].failed_step, "insert");
         assert_eq!(profile.pool_snapshot().acquired, acquired);
     }
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    // A failing object transform in a SQL parameter must not reach the database.
+    let mut object_doc = doc.clone();
+    let mut object_map = map(
+        json!({"literal":{"a":{"n":1},"b":{"n":2}}}),
+        json!({"input":"item"}),
+    );
+    object_map["map"]["max_items"] = json!(1);
+    object_doc["flow"]["steps"][0]["params"]["n"] =
+        json!({"get":{"value":object_map,"path":[0,"value","n"]}});
+    let session = MultiSession {
+        sql: Some(runtime.clone()),
+        inputs: [(
+            "rows".into(),
+            FlowValue::new(FlowValueKind::Array(vec![row.clone()])),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let result = report(&object_doc, session).await;
+    assert_eq!(result.outcome, RunOutcome::Failed);
+    assert_eq!(result.failures[0].failed_step, "insert");
+    assert!(
+        result.failures[0]
+            .message
+            .contains("input length 2 exceeds max_items 1"),
+        "{:?}",
+        result.failures
+    );
+    assert_eq!(profile.pool_snapshot().acquired, acquired);
     assert_eq!(
         db.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
             .unwrap(),

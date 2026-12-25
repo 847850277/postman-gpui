@@ -64,8 +64,10 @@ objects, or on any element error. An object source binds each member to `as` as
 `{key, value}`, in `BTreeMap` key order, keeping the key as a literal string and
 the value's native type. `map` returns the evaluated values and `filter` returns
 the matching `{key, value}` pairs. `index_as` stays a zero-based position, and
-`max_items` counts object members before filtering.
-`max_items` must be positive and bounds the input length before filtering.
+`max_items` must be positive and bounds the input length before filtering,
+counting object members as well as array elements.
+The [offline object example](../postman-flow/examples/multi_domain/object_transform.flow.yaml)
+iterates an object keyed by selector ID.
 Item/index names follow `for_each`: nonempty, distinct, never built-ins, and
 allowed to shadow enclosing inputs. The source sees the enclosing scope; only
 the body sees the current item and optional zero-based Int index. Nested bodies

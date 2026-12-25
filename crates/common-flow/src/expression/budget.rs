@@ -639,4 +639,48 @@ mod tests {
             "fail while appending parts, before building the full string"
         );
     }
+
+    #[test]
+    fn object_budget_exhaustion_fails_without_a_partial_result() {
+        let rows = V::literal(FlowValue::from_json(serde_json::json!({
+            "a": "first", "b": "second", "c": "third"
+        })));
+        let mapped = V::map(rows.clone(), "entry", None, 10, V::input("entry"));
+        assert_eq!(
+            evaluate(&mapped, 1000, 10000, 100000).unwrap().to_json(),
+            serde_json::json!([
+                {"key":"a","value":"first"},
+                {"key":"b","value":"second"},
+                {"key":"c","value":"third"}
+            ])
+        );
+        // Enough for the source and the first member, not for the whole object.
+        let error = evaluate(&mapped, 11, 10000, 100000).unwrap_err();
+        assert!(
+            error.contains("map.value[1]") && error.contains("operation budget"),
+            "{error}"
+        );
+        let error = evaluate(&mapped, 1000, 13, 100000).unwrap_err();
+        assert!(
+            error.contains("map.value[1]") && error.contains("node budget"),
+            "{error}"
+        );
+        let filtered = V::filter(
+            rows,
+            "entry",
+            10,
+            ConditionExpr::Eq(V::literal(true), V::literal(true)),
+        );
+        let error = evaluate(&filtered, 11, 10000, 100000).unwrap_err();
+        assert!(
+            error.contains("filter.where[") && error.contains("operation budget"),
+            "{error}"
+        );
+        for value in [mapped, filtered] {
+            let fallback = V::coalesce([value, V::literal(true)]);
+            assert!(evaluate(&fallback, 11, 10000, 100000)
+                .unwrap_err()
+                .contains("operation budget"));
+        }
+    }
 }

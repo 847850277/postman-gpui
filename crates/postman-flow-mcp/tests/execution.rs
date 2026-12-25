@@ -707,11 +707,11 @@ async fn object_transform_example_runs_offline_and_redacts_sensitive_results() {
         .await
         .unwrap();
     assert_eq!(result.outcome, "succeeded");
-    assert_eq!(result.outputs["keys"], json!(["sel-101", "sel-202"]));
-    assert_eq!(result.outputs["selected"], json!(["r3"]));
-    assert_eq!(result.outputs["private"], "[REDACTED]");
-    assert!(result.redacted_outputs.contains(&"private".into()));
-    assert!(!result.redacted_outputs.contains(&"keys".into()));
+    assert_eq!(
+        serde_json::to_value(&result.outputs).unwrap(),
+        json!({"keys":["sel-101","sel-202"],"selected":["r3"],"private":"[REDACTED]"})
+    );
+    assert_eq!(result.redacted_outputs, ["private"]);
     assert!(!serde_json::to_string(&result)
         .unwrap()
         .contains("SYNTHETIC_SECRET_366"));

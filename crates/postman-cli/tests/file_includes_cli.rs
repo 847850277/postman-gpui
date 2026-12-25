@@ -229,10 +229,12 @@ fn object_transform_example_runs_offline_and_redacts_sensitive_results() {
     let result = command(dir.path(), "run", "objects.flow.yaml", &["--json"]);
     success(&result);
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-    let outputs = &report["files"][0]["report"]["outputs"];
-    assert_eq!(outputs["keys"], json!(["sel-101", "sel-202"]));
-    assert_eq!(outputs["selected"], json!(["r3"]));
-    assert_eq!(outputs["private"], "[REDACTED]");
+    let report = &report["files"][0]["report"];
+    assert_eq!(
+        report["outputs"],
+        json!({"keys":["sel-101","sel-202"],"selected":["r3"],"private":"[REDACTED]"})
+    );
+    assert_eq!(report["redacted_outputs"], json!(["private"]));
     assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_366"));
 }
 

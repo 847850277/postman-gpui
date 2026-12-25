@@ -22,20 +22,40 @@ pub(super) fn evaluate(
     let source = items
         .evaluate(context)
         .map_err(|e| format!("{kind}.items: {e}"))?;
-    let entries: Vec<FlowValue>;
-    let items: &[FlowValue] = match source.value() {
-        FlowValueKind::Array(items) => items,
-        FlowValueKind::Object(fields) => {
-            if fields.len() > max_items {
-                return Err(format!(
-                    "{kind}.items: input length {} exceeds max_items {max_items}",
-                    fields.len()
-                ));
-            }
-            // Object members bind as {key, value} pairs in BTreeMap key order (#366).
-            let mut built = Vec::with_capacity(fields.len());
-            for (key, value) in fields {
-                let entry = FlowValue::new(FlowValueKind::Object(
+    let (len, fields) = match source.value() {
+        FlowValueKind::Array(items) => (items.len(), None),
+        FlowValueKind::Object(fields) => (fields.len(), Some(fields)),
+        other => {
+            return Err(format!(
+                "{kind}.items: expected Array or Object, got {}",
+                super::type_name(other)
+            ));
+        }
+    };
+    if len > max_items {
+        return Err(format!(
+            "{kind}.items: input length {len} exceeds max_items {max_items}"
+        ));
+    }
+    // Object members bind as {key, value} pairs in BTreeMap key order (#366).
+    // Each entry is built only after its own operation is charged, so a failure
+    // on one member does not clone the remaining members.
+    let mut members = fields.map(|fields| fields.iter());
+    let mut result = Vec::new();
+    for index in 0..len {
+        let field = match body {
+            Body::Map(_) => "value",
+            Body::Filter(_) => "where",
+        };
+        let at = |error| format!("{kind}.{field}[{index}]: {error}");
+        if let Some(budget) = context.budget() {
+            budget.evaluation_operations(1).map_err(at)?;
+        }
+        let entry;
+        let item = match (members.as_mut(), source.value()) {
+            (Some(members), _) => {
+                let (key, value) = members.next().expect("member count checked above");
+                entry = FlowValue::new(FlowValueKind::Object(
                     [
                         ("key".to_string(), FlowValue::from(key.as_str())),
                         ("value".to_string(), value.clone()),
@@ -48,34 +68,11 @@ pub(super) fn evaluate(
                         .result(&entry)
                         .map_err(|e| format!("{kind}.items: {e}"))?;
                 }
-                built.push(entry);
+                &entry
             }
-            entries = built;
-            &entries
-        }
-        other => {
-            return Err(format!(
-                "{kind}.items: expected Array or Object, got {}",
-                super::type_name(other)
-            ));
-        }
-    };
-    if items.len() > max_items {
-        return Err(format!(
-            "{kind}.items: input length {} exceeds max_items {max_items}",
-            items.len()
-        ));
-    }
-    let mut result = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let field = match body {
-            Body::Map(_) => "value",
-            Body::Filter(_) => "where",
+            (None, FlowValueKind::Array(items)) => &items[index],
+            (None, _) => unreachable!("non-object source is an array"),
         };
-        let at = |error| format!("{kind}.{field}[{index}]: {error}");
-        if let Some(budget) = context.budget() {
-            budget.evaluation_operations(1).map_err(at)?;
-        }
         let local = LocalResolver {
             parent: context,
             names,

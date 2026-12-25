@@ -594,5 +594,8 @@ async fn object_results_stay_sensitive_when_the_source_is_sensitive() {
     let FlowValueKind::Array(items) = kept.value() else {
         panic!("expected array")
     };
-    assert!(items[0].is_sensitive() || kept.is_sensitive());
+    let FlowValueKind::Object(entry) = items[0].value() else {
+        panic!("expected entry")
+    };
+    assert!(entry["value"].is_sensitive());
 }
