@@ -37,7 +37,8 @@
         Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS" -OutFile $manifest
 
         $expected = $null
-        foreach ($line in [IO.File]::ReadLines($manifest)) {
+        # Close the manifest before validation so an early throw cannot lock it on Windows.
+        foreach ($line in [IO.File]::ReadAllLines($manifest)) {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             if ($line -cnotmatch '\A([0-9a-fA-F]{64})[ \t]+\*?(?:\./)?(\S+)\z') {
                 throw 'Malformed SHA256SUMS entry.'
