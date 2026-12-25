@@ -6,16 +6,23 @@ use std::fmt;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+/// Location of a problem in a Flow document.
 pub struct FlowDiagnosticLocation {
+    /// Field path associated with the diagnostic.
     pub field: String,
+    /// Source file, when available.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub file: Option<String>,
+    /// Related step ID, when available.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub step_id: Option<String>,
+    /// Related API ID, when available.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub api_id: Option<String>,
+    /// Source line number, when available.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub line: Option<usize>,
+    /// Source column number, when available.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub column: Option<usize>,
 }
@@ -51,10 +58,15 @@ impl FlowDiagnosticLocation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+/// A source-safe description of a Flow problem and its remedy.
 pub struct FlowDiagnostic {
+    /// Stable diagnostic category.
     pub code: String,
+    /// Source location associated with the problem.
     pub location: FlowDiagnosticLocation,
+    /// Description of the problem.
     pub message: String,
+    /// Suggested way to correct the problem.
     pub hint: String,
 }
 

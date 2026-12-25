@@ -174,6 +174,12 @@ impl FlowMcpServer {
 impl FlowMcpServer {
     #[tool(
         name = "schema",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Get the Flow JSON Schema and authoring rules. Use {} for v2 with all active domains, schema_version=1 for legacy HTTP, or domains to select a subset."
     )]
     pub fn schema(
@@ -220,6 +226,12 @@ impl FlowMcpServer {
 
     #[tool(
         name = "check",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
         description = "Compile a flow with postman-g check without executing steps or writing files. Give exactly one of path, yaml or document. Check valid and use diagnostics to fix source fields."
     )]
     pub fn check(
@@ -248,7 +260,13 @@ impl FlowMcpServer {
 
     #[tool(
         name = "run",
-        description = "Execute a requested flow with postman-g run. Supply exactly one of path, yaml or document and optional declared inputs. HTTP runs by default. SQL requires host connections. Inspect outcome, steps, outputs and diagnostics."
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        ),
+        description = "Execute a requested flow with postman-g run. Supply exactly one of path, yaml or document and optional declared inputs. HTTP runs by default. SQL requires host connections. Inspect outcome, steps, outputs and diagnostics. May send HTTP requests or write to databases when host policy allows."
     )]
     pub async fn run(
         &self,

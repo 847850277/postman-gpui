@@ -6,6 +6,42 @@ use std::{
     process::{Command, Stdio},
 };
 
+// Walk the schemas as clients see them, including nested local definitions.
+fn assert_described(root: &Value, schema: &Value) {
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let pointer = reference
+            .strip_prefix('#')
+            .expect("expected a local reference");
+        let target = root.pointer(pointer).expect("missing schema reference");
+        assert_described(root, target);
+    }
+    if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+        for (name, property) in properties {
+            assert!(
+                property
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+                "missing description for {name}: {property}"
+            );
+            assert_described(root, property);
+        }
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        if let Some(options) = schema.get(keyword).and_then(Value::as_array) {
+            for option in options {
+                assert_described(root, option);
+            }
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        assert_described(root, items);
+    }
+    if let Some(additional) = schema.get("additionalProperties").filter(|v| v.is_object()) {
+        assert_described(root, additional);
+    }
+}
+
 #[test]
 fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
     let temp = tempfile::tempdir().unwrap();
@@ -85,7 +121,28 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
     names.sort_unstable();
     assert_eq!(names, ["check", "run", "schema"]);
     for tool in tools {
-        assert!(guide.contains(tool["name"].as_str().unwrap()));
+        let name = tool["name"].as_str().unwrap();
+        assert!(guide.contains(name));
+        let expected = if name == "run" {
+            json!({"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":true})
+        } else {
+            json!({"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false})
+        };
+        assert_eq!(tool["annotations"], expected, "{name}");
+        let output = tool.get("outputSchema").expect("missing output schema");
+        assert!(output["properties"].is_object(), "{name}");
+        assert_described(output, output);
+        if name == "schema" {
+            let input = &tool["inputSchema"]["properties"];
+            let version = &input["schema_version"]["anyOf"];
+            assert_eq!(version[0]["type"], "integer");
+            assert_eq!(version[0]["enum"], json!([1, 2]));
+            assert_eq!(version[1]["type"], "null");
+            let domains = &input["domains"]["anyOf"];
+            assert_eq!(domains[0]["type"], "array");
+            assert_eq!(domains[0]["items"]["enum"], json!(["http", "sql"]));
+            assert_eq!(domains[1]["type"], "null");
+        }
     }
     let example = guide
         .lines()
