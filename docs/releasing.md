@@ -50,6 +50,22 @@ and checks the stapled ticket when notarization is configured.
 Provide all three together. CI imports the certificate into the current user's store
 and verifies the installer signature. Unsigned builds may trigger SmartScreen.
 
+### Homebrew tap
+
+To enable automatic updates, set the `HOMEBREW_TAP_TOKEN` Actions secret in
+`847850277/postman-gpui`. Use a fine-grained token limited to
+[`847850277/homebrew-tap`](https://github.com/847850277/homebrew-tap) with **Contents**
+read and write access. Prereleases never update the tap. Without the secret, the
+workflow logs a skip notice after publishing a stable release.
+
+For a manual update, download the stable release's `SHA256SUMS` and render the formula
+from the project root. Review the result before replacing `Formula/postman-g.rb` in the tap.
+
+```bash
+python3 scripts/render_homebrew.py --tag v0.1.7 --checksums SHA256SUMS > postman-g.rb
+ruby -c postman-g.rb
+```
+
 ## Publish a release
 
 1. Choose an unused version, update `Cargo.toml` and add a dated `## [VERSION]` section

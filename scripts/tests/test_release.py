@@ -302,6 +302,7 @@ class ReleasePublicationTests(unittest.TestCase):
     def run_publication(self, state: str, prerelease: bool = False, windows_metadata: bytes = b"signed=false\n"):
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
         step = workflow.split("      - name: Publish new release or resume an unpublished draft\n", 1)[1]
+        step = re.split(r"\n  \S", step, maxsplit=1)[0]  # Stop at the next job.
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         script = script.replace("${{ needs.validate.outputs.commit }}", "a" * 40)
         with tempfile.TemporaryDirectory() as temporary:

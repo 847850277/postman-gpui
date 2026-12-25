@@ -1,0 +1,11 @@
+abb101b3303c9fbc8bd984a635716938bd2224bc070ae70527d34150ada68354  ./BUILD-INFO-linux.txt
+2d2c863fcfcc6771fcfbe561a7eccc7102c9cd712f56d673127f80674a50f1d2  ./BUILD-INFO-macos.txt
+04630df60611f28c6cc566c666c799c0f759ffc4b127b921b05a3b4f8ac52aee  ./BUILD-INFO-windows.txt
+85339c7c4656651e0fff3de65c729d5013e10b76228758b3032da952c423da35  ./Postman-GPUI_0.1.7_universal.app.zip
+609bbd945b9c71d5b9f8149998e331b94c541ed5e05c6f7667275aa1fedf82bf  ./Postman.GPUI_0.1.7_universal.dmg
+1916612f1ba1b81e76f8790e8b509b25d1583bc8503b539a0734747c6efb30ac  ./postman-g-linux-x86_64.tar.gz
+f763f8b34c002daf68bc468f0f4aee374f52c99a7e85a9f01f3cc3c11a5886dc  ./postman-g-macos-universal.tar.gz
+17ba05156669fd2cd1b8ca7fee00737550ee4b2f74f91f8e20e715f435c17986  ./postman-g-windows-x86_64.zip
+868e5c71994c85899c6283d82295f1a3d111946991934ebd4a2690adcd2b57ae  ./postman-gpui_0.1.7_amd64.deb
+a4b5c90cd8cba45c57a317c1ee3aa3e46c6ca91591c8b20eb32f94a1e7266209  ./postman-gpui_0.1.7_x64-setup.exe
+ab4ec184d458591d8ce0718e3e67054df7f6475268190a4f99f6edf77a67b975  ./postman-gpui_0.1.7_x86_64.AppImage
