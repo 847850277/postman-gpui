@@ -215,6 +215,28 @@ fn array_transforms_check_run_and_report_errors_without_leaking_values() {
 }
 
 #[test]
+fn object_transform_example_runs_offline_and_redacts_sensitive_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let example =
+        include_str!("../../postman-flow/examples/multi_domain/object_transform.flow.yaml");
+    std::fs::write(dir.path().join("objects.flow.yaml"), example).unwrap();
+    success(&command(
+        dir.path(),
+        "check",
+        "objects.flow.yaml",
+        &["--json"],
+    ));
+    let result = command(dir.path(), "run", "objects.flow.yaml", &["--json"]);
+    success(&result);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let outputs = &report["files"][0]["report"]["outputs"];
+    assert_eq!(outputs["keys"], json!(["sel-101", "sel-202"]));
+    assert_eq!(outputs["selected"], json!(["r3"]));
+    assert_eq!(outputs["private"], "[REDACTED]");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("SYNTHETIC_SECRET_366"));
+}
+
+#[test]
 fn explicit_root_constrains_entry_and_imports_before_check_or_run() {
     let dir = tempfile::tempdir().unwrap();
     setup(dir.path());

@@ -157,7 +157,6 @@ async fn transform_errors_include_types_nested_indices_and_never_run_the_domain(
         json!(true),
         json!(2),
         json!(1.5),
-        json!({}),
         json!("transform-secret-canary"),
     ] {
         for expr in [
@@ -168,7 +167,7 @@ async fn transform_errors_include_types_nested_indices_and_never_run_the_domain(
             assert_eq!(report.outcome, RunOutcome::Failed);
             assert!(report.failures[0]
                 .message
-                .contains("items: expected Array, got"));
+                .contains("items: expected Array or Object, got"));
             assert!(events
                 .iter()
                 .all(|e| !matches!(e, FlowEvent::OutputExported { .. } | FlowEvent::Log { .. })));
@@ -392,4 +391,208 @@ async fn cached_dependencies_respect_local_and_parameter_shadowing() {
             "locals shadow the unrelated outer secret"
         );
     }
+}
+
+fn entry_field(name: &str, key: &str) -> V {
+    field(V::input(name), key)
+}
+
+#[test]
+fn object_sources_bind_key_value_entries_in_key_order() {
+    let rules = literal(json!({"b": 2, "a": 1}));
+    assert_eq!(
+        map(rules.clone(), entry_field("item", "key"))
+            .constant_value()
+            .unwrap()
+            .to_json(),
+        json!(["a", "b"])
+    );
+    assert_eq!(
+        map(rules.clone(), V::input("item"))
+            .constant_value()
+            .unwrap()
+            .to_json(),
+        json!([{"key":"a","value":1},{"key":"b","value":2}])
+    );
+    assert_eq!(
+        map(
+            rules.clone(),
+            V::object([
+                ("index", V::input("index")),
+                ("key", entry_field("item", "key"))
+            ])
+        )
+        .constant_value()
+        .unwrap()
+        .to_json(),
+        json!([{"index":0,"key":"a"},{"index":1,"key":"b"}])
+    );
+    assert_eq!(
+        V::filter(
+            rules,
+            "item",
+            1000,
+            ConditionExpr::Eq(entry_field("item", "key"), literal(json!("b"))),
+        )
+        .constant_value()
+        .unwrap()
+        .to_json(),
+        json!([{"key":"b","value":2}])
+    );
+    for expr in [
+        map(literal(json!({})), V::input("item")),
+        V::filter(literal(json!({})), "item", 1, truth(true)),
+        V::filter(literal(json!({"a": 1})), "item", 1, truth(false)),
+    ] {
+        assert_eq!(expr.constant_value().unwrap().to_json(), json!([]));
+    }
+}
+
+#[test]
+fn object_entries_keep_literal_keys_null_nested_and_native_values() {
+    let source = literal(json!({
+        "10": null,
+        "2": [1, {"x": null}],
+        "": "empty",
+        "a.b": true,
+        "é": 3
+    }));
+    assert_eq!(
+        map(source.clone(), entry_field("item", "key"))
+            .constant_value()
+            .unwrap()
+            .to_json(),
+        json!(["", "10", "2", "a.b", "é"])
+    );
+    assert_eq!(
+        V::filter(source, "item", 1000, truth(true))
+            .constant_value()
+            .unwrap()
+            .to_json(),
+        json!([
+            {"key":"","value":"empty"},
+            {"key":"10","value":null},
+            {"key":"2","value":[1,{"x":null}]},
+            {"key":"a.b","value":true},
+            {"key":"é","value":3}
+        ])
+    );
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        "amount".to_string(),
+        FlowValue::from(
+            "12.340000000000000001"
+                .parse::<bigdecimal::BigDecimal>()
+                .unwrap(),
+        ),
+    );
+    fields.insert(
+        "raw".to_string(),
+        FlowValue::new(FlowValueKind::Bytes(vec![1, 2])),
+    );
+    fields.insert("big".to_string(), FlowValue::from(i128::MAX));
+    let native = FlowValue::new(FlowValueKind::Object(fields));
+    let before = native.to_typed_json();
+    let filtered = V::filter(V::literal(native.clone()), "item", 3, truth(true))
+        .constant_value()
+        .unwrap();
+    let FlowValueKind::Array(items) = filtered.value() else {
+        panic!("expected array")
+    };
+    let mut rebuilt = std::collections::BTreeMap::new();
+    for item in items {
+        let FlowValueKind::Object(pair) = item.value() else {
+            panic!("expected entry")
+        };
+        let FlowValueKind::String(key) = pair["key"].value() else {
+            panic!("expected string key")
+        };
+        rebuilt.insert(key.clone(), pair["value"].clone());
+    }
+    assert_eq!(
+        FlowValue::new(FlowValueKind::Object(rebuilt)).to_typed_json(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn object_limits_count_members_before_filtering_and_errors_hide_keys() {
+    for expr in [
+        V::map(
+            literal(json!({"a": 1, "b": 2})),
+            "item",
+            None,
+            1,
+            V::input("item"),
+        ),
+        V::filter(literal(json!({"a": 1, "b": 2})), "item", 1, truth(false)),
+    ] {
+        let (_, report) = run(&definition(vec![echo("read", expr)]), environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert!(report.failures[0]
+            .message
+            .contains("input length 2 exceeds max_items 1"));
+    }
+    for (expr, context) in [
+        (
+            map(
+                literal(json!({"ok": {"n": 1}, "secret-object-key": {}})),
+                field(entry_field("item", "value"), "n"),
+            ),
+            "map.value[1]: get.path[0]",
+        ),
+        (
+            V::filter(
+                literal(json!({"ok": {"n": 1}, "secret-object-key": {}})),
+                "item",
+                2,
+                ConditionExpr::Eq(field(entry_field("item", "value"), "n"), V::literal(1i64)),
+            ),
+            "filter.where[1]: get.path[0]",
+        ),
+    ] {
+        let (events, report) = run(&definition(vec![echo("send", expr)]), environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert!(
+            report.failures[0].message.contains(context),
+            "{}",
+            report.failures[0].message
+        );
+        assert!(!report.failures[0].message.contains("secret-object-key"));
+        assert!(!format!("{events:?}").contains("secret-object-key"));
+    }
+}
+
+#[tokio::test]
+async fn object_results_stay_sensitive_when_the_source_is_sensitive() {
+    for items in [json!({}), json!({"ordinary": 1})] {
+        let input = FlowValue::from_json(items).sensitive();
+        for expr in [
+            map(V::input("rows"), entry_field("item", "key")),
+            map(V::input("rows"), V::literal(true)),
+            V::filter(V::input("rows"), "item", 2, truth(false)),
+        ] {
+            let mut flow = definition(vec![echo("read", expr)]);
+            flow.inputs.push(FlowInputSpec::required("rows"));
+            output(&mut flow, "result", V::step_output("read", "value"));
+            let mut session = environment();
+            session.inputs.insert("rows".into(), input.clone());
+            let (_, report) = run(&flow, session).await;
+            assert_eq!(report.outcome, RunOutcome::Succeeded);
+            assert!(report.outputs["result"].is_sensitive());
+        }
+    }
+    let mut fields = std::collections::BTreeMap::new();
+    fields.insert(
+        "hidden".to_string(),
+        FlowValue::from("member-secret-canary").sensitive(),
+    );
+    let source = FlowValue::new(FlowValueKind::Object(fields));
+    let kept = V::filter(V::literal(source), "item", 1, truth(true))
+        .constant_value()
+        .unwrap();
+    let FlowValueKind::Array(items) = kept.value() else {
+        panic!("expected array")
+    };
+    assert!(items[0].is_sensitive() || kept.is_sensitive());
 }

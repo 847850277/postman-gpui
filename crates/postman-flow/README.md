@@ -215,7 +215,7 @@ overrides and explicit nested merging; its [offline test](tests/merge_expression
 checks the exact request JSON, unchanged defaults and exactly two requests
 (address lookup and order creation), with none added by data transformation.
 
-### Array filtering and mapping (v2)
+### Array and object filtering and mapping (v2)
 
 Use `filter` to select array elements with existing conditions, and `map` to
 construct a value for each element:
@@ -244,7 +244,7 @@ map:
       quantity: {get: {value: {input: item}, path: [quantity]}}
 ```
 
-Both sources must evaluate to arrays. Filtering preserves order, duplicates and
+Both sources must evaluate to an array or an object. Filtering preserves order, duplicates and
 the original elements; mapping preserves order and length, including `null`
 results. A map body can return any value, including an array, object or scalar.
 Empty sources and filters with no matches return `[]`. No implicit sorting,
@@ -287,6 +287,42 @@ The [shopping-cart example](examples/multi_domain/json_transform.flow.yaml)
 combines `filter`, `map`, `get` and `merge`. Its [offline test](tests/array_transform.rs)
 checks the exact order JSON, retained duplicates, unchanged defaults, two source
 reads and exactly one order request; predicate or mapping failures send no order.
+
+An object source binds each member to `as` as `{key, value}`. Keys stay literal
+strings and follow `BTreeMap` order, so `"10"` comes before `"2"`; values keep
+their native type, including `null`. `map` returns the evaluated values and
+`filter` returns the matching pairs, always as arrays. `index_as` is the
+zero-based position in that order. `max_items` counts the object's members
+before filtering. A source that is neither an array nor an object fails with
+`expected Array or Object` and the actual type, and diagnostics never include
+runtime keys or values.
+
+```yaml
+map:
+  items:
+    get:
+      value:
+        filter:
+          items: {input: rules}
+          as: entry
+          max_items: 1000
+          where:
+            eq:
+              - {get: {value: {input: entry}, path: [key]}}
+              - {input: selector_id}
+      path: [0, value]
+      default: {literal: []}
+  as: rule
+  max_items: 1000
+  value: {get: {value: {input: rule}, path: [id]}}
+```
+
+The [object example](examples/multi_domain/object_transform.flow.yaml) runs this
+selection offline with default inputs and one `iteration_outcome` step. With
+`rules` grouped by selector ID, it returns `["r3"]` for `sel-202` and `[]` for a
+missing selector, and mapping the keys returns `["sel-101", "sel-202"]`. Its
+[offline test](tests/array_transform.rs) checks those results, and the CLI and
+MCP tests run the same file and compare public and redacted outputs.
 
 ### Reference flows
 

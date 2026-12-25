@@ -1,4 +1,4 @@
-//! Pure array transforms. Locals extend the enclosing scope and share its budget.
+//! Pure array and object transforms. Locals extend the enclosing scope and share its budget.
 use super::{
     budget::Budget, ConditionExpr, FlowValue, FlowValueKind, Reference, Resolver, ValueReference,
 };
@@ -22,11 +22,43 @@ pub(super) fn evaluate(
     let source = items
         .evaluate(context)
         .map_err(|e| format!("{kind}.items: {e}"))?;
-    let FlowValueKind::Array(items) = source.value() else {
-        return Err(format!(
-            "{kind}.items: expected Array, got {}",
-            super::type_name(source.value())
-        ));
+    let entries: Vec<FlowValue>;
+    let items: &[FlowValue] = match source.value() {
+        FlowValueKind::Array(items) => items,
+        FlowValueKind::Object(fields) => {
+            if fields.len() > max_items {
+                return Err(format!(
+                    "{kind}.items: input length {} exceeds max_items {max_items}",
+                    fields.len()
+                ));
+            }
+            // Object members bind as {key, value} pairs in BTreeMap key order (#366).
+            let mut built = Vec::with_capacity(fields.len());
+            for (key, value) in fields {
+                let entry = FlowValue::new(FlowValueKind::Object(
+                    [
+                        ("key".to_string(), FlowValue::from(key.as_str())),
+                        ("value".to_string(), value.clone()),
+                    ]
+                    .into(),
+                ))
+                .taint(source.is_sensitive());
+                if let Some(budget) = context.budget() {
+                    budget
+                        .result(&entry)
+                        .map_err(|e| format!("{kind}.items: {e}"))?;
+                }
+                built.push(entry);
+            }
+            entries = built;
+            &entries
+        }
+        other => {
+            return Err(format!(
+                "{kind}.items: expected Array or Object, got {}",
+                super::type_name(other)
+            ));
+        }
     };
     if items.len() > max_items {
         return Err(format!(

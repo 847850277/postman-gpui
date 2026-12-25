@@ -57,9 +57,14 @@ compile-time reference, scope and depth checks.
 
 `ValueReference::map(items, item_name, index_name, max_items, value)` and
 `ValueReference::filter(items, item_name, max_items, condition)` transform arrays
-without domain steps or I/O. Filtering preserves matching elements, order and
-duplicates; mapping preserves length and null positions. Both return arrays,
-including empty arrays, and fail on non-array sources or any element error.
+and objects without domain steps or I/O. Filtering preserves matching elements,
+order and duplicates; mapping preserves length and null positions. Both return
+arrays, including empty arrays, and fail on sources that are neither arrays nor
+objects, or on any element error. An object source binds each member to `as` as
+`{key, value}`, in `BTreeMap` key order, keeping the key as a literal string and
+the value's native type. `map` returns the evaluated values and `filter` returns
+the matching `{key, value}` pairs. `index_as` stays a zero-based position, and
+`max_items` counts object members before filtering.
 `max_items` must be positive and bounds the input length before filtering.
 Item/index names follow `for_each`: nonempty, distinct, never built-ins, and
 allowed to shadow enclosing inputs. The source sees the enclosing scope; only

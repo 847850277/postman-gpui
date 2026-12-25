@@ -689,6 +689,36 @@ async fn array_transform_validation_and_execution_share_scopes_types_and_redacti
 }
 
 #[tokio::test]
+async fn object_transform_example_runs_offline_and_redacts_sensitive_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(temp.path(), &json!({}));
+    let yaml = include_str!("../../postman-flow/examples/multi_domain/object_transform.flow.yaml");
+    let checked = server
+        .check(Parameters(FlowSource {
+            yaml: Some(yaml.into()),
+            ..Default::default()
+        }))
+        .unwrap()
+        .0;
+    assert!(checked.valid);
+    let mock = Script::default();
+    let result = server
+        .run_with_transport(args(json!({"yaml": yaml})), mock.clone())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "succeeded");
+    assert_eq!(result.outputs["keys"], json!(["sel-101", "sel-202"]));
+    assert_eq!(result.outputs["selected"], json!(["r3"]));
+    assert_eq!(result.outputs["private"], "[REDACTED]");
+    assert!(result.redacted_outputs.contains(&"private".into()));
+    assert!(!result.redacted_outputs.contains(&"keys".into()));
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("SYNTHETIC_SECRET_366"));
+    assert_eq!(mock.calls(), 0);
+}
+
+#[tokio::test]
 async fn policy_catalog_and_budget_are_enforced_before_any_domain_step_runs() {
     let temp = tempfile::tempdir().unwrap();
     let db = Connection::open(temp.path().join("data.sqlite")).unwrap();
