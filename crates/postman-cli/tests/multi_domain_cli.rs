@@ -753,18 +753,82 @@ async fn postgres_loopback_accounts_match_cli_and_mcp() {
 }
 
 #[test]
+fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
+    let lab = Lab::new();
+    let file = lab.directory.path().join("legacy.flow.yaml");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let plain = lab.directory.path().join("plain.http");
+    fs::write(&plain, format!("GET {url}plain\n")).unwrap();
+    fs::write(
+        &file,
+        json!({
+            "schema_version":1,
+            "flow":{"name":"legacy","steps":[{
+                "id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":url}},
+                "exports":[{"name":"id","path":"$.id"},{"name":"state","path":"$.state"}]
+            }],"outputs":[
+                {"name":"id","value":{"output":{"step":"fetch","name":"id"}}},
+                {"name":"state","value":{"output":{"step":"fetch","name":"state"}}}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            serve(listener.accept().unwrap().0, |_, path, _, _| {
+                let id = if path == "/plain" {
+                    "v1\"passCanary"
+                } else {
+                    "v1@passCanary"
+                };
+                (200, json!({"id":id, "state":"active"}))
+            });
+        }
+    });
+    let out = command("run", &file)
+        .arg(plain)
+        .args([
+            "--verbose",
+            "--datasource",
+            "db={dialect: postgres, url_env: CLI_TEST_URL}",
+            "--datasource",
+            "quoted={dialect: postgres, url: 'postgres://reader:v1%22passCanary@host.invalid/db'}",
+        ])
+        .env(
+            "CLI_TEST_URL",
+            "postgres://reader:v1%40passCanary@host.invalid/db",
+        )
+        .output()
+        .unwrap();
+    let result = report(&out, 0);
+    server.join().unwrap();
+    assert_eq!(
+        result["outputs"],
+        json!({"id":"[REDACTED]", "state":"active"})
+    );
+    assert_eq!(result["redacted_outputs"], json!(["id"]));
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(log.matches("HTTP response received").count(), 2);
+    assert!(!log.contains("passCanary"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("passCanary"));
+}
+
+#[test]
 fn postgres_credentials_in_public_flow_outputs_are_masked_without_connecting() {
     let lab = Lab::new();
     let file = lab.directory.path().join("echo.flow.yaml");
-    let url = "postgres://reader:p%40ssCanary@host.invalid/db";
+    let url = "postgres://reader:p%40ssCanary:tail@host.invalid/db";
     fs::write(
         &file,
         json!({
             "schema_version":2,
             "flow":{"name":"echo","steps":[{"id":"state","kind":"iteration_outcome"}],
             "outputs":[
-                {"name":"plain","value":{"literal":"p@ssCanary"}},
-                {"name":"encoded","value":{"literal":"p%40ssCanary"}},
+                {"name":"plain","value":{"literal":"p@ssCanary:tail"}},
+                {"name":"encoded","value":{"literal":"p%40ssCanary:tail"}},
+                {"name":"normalized","value":{"literal":"p%40ssCanary%3Atail"}},
                 {"name":"endpoint","value":{"literal":url}},
                 {"name":"number","value":{"literal":314159}},
                 {"name":"safe","value":{"literal":"public"}}
@@ -793,7 +857,7 @@ fn postgres_credentials_in_public_flow_outputs_are_masked_without_connecting() {
     let r = report(&out, 0);
     assert_eq!(
         r["outputs"],
-        json!({"plain":"[REDACTED]","encoded":"[REDACTED]","number":"[REDACTED]","endpoint":"[REDACTED]","safe":"public"})
+        json!({"plain":"[REDACTED]","encoded":"[REDACTED]","normalized":"[REDACTED]","number":"[REDACTED]","endpoint":"[REDACTED]","safe":"public"})
     );
 }
 

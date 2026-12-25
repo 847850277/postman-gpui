@@ -2,7 +2,7 @@ use crate::{
     runtime::type_error,
     values::{decimal, float},
 };
-use bigdecimal::BigDecimal;
+use bigdecimal::{BigDecimal, Zero};
 use bytes::BytesMut;
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use common_flow::{FlowValue, FlowValueKind, StepError};
@@ -17,6 +17,7 @@ use tokio_postgres::{
 use uuid::Uuid;
 
 type WireError = Box<dyn std::error::Error + Sync + Send>;
+const MAX_NUMERIC_SCALE: u16 = 16_383;
 
 // Text is a PostgreSQL bind format, separate from the SQL statement. In
 // particular NUMERIC accepts a decimal string of arbitrary precision here.
@@ -78,7 +79,19 @@ pub(super) fn bind<'a>(value: &'a FlowValue, ty: &Type) -> Result<Parameter<'a>,
         (V::Int(v), &Type::FLOAT4 | &Type::FLOAT8) => exact_float(&BigDecimal::from(*v), ty)?,
         (V::Decimal(v), &Type::FLOAT4 | &Type::FLOAT8) => exact_float(v, ty)?,
         (V::Int(v), &Type::NUMERIC | &Type::TEXT | &Type::VARCHAR) => v.to_string(),
-        (V::Decimal(v), &Type::NUMERIC | &Type::TEXT | &Type::VARCHAR) => v.to_string(),
+        (V::Decimal(v), &Type::NUMERIC | &Type::TEXT | &Type::VARCHAR) => {
+            // BigDecimal's Display drops the scale of zero. Only expand a
+            // bounded positive scale, since typed inputs can carry any i64.
+            let scale = v.fractional_digit_count();
+            if v.is_zero() && scale > 0 {
+                if scale > i64::from(MAX_NUMERIC_SCALE) {
+                    return Err(type_error());
+                }
+                v.to_plain_string()
+            } else {
+                v.to_string()
+            }
+        }
         (
             V::String(s),
             &Type::TEXT | &Type::VARCHAR | &Type::BPCHAR | &Type::JSON | &Type::JSONB,
@@ -129,7 +142,10 @@ fn numeric(raw: &[u8]) -> Result<BigDecimal, WireError> {
     let weight = i16::from_be_bytes([*c, *d]);
     let sign = u16::from_be_bytes([*e, *f]);
     let scale = u16::from_be_bytes([*g, *h]);
-    if digits.len() != usize::from(count) * 2 || !matches!(sign, 0 | 0x4000) || scale > 16383 {
+    if digits.len() != usize::from(count) * 2
+        || !matches!(sign, 0 | 0x4000)
+        || scale > MAX_NUMERIC_SCALE
+    {
         return Err("invalid or non-finite numeric".into());
     }
     let mut coefficient = String::with_capacity(digits.len() * 2 + 1);
@@ -265,6 +281,21 @@ mod tests {
         ] {
             assert!(numeric(&wire(bad)).is_err());
         }
+    }
+
+    #[test]
+    fn decimal_binds_preserve_zero_scale_without_unbounded_padding() {
+        for input in ["0", "0.0000", "1.0000", "-0.0100"] {
+            let value = decimal(input).unwrap();
+            for ty in [Type::NUMERIC, Type::TEXT, Type::VARCHAR] {
+                let Parameter::Text(text) = bind(&value, &ty).unwrap() else {
+                    panic!("expected a text bind");
+                };
+                assert_eq!(text, input);
+            }
+        }
+        let oversized = FlowValue::from(BigDecimal::new(0.into(), 16_384));
+        assert!(bind(&oversized, &Type::NUMERIC).is_err());
     }
 
     #[test]

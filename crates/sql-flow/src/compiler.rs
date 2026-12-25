@@ -243,7 +243,9 @@ fn bind_sql(
                 {
                     return Err("SqlUnsafeSyntax");
                 }
-                while i < c.len() && c[i] != '\n' {
+                // PostgreSQL ends a line comment at either CR or LF. Consuming
+                // the following predicate here could broaden a write.
+                while i < c.len() && c[i] != '\n' && !(postgres && c[i] == '\r') {
                     i += 1;
                 }
                 sql.push('\n');
@@ -817,6 +819,21 @@ mod tests {
             d
         )
         .is_err());
+    }
+
+    #[test]
+    fn postgres_line_comments_preserve_predicates_after_cr_lf_and_crlf() {
+        let params = SqlParams::Named([("id".into(), SqlValueRef::literal(1_i64))].into());
+        for end in ["\r", "\n", "\r\n"] {
+            let sql =
+                format!("UPDATE items SET n = 1 WHERE active -- ignore :unused{end}AND id = :id");
+            let binding = bind_sql(&sql, &params, SqlDialect::Postgres).unwrap();
+            assert_eq!(
+                binding.sql.split_whitespace().collect::<Vec<_>>().join(" "),
+                "UPDATE items SET n = 1 WHERE active AND id = $1"
+            );
+            assert_eq!(binding.order, ["param_0"]);
+        }
     }
 
     #[test]

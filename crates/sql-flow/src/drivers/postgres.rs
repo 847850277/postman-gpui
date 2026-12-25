@@ -13,7 +13,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::task::JoinHandle;
-use tokio_postgres::{Client, Config};
+use tokio_postgres::{
+    config::{SslMode, SslNegotiation},
+    Client, Config,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 #[derive(Clone)]
@@ -57,6 +60,11 @@ impl PostgresPool {
         // Use the driver's parser at profile load time too. In particular,
         // reject unknown URL options before an earlier HTTP step can run.
         let config: Config = raw.parse().map_err(|_| configuration_error())?;
+        if config.get_ssl_negotiation() == SslNegotiation::Direct
+            && config.get_ssl_mode() != SslMode::Require
+        {
+            return Err(configuration_error());
+        }
         // Require an unambiguous TCP endpoint. Alternate hosts in query
         // options must not redirect a validated URL to another server.
         if config.get_hosts().len() != 1
@@ -68,35 +76,47 @@ impl PostgresPool {
         {
             return Err(configuration_error());
         }
-        let mut secrets = vec![url];
-        for ((key, _), pair) in uri.query_pairs().zip(
-            uri.query()
-                .unwrap_or_default()
-                .split('&')
-                .filter(|s| !s.is_empty()),
-        ) {
-            if matches!(key.as_ref(), "user" | "password") {
-                if let Some((_, value)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
-                    secrets.push(SensitiveString::new(value));
+        // Url normalizes userinfo (e.g. a literal ':' in a password becomes
+        // '%3A'). Retain the spelling in the host file as well as the URL
+        // representation and the driver's decoded credentials.
+        let mut secrets = BTreeSet::new();
+        if let Some((userinfo, _)) = raw
+            .split_once("://")
+            .and_then(|(_, rest)| rest.split_once('@'))
+        {
+            secrets.extend(userinfo.splitn(2, ':'));
+        }
+        for query in [raw.split_once('?').map(|(_, q)| q), uri.query()]
+            .into_iter()
+            .flatten()
+        {
+            for ((key, _), pair) in uri
+                .query_pairs()
+                .zip(query.split('&').filter(|s| !s.is_empty()))
+            {
+                if matches!(key.as_ref(), "user" | "password") {
+                    if let Some((_, value)) = pair.split_once('=') {
+                        secrets.insert(value);
+                    }
                 }
             }
         }
-        for secret in [
-            Some(uri.username()),
-            uri.password(),
-            config.get_user(),
+        secrets.insert(uri.username());
+        secrets.extend(uri.password());
+        secrets.extend(config.get_user());
+        secrets.extend(
             config
                 .get_password()
                 .map(std::str::from_utf8)
                 .transpose()
                 .map_err(|_| configuration_error())?,
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|s| !s.is_empty())
-        {
-            secrets.push(SensitiveString::new(secret));
-        }
+        );
+        let mut secrets = secrets
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(SensitiveString::new)
+            .collect::<Vec<_>>();
+        secrets.push(url);
         Ok(Self {
             config: Arc::new(config),
             secrets: Arc::new(secrets),
@@ -148,7 +168,7 @@ impl Drop for Session {
 impl Session {
     async fn connect(config: &Config) -> Result<Self, StepError> {
         // Select ring locally even if an embedding application uses another provider.
-        let tls = rustls::ClientConfig::builder_with_provider(
+        let mut tls = rustls::ClientConfig::builder_with_provider(
             rustls::crypto::ring::default_provider().into(),
         )
         .with_safe_default_protocol_versions()
@@ -157,6 +177,9 @@ impl Session {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         })
         .with_no_client_auth();
+        if config.get_ssl_negotiation() == SslNegotiation::Direct {
+            tls.alpn_protocols.push(b"postgresql".to_vec());
+        }
         let (client, mut connection) = config
             .connect(MakeRustlsConnect::new(tls))
             .await
@@ -313,7 +336,26 @@ impl Drop for PostgresLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_postgres::{config::SslMode, error::SqlState};
+    use tokio_postgres::error::SqlState;
+
+    #[test]
+    fn masks_original_normalized_and_decoded_userinfo() {
+        let pool = PostgresPool::new(SensitiveString::new(
+            "postgresql://r%40le=one:pw%40one:two@host/db",
+        ))
+        .unwrap();
+        for echo in [
+            "r%40le=one",
+            "r%40le%3Done",
+            "r@le=one",
+            "pw%40one:two",
+            "pw%40one%3Atwo",
+            "pw@one:two",
+        ] {
+            assert!(pool.contains_secret(&FlowValue::from(echo)));
+        }
+        assert!(!pool.contains_secret(&FlowValue::from("public")));
+    }
 
     #[test]
     fn validates_urls_offline_and_recognizes_credential_echoes() {
@@ -342,6 +384,9 @@ mod tests {
             "postgres://host:0/db",
             "postgres://host/db?sslmode=require&sslmode=disable",
             "postgres://host/db?sslmode=invalid",
+            "postgres://host/db?sslnegotiation=direct",
+            "postgres://host/db?sslnegotiation=direct&sslmode=prefer",
+            "postgres://host/db?sslnegotiation=direct&sslmode=disable",
             "postgres://user:priv%ate@host/db",
             "postgres://host/db?secret=private",
             "postgres://host/db?host=other",
@@ -351,6 +396,40 @@ mod tests {
             let err = PostgresPool::new(SensitiveString::new(raw)).err().unwrap();
             assert!(!format!("{err:?}").contains("priv"));
         }
+    }
+
+    #[tokio::test]
+    async fn direct_tls_advertises_postgresql_alpn_in_client_hello() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "postgres://role@{}/db?sslmode=require&sslnegotiation=direct",
+            listener.local_addr().unwrap()
+        );
+        let pool = PostgresPool::new(SensitiveString::new(url)).unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut acceptor = rustls::server::Acceptor::default();
+            let mut buf = [0; 1024];
+            let accepted = loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0);
+                acceptor.read_tls(&mut &buf[..n]).unwrap();
+                if let Some(hello) = acceptor.accept().unwrap() {
+                    break hello;
+                }
+            };
+            let hello = accepted.client_hello();
+            assert!(hello.alpn().unwrap().eq([b"postgresql".as_slice()]));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let ((), result) = tokio::join!(server, pool.acquire());
+            // The fixture closes after ClientHello, before authentication.
+            assert!(result.is_err());
+            assert_eq!(pool.snapshot().acquired, 0);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

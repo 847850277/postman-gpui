@@ -6,8 +6,8 @@ use std::{
 };
 
 use postman_cli::{
-    classify_file, parse_http_file, prepare_http_file, run_compiled_flow, run_flow_plan,
-    supported_suffix_list, FileKind, RunReport, StepStatus,
+    classify_file, parse_http_file, prepare_http_file, run_compiled_flow,
+    run_flow_plan_with_datasources, supported_suffix_list, FileKind, RunReport, StepStatus,
 };
 use postman_flow::{
     files::FileLoader,
@@ -196,7 +196,14 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         let mut progress_started = false;
         let report = match plan {
             Prepared::Http(plan, inputs) => {
-                run_flow_plan(client.clone(), plan, inputs, options).await
+                run_flow_plan_with_datasources(
+                    client.clone(),
+                    plan,
+                    inputs,
+                    options,
+                    Some(runtime.clone()),
+                )
+                .await
             }
             Prepared::Flow(plan) => {
                 run_compiled_flow(

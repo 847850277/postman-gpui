@@ -999,8 +999,19 @@ async fn postgres_policy_owns_connections_and_preflights_before_http() {
     let mut protected = policy.clone();
     protected["datasources"]["other"] =
         json!({"dialect":"postgres","url":"postgres://other:314159@host.invalid/db"});
+    protected["datasources"]["mixed"] =
+        json!({"dialect":"postgres","url":"postgres://reader:pw%40canary:tail@host.invalid/db"});
+    let mut echo = echo;
+    echo["flow"]["name"] = json!("pw%40canary:tail");
     let server = configured(dir.path(), &protected);
-    for value in [json!("p%40ss-canary"), json!("p@ss-canary"), json!(314159)] {
+    for value in [
+        json!("p%40ss-canary"),
+        json!("p@ss-canary"),
+        json!(314159),
+        json!("pw%40canary:tail"),
+        json!("pw%40canary%3Atail"),
+        json!("pw@canary:tail"),
+    ] {
         let result = server
             .run_with_transport(
                 args(json!({"document":echo,"inputs":{"value":value}})),
@@ -1009,6 +1020,7 @@ async fn postgres_policy_owns_connections_and_preflights_before_http() {
             .await
             .unwrap();
         assert_eq!(result.outputs["shown"], "[REDACTED]");
+        assert_eq!(result.flow_name, "[REDACTED]");
         assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
     }
 }

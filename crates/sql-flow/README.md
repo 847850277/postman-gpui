@@ -311,6 +311,9 @@ offline. `tokio-postgres` uses rustls with ring and WebPKI roots. Use
 `sslmode=require` for remote databases to require TLS with certificate and host
 verification. The driver's default `prefer` allows plaintext when the server
 declines TLS. Reserve `disable` for isolated local fixtures. No libpq is required.
+For direct TLS on PostgreSQL 17 or newer, use
+`sslmode=require&sslnegotiation=direct`. The client advertises `postgresql`
+via ALPN and rejects direct negotiation without required TLS at profile load.
 
 Grant only the necessary privileges. Configure a trusted `search_path` for the
 role and revoke untrusted schema creation privileges. Use qualified table names

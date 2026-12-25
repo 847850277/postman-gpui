@@ -67,6 +67,7 @@ enum Operation {
 struct Session {
     sender: mpsc::Sender<Operation>,
     inspection: Arc<Mutex<crate::inspection::Redactor>>,
+    host_secret: Arc<dyn Fn(&core::FlowValue) -> bool + Send + Sync>,
     options: RequestOptions,
     scope: Arc<Mutex<Vec<(String, core::FlowValue)>>>,
 }
@@ -101,6 +102,22 @@ impl core::RunHooks for Session {
     }
 }
 impl Session {
+    fn contains_host_secret(&self, text: &str) -> bool {
+        (self.host_secret)(&core::FlowValue::from(text))
+            // HTTP bodies can echo a credential with JSON escapes.
+            || (text.contains('\\') && serde_json::from_str(text).is_ok_and(|json| {
+                (self.host_secret)(&core::FlowValue::from_legacy_json(json))
+            }))
+    }
+
+    fn redact(&self, cx: &core::StepContext<'_>, text: &str) -> String {
+        if self.contains_host_secret(text) {
+            "[REDACTED]".into()
+        } else {
+            cx.redact(text)
+        }
+    }
+
     fn inspect_value(&self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
         let mut inspection = self.inspection.lock().expect("inspection lock").clone();
         for (name, value) in self.scope.lock().expect("inspection scope lock").iter() {
@@ -157,6 +174,23 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
     ),
     FlowError,
 > {
+    execute_flow_with_host_secrets(plan, http_transport, session_environment, |_| false)
+}
+
+/// Run a v1 plan with an additional host credential check for reports and
+/// tracing. Host credentials stay outside the plan and its declared inputs.
+pub fn execute_flow_with_host_secrets<T: HttpTransport>(
+    plan: FlowPlan,
+    http_transport: T,
+    session_environment: FlowSessionEnvironment,
+    host_secret: impl Fn(&core::FlowValue) -> bool + Send + Sync + 'static,
+) -> Result<
+    (
+        core::CancellationToken,
+        impl Stream<Item = Result<FlowEvent, FlowError>> + Send,
+    ),
+    FlowError,
+> {
     let mut inspection = crate::inspection::Redactor::default();
     let mut inputs = core::FlowInputs::new();
     for name in session_environment.inputs.values.keys() {
@@ -190,6 +224,7 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
     let (sender, receiver) = mpsc::channel(0);
     let session = Session {
         sender,
+        host_secret: Arc::new(host_secret),
         inspection: Arc::new(Mutex::new(inspection)),
         options: session_environment.request_options,
         scope: Default::default(),
@@ -304,7 +339,12 @@ impl<T> Pump<T> {
                 reason: "condition evaluated to false".into(),
             },
             core::FlowEvent::StepFailed { failure } => {
-                self.errors.insert(failure.failed_step, failure.message);
+                let message = if self.session.contains_host_secret(&failure.message) {
+                    "[REDACTED]".into()
+                } else {
+                    failure.message
+                };
+                self.errors.insert(failure.failed_step, message);
                 return None;
             }
             core::FlowEvent::StepFinished { step_id, success } => FlowEvent::StepFinished {
@@ -331,7 +371,7 @@ impl<T> Pump<T> {
                 let value = self.session.inspect_value(
                     &name,
                     &value.to_legacy_json(),
-                    value.is_legacy_sensitive(),
+                    value.is_legacy_sensitive() || (self.session.host_secret)(&value),
                 );
                 FlowEvent::OutputExported {
                     step_id,
@@ -414,16 +454,14 @@ impl<T> Pump<T> {
                         .into_iter()
                         .map(|(name, value)| {
                             let raw = value.to_legacy_json();
+                            let sensitive =
+                                value.is_legacy_sensitive() || (self.session.host_secret)(&value);
                             (
                                 name.clone(),
                                 FlowValue {
-                                    inspection: self.session.inspect_value(
-                                        &name,
-                                        &raw,
-                                        value.is_legacy_sensitive(),
-                                    ),
+                                    inspection: self.session.inspect_value(&name, &raw, sensitive),
                                     value: raw,
-                                    sensitive: value.is_legacy_sensitive(),
+                                    sensitive,
                                 },
                             )
                         })
@@ -521,12 +559,12 @@ impl HttpDomain {
                     .map_or(ms.max(1), |v| v.min(ms.max(1))),
             );
         }
-        tracing::info!(target:"postman_flow::runtime", step_id=%self.id,method=%request.method,url=%cx.redact(&sanitize_url_for_log(&request.url)),"executing HTTP step");
+        tracing::info!(target:"postman_flow::runtime", step_id=%self.id,method=%request.method,url=%session.redact(cx, &sanitize_url_for_log(&request.url)),"executing HTTP step");
         for (name, value) in &request.headers {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if redact_log_field(name) {"[REDACTED]".into()} else {cx.redact(value)},"request header");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%session.redact(cx, name),value=%if redact_log_field(name) {"[REDACTED]".into()} else {session.redact(cx, value)},"request header");
         }
         if let Some(body) = request.body.as_text().filter(|v| !v.is_empty()) {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(body),"request body");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%session.redact(cx, body),"request body");
         }
         let response = match session.request(request, options).await {
             Ok(r) => r,
@@ -546,7 +584,7 @@ impl HttpDomain {
                                 check: result.description,
                                 inspection: inspect_check(check, None),
                                 success: result.success,
-                                message: result.message.map(|m| cx.redact(&m)),
+                                message: result.message.map(|m| session.redact(cx, &m)),
                             })
                             .await;
                     }
@@ -554,7 +592,7 @@ impl HttpDomain {
                         return Ok(BTreeMap::new());
                     }
                 }
-                tracing::error!(target:"postman_flow::runtime",step_id=%self.id,error=%cx.redact(&error.to_string()),"HTTP step execution error");
+                tracing::error!(target:"postman_flow::runtime",step_id=%self.id,error=%session.redact(cx, &error.to_string()),"HTTP step execution error");
                 let mut failure = failure(error.to_string());
                 failure.kind = match error {
                     HttpError::Cancelled => core::StepErrorKind::Cancelled,
@@ -566,10 +604,10 @@ impl HttpDomain {
         };
         tracing::info!(target:"postman_flow::runtime",step_id=%self.id,status=response.status,elapsed_ms=response.elapsed_ms,"HTTP response received");
         for (name, value) in &response.headers {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%name,value=%if redact_log_field(name) {"[REDACTED]".into()} else {cx.redact(value)},"response header");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,header=%session.redact(cx, name),value=%if redact_log_field(name) {"[REDACTED]".into()} else {session.redact(cx, value)},"response header");
         }
         if !response.body.is_empty() {
-            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%cx.redact(&response.body),"response body");
+            tracing::debug!(target:"postman_flow::runtime",step_id=%self.id,body=%session.redact(cx, &response.body),"response body");
         }
         let snapshot = {
             let mut r = session.inspection.lock().expect("inspection lock");
@@ -607,7 +645,7 @@ impl HttpDomain {
                     check: result.description,
                     inspection: inspect_check(check, Some(&response)),
                     success: result.success,
-                    message: result.message.map(|m| cx.redact(&m)),
+                    message: result.message.map(|m| session.redact(cx, &m)),
                 })
                 .await;
         }
@@ -631,9 +669,11 @@ impl HttpDomain {
         }
         let mut outputs = core::FlowOutputs::new();
         for (export, value) in staged {
-            let inspection = session.inspect_value(&export.name, &value, export.sensitive);
             let mut value = core::FlowValue::from_legacy_json(value);
-            if export.sensitive {
+            let sensitive = export.sensitive || (session.host_secret)(&value);
+            let inspection =
+                session.inspect_value(&export.name, &value.to_legacy_json(), sensitive);
+            if sensitive {
                 value = value.sensitive();
             }
             outputs.insert(export.name.clone(), value);

@@ -253,8 +253,22 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let (token, events) = http_flow::execute_flow_with_cancellation(plan, transport, env)
-                .map_err(|e| e.to_string())?;
+            #[cfg(feature = "sql")]
+            let host_secret = move |value: &core::FlowValue| {
+                session
+                    .sql
+                    .as_ref()
+                    .is_some_and(|sql| sql.contains_secret(value))
+            };
+            #[cfg(not(feature = "sql"))]
+            let host_secret = |_: &core::FlowValue| false;
+            let (token, events) = http_flow::protocol::execute_flow_with_host_secrets(
+                plan,
+                transport,
+                env,
+                host_secret,
+            )
+            .map_err(|e| e.to_string())?;
             Ok(MultiRun {
                 token: Some(token),
                 inspector: None,

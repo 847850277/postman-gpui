@@ -129,6 +129,35 @@ async fn values_and_conflicts(runtime: &SqlRuntime, admin: &Client, table: &str)
         FlowValue::from(0_i64)
     );
 
+    // An unconstrained NUMERIC must retain the original scale across steps.
+    let mut rebound = query("SELECT :n::numeric::text AS amount", PG);
+    rebound.params = SqlParams::Named(
+        [(
+            "n".into(),
+            ValueReference::step_output("zero", "scalar").into(),
+        )]
+        .into(),
+    );
+    let steps = flow(vec![
+        sql(
+            "zero",
+            query("SELECT 0.0000::numeric AS amount", PG),
+            runtime,
+        ),
+        sql("rebound", rebound, runtime),
+    ]);
+    let (events, report) = run(&steps, runtime).await;
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Succeeded,
+        "{:?}",
+        report.failures
+    );
+    assert_eq!(
+        exported(&events, "rebound", "scalar"),
+        FlowValue::from("0.0000")
+    );
+
     let literal = "literal ' ; DROP TABLE harmless; --";
     for (value, suffix, affected, rows, expected) in [
         (literal, "", 1_i64, 0_i64, literal),
@@ -194,6 +223,24 @@ async fn transactions(
         RunOutcome::Succeeded
     );
     assert!(payload(admin, table, 13).await.is_none());
+
+    // Both 1 and 10 exist. Dropping the predicate after CR would update both.
+    let mut scoped = write(
+        &format!("UPDATE {table} SET note='dry' WHERE id > 0 -- scope\r AND id=10"),
+        PG,
+    );
+    scoped.dry_run = true;
+    scoped
+        .assertions
+        .push(assert_eq_projection(Projection::AffectedRows, 1_i64));
+    let (_, report) = run(&flow(vec![sql("scoped", scoped, runtime)]), runtime).await;
+    assert_eq!(
+        report.outcome,
+        RunOutcome::Succeeded,
+        "{:?}",
+        report.failures
+    );
+    assert_eq!(payload(admin, table, 10).await.as_deref(), Some("value"));
 
     for (code, id) in [("SqlAssertion", 14), ("SqlDriver", 15)] {
         let mut d = insert(table, id, "private-error-canary");
