@@ -13,6 +13,8 @@ both entries and imports; without it, each entry's parent is its import root.
 
 ## Installation
 
+In GitHub Actions, use [setup-postman-g](../../docs/installation.md#github-actions).
+
 ### Homebrew (macOS and x86_64 Linux)
 
 ```sh

@@ -46,6 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 ```
 
 也可以[用 Cargo 安装](docs/installation.md#install-with-cargo)或[下载预编译压缩包](docs/installation.md#download-prebuilt-binary)。
+在 GitHub Actions 中可用 [setup-postman-g](docs/installation.md#github-actions) 一步安装。
 安装后运行 `postman-g --help` 验证。
 
 ## 20 行串起 HTTP → SQL → HTTP

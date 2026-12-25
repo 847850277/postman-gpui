@@ -140,6 +140,19 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
   Checksum, download, extraction or build errors stop installation. The verified or built
   binary is staged in the destination directory before replacing the existing executable.
 
+### GitHub Actions
+
+Add these two steps to a job on Linux x86_64, macOS (Apple silicon or Intel) or Windows x86_64.
+
+```yaml
+- uses: 847850277/setup-postman-g@v1
+- run: postman-g --help
+```
+
+[setup-postman-g](https://github.com/847850277/setup-postman-g) verifies the latest stable
+CLI archive against the release's `SHA256SUMS` and adds `postman-g` to `PATH`.
+To pin the CLI version, add `with: { version: v0.1.7 }` to the `uses` step.
+
 ### Install with Cargo
 
 Choose a release tag or install from a local checkout. Direct Cargo commands use Cargo's
