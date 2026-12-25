@@ -154,9 +154,8 @@ operation from executing.
 This syntax is available throughout the shared **v2** expressions used by CLI,
 MCP and the desktop YAML editor, including API bindings, requests, conditions,
 loop inputs, SQL parameters and flow outputs. The v1 DSL/schema are unchanged
-and do not accept `get`; v1 response exports continue to use JSONPath. Pure
-`map` / `filter` expressions remain part of the separate array-transformation
-enhancement.
+and do not accept `get`. V1 response exports continue to use JSONPath. For
+iteration, see [array and object filtering and mapping](#array-and-object-filtering-and-mapping-v2).
 
 The [cart example](examples/multi_domain/json_get.flow.yaml) reads a cart response
 and constructs an order through API bindings. It uses a fixture hostname;
@@ -215,7 +214,7 @@ overrides and explicit nested merging; its [offline test](tests/merge_expression
 checks the exact request JSON, unchanged defaults and exactly two requests
 (address lookup and order creation), with none added by data transformation.
 
-### Array filtering and mapping (v2)
+### Array and object filtering and mapping (v2)
 
 Use `filter` to select array elements with existing conditions, and `map` to
 construct a value for each element:
@@ -244,7 +243,7 @@ map:
       quantity: {get: {value: {input: item}, path: [quantity]}}
 ```
 
-Both sources must evaluate to arrays. Filtering preserves order, duplicates and
+Both sources must evaluate to an array or an object. Filtering preserves order, duplicates and
 the original elements; mapping preserves order and length, including `null`
 results. A map body can return any value, including an array, object or scalar.
 Empty sources and filters with no matches return `[]`. No implicit sorting,
@@ -261,7 +260,7 @@ only `where` / `value` sees the new bindings. Outer locals remain visible in
 nested transforms, and no binding leaks into sibling or outer expressions.
 API expressions still see only declared parameters and built-ins, plus their
 own transform locals. Static checks visit all bodies and branches, even when
-an array is empty or a condition/default is never evaluated.
+the source is empty or a condition/default is never evaluated.
 
 `max_items` accepts exact positive integer numbers, including `1.0` and `1e2`,
 up to the host's `usize::MAX`. Both document parsing and public JSON
@@ -287,6 +286,42 @@ The [shopping-cart example](examples/multi_domain/json_transform.flow.yaml)
 combines `filter`, `map`, `get` and `merge`. Its [offline test](tests/array_transform.rs)
 checks the exact order JSON, retained duplicates, unchanged defaults, two source
 reads and exactly one order request; predicate or mapping failures send no order.
+
+An object source binds each member to `as` as `{key, value}`. Keys stay literal
+strings and follow `BTreeMap` order, so `"10"` comes before `"2"`; values keep
+their native type, including `null`. `map` returns the evaluated values and
+`filter` returns the matching pairs, always as arrays. `index_as` is the
+zero-based position in that order. `max_items` counts the object's members
+before filtering. A source that is neither an array nor an object fails with
+`expected Array or Object` and the actual type, and diagnostics never include
+runtime keys or values.
+
+```yaml
+map:
+  items:
+    get:
+      value:
+        filter:
+          items: {input: rules}
+          as: entry
+          max_items: 1000
+          where:
+            eq:
+              - {get: {value: {input: entry}, path: [key]}}
+              - {input: selector_id}
+      path: [0, value]
+      default: {literal: []}
+  as: rule
+  max_items: 1000
+  value: {get: {value: {input: rule}, path: [id]}}
+```
+
+The [object example](examples/multi_domain/object_transform.flow.yaml) runs this
+selection offline with default inputs and one `iteration_outcome` step. With
+`rules` grouped by selector ID, it returns `["r3"]` for `sel-202` and `[]` for a
+missing selector, and mapping the keys returns `["sel-101", "sel-202"]`. Its
+[offline test](tests/array_transform.rs) checks those results, and the CLI and
+MCP tests run the same file and compare public and redacted outputs.
 
 ### Reference flows
 

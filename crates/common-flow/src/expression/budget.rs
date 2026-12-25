@@ -639,4 +639,88 @@ mod tests {
             "fail while appending parts, before building the full string"
         );
     }
+
+    #[test]
+    fn object_filter_charges_each_entry_before_testing_or_retaining_it() {
+        let rows = V::literal(FlowValue::from_json(
+            serde_json::json!({"a": null, "b": null}),
+        ));
+        let discarded = V::filter(rows.clone(), "entry", 2, ConditionExpr::Or(vec![]));
+        // The source costs 3 nodes and 2 bytes. Each pair adds 3 nodes and 9
+        // bytes ("key", "value" and the one-byte key), even if discarded.
+        // The empty result adds one final node.
+        assert_eq!(
+            evaluate(&discarded, 100, 10, 20).unwrap().to_json(),
+            serde_json::json!([])
+        );
+        assert_eq!(
+            evaluate(&discarded, 100, 8, 100).unwrap_err(),
+            "filter.items: expression result node budget exceeded"
+        );
+        assert_eq!(
+            evaluate(&discarded, 100, 100, 19).unwrap_err(),
+            "filter.items: expression result byte budget exceeded"
+        );
+        // Seven operations cover analysis, the source and the first predicate.
+        // The next operation must fail before the second pair consumes bytes.
+        assert_eq!(
+            evaluate(&discarded, 7, 100, 11).unwrap_err(),
+            "filter.where[1]: expression operation budget exceeded"
+        );
+
+        // The source and first pair fit, but retaining that pair also counts.
+        let retained = V::filter(rows, "entry", 2, ConditionExpr::And(vec![]));
+        assert_eq!(
+            evaluate(&retained, 100, 6, 100).unwrap_err(),
+            "filter.where[0]: expression result node budget exceeded"
+        );
+        assert_eq!(
+            evaluate(&retained, 100, 100, 11).unwrap_err(),
+            "filter.where[0]: expression result byte budget exceeded"
+        );
+    }
+
+    #[test]
+    fn object_budget_exhaustion_fails_without_a_partial_result() {
+        let rows = V::literal(FlowValue::from_json(serde_json::json!({
+            "a": "first", "b": "second", "c": "third"
+        })));
+        let mapped = V::map(rows.clone(), "entry", None, 10, V::input("entry"));
+        assert_eq!(
+            evaluate(&mapped, 1000, 10000, 100000).unwrap().to_json(),
+            serde_json::json!([
+                {"key":"a","value":"first"},
+                {"key":"b","value":"second"},
+                {"key":"c","value":"third"}
+            ])
+        );
+        // Enough for the source and the first member, not for the whole object.
+        let error = evaluate(&mapped, 11, 10000, 100000).unwrap_err();
+        assert!(
+            error.contains("map.value[1]") && error.contains("operation budget"),
+            "{error}"
+        );
+        let error = evaluate(&mapped, 1000, 13, 100000).unwrap_err();
+        assert!(
+            error.contains("map.value[1]") && error.contains("node budget"),
+            "{error}"
+        );
+        let filtered = V::filter(
+            rows,
+            "entry",
+            10,
+            ConditionExpr::Eq(V::literal(true), V::literal(true)),
+        );
+        let error = evaluate(&filtered, 11, 10000, 100000).unwrap_err();
+        assert!(
+            error.contains("filter.where[") && error.contains("operation budget"),
+            "{error}"
+        );
+        for value in [mapped, filtered] {
+            let fallback = V::coalesce([value, V::literal(true)]);
+            assert!(evaluate(&fallback, 11, 10000, 100000)
+                .unwrap_err()
+                .contains("operation budget"));
+        }
+    }
 }

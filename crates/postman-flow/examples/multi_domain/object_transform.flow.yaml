@@ -1,0 +1,55 @@
+schema_version: 2
+flow:
+  name: Select rules grouped by selector ID
+  inputs:
+    - name: rules
+      default:
+        sel-101:
+          - {id: r1}
+          - {id: r2}
+        sel-202:
+          - {id: r3}
+    - name: selector_id
+      default: sel-202
+    - name: private_rules
+      sensitive: true
+      default:
+        sel-202:
+          - {id: SYNTHETIC_SECRET_366}
+  steps:
+    - id: state
+      kind: iteration_outcome
+  outputs:
+    - name: keys
+      value:
+        map:
+          items: {input: rules}
+          as: entry
+          max_items: 1000
+          value: {get: {value: {input: entry}, path: [key]}}
+    - name: selected
+      value:
+        map:
+          items:
+            get:
+              value:
+                filter:
+                  items: {input: rules}
+                  as: entry
+                  max_items: 1000
+                  where:
+                    eq:
+                      - {get: {value: {input: entry}, path: [key]}}
+                      - {input: selector_id}
+              path: [0, value]
+              default: {literal: []}
+          as: rule
+          max_items: 1000
+          value: {get: {value: {input: rule}, path: [id]}}
+    - name: private
+      value:
+        map:
+          items: {input: private_rules}
+          as: entry
+          max_items: 1000
+          value: {get: {value: {input: entry}, path: [key]}}

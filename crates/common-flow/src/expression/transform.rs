@@ -1,7 +1,8 @@
-//! Pure array transforms. Locals extend the enclosing scope and share its budget.
+//! Pure array and object transforms. Locals extend the enclosing scope and share its budget.
 use super::{
     budget::Budget, ConditionExpr, FlowValue, FlowValueKind, Reference, Resolver, ValueReference,
 };
+use std::borrow::Cow;
 
 pub(super) enum Body<'a> {
     Map(&'a ValueReference),
@@ -22,20 +23,27 @@ pub(super) fn evaluate(
     let source = items
         .evaluate(context)
         .map_err(|e| format!("{kind}.items: {e}"))?;
-    let FlowValueKind::Array(items) = source.value() else {
-        return Err(format!(
-            "{kind}.items: expected Array, got {}",
-            super::type_name(source.value())
-        ));
+    let (len, fields) = match source.value() {
+        FlowValueKind::Array(items) => (items.len(), None),
+        FlowValueKind::Object(fields) => (fields.len(), Some(fields)),
+        other => {
+            return Err(format!(
+                "{kind}.items: expected Array or Object, got {}",
+                super::type_name(other)
+            ));
+        }
     };
-    if items.len() > max_items {
+    if len > max_items {
         return Err(format!(
-            "{kind}.items: input length {} exceeds max_items {max_items}",
-            items.len()
+            "{kind}.items: input length {len} exceeds max_items {max_items}"
         ));
     }
+    // Object members bind as {key, value} pairs in BTreeMap key order (#366).
+    // Each entry is built only after its own operation is charged, so a failure
+    // on one member does not clone the remaining members.
+    let mut members = fields.map(|fields| fields.iter());
     let mut result = Vec::new();
-    for (index, item) in items.iter().enumerate() {
+    for index in 0..len {
         let field = match body {
             Body::Map(_) => "value",
             Body::Filter(_) => "where",
@@ -44,10 +52,31 @@ pub(super) fn evaluate(
         if let Some(budget) = context.budget() {
             budget.evaluation_operations(1).map_err(at)?;
         }
+        let item = match (members.as_mut(), source.value()) {
+            (Some(members), _) => {
+                let (key, value) = members.next().expect("member count checked above");
+                let entry = FlowValue::new(FlowValueKind::Object(
+                    [
+                        ("key".to_string(), FlowValue::from(key.as_str())),
+                        ("value".to_string(), value.clone()),
+                    ]
+                    .into(),
+                ))
+                .taint(source.is_sensitive());
+                if let Some(budget) = context.budget() {
+                    budget
+                        .result(&entry)
+                        .map_err(|e| format!("{kind}.items: {e}"))?;
+                }
+                Cow::Owned(entry)
+            }
+            (None, FlowValueKind::Array(items)) => Cow::Borrowed(&items[index]),
+            (None, _) => unreachable!("non-object source is an array"),
+        };
         let local = LocalResolver {
             parent: context,
             names,
-            item,
+            item: &item,
             index: FlowValue::from(index as i128).taint(source.is_sensitive()),
             sensitive: source.is_sensitive(),
         };
@@ -56,9 +85,10 @@ pub(super) fn evaluate(
             Body::Filter(condition) => {
                 if condition.evaluate(&local).map_err(at)? {
                     if let Some(budget) = context.budget() {
-                        budget.result(item).map_err(at)?;
+                        budget.result(&item).map_err(at)?;
                     }
-                    result.push(item.clone());
+                    // Move the pair we just built. Only borrowed array elements need a clone.
+                    result.push(item.into_owned());
                 }
             }
         }

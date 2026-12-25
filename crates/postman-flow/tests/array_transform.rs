@@ -528,7 +528,7 @@ async fn transformed_sql_values_preserve_types_and_errors_prevent_acquisition() 
         sql: Some(runtime.clone()),
         inputs: [(
             "rows".into(),
-            FlowValue::new(FlowValueKind::Array(vec![row])),
+            FlowValue::new(FlowValueKind::Array(vec![row.clone()])),
         )]
         .into(),
         ..Default::default()
@@ -562,4 +562,109 @@ async fn transformed_sql_values_preserve_types_and_errors_prevent_acquisition() 
             .unwrap(),
         1
     );
+    // A failing object transform in a SQL parameter must not reach the database.
+    let mut object_doc = doc.clone();
+    let mut object_map = map(
+        json!({"literal":{"a":{"n":1},"b":{"n":2}}}),
+        json!({"input":"item"}),
+    );
+    object_map["map"]["max_items"] = json!(1);
+    object_doc["flow"]["steps"][0]["params"]["n"] =
+        json!({"get":{"value":object_map,"path":[0,"value","n"]}});
+    let session = MultiSession {
+        sql: Some(runtime.clone()),
+        inputs: [(
+            "rows".into(),
+            FlowValue::new(FlowValueKind::Array(vec![row.clone()])),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let result = report(&object_doc, session).await;
+    assert_eq!(result.outcome, RunOutcome::Failed);
+    assert_eq!(result.failures[0].failed_step, "insert");
+    assert!(
+        result.failures[0]
+            .message
+            .contains("input length 2 exceeds max_items 1"),
+        "{:?}",
+        result.failures
+    );
+    assert_eq!(profile.pool_snapshot().acquired, acquired);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM entries", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn object_example_maps_keys_and_selects_a_group_by_key() {
+    let doc: Value = yaml_serde::from_str(include_str!(
+        "../examples/multi_domain/object_transform.flow.yaml"
+    ))
+    .unwrap();
+    assert!(validator().is_valid(&doc));
+    let result = report(&doc, MultiSession::default()).await;
+    assert_eq!(
+        result.outcome,
+        RunOutcome::Succeeded,
+        "{:?}",
+        result.failures
+    );
+    assert_eq!(
+        result.outputs["keys"].to_json(),
+        json!(["sel-101", "sel-202"])
+    );
+    assert_eq!(result.outputs["selected"].to_json(), json!(["r3"]));
+    assert!(result.outputs["private"].is_sensitive());
+
+    let mut missing = doc.clone();
+    missing["flow"]["inputs"][1]["default"] = json!("sel-404");
+    let result = report(&missing, MultiSession::default()).await;
+    assert_eq!(result.outcome, RunOutcome::Succeeded);
+    assert_eq!(result.outputs["selected"].to_json(), json!([]));
+
+    let mut scalar = doc.clone();
+    scalar["flow"]["outputs"][0]["value"]["map"]["items"] = json!({"literal": 3});
+    let result = report(&scalar, MultiSession::default()).await;
+    assert_eq!(result.outcome, RunOutcome::Failed);
+    assert!(result.failures[0]
+        .message
+        .contains("map.items: expected Array or Object, got Int"));
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn object_body_errors_and_limits_send_no_http_request() {
+    let entries = json!({"map":{"items":{"literal":{"a":{"n":1},"secret-object-key":{}}},"as":"item","max_items":10,
+        "value":{"get":{"value":{"get":{"value":{"input":"item"},"path":["value"]}},"path":["n"]}}}});
+    let mut over = map(json!({"literal":{"a":1,"b":2}}), json!({"input":"item"}));
+    over["map"]["max_items"] = json!(1);
+    for (expr, message) in [
+        (entries, "map.value[1]"),
+        (over, "input length 2 exceeds max_items 1"),
+    ] {
+        let mut doc = document(json!({"literal":true}));
+        doc["flow"]["steps"] = json!([{"id":"send","kind":"http","method":"POST","url":"http://fixture.test/orders","body":{"kind":"json","value":expr}}]);
+        let transport = Transport::default();
+        let result = terminal(
+            multi::execute_document(
+                compile(&doc).unwrap(),
+                transport.clone(),
+                MultiSession::default(),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await,
+        );
+        assert_eq!(result.outcome, RunOutcome::Failed);
+        assert!(
+            result.failures[0].message.contains(message),
+            "{:?}",
+            result.failures
+        );
+        assert!(!result.failures[0].message.contains("secret-object-key"));
+        assert!(transport.0.lock().unwrap().is_empty());
+    }
 }

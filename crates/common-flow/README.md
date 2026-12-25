@@ -57,10 +57,18 @@ compile-time reference, scope and depth checks.
 
 `ValueReference::map(items, item_name, index_name, max_items, value)` and
 `ValueReference::filter(items, item_name, max_items, condition)` transform arrays
-without domain steps or I/O. Filtering preserves matching elements, order and
-duplicates; mapping preserves length and null positions. Both return arrays,
-including empty arrays, and fail on non-array sources or any element error.
-`max_items` must be positive and bounds the input length before filtering.
+and objects without domain steps or I/O. Filtering preserves matching elements,
+order and duplicates; mapping preserves length and null positions. Both return
+arrays, including empty arrays, and fail on sources that are neither arrays nor
+objects, or on any element error. An object source binds each member to `as` as
+`{key, value}`, in `BTreeMap` key order, keeping the key as a literal string and
+the value's native type. `map` returns the evaluated values and `filter` returns
+the matching `{key, value}` pairs. Only `map` supports the zero-based `index_as`.
+The positive `max_items` limit applies to the number of array elements or
+object members before any entry is built or any body runs.
+The [offline object example](../postman-flow/examples/multi_domain/object_transform.flow.yaml)
+iterates an object keyed by selector ID.
+
 Item/index names follow `for_each`: nonempty, distinct, never built-ins, and
 allowed to shadow enclosing inputs. The source sees the enclosing scope; only
 the body sees the current item and optional zero-based Int index. Nested bodies
@@ -73,8 +81,9 @@ budget: 100,000 operations, 1,000,000 result value nodes, and 16 MiB of result
 payload. Operations include structural analysis of all branches (even unused
 coalesce candidates and get defaults), dependency aggregation and sensitivity
 lookups, as well as evaluated expression/condition nodes, arithmetic instructions, text parts, get path
-segments, merged fields and array iterations. Result accounting includes intermediate values,
-overwritten values and repeated parameter evaluation. Payload accounting uses
+segments, merged fields and iterations over arrays and objects. Result accounting
+includes intermediate values such as each `{key, value}` pair, overwritten
+values and repeated parameter evaluation. Payload accounting uses
 UTF-8 key/string lengths, byte lengths, 1 byte per Bool, 16 per Int, decimal
 coefficient digits plus 16, and 32 plus timezone bytes per Timestamp. Null and
 container overhead count as nodes. The budget is forwarded through scopes and
