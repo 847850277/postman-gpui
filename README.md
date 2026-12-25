@@ -47,6 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 
 You can also [install with Cargo](docs/installation.md#install-with-cargo) or
 [download a prebuilt archive](docs/installation.md#download-prebuilt-binary).
+In GitHub Actions, use [setup-postman-g](docs/installation.md#github-actions).
 Run `postman-g --help` to check the installation.
 
 ## HTTP → SQL → HTTP in 20 lines
