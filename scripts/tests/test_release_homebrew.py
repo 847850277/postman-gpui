@@ -80,35 +80,88 @@ class TapUpdateTests(unittest.TestCase):
         self.assertEqual(self.workflow.count(token), 1)
         self.assertIn(token, steps[-1])
 
-    def test_write_is_scoped_and_idempotent(self):
+    def run_update(self, current, *, tag="v0.1.7", status=200):
+        """Run the actual Bash step, substituting only the GitHub API."""
         script = textwrap.dedent(self.workflow.rsplit("        run: |\n", 1)[1])
         path = "repos/847850277/homebrew-tap/contents/Formula/postman-g.rb"
-        formula = FIXTURES / "postman-g.rb"
-        current = subprocess.check_output(["git", "hash-object", str(formula)], text=True).strip()
-        for sha in (current, "a" * 40):
-            with self.subTest(sha=sha), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                gh = root / "gh"
-                gh.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
-                    import json, os, sys
-                    with open("calls.jsonl", "a") as log:
-                        print(json.dumps(sys.argv[1:]), file=log)
-                    print(os.environ["STORED_SHA"])
-                """))
-                gh.chmod(0o755)
-                subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", script], cwd=root, check=True,
-                    env=dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"],
-                             RUNNER_TEMP=str(FIXTURES), RELEASE_TAG="v0.1.7", STORED_SHA=sha),
-                    capture_output=True,
-                )
-                calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
-                self.assertEqual(calls[0], ["api", path + "?ref=main", "--jq", ".sha"])
-                if sha == current:
-                    self.assertEqual(len(calls), 1)
-                else:
-                    self.assertEqual(len(calls), 2)
-                    self.assertEqual(calls[1][:4], ["api", "--method", "PUT", path])
-                    self.assertIn("branch=main", calls[1])
-                    self.assertIn(f"sha={sha}", calls[1])
-                    self.assertIn("content=" + base64.b64encode(formula.read_bytes()).decode(), calls[1])
+        response = {"status": str(status)}
+        if status == 200:
+            data = current.encode()
+            response = {
+                "sha": subprocess.check_output(["git", "hash-object", "--stdin"], input=data).decode().strip(),
+                "content": base64.encodebytes(data).decode(),
+            }
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            formula = subprocess.check_output([
+                sys.executable, str(RENDER), "--tag", tag, "--checksums", str(FIXTURES / "SHA256SUMS"),
+            ])
+            (root / "postman-g.rb").write_bytes(formula)
+            gh = root / "gh"
+            gh.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
+                import json, os, sys
+                from pathlib import Path
+                with (Path(os.environ["RUNNER_TEMP"]) / "calls.jsonl").open("a") as log:
+                    print(json.dumps(sys.argv[1:]), file=log)
+                if "--method" not in sys.argv:
+                    print(os.environ["RESPONSE"])
+                    sys.exit(int(os.environ["STATUS"]) != 200)
+            """))
+            gh.chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script], cwd=ROOT,
+                env=dict(PATH=temp + os.pathsep + os.environ["PATH"], RUNNER_TEMP=temp, RELEASE_TAG=tag,
+                         RESPONSE=json.dumps(response), STATUS=str(status)),
+                capture_output=True, text=True,
+            )
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual(calls[0], ["api", path + "?ref=main"])
+        if len(calls) > 1:
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][:4], ["api", "--method", "PUT", path])
+            self.assertIn("branch=main", calls[1])
+            self.assertIn("content=" + base64.b64encode(formula).decode(), calls[1])
+            locks = [arg for arg in calls[1] if arg.startswith("sha=")]
+            self.assertEqual(locks, [] if status == 404 else ["sha=" + response["sha"]])
+        return result, len(calls) == 2
+
+    def test_upgrade_and_same_version_correction_use_the_snapshot_sha(self):
+        for stored, tag in [("0.1.9", "v0.1.10"), ("1.99.9", "v2.0.0"), ("0.1.7", "v0.1.7")]:
+            with self.subTest(stored=stored, tag=tag):
+                result, written = self.run_update(f'  version "{stored}"\n', tag=tag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(written)
+
+    def test_identical_content_skips_writing(self):
+        result, written = self.run_update((FIXTURES / "postman-g.rb").read_text())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already up to date", result.stdout)
+        self.assertFalse(written)
+
+    def test_delayed_older_release_is_a_successful_no_op(self):
+        for stored in ("0.1.10", "0.2.0", "1.0.0"):
+            with self.subTest(stored=stored):
+                result, written = self.run_update(f'  version "{stored}"\n')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(written)
+                self.assertIn("Skipping Homebrew update for v0.1.7", result.stderr)
+                self.assertIn(stored, result.stderr)
+
+    def test_only_missing_file_can_be_created_without_a_sha(self):
+        result, written = self.run_update(None, status=404)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(written)
+        for status in (403, 500):
+            with self.subTest(status=status):
+                result, written = self.run_update(None, status=status)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(written)
+
+    def test_missing_invalid_or_ambiguous_version_never_overwrites(self):
+        for current in ('# version "0.1.0"', 'version "0.1"', 'version "0.1.7-rc.1"',
+                        'version "0.01.2"', 'version "0.1.0"\nversion "1.0.0"'):
+            with self.subTest(current=current):
+                result, written = self.run_update(current)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("version", result.stderr)
+                self.assertFalse(written)

@@ -534,12 +534,31 @@ jobs:
         run: |
           path="repos/847850277/homebrew-tap/contents/Formula/postman-g.rb"
           formula="$RUNNER_TEMP/postman-g.rb"
-          sha=$(gh api "$path?ref=main" --jq .sha)
-          if [[ "$sha" == "$(git hash-object "$formula")" ]]; then
-            echo "Homebrew formula is already up to date."
-            exit 0
+          snapshot="$RUNNER_TEMP/tap.json"
+          lock=()
+          # Read the version and blob SHA from the same revision, even across overlapping releases.
+          if gh api "$path?ref=main" > "$snapshot"; then
+            sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' "$snapshot")
+            if [[ "$sha" == "$(git hash-object "$formula")" ]]; then
+              echo "Homebrew formula is already up to date."
+              exit 0
+            fi
+
+            current="$RUNNER_TEMP/current.rb"
+            jq -er '.content' "$snapshot" | base64 --decode > "$current"
+            decision=$(env -u GH_TOKEN python3 scripts/render_homebrew.py \
+              --tag "$RELEASE_TAG" --check-current "$current")
+            if [[ "$decision" == skip ]]; then
+              exit 0
+            fi
+            [[ "$decision" == update ]]
+            lock=(-f sha="$sha")
+          elif ! jq -es 'length == 1 and .[0].status == "404"' "$snapshot" > /dev/null; then
+            echo "Could not read the Homebrew formula. Refusing to update." >&2
+            exit 1
           fi
-          # Require the blob we just read so a concurrent edit cannot be overwritten.
+
+          # Only an explicit 404 permits creating the file without a prior SHA.
           content=$(base64 < "$formula" | tr -d '\n')
-          gh api --method PUT "$path" --silent -f branch=main -f sha="$sha" \
+          gh api --method PUT "$path" --silent -f branch=main "${lock[@]}" \
             -f message="Update postman-g to $RELEASE_TAG" -f content="$content"

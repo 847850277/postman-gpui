@@ -13,6 +13,31 @@ MACOS = "postman-g-macos-universal.tar.gz"
 LINUX = "postman-g-linux-x86_64.tar.gz"
 
 
+def stable_version(version: str) -> tuple[int, ...]:
+    parts = version.split(".")
+    if len(parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]*", part) for part in parts):
+        raise ValueError(f"invalid stable version {version!r}")
+    return tuple(map(int, parts))
+
+
+def check_current(tag: str, formula: str) -> str:
+    """Decide whether a stable release may replace the tap's current formula."""
+    if not tag.startswith("v"):
+        raise ValueError(f"invalid release tag {tag!r}")
+    incoming = stable_version(tag[1:])
+    declarations = [line.strip() for line in formula.splitlines() if re.match(r"\s*version\b", line)]
+    if len(declarations) != 1 or not (match := re.fullmatch(r'version[ \t]+"([^"]+)"', declarations[0])):
+        raise ValueError('expected exactly one version "X.Y.Z" in the current tap formula')
+    current = match[1]
+    if incoming < stable_version(current):
+        print(
+            f"Skipping Homebrew update for {tag} because the tap already contains v{current}.",
+            file=sys.stderr,
+        )
+        return "skip"
+    return "update"
+
+
 def render_formula(tag: str, manifest: str) -> str:
     if not TAG_PATTERN.fullmatch(tag):
         raise ValueError(f"invalid release tag {tag!r}")
@@ -67,9 +92,14 @@ end
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--checksums", required=True, type=Path)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--checksums", type=Path, help="render from the release SHA256SUMS")
+    source.add_argument("--check-current", type=Path, help="print update or skip for the existing formula")
     args = parser.parse_args()
     try:
+        if args.check_current:
+            print(check_current(args.tag, args.check_current.read_text(encoding="utf-8")))
+            return
         formula = render_formula(args.tag, args.checksums.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         parser.error(str(error))

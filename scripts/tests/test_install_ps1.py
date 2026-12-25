@@ -12,7 +12,8 @@ import zipfile
 from pathlib import Path
 
 INSTALLER = Path(__file__).resolve().parents[2] / "install.ps1"
-POWERSHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
+PWSH = shutil.which("pwsh")
+WINDOWS_POWERSHELL = shutil.which("powershell.exe") if os.name == "nt" else None
 ASSET = "postman-g-windows-x86_64.zip"
 LATEST = "https://api.github.com/repos/847850277/postman-gpui/releases/latest"
 DOWNLOAD = "https://github.com/847850277/postman-gpui/releases/download"
@@ -22,6 +23,7 @@ TAG = "v1.2.3-rc.1"
 # ZIP reader, staging, replacement and cleanup all run against temporary files.
 HARNESS = r"""
 $ErrorActionPreference = 'Stop'
+$WarningPreference = 'Stop'
 function Invoke-RestMethod {
     param($Uri, [switch]$UseBasicParsing)
     Add-Content -LiteralPath calls.txt -Value $Uri
@@ -51,11 +53,13 @@ class PowerShellContractTests(unittest.TestCase):
         self.assertNotIn("Expand-Archive", source)
 
 
-@unittest.skipUnless(POWERSHELL, "PowerShell is required for Windows installer integration tests")
+@unittest.skipUnless(PWSH or WINDOWS_POWERSHELL, "PowerShell is required for Windows installer integration tests")
 class PowerShellInstallerTests(unittest.TestCase):
+    shell = PWSH or WINDOWS_POWERSHELL
+
     def run_installer(self, *, version=TAG, latest=TAG, checksum=None, fail="", in_path=False,
                       member="postman-g.exe", extra=False, symlink=False, existing=True,
-                      blocked=False):
+                      blocked=False, cleanup_error=False):
         temp = tempfile.TemporaryDirectory(prefix="postman windows ")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -81,20 +85,29 @@ class PowerShellInstallerTests(unittest.TestCase):
         manifest = checksum(digest) if checksum else f"{digest}  ./{ASSET}\r\n"
         (root / "SHA256SUMS").write_bytes(manifest.encode("ascii"))
 
-        env = dict(os.environ, INSTALLER=str(INSTALLER), LATEST_TAG=latest, FAIL_DOWNLOAD=fail,
+        installer = INSTALLER
+        if cleanup_error:
+            # Inject just the two I/O failures. Open handles do not prevent unlinking on Unix.
+            installer = root / "install.ps1"
+            script = INSTALLER.read_text(encoding="utf-8")
+            script = script.replace("[IO.File]::Delete($staged)", "throw 'staging file locked'")
+            script = script.replace("[IO.Directory]::Delete($work, $true)", "throw 'work directory locked'")
+            installer.write_text(script, encoding="utf-8")
+
+        env = dict(os.environ, INSTALLER=str(installer), LATEST_TAG=latest, FAIL_DOWNLOAD=fail,
                    PROCESSOR_ARCHITECTURE="AMD64", LOCALAPPDATA=str(root), TMPDIR=str(work),
                    TMP=str(work), TEMP=str(work), POSTMAN_VERSION=version,
                    POSTMAN_INSTALL_DIR=dest.name if existing else "")
         if in_path:
             env["PATH"] = str(dest) + os.pathsep + env["PATH"]
         result = subprocess.run(
-            [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            [self.shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
             env=env, cwd=root, capture_output=True, text=True, timeout=30,
         )
         log = root / "calls.txt"
         calls = log.read_text(encoding="utf-8-sig").splitlines() if log.exists() else []
-        self.assertEqual(list(work.glob("postman-g-*")), [], result.stderr)
-        self.assertEqual(list(dest.glob(".postman-g.*")), [], result.stderr)
+        self.assertEqual(len(list(work.glob("postman-g-*"))), int(cleanup_error), result.stderr)
+        self.assertEqual(len(list(dest.glob(".postman-g.*"))), int(cleanup_error and blocked), result.stderr)
         self.assertFalse((root / "escaped.exe").exists())
         if result.returncode:
             self.assertNotIn("Successfully installed", result.stdout)
@@ -151,9 +164,29 @@ class PowerShellInstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Verified SHA256", result.stdout)
 
+    def test_cleanup_warning_preserves_success_and_path_hint(self):
+        result, _ = self.run_installer(cleanup_error=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Could not remove temporary directory", result.stdout)
+        self.assertIn("Successfully installed", result.stdout)
+        self.assertIn("user PATH", result.stdout)
+
+    def test_cleanup_warnings_preserve_original_error(self):
+        result, _ = self.run_installer(blocked=True, cleanup_error=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not remove staging file", result.stdout)
+        self.assertIn("Could not remove temporary directory", result.stdout)
+        self.assertIn("Move", result.stderr)
+
     def test_rejects_non_root_extra_and_link_entries_after_verification(self):
         for options in ({"member": "../postman-g.exe"}, {"extra": True}, {"symlink": True}):
             with self.subTest(options=options):
                 result, _ = self.run_installer(**options)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Verified SHA256", result.stdout)
+
+
+# Exercise Windows PowerShell 5.1 as well when PowerShell 7 is on the runner.
+if PWSH and WINDOWS_POWERSHELL:
+    class WindowsPowerShell51InstallerTests(PowerShellInstallerTests):
+        shell = WINDOWS_POWERSHELL

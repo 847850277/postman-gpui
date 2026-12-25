@@ -84,10 +84,20 @@
             }
             $staged = $null
         } finally {
-            if ($staged) { [IO.File]::Delete($staged) }
+            if ($staged) {
+                try {
+                    [IO.File]::Delete($staged)
+                } catch {
+                    Write-Warning "Could not remove staging file '$staged'. $($_.Exception.Message)" -WarningAction Continue
+                }
+            }
         }
     } finally {
-        [IO.Directory]::Delete($work, $true)
+        try {
+            [IO.Directory]::Delete($work, $true)
+        } catch {
+            Write-Warning "Could not remove temporary directory '$work'. $($_.Exception.Message)" -WarningAction Continue
+        }
     }
 
     Write-Host "Successfully installed postman-g $version to $target"
