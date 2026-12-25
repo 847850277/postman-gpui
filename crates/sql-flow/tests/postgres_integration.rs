@@ -409,7 +409,21 @@ async fn postgres_values_transactions_and_stream_cleanup() {
         .await;
         assert_eq!(report.outcome, RunOutcome::Succeeded);
         assert!(exported(&events, "secret", "scalar").is_sensitive());
-        assert!(!serde_json::to_string(&events).unwrap().contains(password));
+        // Step IDs are public metadata and can equal the password ("secret").
+        let mut logged = false;
+        for event in &events {
+            let value = match event {
+                FlowEvent::OutputExported { value, .. } => value,
+                FlowEvent::Log { value, .. } => {
+                    logged = true;
+                    value
+                }
+                _ => continue,
+            };
+            assert!(value.is_sensitive());
+            assert!(serde_json::to_value(value).unwrap() == "[REDACTED]");
+        }
+        assert!(logged, "missing credential echo in log events");
     }
     admin
         .batch_execute(&format!("DROP TABLE {table}"))

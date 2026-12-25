@@ -816,6 +816,84 @@ fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
 }
 
 #[test]
+fn postgres_credentials_in_report_labels_are_masked_without_losing_outputs() {
+    let lab = Lab::new();
+    let run = |path: &Path| {
+        let output = command("run", path)
+            .args([
+                "--datasource",
+                "db={dialect: postgres, url_env: CLI_TEST_URL}",
+            ])
+            .env("CLI_TEST_URL", "postgres://reader:canary@host.invalid/db")
+            .output()
+            .unwrap();
+        let report = report(&output, 0);
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("canary"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("canary"));
+        report
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let plain = lab.directory.path().join("labels.http");
+    fs::write(
+        &plain,
+        format!(
+            "# @name fetch_canary\n# @assert jsonpath \"$.canary\" == 7\n\
+             # @capture canary = jsonpath \"$.canary\"\nGET {url}\n"
+        ),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        serve(listener.accept().unwrap().0, |_, _, _, _| {
+            (200, json!({"canary":7}))
+        });
+    });
+    let result = run(&plain);
+    server.join().unwrap();
+    assert_eq!(result["requests"][0]["name"], "[REDACTED]");
+    assert_eq!(
+        result["requests"][0]["assertions"][0]["expression"],
+        "[REDACTED]"
+    );
+    assert_eq!(result["requests"][0]["captures"], json!(["[REDACTED]"]));
+    assert_eq!(result["outputs"], json!({"[REDACTED]":7}));
+
+    let file = lab.directory.path().join("labels.flow.yaml");
+    fs::write(
+        &file,
+        json!({"schema_version":2, "flow":{"name":"labels",
+            "steps":[{"id":"loop_canary","kind":"for_each","as":"item",
+                "items":{"literal":[1]},"max_iterations":1,
+                "steps":[{"id":"step_canary","kind":"iteration_outcome"}],
+                "exports":[{"name":"count_canary","collect":{"step":"step_canary","output":"failure_count"}}]
+            }],
+            "outputs":[
+                {"name":"canary","value":{"literal":"public"}},
+                {"name":"other_canary","value":{"literal":"canary"}},
+                {"name":"[REDACTED]","value":{"literal":"reserved"}},
+                {"name":"ordinary","value":{"literal":"visible"}}
+            ]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let result = run(&file);
+    assert_eq!(result["steps"][0]["step_id"], "[REDACTED]");
+    assert_eq!(result["steps"][0]["loop_path"][0]["step_id"], "[REDACTED]");
+    assert_eq!(result["loops"][0]["captures"], json!(["[REDACTED]"]));
+    assert_eq!(result["loops"][0]["total_executed"], 1);
+    assert_eq!(
+        result["outputs"],
+        json!({
+            "[REDACTED]":"reserved", "[REDACTED 2]":"public",
+            "[REDACTED 3]":"[REDACTED]", "ordinary":"visible"
+        })
+    );
+    assert_eq!(result["redacted_outputs"], json!(["[REDACTED 3]"]));
+}
+
+#[test]
 fn postgres_credentials_in_public_flow_outputs_are_masked_without_connecting() {
     let lab = Lab::new();
     let file = lab.directory.path().join("echo.flow.yaml");

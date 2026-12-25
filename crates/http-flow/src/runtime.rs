@@ -67,7 +67,7 @@ enum Operation {
 struct Session {
     sender: mpsc::Sender<Operation>,
     inspection: Arc<Mutex<crate::inspection::Redactor>>,
-    host_secret: Arc<dyn Fn(&core::FlowValue) -> bool + Send + Sync>,
+    host_secret: Arc<crate::inspection::HostSecret>,
     options: RequestOptions,
     scope: Arc<Mutex<Vec<(String, core::FlowValue)>>>,
 }
@@ -177,8 +177,8 @@ pub fn execute_flow_with_cancellation<T: HttpTransport>(
     execute_flow_with_host_secrets(plan, http_transport, session_environment, |_| false)
 }
 
-/// Run a v1 plan with an additional host credential check for reports and
-/// tracing. Host credentials stay outside the plan and its declared inputs.
+/// Run a v1 plan with an additional host credential check for HTTP snapshots,
+/// reports and tracing. Credentials stay outside the plan and its declared inputs.
 pub fn execute_flow_with_host_secrets<T: HttpTransport>(
     plan: FlowPlan,
     http_transport: T,
@@ -191,7 +191,8 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
     ),
     FlowError,
 > {
-    let mut inspection = crate::inspection::Redactor::default();
+    let host_secret = Arc::new(host_secret);
+    let mut inspection = crate::inspection::Redactor::with_host_secret(host_secret.clone());
     let mut inputs = core::FlowInputs::new();
     for name in session_environment.inputs.values.keys() {
         if !plan.inputs.iter().any(|v| &v.name == name) {
@@ -224,7 +225,7 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
     let (sender, receiver) = mpsc::channel(0);
     let session = Session {
         sender,
-        host_secret: Arc::new(host_secret),
+        host_secret,
         inspection: Arc::new(Mutex::new(inspection)),
         options: session_environment.request_options,
         scope: Default::default(),

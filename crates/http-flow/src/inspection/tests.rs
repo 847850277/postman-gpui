@@ -2,6 +2,28 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn host_credentials_cover_typed_scalars_and_escaped_json_in_text() {
+    let mut inspector = HttpInspector::with_host_secrets(|value| {
+        value.to_legacy_json().to_string().contains("314159")
+    });
+    let preview = inspector.inspect_value(
+        "payload",
+        &json!({
+            "count": 314159,
+            "message": r#"{"note":"31415\u0039"}"#,
+            "public": 42
+        }),
+        false,
+    );
+    assert_eq!(
+        preview.value().unwrap(),
+        &json!({"count":"[REDACTED]", "message":"[REDACTED]", "public":42})
+    );
+    assert!(inspector.is_sensitive("count", &json!(314159)));
+    assert!(!inspector.is_sensitive("public", &json!(42)));
+}
+
+#[test]
 fn host_event_redaction_preserves_original_policy_and_existing_markers() {
     let mut host = HttpInspector::default();
     host.protect("host-SYNTH");

@@ -111,7 +111,7 @@ pub async fn run_flow_plan_with_datasources<T: HttpTransport>(
     options: RequestOptions,
     sql: Option<SqlRuntime>,
 ) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::default();
+    let mut report = ReportBuilder::with_datasources(sql.clone());
     let declared: HashSet<&str> = plan
         .inputs()
         .iter()

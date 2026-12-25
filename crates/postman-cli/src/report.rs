@@ -250,6 +250,8 @@ pub(crate) struct ReportBuilder {
 }
 
 struct ActiveLoop {
+    // Keep the execution ID separate from the label exposed to progress callbacks.
+    step_id: String,
     report_index: usize,
     started_at: Instant,
     iteration_started_at: Option<Instant>,
@@ -257,6 +259,13 @@ struct ActiveLoop {
 }
 
 impl ReportBuilder {
+    pub(crate) fn with_datasources(sql: Option<postman_flow::sql::SqlRuntime>) -> Self {
+        Self {
+            sql,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn new(plan: &CompiledFlow, sql: Option<postman_flow::sql::SqlRuntime>) -> Self {
         let loop_specs = plan
             .steps()
@@ -271,21 +280,59 @@ impl ReportBuilder {
             })
             .collect();
         Self {
-            sql,
             steps: plan.steps().clone(),
             loop_specs,
-            ..Self::default()
+            ..Self::with_datasources(sql)
         }
     }
 
+    fn protected(&self, label: &str) -> bool {
+        self.sql
+            .as_ref()
+            .is_some_and(|sql| sql.contains_secret(&kernel::FlowValue::from(label)))
+    }
+
+    fn redact(&self, text: String) -> String {
+        if self.protected(&text) {
+            "[REDACTED]".into()
+        } else {
+            text
+        }
+    }
+
+    fn outcome_error(&self, outcome: StepOutcome) -> Option<String> {
+        match outcome {
+            StepOutcome::Succeeded => None,
+            StepOutcome::Failed { message } => Some(self.redact(message)),
+        }
+    }
+
+    // Rename before recording sensitive outputs so the map and redacted_outputs
+    // agree. Never overwrite a public key or a previously masked output.
+    fn display_outputs<T>(&self, mut outputs: BTreeMap<String, T>) -> BTreeMap<String, T> {
+        let private: Vec<_> = outputs
+            .keys()
+            .filter(|key| self.protected(key))
+            .cloned()
+            .collect();
+        let mut aliases = std::iter::once_with(|| "[REDACTED]".to_owned())
+            .chain((2..).map(|n| format!("[REDACTED {n}]")));
+        for key in private {
+            let alias = aliases
+                .find(|name| !outputs.contains_key(name))
+                .expect("unbounded aliases");
+            let value = outputs.remove(&key).expect("existing output");
+            outputs.insert(alias, value);
+        }
+        outputs
+    }
+
     fn summary(&mut self, id: &str, status: StepStatus) {
-        let mut path = self.path();
-        path.retain(|item| item.step_id != id);
         self.report.steps.push(StepSummary {
-            step_id: id.to_owned(),
+            step_id: self.redact(id.to_owned()),
             kind: self.steps[id].kind,
             status,
-            loop_path: path,
+            loop_path: self.path(id),
         });
     }
     pub(crate) fn record_kernel(
@@ -422,8 +469,15 @@ impl ReportBuilder {
             E::FlowFinished { report } => {
                 self.report.success = report.outcome == kernel::RunOutcome::Succeeded;
                 self.report.outcome = Some(report.outcome);
-                self.report.failures = report.failures;
-                for (name, mut value) in report.outputs {
+                for mut failure in report.failures {
+                    failure.failed_step = self.redact(failure.failed_step);
+                    failure.message = self.redact(failure.message);
+                    for frame in &mut failure.iteration {
+                        frame.step_id = self.redact(std::mem::take(&mut frame.step_id));
+                    }
+                    self.report.failures.push(failure);
+                }
+                for (name, mut value) in self.display_outputs(report.outputs) {
                     if self
                         .sql
                         .as_ref()
@@ -444,6 +498,7 @@ impl ReportBuilder {
     }
 
     fn capture(&mut self, step_id: &str, name: String) {
+        let name = self.redact(name);
         if let Some(active_index) = self.active_loop(step_id) {
             self.report.loops[self.active_loops[active_index].report_index]
                 .captures
@@ -453,9 +508,10 @@ impl ReportBuilder {
         }
     }
 
-    fn path(&self) -> Vec<LoopIteration> {
+    fn path(&self, id: &str) -> Vec<LoopIteration> {
         self.active_loops
             .iter()
+            .filter(|active| active.step_id != id)
             .filter_map(|active| {
                 let report = &self.report.loops[active.report_index];
                 report.iterations.last().map(|iteration| LoopIteration {
@@ -470,7 +526,7 @@ impl ReportBuilder {
     fn active_loop(&self, step_id: &str) -> Option<usize> {
         self.active_loops
             .iter()
-            .position(|active| self.report.loops[active.report_index].step_id == step_id)
+            .position(|active| active.step_id == step_id)
     }
 
     fn finish_wait(&mut self, active_index: usize) {
@@ -482,13 +538,13 @@ impl ReportBuilder {
         }
     }
 
-    fn new_loop(&mut self, id: String, name: String, kind: LoopKind, limit: usize) -> usize {
+    fn new_loop(&mut self, id: &str, name: String, kind: LoopKind, limit: usize) -> usize {
         let report = LoopReport {
-            name: step_name(&id, &name),
-            step_id: id,
+            name: self.redact(step_name(id, &name)),
+            step_id: self.redact(id.to_owned()),
             kind,
             limit,
-            loop_path: self.path(),
+            loop_path: self.path(id),
             total_executed: 0,
             elapsed_ms: 0,
             success: false,
@@ -505,7 +561,7 @@ impl ReportBuilder {
 
     fn new_request(&self, id: &str, name: &str) -> RequestReport {
         RequestReport {
-            name: step_name(id, name),
+            name: self.redact(step_name(id, name)),
             success: false,
             skipped: false,
             status: None,
@@ -513,7 +569,7 @@ impl ReportBuilder {
             assertions: Vec::new(),
             captures: Vec::new(),
             error: None,
-            loop_path: self.path(),
+            loop_path: self.path(id),
         }
     }
 
@@ -522,8 +578,9 @@ impl ReportBuilder {
             FlowEvent::FlowStarted { .. } | FlowEvent::RequestPrepared { .. } => {}
             FlowEvent::StepStarted { step_id, name } => {
                 if let Some(&(kind, limit)) = self.loop_specs.get(&step_id) {
-                    let report_index = self.new_loop(step_id, name, kind, limit);
+                    let report_index = self.new_loop(&step_id, name, kind, limit);
                     self.active_loops.push(ActiveLoop {
+                        step_id,
                         report_index,
                         started_at: Instant::now(),
                         iteration_started_at: None,
@@ -540,7 +597,7 @@ impl ReportBuilder {
                 reason,
             } => {
                 if let Some(&(kind, limit)) = self.loop_specs.get(&step_id) {
-                    let index = self.new_loop(step_id, name, kind, limit);
+                    let index = self.new_loop(&step_id, name, kind, limit);
                     let report = &mut self.report.loops[index];
                     report.skipped = true;
                     report.success = true;
@@ -572,9 +629,11 @@ impl ReportBuilder {
                 message,
                 ..
             } => {
+                let expression = self.redact(check);
+                let message = message.map(|text| self.redact(text));
                 if let Some(request) = self.requests.get_mut(&step_id) {
                     request.assertions.push(AssertionReport {
-                        expression: check,
+                        expression,
                         success,
                         message,
                     });
@@ -582,10 +641,8 @@ impl ReportBuilder {
             }
             FlowEvent::OutputExported { step_id, name, .. } => self.capture(&step_id, name),
             FlowEvent::StepFinished { step_id, outcome } => {
-                let (success, error) = match outcome {
-                    StepOutcome::Succeeded => (true, None),
-                    StepOutcome::Failed { message } => (false, Some(message)),
-                };
+                let error = self.outcome_error(outcome);
+                let success = error.is_none();
                 if let Some(active_index) = self.active_loop(&step_id) {
                     self.finish_wait(active_index);
                     let active = self.active_loops.remove(active_index);
@@ -641,6 +698,7 @@ impl ReportBuilder {
                 outcome,
             } => {
                 if let Some(active_index) = self.active_loop(&step_id) {
+                    let error = self.outcome_error(outcome);
                     let active = &mut self.active_loops[active_index];
                     let elapsed = active
                         .iteration_started_at
@@ -653,10 +711,8 @@ impl ReportBuilder {
                         .filter(|iteration| iteration.iteration == index + 1)
                     {
                         iteration.elapsed_ms = elapsed;
-                        match outcome {
-                            StepOutcome::Succeeded => iteration.success = true,
-                            StepOutcome::Failed { message } => iteration.error = Some(message),
-                        }
+                        iteration.success = error.is_none();
+                        iteration.error = error;
                     }
                 }
             }
@@ -697,7 +753,7 @@ impl ReportBuilder {
             FlowEvent::FlowFinished { success, outputs } => {
                 self.report.success = success;
                 if success {
-                    for (name, output) in outputs {
+                    for (name, output) in self.display_outputs(outputs) {
                         let value = if output.is_sensitive() {
                             self.report.redacted_outputs.push(name.clone());
                             serde_json::Value::String("[REDACTED]".into())
