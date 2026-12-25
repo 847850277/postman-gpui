@@ -30,6 +30,7 @@ UUID = "26100000-0000-4000-8000-000000000001"
 MAX_BODY = 2 * 1024 * 1024
 RELEASE_CLI_IDENTITIES = {
     "postman-g-linux-x86_64.tar.gz": ("BUILD-INFO-linux.txt", "x86_64-unknown-linux-gnu"),
+    "postman-g-linux-aarch64.tar.gz": ("BUILD-INFO-linux-aarch64.txt", "aarch64-unknown-linux-gnu"),
     "postman-g-windows-x86_64.zip": ("BUILD-INFO-windows.txt", "x86_64-pc-windows-msvc"),
     "postman-g-macos-universal.tar.gz": ("BUILD-INFO-macos.txt", "universal-apple-darwin"),
 }
@@ -337,7 +338,7 @@ def check_mcp(binary: Path, directory: Path) -> list[str]:
                 raise SmokeError(f"MCP {method} failed")
             return reply["result"]
 
-        # Bound blocking pipe reads on all three platforms, including Windows.
+        # Bound blocking pipe reads on every runner, including Windows.
         deadline = threading.Timer(15, child.kill)
         deadline.start()
         try:

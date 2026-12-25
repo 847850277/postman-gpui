@@ -185,9 +185,11 @@ class ArchiveTests(unittest.TestCase):
     def test_archive_identity_matches_platform_and_target_before_execution(self):
         platforms = [
             ("postman-g-linux-x86_64.tar.gz", "linux", "x86_64-unknown-linux-gnu"),
+            ("postman-g-linux-aarch64.tar.gz", "linux-aarch64", "aarch64-unknown-linux-gnu"),
             ("postman-g-windows-x86_64.zip", "windows", "x86_64-pc-windows-msvc"),
             ("postman-g-macos-universal.tar.gz", "macos", "universal-apple-darwin"),
         ]
+        self.assertEqual(set(smoke.RELEASE_CLI_IDENTITIES), {archive for archive, _, _ in platforms})
         for archive, platform, target in platforms:
             with self.subTest(archive=archive, valid=True):
                 result, report, check = self.run_archive_with_identity(archive, platform, target)
@@ -403,36 +405,42 @@ class RealCliProxyTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
 class PublicationTests(unittest.TestCase):
-    def test_publish_requires_three_platform_smoke_reports_but_excludes_them_from_assets(self):
+    def test_publish_requires_all_four_cli_builds_and_removes_only_smoke_reports(self):
         workflow = (smoke.ROOT / ".github/workflows/release.yml").read_text()
         step = workflow.split("      - name: Reject partial release output\n", 1)[1].split("      - name:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            dist = root / "dist"
-            dist.mkdir()
-            public_assets = {
-                "app.dmg", "app.app.zip", "app.exe", "app.AppImage", "app.deb",
-                "postman-g-macos-universal.tar.gz", "postman-g-linux-x86_64.tar.gz",
-                "postman-g-windows-x86_64.zip", "BUILD-INFO-macos.txt",
-                "BUILD-INFO-linux.txt", "BUILD-INFO-windows.txt",
-            }
-            for name in public_assets:
-                (dist / name).touch()
-            for platforms, passed in (([], False), (["macos", "linux"], False),
-                                      (["macos", "linux", "windows"], True),
-                                      (["macos", "linux", "unexpected"], False),
-                                      (["macos", "linux", "windows", "extra"], False)):
-                with self.subTest(platforms=platforms):
-                    for report in dist.glob("CLI-SMOKE-*.json"):
-                        report.unlink()
-                    for platform in platforms:
-                        (dist / f"CLI-SMOKE-{platform}.json").write_text('{"success":true}')
-                    result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=root,
-                                            capture_output=True, text=True)
-                    self.assertEqual(result.returncode == 0, passed, result.stderr)
-                    if passed:
-                        self.assertEqual({path.name for path in dist.iterdir()}, public_assets)
+        platforms = ("macos", "windows", "linux", "linux-aarch64")
+        build_info = {f"BUILD-INFO-{platform}.txt" for platform in platforms}
+        reports = {f"CLI-SMOKE-{platform}.json" for platform in platforms}
+        public_assets = {
+            "app.dmg", "app.app.zip", "app.exe", "app.AppImage", "app.deb",
+            *smoke.RELEASE_CLI_IDENTITIES, *build_info,
+        }
+        complete = public_assets | reports
+
+        def validate(files):
+            with tempfile.TemporaryDirectory() as temporary:
+                dist = Path(temporary) / "dist"
+                dist.mkdir()
+                for name in files:
+                    (dist / name).touch()
+                result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", script], cwd=temporary,
+                                        capture_output=True, text=True)
+                if result.returncode == 0:
+                    self.assertEqual({path.name for path in dist.iterdir()}, public_assets)
+                return result
+
+        result = validate(complete)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for missing in sorted(complete):
+            with self.subTest(missing=missing):
+                self.assertNotEqual(validate(complete - {missing}).returncode, 0)
+        for extra in ("BUILD-INFO-extra.txt", "CLI-SMOKE-extra.json"):
+            with self.subTest(extra=extra):
+                self.assertNotEqual(validate(complete | {extra}).returncode, 0)
+            with self.subTest(replaced=extra):
+                expected = extra.replace("extra", "linux-aarch64")
+                self.assertNotEqual(validate((complete - {expected}) | {extra}).returncode, 0)
 
 
 if __name__ == "__main__":

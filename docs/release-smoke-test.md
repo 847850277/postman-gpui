@@ -38,15 +38,22 @@ python scripts/release_smoke.py serve --port 8765 --log "$env:TEMP\postman-nativ
 
 Use `http://127.0.0.1:8765` in the app. Restart with a fresh log to repeat polling (`pending`, then `ready`).
 
-The CLI check runs on all three platforms in CI and starts its own server. Use a local build
-or put a downloaded archive and its matching `SHA256SUMS` and `BUILD-INFO` in `dist/`.
+CI tests all four CLI archives on native runners. Linux aarch64 has CLI checks only.
+Each check starts its own server. Use a local build or put a downloaded archive and its
+matching `SHA256SUMS` and `BUILD-INFO` in `dist/`.
 
 ```bash
 cargo build --locked -p postman-cli --bin postman-g
 python3 scripts/release_smoke.py cli --binary target/debug/postman-g --output target/cli-smoke.json
 
+# On macOS
 python3 scripts/release_smoke.py cli --archive dist/postman-g-macos-universal.tar.gz \
   --checksums dist/SHA256SUMS --build-info dist/BUILD-INFO-macos.txt --output dist/cli-smoke.json
+
+# On Linux ARM64
+python3 scripts/release_smoke.py cli --archive dist/postman-g-linux-aarch64.tar.gz \
+  --checksums dist/SHA256SUMS --build-info dist/BUILD-INFO-linux-aarch64.txt \
+  --output dist/CLI-SMOKE-linux-aarch64.json
 ```
 
 Use your platform's [CLI archive](installation.md#download-prebuilt-binary) and matching build record
@@ -73,7 +80,8 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
 - [ ] [Verify downloads](installation.md#verify-a-download) against one manifest. Match the tag,
   commit and workflow attempt in each BUILD-INFO file to its `CLI-SMOKE-<platform>.json` report.
   GitHub Actions retains reports only in platform artifacts for 14 days. The publish job checks
-  all three reports, then excludes them from release downloads and `SHA256SUMS`.
+  all four reports (`macos`, `windows`, `linux` and `linux-aarch64`), then excludes them
+  from release downloads and `SHA256SUMS`.
 - [ ] Install on a clean account. Verify publisher and signature where supplied, and compare
   Gatekeeper or SmartScreen warnings with the release notes.
 - [ ] Launch from the OS entry point. Check version, icon, headings, UI text and monospace fonts.

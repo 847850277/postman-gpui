@@ -38,7 +38,8 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
-      - name: Install Python
+      - &setup-python
+        name: Install Python
         uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -90,32 +91,32 @@ jobs:
       WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
       WINDOWS_CERTIFICATE_THUMBPRINT: ${{ secrets.WINDOWS_CERTIFICATE_THUMBPRINT }}
     steps:
-      - name: Checkout release ref
+      - &checkout-release
+        name: Checkout release ref
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.commit }}
 
-      - name: Install Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
+      - *setup-python
 
-      - name: Install Rust toolchain
+      - &setup-rust
+        name: Install Rust toolchain
         shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
 
-      - name: Cache Cargo dependencies and release output
+      - &cargo-cache
+        name: Cache Cargo dependencies and release output
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: release-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          key: release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            release-${{ runner.os }}-
+            release-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Cache cargo-packager
         uses: actions/cache@v6
@@ -124,7 +125,7 @@ jobs:
             ~/.cargo/bin/cargo-packager*
             ~/.cargo/.crates.toml
             ~/.cargo/.crates2.json
-          key: cargo-packager-${{ runner.os }}-${{ env.CARGO_PACKAGER_VERSION }}
+          key: cargo-packager-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PACKAGER_VERSION }}
 
       - name: Install Linux build and packaging dependencies
         if: runner.os == 'Linux'
@@ -337,13 +338,16 @@ jobs:
           (cd "$smoke_dir" && sudo -H -u "$smoke_user" \
             timeout 30s "$smoke_dir/squashfs-root/AppRun" --verify-runtime-assets)
 
-      - name: Verify packaged CLI against controlled HTTP and Flow fixtures
+      - &cli-smoke
+        name: Verify packaged CLI against controlled HTTP and Flow fixtures
         shell: bash
         run: |
-          case "$RUNNER_OS" in
-            macOS) platform=macos; archive=dist/postman-g-macos-universal.tar.gz ;;
-            Windows) platform=windows; archive=dist/postman-g-windows-x86_64.zip ;;
-            Linux) platform=linux; archive=dist/postman-g-linux-x86_64.tar.gz ;;
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            macOS-*) platform=macos; archive=dist/postman-g-macos-universal.tar.gz ;;
+            Windows-X64) platform=windows; archive=dist/postman-g-windows-x86_64.zip ;;
+            Linux-X64) platform=linux; archive=dist/postman-g-linux-x86_64.tar.gz ;;
+            Linux-ARM64) platform=linux-aarch64; archive=dist/postman-g-linux-aarch64.tar.gz ;;
+            *) echo "Unsupported CLI runner $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
           esac
           # The final release manifest is generated after all platform jobs finish.
           # Verify this job's archive before extracting it for the smoke test.
@@ -368,9 +372,50 @@ jobs:
             dist/BUILD-INFO-*.txt
             dist/CLI-SMOKE-*.json
 
+  package-linux-aarch64:
+    name: Package Linux aarch64 CLI
+    needs: validate
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - *checkout-release
+      - *setup-python
+      - *setup-rust
+      - *cargo-cache
+
+      - name: Install Linux CLI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends build-essential pkg-config libssl-dev
+
+      - name: Build and package Linux aarch64 postman-g binary
+        shell: bash
+        run: |
+          cargo build --locked --release -p postman-cli --bin postman-g --target aarch64-unknown-linux-gnu
+          mkdir -p dist
+          chmod 755 target/aarch64-unknown-linux-gnu/release/postman-g
+          tar -czf dist/postman-g-linux-aarch64.tar.gz -C target/aarch64-unknown-linux-gnu/release postman-g
+          printf 'tag=%s\ncommit=%s\nworkflow_run=%s\ntarget=aarch64-unknown-linux-gnu\nsigned=false\nnotarized=n/a\n' \
+            "${{ needs.validate.outputs.tag }}" \
+            "${{ needs.validate.outputs.commit }}" \
+            "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}" \
+            > dist/BUILD-INFO-linux-aarch64.txt
+
+      - *cli-smoke
+
+      - name: Upload Linux aarch64 CLI
+        uses: actions/upload-artifact@v7
+        with:
+          name: postman-gpui-linux-aarch64-${{ github.run_attempt }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/postman-g-linux-aarch64.tar.gz
+            dist/BUILD-INFO-linux-aarch64.txt
+            dist/CLI-SMOKE-linux-aarch64.json
+
   publish:
     name: Publish GitHub Release
-    needs: [validate, package]
+    needs: [validate, package, package-linux-aarch64]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -392,10 +437,12 @@ jobs:
           test -n "$(find dist -maxdepth 1 -type f -name '*.deb' -print -quit)"
           test -n "$(find dist -maxdepth 1 -type f -name 'postman-g-macos-universal.tar.gz' -print -quit)"
           test -n "$(find dist -maxdepth 1 -type f -name 'postman-g-linux-x86_64.tar.gz' -print -quit)"
+          test -n "$(find dist -maxdepth 1 -type f -name 'postman-g-linux-aarch64.tar.gz' -print -quit)"
           test -n "$(find dist -maxdepth 1 -type f -name 'postman-g-windows-x86_64.zip' -print -quit)"
-          test "$(find dist -maxdepth 1 -type f -name 'BUILD-INFO-*.txt' | wc -l | tr -d ' ')" = "3"
-          test "$(find dist -maxdepth 1 -type f -name 'CLI-SMOKE-*.json' | wc -l | tr -d ' ')" = "3"
-          for platform in macos windows linux; do
+          test "$(find dist -maxdepth 1 -type f -name 'BUILD-INFO-*.txt' | wc -l | tr -d ' ')" = "4"
+          test "$(find dist -maxdepth 1 -type f -name 'CLI-SMOKE-*.json' | wc -l | tr -d ' ')" = "4"
+          for platform in macos windows linux linux-aarch64; do
+            test -f "dist/BUILD-INFO-${platform}.txt"
             test -f "dist/CLI-SMOKE-${platform}.json"
           done
           # Keep reports in the Actions artifacts only. The remaining files go into SHA256SUMS and the release.

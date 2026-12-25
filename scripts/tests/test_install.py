@@ -227,6 +227,8 @@ class InstallerTests(unittest.TestCase):
         for downloader in ("curl", "wget"):
             for operating_system, arch, asset in (
                 ("Linux", "x86_64", "postman-g-linux-x86_64.tar.gz"),
+                ("Linux", "amd64", "postman-g-linux-x86_64.tar.gz"),
+                ("Linux", "aarch64", "postman-g-linux-aarch64.tar.gz"),
                 ("Linux", "arm64", "postman-g-linux-aarch64.tar.gz"),
                 ("Darwin", "arm64", "postman-g-macos-universal.tar.gz"),
             ):

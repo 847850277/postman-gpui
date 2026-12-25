@@ -11,6 +11,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -278,6 +279,45 @@ class ReleaseConfigurationTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
 class ReleasePublicationTests(unittest.TestCase):
+    def test_linux_aarch64_job_packages_only_the_native_cli(self) -> None:
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        job, publish = workflow.split("  package-linux-aarch64:\n", 1)[1].split("  publish:\n", 1)
+        self.assertIn("runs-on: ubuntu-22.04-arm", job)
+        self.assertNotIn("scripts/release.py package", job)
+        self.assertIn("- *cli-smoke", job)
+        self.assertIn("name: postman-gpui-linux-aarch64-${{ github.run_attempt }}", job)
+        self.assertIn("dist/CLI-SMOKE-linux-aarch64.json", job)
+        self.assertIn("needs: [validate, package, package-linux-aarch64]", publish)
+
+        # Run the archive and metadata commands on a stand-in for Cargo's native output.
+        target = "aarch64-unknown-linux-gnu"
+        build = f"cargo build --locked --release -p postman-cli --bin postman-g --target {target}"
+        script = textwrap.dedent(job.split(build + "\n", 1)[1].split("\n      - ", 1)[0])
+        values = {
+            "needs.validate.outputs.tag": "v1.2.3", "needs.validate.outputs.commit": "a" * 40,
+            "github.server_url": "https://github.com", "github.repository": "example/project",
+            "github.run_id": "1", "github.run_attempt": "2",
+        }
+        script = re.sub(r"\$\{\{ (.*?) \}\}", lambda match: values[match[1]], script)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            binary = root / "target" / target / "release/postman-g"
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b"CLI fixture")
+            subprocess.run(["bash", "-ec", script], cwd=root, check=True)
+            dist = root / "dist"
+            with tarfile.open(dist / "postman-g-linux-aarch64.tar.gz") as archive:
+                self.assertEqual(archive.getnames(), ["postman-g"])
+                member = archive.getmember("postman-g")
+                self.assertTrue(member.isfile())
+                self.assertEqual(member.mode & 0o111, 0o111)
+                self.assertEqual(archive.extractfile("postman-g").read(), binary.read_bytes())
+            self.assertEqual((dist / "BUILD-INFO-linux-aarch64.txt").read_text().splitlines(), [
+                "tag=v1.2.3", "commit=" + "a" * 40,
+                "workflow_run=https://github.com/example/project/actions/runs/1/attempts/2",
+                f"target={target}", "signed=false", "notarized=n/a",
+            ])
+
     def test_download_names_are_normalized_before_checksums_without_overwriting(self) -> None:
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
         before_checksums = workflow.split("      - name: Generate SHA-256 checksums\n", 1)[0]

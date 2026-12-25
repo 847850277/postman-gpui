@@ -52,7 +52,9 @@ Direct Cargo commands use Cargo's installation root; `POSTMAN_VERSION` and
 
 ### Prebuilt binaries
 
-Download standalone `postman-g` binaries from [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+Choose the [CLI archive](../../docs/installation.md#download-prebuilt-binary) for macOS universal,
+Windows x86_64, Linux x86_64 or Linux aarch64 from [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+On Linux, `install.sh` selects `postman-g-linux-aarch64.tar.gz` for both `aarch64` and `arm64`.
 
 ## Connect an MCP client
 
