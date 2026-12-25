@@ -27,8 +27,9 @@ Check the publisher and the release's signing status.
 
 ## Linux
 
-Use an x86_64 system compatible with Ubuntu 22.04 libraries, a Vulkan 1.3-capable GPU
-and driver, and a Wayland or X11 desktop. Choose one of the packages below.
+The desktop app requires an x86_64 system compatible with Ubuntu 22.04 libraries, a
+Vulkan 1.3-capable GPU and driver, and a Wayland or X11 desktop. On Linux ARM64,
+use the [standalone CLI](#download-prebuilt-binary).
 
 ### AppImage
 
@@ -74,7 +75,7 @@ sudo apt install build-essential clang cmake libasound2-dev libfontconfig1-dev \
 
 Use [postman-g](../crates/postman-cli/README.md) to check and run `.http` requests and YAML
 workflows or [connect an MCP client](#connect-an-mcp-client) without a desktop session.
-All three prebuilt CLI archives include the Flow MCP server.
+All four prebuilt CLI archives include the Flow MCP server.
 
 Choose one method below, then run `postman-g --help` to verify the installation.
 
@@ -135,6 +136,8 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
   The installer prints the tag, final path and any needed PATH adjustment.
 - The script needs Bash and curl or wget. Prebuilt installs also need `tar` and `sha256sum`
   or `shasum`. The archive must match exactly one valid checksum before extraction.
+- On Linux, both `aarch64` and `arm64` select `postman-g-linux-aarch64.tar.gz`.
+  Older releases without this archive still require a source build on ARM64.
 - Only a missing archive (HTTP 404) or unsupported platform/architecture triggers a Cargo
   build of the same existing tag with `--locked`. This requires Rust and build dependencies.
   Checksum, download, extraction or build errors stop installation. The verified or built
@@ -171,8 +174,10 @@ cargo install --path crates/postman-cli --bin postman-g --locked
 | --- | --- |
 | macOS universal | `postman-g-macos-universal.tar.gz` |
 | Linux x86_64 | `postman-g-linux-x86_64.tar.gz` |
+| Linux aarch64 | `postman-g-linux-aarch64.tar.gz` |
 | Windows x86_64 | `postman-g-windows-x86_64.zip` |
 
+Both Linux CLI binaries are built on Ubuntu 22.04 and use OpenSSL 3.
 Verify the archive, extract it and put `postman-g` or `postman-g.exe` on your `PATH`.
 
 ### Connect an MCP client

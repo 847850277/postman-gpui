@@ -13,8 +13,11 @@ To check documentation links and anchors independently, run
 - Validation checks the tag, [changelog](../CHANGELOG.md), release files, embedded fonts
   and production GPUI platform features. For each checked target, `gpui_platform` must enable
   `font-kit`, `wayland` and `x11` through normal or build dependencies. Dev features cannot satisfy this.
-- All jobs package the commit resolved from the tag. Publication waits for macOS universal,
-  Windows x86_64 and Linux x86_64. Use artifacts from a single workflow attempt.
+- All jobs package the commit resolved from the tag. Publication waits for desktop and CLI
+  packages on macOS universal, Windows x86_64 and Linux x86_64, plus the Linux aarch64 CLI.
+  Use artifacts from a single workflow attempt.
+- Both Linux builds use Ubuntu 22.04. The `ubuntu-22.04-arm` job builds only `postman-g`
+  for `aarch64-unknown-linux-gnu` and runs the smoke check on `postman-g-linux-aarch64.tar.gz`.
 - Published assets are immutable. A different build or source revision needs a new tag.
   Only an unpublished draft permits replacing uploaded files.
 
@@ -95,10 +98,10 @@ ruby -c postman-g.rb
    exercises each packaged CLI against [controlled fixtures](release-smoke-test.md#repeatable-controlled-checks).
    Each platform uploads its packages, `BUILD-INFO-<platform>.txt` and `CLI-SMOKE-<platform>.json`
    to a GitHub Actions artifact retained for 14 days.
-5. The publish job checks the package set and requires exactly one smoke report per platform.
-   It removes the reports before normalizing filenames and generating `SHA256SUMS` for packages
-   and build records. The reports stay in Actions artifacts only, outside the release downloads
-   and checksum manifest. Review the source, limitations and signing disclosures.
+5. The publish job checks the package set and requires one build record and one smoke report
+   for each of `macos`, `windows`, `linux` and `linux-aarch64`. It removes all four reports,
+   normalizes filenames and generates `SHA256SUMS` for the packages and build records.
+   Reports stay in Actions artifacts only. Review the source, limitations and signing disclosures.
 6. [Verify the downloads](installation.md#verify-a-download) and complete the
    [candidate evidence record](release-smoke-test.md#candidate-evidence-record).
    Record installed-app, native IME and clean-account results separately from CI checks.
