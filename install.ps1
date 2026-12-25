@@ -7,6 +7,12 @@
         throw 'The prebuilt postman-g installer requires x86_64 Windows.'
     }
 
+    # Standalone sessions may disable module discovery. Use this host's built-in
+    # web, assembly and output cmdlets without inheriting another engine's modules.
+    if (-not (Get-Command Write-Warning -CommandType Cmdlet -ListImported -ErrorAction SilentlyContinue)) {
+        Import-Module "$PSHOME/Modules/Microsoft.PowerShell.Utility" -Scope Local -NoClobber
+    }
+
     $repo = '847850277/postman-gpui'
     $asset = 'postman-g-windows-x86_64.zip'
     $version = $env:POSTMAN_VERSION
@@ -21,14 +27,14 @@
 
     $installDir = $env:POSTMAN_INSTALL_DIR
     if (-not $installDir) {
-        $installDir = Join-Path $env:LOCALAPPDATA 'postman-g\bin'
+        $installDir = [IO.Path]::Combine($env:LOCALAPPDATA, 'postman-g', 'bin')
     }
     # Resolve relative paths against PowerShell's current location without expanding wildcards.
     $installDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($installDir)
-    $target = Join-Path $installDir 'postman-g.exe'
-    $work = Join-Path ([IO.Path]::GetTempPath()) ("postman-g-" + [guid]::NewGuid())
-    $archive = Join-Path $work $asset
-    $manifest = Join-Path $work 'SHA256SUMS'
+    $target = [IO.Path]::Combine($installDir, 'postman-g.exe')
+    $work = [IO.Path]::Combine([IO.Path]::GetTempPath(), "postman-g-" + [guid]::NewGuid())
+    $archive = [IO.Path]::Combine($work, $asset)
+    $manifest = [IO.Path]::Combine($work, 'SHA256SUMS')
 
     [void][IO.Directory]::CreateDirectory($work)
     try {
@@ -49,7 +55,19 @@
             }
         }
         if (-not $expected) { throw "Missing SHA256SUMS entry for $asset." }
-        $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+
+        # Hash the literal file with .NET and release its handle before extraction or cleanup.
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $stream = [System.IO.File]::OpenRead($archive)
+            try {
+                $actual = [System.BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+            } finally {
+                $stream.Dispose()
+            }
+        } finally {
+            $sha256.Dispose()
+        }
         if ($actual -ine $expected) { throw "SHA256 mismatch for $asset. Refusing to install." }
         Write-Host "Verified SHA256 for $asset."
 
@@ -67,7 +85,7 @@
                     throw 'Expected one regular postman-g.exe at the root of the ZIP.'
                 }
                 [void][IO.Directory]::CreateDirectory($installDir)
-                $staged = Join-Path $installDir ('.postman-g.' + [guid]::NewGuid() + '.tmp')
+                $staged = [IO.Path]::Combine($installDir, '.postman-g.' + [guid]::NewGuid() + '.tmp')
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $staged)
             } finally {
                 $zip.Dispose()

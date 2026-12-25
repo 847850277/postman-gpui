@@ -24,19 +24,26 @@ TAG = "v1.2.3-rc.1"
 HARNESS = r"""
 $ErrorActionPreference = 'Stop'
 $WarningPreference = 'Stop'
+$calls = [IO.Path]::Combine($PWD.Path, 'calls.txt')
 function Invoke-RestMethod {
     param($Uri, [switch]$UseBasicParsing)
-    Add-Content -LiteralPath calls.txt -Value $Uri
+    [IO.File]::AppendAllText($calls, $Uri + [Environment]::NewLine)
     return @{tag_name = $env:LATEST_TAG}
 }
 function Invoke-WebRequest {
     param($Uri, $OutFile, [switch]$UseBasicParsing)
-    Add-Content -LiteralPath calls.txt -Value $Uri
+    [IO.File]::AppendAllText($calls, $Uri + [Environment]::NewLine)
     $name = ($Uri -split '/')[-1]
     if ($name -eq $env:FAIL_DOWNLOAD) { throw 'Download failed' }
-    [IO.File]::Copy((Join-Path $PWD $name), $OutFile)
+    [IO.File]::Copy([IO.Path]::Combine($PWD.Path, $name), $OutFile)
 }
-Get-Content -Raw -LiteralPath $env:INSTALLER | Invoke-Expression
+if ($env:TEST_NO_AUTOLOAD -eq '1') {
+    $env:PSModulePath = ''
+    $PSModuleAutoLoadingPreference = 'None'
+    & ([scriptblock]::Create([IO.File]::ReadAllText($env:INSTALLER)))
+} else {
+    Get-Content -Raw -LiteralPath $env:INSTALLER | Invoke-Expression
+}
 """
 
 
@@ -47,8 +54,13 @@ class PowerShellContractTests(unittest.TestCase):
         self.assertIn("$env:POSTMAN_VERSION", source)
         self.assertIn("$env:POSTMAN_INSTALL_DIR", source)
         self.assertIn(ASSET, source)
-        self.assertIn("Get-FileHash -LiteralPath $archive -Algorithm SHA256", source)
-        self.assertLess(source.index("SHA256 mismatch"), source.index("::OpenRead("))
+        self.assertNotIn("Get-FileHash", source)
+        self.assertIn("[System.Security.Cryptography.SHA256]::Create()", source)
+        self.assertIn("[System.IO.File]::OpenRead($archive)", source)
+        self.assertLess(source.index("ComputeHash($stream)"), source.index("$stream.Dispose()"))
+        self.assertLess(source.index("$stream.Dispose()"), source.index("SHA256 mismatch"))
+        self.assertLess(source.index("$sha256.Dispose()"), source.index("SHA256 mismatch"))
+        self.assertLess(source.index("SHA256 mismatch"), source.index("ZipFile]::OpenRead("))
         self.assertLess(source.index("::ExtractToFile("), source.index("::Replace("))
         self.assertNotIn("Expand-Archive", source)
 
@@ -57,9 +69,17 @@ class PowerShellContractTests(unittest.TestCase):
 class PowerShellInstallerTests(unittest.TestCase):
     shell = PWSH or WINDOWS_POWERSHELL
 
+    @classmethod
+    def setUpClass(cls):
+        version = subprocess.check_output(
+            [cls.shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"],
+            text=True, timeout=30,
+        )
+        print(f"Testing {Path(cls.shell).name} {version.strip()}", flush=True)
+
     def run_installer(self, *, version=TAG, latest=TAG, checksum=None, fail="", in_path=False,
                       member="postman-g.exe", extra=False, symlink=False, existing=True,
-                      blocked=False, cleanup_error=False):
+                      blocked=False, cleanup_error=False, no_autoload=False):
         temp = tempfile.TemporaryDirectory(prefix="postman windows ")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name).resolve()
@@ -94,7 +114,11 @@ class PowerShellInstallerTests(unittest.TestCase):
             script = script.replace("[IO.Directory]::Delete($work, $true)", "throw 'work directory locked'")
             installer.write_text(script, encoding="utf-8")
 
-        env = dict(os.environ, INSTALLER=str(installer), LATEST_TAG=latest, FAIL_DOWNLOAD=fail,
+        # Keep SystemRoot and let each engine build its own module search path.
+        # The parent CI shell may be a different PowerShell version.
+        env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+        env.update(INSTALLER=str(installer), LATEST_TAG=latest, FAIL_DOWNLOAD=fail,
+                   TEST_NO_AUTOLOAD="1" if no_autoload else "0",
                    PROCESSOR_ARCHITECTURE="AMD64", LOCALAPPDATA=str(root), TMPDIR=str(work),
                    TMP=str(work), TEMP=str(work), POSTMAN_VERSION=version,
                    POSTMAN_INSTALL_DIR=dest.name if existing else "")
@@ -127,6 +151,12 @@ class PowerShellInstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, [LATEST, f"{DOWNLOAD}/{TAG}/{ASSET}", f"{DOWNLOAD}/{TAG}/SHA256SUMS"])
         self.assertIn("user PATH", result.stdout)
+
+    def test_install_without_module_autoload_or_search_path(self):
+        result, _ = self.run_installer(version="", existing=False, no_autoload=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Verified SHA256", result.stdout, result.stderr)
+        self.assertIn("Successfully installed", result.stdout)
 
     def test_pinned_prerelease_replaces_existing_binary_in_literal_relative_path(self):
         result, calls = self.run_installer(in_path=True, checksum=lambda h: f"{h.upper()} *{ASSET}\n")
@@ -162,17 +192,17 @@ class PowerShellInstallerTests(unittest.TestCase):
     def test_staging_is_cleaned_up_if_destination_is_a_directory(self):
         result, _ = self.run_installer(blocked=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Verified SHA256", result.stdout)
+        self.assertIn("Verified SHA256", result.stdout, result.stderr)
 
     def test_cleanup_warning_preserves_success_and_path_hint(self):
-        result, _ = self.run_installer(cleanup_error=True)
+        result, _ = self.run_installer(cleanup_error=True, no_autoload=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Could not remove temporary directory", result.stdout)
         self.assertIn("Successfully installed", result.stdout)
         self.assertIn("user PATH", result.stdout)
 
     def test_cleanup_warnings_preserve_original_error(self):
-        result, _ = self.run_installer(blocked=True, cleanup_error=True)
+        result, _ = self.run_installer(blocked=True, cleanup_error=True, no_autoload=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not remove staging file", result.stdout)
         self.assertIn("Could not remove temporary directory", result.stdout)
@@ -183,7 +213,7 @@ class PowerShellInstallerTests(unittest.TestCase):
             with self.subTest(options=options):
                 result, _ = self.run_installer(**options)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Verified SHA256", result.stdout)
+                self.assertIn("Verified SHA256", result.stdout, result.stderr)
 
 
 # Exercise Windows PowerShell 5.1 as well when PowerShell 7 is on the runner.
