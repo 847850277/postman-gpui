@@ -493,3 +493,72 @@ jobs:
             -F draft=false \
             -F prerelease="$PRERELEASE" \
             >/dev/null
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [validate, publish]
+    if: github.repository == '847850277/postman-gpui' && needs.validate.outputs.prerelease == 'false'
+    runs-on: ubuntu-latest
+    env:
+      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+    steps:
+      - name: Skip unconfigured tap
+        if: env.HAS_TAP_TOKEN != 'true'
+        run: echo "::notice::Skipping Homebrew update because HOMEBREW_TAP_TOKEN is not configured."
+
+      - name: Checkout validated release scripts
+        if: env.HAS_TAP_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - name: Render formula from published checksums
+        if: env.HAS_TAP_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          python3 scripts/render_homebrew.py --tag "$RELEASE_TAG" \
+            --checksums "$RUNNER_TEMP/SHA256SUMS" > "$RUNNER_TEMP/postman-g.rb"
+
+      - name: Update only the postman-g formula
+        if: env.HAS_TAP_TOKEN == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          path="repos/847850277/homebrew-tap/contents/Formula/postman-g.rb"
+          formula="$RUNNER_TEMP/postman-g.rb"
+          snapshot="$RUNNER_TEMP/tap.json"
+          lock=()
+          # Read the version and blob SHA from the same revision, even across overlapping releases.
+          if gh api "$path?ref=main" > "$snapshot"; then
+            sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' "$snapshot")
+            if [[ "$sha" == "$(git hash-object "$formula")" ]]; then
+              echo "Homebrew formula is already up to date."
+              exit 0
+            fi
+
+            current="$RUNNER_TEMP/current.rb"
+            jq -er '.content' "$snapshot" | base64 --decode > "$current"
+            decision=$(env -u GH_TOKEN python3 scripts/render_homebrew.py \
+              --tag "$RELEASE_TAG" --check-current "$current")
+            if [[ "$decision" == skip ]]; then
+              exit 0
+            fi
+            [[ "$decision" == update ]]
+            lock=(-f sha="$sha")
+          elif ! jq -es 'length == 1 and .[0].status == "404"' "$snapshot" > /dev/null; then
+            echo "Could not read the Homebrew formula. Refusing to update." >&2
+            exit 1
+          fi
+
+          # Only an explicit 404 permits creating the file without a prior SHA.
+          content=$(base64 < "$formula" | tr -d '\n')
+          gh api --method PUT "$path" --silent -f branch=main "${lock[@]}" \
+            -f message="Update postman-g to $RELEASE_TAG" -f content="$content"

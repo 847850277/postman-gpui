@@ -188,6 +188,10 @@ jobs:
           build-essential clang cmake libasound2-dev libfontconfig1-dev libvulkan1 \
           libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev pkg-config
 
+    - name: Test PowerShell installer offline
+      if: runner.os == 'Windows'
+      run: python -m unittest discover -s scripts/tests -p test_install_ps1.py -v
+
     - &release-binary
       name: Build locked release binary
       run: cargo build --locked --release --verbose

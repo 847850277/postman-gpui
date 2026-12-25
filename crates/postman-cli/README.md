@@ -13,6 +13,24 @@ both entries and imports; without it, each entry's parent is its import root.
 
 ## Installation
 
+### Homebrew (macOS and x86_64 Linux)
+
+```sh
+brew install 847850277/tap/postman-g
+```
+
+Upgrade with `brew upgrade postman-g`.
+
+### Windows PowerShell (x86_64)
+
+```powershell
+irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
+```
+
+The installer verifies the release ZIP and installs `postman-g.exe` under
+`%LOCALAPPDATA%\postman-g\bin`. See the [PowerShell options](../../docs/installation.md#windows-powershell)
+to pin a tag or change the destination.
+
 ### One-line installer (macOS & Linux)
 
 ```bash
@@ -47,8 +65,8 @@ cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.7 \
 cargo install --path crates/postman-cli --bin postman-g
 ```
 
-Direct Cargo commands use Cargo's installation root; `POSTMAN_VERSION` and
-`POSTMAN_INSTALL_DIR` apply only to `install.sh`.
+Direct Cargo commands use Cargo's installation root. `POSTMAN_VERSION` and
+`POSTMAN_INSTALL_DIR` apply to `install.sh` and `install.ps1`.
 
 ### Prebuilt binaries
 

@@ -25,6 +25,30 @@ Check your version’s release notes and build metadata. See the [release runboo
   HTTP runs by default. Supply SQL connections with `--datasources`, restrict targets with
   `--policy`, or use `--disable-run` for authoring only.
 
+## Install the CLI
+
+**Homebrew** on macOS or x86_64 Linux
+
+```sh
+brew install 847850277/tap/postman-g
+```
+
+**Windows PowerShell** on x86_64
+
+```powershell
+irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
+```
+
+**Bash** on macOS or Linux
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+You can also [install with Cargo](docs/installation.md#install-with-cargo) or
+[download a prebuilt archive](docs/installation.md#download-prebuilt-binary).
+Run `postman-g --help` to check the installation.
+
 ## HTTP → SQL → HTTP in 20 lines
 
 Take `order_id` from the checkout response, assert that SQLite has exactly one invoice
@@ -61,13 +85,7 @@ postman-g check checkout.flow.yaml
 
 ## Connect an MCP client
 
-Install the CLI on macOS or Linux, or [download the Windows ZIP](docs/installation.md#download-prebuilt-binary).
-The prebuilt CLI includes the stdio server.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
-```
-
+The [prebuilt CLI](#install-the-cli) includes the stdio server.
 Check that `postman-g --help` lists `mcp` and your client can find `postman-g` on its `PATH`.
 For Codex or Claude Code, run the matching command from your Flow directory.
 

@@ -25,6 +25,29 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
   HTTP 默认可执行，SQL 通过 `--datasources` 配置连接后即可执行。
   用 `--policy` 限制访问范围，或用 `--disable-run` 关闭执行。
 
+## 安装 CLI
+
+**Homebrew**（macOS 或 x86_64 Linux）
+
+```sh
+brew install 847850277/tap/postman-g
+```
+
+**Windows PowerShell**（x86_64）
+
+```powershell
+irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
+```
+
+**Bash**（macOS 或 Linux）
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+也可以[用 Cargo 安装](docs/installation.md#install-with-cargo)或[下载预编译压缩包](docs/installation.md#download-prebuilt-binary)。
+安装后运行 `postman-g --help` 验证。
+
 ## 20 行串起 HTTP → SQL → HTTP
 
 从结账响应中提取 `order_id`，在 SQLite 中断言该订单恰好有一张发票，
@@ -61,13 +84,7 @@ postman-g check checkout.flow.yaml
 
 ## 接入 MCP 客户端
 
-macOS 和 Linux 可用以下命令安装，Windows 请[下载 CLI 压缩包](docs/installation.md#download-prebuilt-binary)。
-预编译的 CLI 已包含 stdio 服务。
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
-```
-
+[预编译的 CLI](#安装-cli) 已包含 stdio 服务。
 运行 `postman-g --help`，确认命令列表包含 `mcp`，并确保客户端能在 `PATH` 中找到 `postman-g`。
 使用 Codex 或 Claude Code 时，进入 Flow 所在目录，执行对应的命令。
 

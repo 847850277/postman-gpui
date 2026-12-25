@@ -76,6 +76,44 @@ Use [postman-g](../crates/postman-cli/README.md) to check and run `.http` reques
 workflows or [connect an MCP client](#connect-an-mcp-client) without a desktop session.
 All three prebuilt CLI archives include the Flow MCP server.
 
+Choose one method below, then run `postman-g --help` to verify the installation.
+
+### Homebrew
+
+The [Homebrew tap](https://github.com/847850277/homebrew-tap) provides the universal macOS
+binary for Apple silicon and Intel, and the x86_64 Linux binary.
+
+```sh
+brew install 847850277/tap/postman-g
+```
+
+To upgrade, run `brew update` followed by `brew upgrade postman-g`.
+
+### Windows PowerShell
+
+On x86_64 Windows, run the [PowerShell installer](../install.ps1) as your regular user.
+
+```powershell
+irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
+```
+
+By default the script resolves the latest stable release once and installs
+`postman-g.exe` in `%LOCALAPPDATA%\postman-g\bin`. If prompted, add the printed directory
+to your user `PATH` in Environment Variables and reopen PowerShell.
+
+To pin a release or prerelease and choose a destination, set the variables in the same
+PowerShell session before running the installer. Relative paths and spaces are supported.
+
+```powershell
+$env:POSTMAN_VERSION = 'v0.1.7'
+$env:POSTMAN_INSTALL_DIR = "$HOME\CLI tools\bin"
+irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
+```
+
+The script accepts `vX.Y.Z` and `vX.Y.Z-prerelease`. It verifies the ZIP against exactly one
+entry in the same release's `SHA256SUMS` before extracting the executable. A failed download,
+checksum or extraction leaves an existing installation in place.
+
 ### One-line installer (macOS & Linux)
 
 ```bash
