@@ -937,3 +937,110 @@ async fn configured_connection_details_are_redacted_across_profiles_and_display_
         assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
     }
 }
+
+#[tokio::test]
+async fn postgres_policy_owns_connections_and_preflights_before_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = dir.path().join("metadata.yml");
+    let mut config = FlowMcpConfig {
+        root: dir.path().into(),
+        datasources: vec![metadata.clone()],
+        ..Default::default()
+    };
+    let mut doc = draft(
+        json!([http("https://api.test/"),{"kind":"sql","id":"read","datasource":"db","dialect":"postgres","sql":"SELECT 1"}]),
+    );
+    doc["datasources"] = json!({"db":{"dialect":"postgres"}});
+    let script = Script::default();
+    fs::write(&metadata, "datasources: {db: {dialect: postgres}}").unwrap();
+    let server = FlowMcpServer::with_config(config.clone()).unwrap();
+    assert!(
+        server
+            .check(Parameters(args(json!({"document":doc})).source))
+            .unwrap()
+            .0
+            .valid
+    );
+    assert!(server
+        .run_with_transport(args(json!({"document":doc})), script.clone())
+        .await
+        .is_err());
+
+    let policy = json!({"http_allowlist":[{"host":"api.test","schemes":["https"]}],"datasources":{"db":{"dialect":"postgres","url":"postgres://role:p%40ss-canary@host.invalid/db","write_policy":{"insert":true,"table_allowlist":["items"]}}}});
+    config.policy = Some(policy_file(dir.path(), &policy));
+    let server = FlowMcpServer::with_config(config.clone()).unwrap();
+    for denied in [
+        json!({"dialect":"mysql"}),
+        json!({"dialect":"postgres","sensitive":true}),
+        json!({"dialect":"postgres","write_policy":{"insert":true,"table_allowlist":["items"]}}),
+    ] {
+        doc["datasources"]["db"] = denied;
+        assert!(server
+            .run_with_transport(args(json!({"document":doc})), script.clone())
+            .await
+            .is_err());
+    }
+    assert_eq!(script.calls(), 0);
+    for fields in [
+        "url: 'postgres://private:canary@other/db'",
+        "write_policy: {delete: true, table_allowlist: [items]}",
+    ] {
+        fs::write(
+            &metadata,
+            format!("datasources: {{db: {{dialect: postgres, {fields}}}}}"),
+        )
+        .unwrap();
+        let err = FlowMcpServer::with_config(config.clone())
+            .err()
+            .expect("cannot widen policy");
+        assert!(!err.contains("canary"));
+    }
+    let echo = json!({"schema_version":2,"flow":{"name":"echo","inputs":[{"name":"value"}],"steps":[{"kind":"iteration_outcome","id":"ok"}],"outputs":[{"name":"shown","value":{"input":"value"}}]}});
+    let mut protected = policy.clone();
+    protected["datasources"]["other"] =
+        json!({"dialect":"postgres","url":"postgres://other:314159@host.invalid/db"});
+    let server = configured(dir.path(), &protected);
+    for value in [json!("p%40ss-canary"), json!("p@ss-canary"), json!(314159)] {
+        let result = server
+            .run_with_transport(
+                args(json!({"document":echo,"inputs":{"value":value}})),
+                script.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outputs["shown"], "[REDACTED]");
+        assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+    }
+}
+
+#[tokio::test]
+async fn postgres_connections_obey_the_mcp_deadline_and_hide_driver_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "postgres://role:private-canary@{}/db?sslmode=require",
+        listener.local_addr().unwrap()
+    );
+    let server = configured(
+        dir.path(),
+        &json!({"budgets":{"run_timeout_ms":300},
+        "datasources":{"db":{"dialect":"postgres","url":url}}}),
+    );
+    let mut doc = draft(
+        json!([{"kind":"sql","id":"read","datasource":"db","dialect":"postgres","sql":"SELECT 1"}]),
+    );
+    doc["datasources"] = json!({"db":{"dialect":"postgres"}});
+    let run = || server.run_with_transport(args(json!({"document":doc})), Script::default());
+    // The listener never answers the TLS negotiation.
+    let result = run().await.unwrap();
+    assert_eq!(result.outcome, "timed_out");
+    assert_eq!(result.diagnostics.last().unwrap().code, "RunTimeout");
+    drop(listener);
+    let result = run().await.unwrap();
+    assert_eq!(result.outcome, "failed");
+    assert_eq!(result.diagnostics[0].code, "SqlDriver");
+    let response = serde_json::to_string(&result).unwrap();
+    for private in ["private-canary", "postgres://", "127.0.0.1", "refused"] {
+        assert!(!response.contains(private));
+    }
+}

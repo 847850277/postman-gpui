@@ -7,7 +7,7 @@ use common_flow::{
 };
 use sqlparser::{
     ast::*,
-    dialect::{Dialect, MySqlDialect, SQLiteDialect},
+    dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
@@ -22,12 +22,12 @@ pub(crate) const BUILTINS: [&str; 5] =
 
 pub(crate) fn diagnostic(code: &'static str, at: &DiagnosticLocation) -> Diagnostic {
     let (field, message, hint) = match code {
-        "SqlInterpolation" => ("sql", "SQL text interpolation is forbidden", "replace {{...}} with :name or ? and bind its value in params"),
-        "SqlParameters" => ("params", "SQL placeholders and bindings do not match", "use either named :name/@name/$name bindings or positional ? bindings; supply every binding exactly once in params"),
+        "SqlInterpolation" => ("sql", "SQL text interpolation is forbidden", "replace {{...}} with :name and bind its value in params"),
+        "SqlParameters" => ("params", "SQL placeholders and bindings do not match", "bind each :name once in params. SQLite and MySQL also allow @name, $name or a positional ? array"),
         "SqlDatasource" => ("datasource", "datasource is absent or its dialect does not match", "register profile metadata and use its declared dialect"),
         "SqlReadOnly" => ("mode", "read_only permits only queries", "use explicit write mode with a permitted datasource write policy"),
         "SqlWhereRequired" => ("sql", "UPDATE and DELETE require WHERE", "add a scoped predicate; WHERE is supplementary to least-privilege DB roles"),
-        "SqlTableDenied" => ("sql", "write target is outside the table allowlist", "allow the exact qualified table name in the datasource policy"),
+        "SqlTableDenied" => ("sql", "SQL table is restricted or outside the write allowlist", "avoid system tables and allow the exact qualified write target in the datasource policy"),
         "SqlWriteDenied" => ("write_policy", "statement or conflict action is denied by write policy", "enable the required operation; overwriting upserts require insert, update and upsert"),
         "SqlStatementCount" => ("sql", "exactly one statement is required", "split SQL into separate steps and bind parameters"),
         "SqlSyntax" => ("sql", "SQL syntax is invalid for the declared dialect", "check the statement syntax; parser details are suppressed to protect literals"),
@@ -155,6 +155,22 @@ fn reject_interpolation(sql: &str) -> Result<(), &'static str> {
     }
     Ok(())
 }
+// A dollar quote must start at a token boundary. In particular, $1 is never
+// an input parameter and a dollar sign inside an identifier is ambiguous here.
+fn dollar_literal_len(chars: &[char]) -> Result<usize, &'static str> {
+    let tag = chars[1..]
+        .iter()
+        .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+        .count();
+    if chars.get(tag + 1) != Some(&'$') || chars[1].is_ascii_digit() {
+        return Err("SqlParameters");
+    }
+    let (delimiter, rest) = chars.split_at(tag + 2);
+    rest.windows(delimiter.len())
+        .position(|w| w == delimiter)
+        .map(|len| len + 2 * delimiter.len())
+        .ok_or("SqlSyntax")
+}
 /// Lexical rewriting is separate from AST validation: quoted strings/identifiers
 /// never become bind markers. Ambiguous backslash quoting and executable comments
 /// are rejected, so parsing cannot disagree with server SQL modes about boundaries.
@@ -168,12 +184,30 @@ fn bind_sql(
         return Err("SqlUnsafeSyntax");
     }
     let c: Vec<char> = source.chars().collect();
+    let postgres = dialect == SqlDialect::Postgres;
+    if postgres && matches!(params, SqlParams::Positional(_)) {
+        return Err("SqlParameters");
+    }
     let mut sql = String::new();
     let mut names = Vec::new();
     let mut positional = 0;
     let mut i = 0;
     while i < c.len() {
         match c[i] {
+            '`' if postgres => return Err("SqlUnsafeSyntax"),
+            ':' if postgres && c.get(i + 1) == Some(&':') => {
+                sql.push_str("::");
+                i += 2;
+            }
+            '?' | '@' if postgres => return Err("SqlParameters"),
+            ':' | '$' if postgres && i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_') => {
+                return Err("SqlParameters");
+            }
+            '$' if postgres => {
+                let end = i + dollar_literal_len(&c[i..])?;
+                sql.extend(&c[i..end]);
+                i = end;
+            }
             '\'' | '"' | '`' | '[' => {
                 let start = c[i];
                 if start == '[' && dialect != SqlDialect::Sqlite {
@@ -221,20 +255,26 @@ fn bind_sql(
                 sql.push('\n');
             }
             '/' if c.get(i + 1) == Some(&'*') => {
-                if matches!(c.get(i + 2), Some('!' | 'M' | 'm')) {
+                if !postgres && matches!(c.get(i + 2), Some('!' | 'M' | 'm')) {
                     return Err("SqlUnsafeSyntax");
                 }
                 i += 2;
-                while i + 1 < c.len() && !(c[i] == '*' && c[i + 1] == '/') {
-                    if c[i] == '/' && c[i + 1] == '*' {
-                        return Err("SqlUnsafeSyntax");
+                let mut depth = 1;
+                while depth > 0 {
+                    match c.get(i..i + 2) {
+                        Some(['/', '*']) if postgres => {
+                            depth += 1;
+                            i += 2;
+                        }
+                        Some(['/', '*']) => return Err("SqlUnsafeSyntax"),
+                        Some(['*', '/']) => {
+                            depth -= 1;
+                            i += 2;
+                        }
+                        Some(_) => i += 1,
+                        None => return Err("SqlSyntax"),
                     }
-                    i += 1;
                 }
-                if i + 1 >= c.len() {
-                    return Err("SqlSyntax");
-                }
-                i += 2;
                 sql.push(' ');
             }
             '?' => {
@@ -262,7 +302,15 @@ fn bind_sql(
                     i += 1;
                 }
                 names.push(Some(c[start..i].iter().collect::<String>()));
-                sql.push('?');
+                if postgres {
+                    if names.len() > u16::MAX as usize {
+                        return Err("SqlParameters");
+                    }
+                    sql.push('$');
+                    sql.push_str(&names.len().to_string());
+                } else {
+                    sql.push('?');
+                }
             }
             v => {
                 sql.push(v);
@@ -321,6 +369,7 @@ pub(crate) fn validate_sql(
     let parser_dialect: &dyn Dialect = match dialect {
         SqlDialect::Sqlite => &SQLiteDialect {},
         SqlDialect::MySql => &MySqlDialect {},
+        SqlDialect::Postgres => &PostgreSqlDialect {},
     };
     // Some administrative syntax is not represented by this parser version.
     // Reject it explicitly rather than exposing a misleading dialect parse error.
@@ -432,16 +481,36 @@ pub(crate) fn validate_sql(
         }
         _ => return Err("SqlUnsafeSyntax"),
     }
-    if let ControlFlow::Break(code) = statement.visit(&mut SafetyVisitor { statements: 0 }) {
+    if let ControlFlow::Break(code) = statement.visit(&mut SafetyVisitor {
+        statements: 0,
+        dialect,
+    }) {
         return Err(code);
     }
     Ok(is_query)
+}
+fn postgres_relation_allowed(table: &ObjectName) -> bool {
+    // PostgreSQL implicitly searches pg_catalog, even when it isn't listed in
+    // search_path. Reject unqualified catalog names and truncated identifiers.
+    table.0.len() <= 2
+        && table.0.iter().all(|part| {
+            let name = part.value.to_ascii_lowercase();
+            name.len() <= 63
+                && !name.contains('.')
+                && !matches!(name.as_str(), "pg_catalog" | "information_schema")
+                && !name.starts_with("pg_temp")
+                && !name.starts_with("pg_toast")
+                && !(table.0.len() == 1 && name.starts_with("pg_"))
+        })
 }
 fn table_allowed(
     table: &ObjectName,
     dialect: SqlDialect,
     policy: &WritePolicy,
 ) -> Result<(), &'static str> {
+    if dialect == SqlDialect::Postgres && !postgres_relation_allowed(table) {
+        return Err("SqlTableDenied");
+    }
     // Disallow ambiguous dotted identifiers and system schemas/tables.
     if table.0.iter().any(|v| {
         let folded = v.value.to_ascii_lowercase();
@@ -457,7 +526,13 @@ fn table_allowed(
     let name = table
         .0
         .iter()
-        .map(|v| v.value.as_str())
+        .map(|v| {
+            if dialect == SqlDialect::Postgres && v.quote_style.is_none() {
+                v.value.to_ascii_lowercase()
+            } else {
+                v.value.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(".");
     let allowed = match dialect {
@@ -465,7 +540,7 @@ fn table_allowed(
             .table_allowlist
             .iter()
             .any(|v| v.eq_ignore_ascii_case(&name)),
-        SqlDialect::MySql => policy.table_allowlist.contains(&name),
+        SqlDialect::MySql | SqlDialect::Postgres => policy.table_allowlist.contains(&name),
     };
     if allowed {
         Ok(())
@@ -498,6 +573,7 @@ fn safe_set(body: &SetExpr) -> bool {
 }
 struct SafetyVisitor {
     statements: usize,
+    dialect: SqlDialect,
 }
 impl Visitor for SafetyVisitor {
     type Break = &'static str;
@@ -518,6 +594,11 @@ impl Visitor for SafetyVisitor {
     }
     fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Self::Break> {
         match table {
+            TableFactor::Table { name, .. }
+                if self.dialect == SqlDialect::Postgres && !postgres_relation_allowed(name) =>
+            {
+                ControlFlow::Break("SqlTableDenied")
+            }
             TableFactor::Table {
                 args: None, name, ..
             } if !name
@@ -534,6 +615,17 @@ impl Visitor for SafetyVisitor {
         }
     }
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        if self.dialect == SqlDialect::Postgres {
+            if let Expr::Cast {
+                data_type: DataType::Custom(name, _),
+                ..
+            } = expr
+            {
+                if !postgres_relation_allowed(name) {
+                    return ControlFlow::Break("SqlUnsafeSyntax");
+                }
+            }
+        }
         if let Expr::Function(function) = expr {
             // Prevent UDFs, file access, advisory locks, and session mutations even in SELECT.
             const FUNCTIONS: &[&str] = &[
@@ -572,6 +664,8 @@ impl Visitor for SafetyVisitor {
                 "values",
             ];
             if function.name.0.len() != 1
+                || (self.dialect == SqlDialect::Postgres
+                    && function.name.0[0].quote_style.is_some())
                 || !FUNCTIONS.contains(&function.name.0[0].value.to_ascii_lowercase().as_str())
             {
                 return ControlFlow::Break("SqlUnsafeSyntax");
@@ -677,6 +771,159 @@ mod tests {
             "SELECT 'a\\\' :a'",
         ] {
             assert!(bind_sql(sql, &SqlParams::default(), SqlDialect::MySql).is_err());
+        }
+    }
+    #[test]
+    fn postgres_parameters_preserve_casts_and_literals() {
+        let params = SqlParams::Named([("id".into(), SqlValueRef::literal(7_i64))].into());
+        let d = SqlDialect::Postgres;
+        let b = bind_sql(
+            r#"SELECT ':a''?', "$1", $$:unused$$, $tag$'?$1$tag$
+            FROM items WHERE id = :id::bigint OR parent_id = :id /*markers /* :foo */ $1 */ -- ?
+            "#,
+            &params,
+            d,
+        )
+        .unwrap();
+        assert!(b
+            .sql
+            .contains(r#"':a''?', "$1", $$:unused$$, $tag$'?$1$tag$"#));
+        assert!(b.sql.contains("id = $1::bigint OR parent_id = $2"));
+        assert_eq!(b.order, ["param_0", "param_0"]);
+        assert_eq!(
+            validate_sql(&b.sql, ExecutionMode::ReadOnly, d, &WritePolicy::default()),
+            Ok(true)
+        );
+        for sql in [
+            "SELECT :id, $1",
+            "SELECT :id, ?",
+            "SELECT :id, @id",
+            "SELECT $id",
+            "SELECT :missing",
+            "SELECT 1",
+            "SELECT :id, '{{value}}'",
+            "SELECT :id, $$oops",
+            "SELECT :id, $x$oops$y$",
+            "SELECT 'x\\' :id'",
+            "SELECT foo:id",
+            "SELECT :id /* /* */",
+            "SELECT :id, $1$xx$1$",
+        ] {
+            assert!(bind_sql(sql, &params, d).is_err(), "{sql}");
+        }
+        assert!(bind_sql(
+            "SELECT ?",
+            &SqlParams::Positional(vec![SqlValueRef::literal(1_i64)]),
+            d
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn postgres_rejects_unsafe_statements_even_nested_or_in_write_mode() {
+        let d = SqlDialect::Postgres;
+        let policy = WritePolicy {
+            update: true,
+            delete: true,
+            upsert: true,
+            ..WritePolicy::insert_only(["items"])
+        };
+        for sql in [
+            "WITH t AS (DELETE FROM items RETURNING *) SELECT * FROM t",
+            "WITH t AS (UPDATE items SET id=1 WHERE true RETURNING *) SELECT * FROM t",
+            "WITH t AS (INSERT INTO items VALUES (1) RETURNING id) SELECT id FROM t",
+            "SELECT * INTO scratch FROM items",
+            "SELECT 1 UNION SELECT 2 INTO scratch",
+            "SELECT * FROM (SELECT * FROM items FOR UPDATE) AS s",
+            "SELECT * FROM items FOR SHARE",
+            "SELECT 1; SELECT 2",
+            "COPY items TO STDOUT",
+            "DO $$BEGIN END$$",
+            "CREATE TABLE scratch(id int)",
+            "SET ROLE admin",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "SELECT pg_sleep(1)",
+            "SELECT 1::pg_catalog.int8",
+            "SELECT pg_catalog.count(*)",
+            r#"SELECT "COUNT"(*)"#,
+            "INSERT INTO items SELECT nextval('seq')",
+            "SELECT * FROM pg_class",
+            "UPDATE items SET id=2",
+            "DELETE FROM items",
+            "UPDATE items SET id=2 FROM others WHERE true",
+            "DELETE FROM items USING others WHERE true",
+        ] {
+            assert!(
+                validate_sql(sql, ExecutionMode::Write, d, &policy).is_err(),
+                "{sql}"
+            );
+        }
+        for schema in [
+            "pg_catalog",
+            "PG_CATALOG",
+            "information_schema",
+            "pg_toast",
+            "pg_toast_temp_1",
+            "pg_temp",
+            "pg_temp_3",
+        ] {
+            let policy = WritePolicy::insert_only([format!("{schema}.items")]);
+            for sql in [
+                format!("SELECT * FROM {schema}.items"),
+                format!(r#"SELECT 1 WHERE EXISTS(SELECT 1 FROM "{schema}".items)"#),
+                format!("INSERT INTO {schema}.items VALUES (1)"),
+                format!(r#"INSERT INTO "{schema}".items VALUES (1)"#),
+            ] {
+                assert_eq!(
+                    validate_sql(&sql, ExecutionMode::Write, d, &policy),
+                    Err("SqlTableDenied"),
+                    "{sql}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn postgres_target_case_qualification_and_conflict_permissions() {
+        let d = SqlDialect::Postgres;
+        let insert = WritePolicy::insert_only(["app.items"]);
+        let check =
+            |sql: &str, policy: &WritePolicy| validate_sql(sql, ExecutionMode::Write, d, policy);
+        let ignore = "INSERT INTO App.Items VALUES (1) ON CONFLICT DO NOTHING";
+        assert_eq!(check(ignore, &insert), Ok(false));
+        assert_eq!(
+            validate_sql(ignore, ExecutionMode::ReadOnly, d, &insert),
+            Err("SqlReadOnly")
+        );
+        for target in [r#"app."Items""#, r#""app.items""#, "items", "other.items"] {
+            assert_eq!(
+                check(&format!("INSERT INTO {target} VALUES (1)"), &insert),
+                Err("SqlTableDenied")
+            );
+        }
+        assert_eq!(
+            check(
+                r#"INSERT INTO app."Items" VALUES(1)"#,
+                &WritePolicy::insert_only(["app.Items"])
+            ),
+            Ok(false)
+        );
+        for flags in 0..8 {
+            let policy = WritePolicy {
+                insert: flags & 1 != 0,
+                update: flags & 2 != 0,
+                upsert: flags & 4 != 0,
+                ..insert.clone()
+            };
+            assert_eq!(check(ignore, &policy).is_ok(), policy.insert);
+            for value in ["items.id", "excluded.id"] {
+                let sql = format!(
+                    "INSERT INTO app.items VALUES (1) ON CONFLICT (id) DO UPDATE SET id = {value}"
+                );
+                assert_eq!(check(&sql, &policy).is_ok(), flags == 7);
+            }
         }
     }
 }

@@ -7,7 +7,7 @@ mod types;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub use cli::run_cli;
+pub use cli::{init_cli_tracing, run_cli};
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::{
     files::{classify_file, FileKind, FileLoader},
@@ -208,7 +208,7 @@ impl FlowMcpServer {
             rules.push("Use inline HTTP requests or named API bindings. Supply credentials as sensitive runtime inputs.".into());
         }
         if domains.sql {
-            rules.push("Declare credential-free datasources. Bind SQL parameters and use only writes and tables permitted by the host.".into());
+            rules.push("Declare credential-free datasources. Bind SQL parameters using :name and a params map for postgres. Use only writes and tables permitted by the host.".into());
         }
         Ok(Json(DslSchemaOutput {
             schema_version: version,

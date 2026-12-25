@@ -240,6 +240,7 @@ fn serialize_loop_reason<S: Serializer>(
 
 #[derive(Default)]
 pub(crate) struct ReportBuilder {
+    sql: Option<postman_flow::sql::SqlRuntime>,
     report: RunReport,
     steps: BTreeMap<String, StepInfo>,
     step_errors: BTreeMap<String, String>,
@@ -256,7 +257,7 @@ struct ActiveLoop {
 }
 
 impl ReportBuilder {
-    pub(crate) fn new(plan: &CompiledFlow) -> Self {
+    pub(crate) fn new(plan: &CompiledFlow, sql: Option<postman_flow::sql::SqlRuntime>) -> Self {
         let loop_specs = plan
             .steps()
             .iter()
@@ -270,6 +271,7 @@ impl ReportBuilder {
             })
             .collect();
         Self {
+            sql,
             steps: plan.steps().clone(),
             loop_specs,
             ..Self::default()
@@ -421,7 +423,14 @@ impl ReportBuilder {
                 self.report.success = report.outcome == kernel::RunOutcome::Succeeded;
                 self.report.outcome = Some(report.outcome);
                 self.report.failures = report.failures;
-                for (name, value) in report.outputs {
+                for (name, mut value) in report.outputs {
+                    if self
+                        .sql
+                        .as_ref()
+                        .is_some_and(|runtime| runtime.contains_secret(&value))
+                    {
+                        value = value.sensitive();
+                    }
                     if value.is_sensitive() {
                         self.report.redacted_outputs.push(name.clone());
                     }

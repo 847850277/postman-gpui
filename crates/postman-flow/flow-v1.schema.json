@@ -133,7 +133,8 @@
               "dialect": {
                 "enum": [
                   "sqlite",
-                  "mysql"
+                  "mysql",
+                  "postgres"
                 ]
               },
               "sensitive": {
@@ -2691,6 +2692,24 @@
         },
         {
           "additionalProperties": false,
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "dialect": {
+                    "const": "postgres"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "params": {
+                    "type": "object"
+                  }
+                }
+              }
+            }
+          ],
           "if": {
             "properties": {
               "transaction": {
@@ -2751,7 +2770,8 @@
             "dialect": {
               "enum": [
                 "sqlite",
-                "mysql"
+                "mysql",
+                "postgres"
               ]
             },
             "dry_run": {
@@ -2908,7 +2928,8 @@
             "dialect": {
               "enum": [
                 "sqlite",
-                "mysql"
+                "mysql",
+                "postgres"
               ]
             },
             "dry_run": {

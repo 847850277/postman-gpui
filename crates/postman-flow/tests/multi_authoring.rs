@@ -283,6 +283,7 @@ flow:
 fn all_reference_flows_round_trip_in_the_combined_schema() {
     for source in [
         include_str!("../examples/multi_domain/api_db_verification.flow.yaml"),
+        include_str!("../examples/multi_domain/accounts.flow.yaml"),
         include_str!("../examples/multi_domain/binance_price_monitor.flow.yaml"),
         include_str!("../examples/multi_domain/controlled_batch_renewal.flow.yaml"),
     ] {
@@ -607,4 +608,22 @@ fn input_condition_and_kernel_errors_have_repair_hints() {
         assert!(!e.diagnostics()[0].hint.is_empty());
         assert!(!e.to_string().contains("private-canary"));
     }
+}
+
+#[cfg(feature = "sql")]
+#[test]
+fn postgres_named_parameters_and_isolation_round_trip() {
+    assert_round_trip(
+        r#"
+schema_version: 2
+datasources: {db: {dialect: postgres}}
+flow:
+  name: read accounts
+  steps:
+    - {kind: sql_transaction, id: begin, datasource: db, dialect: postgres, action: begin, transaction: tx, isolation: read_committed}
+    - {kind: sql, id: query, datasource: db, dialect: postgres, transaction: tx, sql: 'SELECT :id::bigint AS id', params: {id: {literal: 1}}}
+    - {kind: sql_transaction, id: end, datasource: db, dialect: postgres, action: rollback, transaction: tx}
+"#,
+        DomainSet::SQL,
+    );
 }

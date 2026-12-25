@@ -121,6 +121,17 @@ in the server environment. No example opens a MySQL connection.
 profiles sensitive because they share a file. Stop the servers and remove the
 temporary directory after use.
 
+### PostgreSQL account verification
+
+Copy [accounts.flow.yaml](../postman-flow/examples/multi_domain/accounts.flow.yaml) into a separate `flows/` directory. Set `ACCOUNTS_DATABASE_URL` in the server environment to a `postgres://` or `postgresql://` URL for a least-privilege role. Require TLS with `sslmode=require` for remote servers. The [host file](examples/postgres.yml) stays outside `--root`. Launch either server from the repository root.
+
+```sh
+postman-g mcp --root ./flows --datasources crates/postman-flow-mcp/examples/postgres.yml
+postman-flow-mcp --root ./flows --datasources crates/postman-flow-mcp/examples/postgres.yml
+```
+
+Use `schema` for the v2 SQL dialects, then `check` with `{"path":"accounts.flow.yaml"}`. For a service implementing the [account API](../postman-cli/README.md#postgresql-account-verification), call `run` with `{"path":"accounts.flow.yaml","inputs":{"host":"http://127.0.0.1:8080"}}`. The SQL step binds `:id::bigint`. Only the host can supply a connection. With `--policy`, put the connection in that policy alongside the HTTP allowlist. Additional `--datasources` files can only restrict the metadata. Use `--disable-run` for offline authoring. All three tools remain discoverable.
+
 ## Tool examples
 
 Each request below is the `params` object for `tools/call`. Responses show
@@ -144,7 +155,7 @@ are shown inside `schema` here.
     "Bound for_each and repeat_until. Use collect exports and carry to share results across loop boundaries.",
     "Use check after edits. Fix diagnostics before requesting a run.",
     "Use inline HTTP requests or named API bindings. Supply credentials as sensitive runtime inputs.",
-    "Declare credential-free datasources. Bind SQL parameters and use only writes and tables permitted by the host."
+    "Declare credential-free datasources. Bind SQL parameters using :name and a params map for postgres. Use only writes and tables permitted by the host."
   ]
 }
 ```
@@ -299,7 +310,7 @@ and one exact ASCII host or IP. Omitted or empty `ports` uses the scheme default
 (80 or 443). A nonempty list matches exactly. The first matching rule supplies
 `allow_redirects`, which defaults to false.
 
-A SQLite profile requires `path`. A MySQL profile requires a MySQL connection URL supplied by `url_env` or `url`. Both accept `sensitive` (default false) and `write_policy`. All four write switches default to false and the table list defaults to empty. Enabling writes requires exact table names and the corresponding operation. An overwriting upsert requires insert, update and upsert permission. Grant the database login only the privileges needed by its flows.
+A SQLite profile requires `path`. MySQL and PostgreSQL profiles require exactly one of `url_env` or `url`. All three accept `sensitive` (default false) and `write_policy`. All four write switches default to false and the table list defaults to empty. Enabling writes requires exact table names and the corresponding operation. An overwriting upsert requires insert, update and upsert permission. Grant the database login only the privileges needed by its flows.
 
 ```sh
 postman-g mcp \

@@ -122,8 +122,14 @@ previews stale and disable copying. You can preview and save serializable drafts
 Open a [v2 example](../crates/postman-flow/examples/multi_domain) to combine HTTP, SQL and
 transactions. Use **Datasources…** to load [datasource profiles](../crates/postman-cli/README.md#datasource-profiles-and-reports)
 for future runs in this session. Loading opens no connections. SQLite paths resolve relative
-to the configuration file. MySQL accepts `url` or `url_env`. Run requires matching profiles
+to the configuration file. MySQL and PostgreSQL require exactly one of `url_env` or `url`. Run requires matching profiles
 with sufficient permissions before any SQL workflow starts.
+
+The [PostgreSQL account flow](../crates/postman-flow/examples/multi_domain/accounts.flow.yaml)
+binds the HTTP result as `:id::bigint`. Supply `ACCOUNTS_DATABASE_URL` through
+the [host profile](../crates/postman-flow-mcp/examples/postgres.yml). Use a
+least-privilege role, a trusted search path and `sslmode=require` for remote
+connections. SQL rollback cannot undo HTTP requests or earlier commits.
 
 Edit supported inline HTTP fields in the form. Change SQL, transactions, anchored or complex
 steps and v2 step order in the source file, then reopen it. Unknown step kinds can be saved

@@ -21,7 +21,23 @@ macro_rules! seed {
 fn corpus_pins_read_write_and_rejection_outcomes() {
     use ExecutionMode::{ReadOnly, Write};
     let full = policy(0xff);
-    for dialect in DIALECTS {
+    let pg = SqlDialect::Postgres;
+    check(
+        &raw(pg, "-- named\nSELECT :id::bigint, :id::bigint"),
+        ReadOnly,
+        &full,
+        None,
+    )
+    .unwrap();
+    for sql in [
+        seed!("named"),
+        seed!("positional"),
+        "SELECT $1",
+        "SELECT * FROM pg_catalog.pg_class",
+    ] {
+        assert!(check(&raw(pg, sql), ReadOnly, &full, None).is_err());
+    }
+    for dialect in [SqlDialect::Sqlite, SqlDialect::MySql] {
         for sql in [
             seed!("read"),
             seed!("nested_read"),

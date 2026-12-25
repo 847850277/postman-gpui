@@ -17,11 +17,14 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
         "domains: [sql]\nbudgets: {max_steps: 7, run_timeout_ms: 4321}\ndatasources: {db: {dialect: sqlite, path: data.sqlite}}",
     )
     .unwrap();
+    let log = temp.path().join("server.log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_postman-flow-mcp"))
         .args(["--domains", "http,sql", "--enable-run", "--policy"])
         .arg(policy)
         .arg("--root")
         .arg(&root)
+        .env("RUST_LOG", "rmcp=debug,sqlparser=debug")
+        .stderr(fs::File::create(&log).unwrap())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -99,6 +102,9 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
 
     let schema = call(&mut input, 5, "tools/call", json!({"name":"schema"}));
     assert_eq!(schema["structuredContent"]["schema_version"], 2);
+    assert!(schema["structuredContent"]["schema"]
+        .to_string()
+        .contains("postgres"));
     assert_eq!(schema["structuredContent"]["domains"], json!(["sql"]));
     let mut doc = json!({"schema_version":2,"datasources":{"db":{"dialect":"sqlite"}},"flow":{"name":"stdio","steps":[{"id":"q","kind":"sql","datasource":"db","dialect":"sqlite","sql":"SELECT :missing"}],"outputs":[{"name":"answer","value":{"step":"q","output":"scalar"}}]}});
     let invalid = call(
@@ -113,6 +119,14 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
         invalid["structuredContent"]["diagnostics"][0]["code"],
         "SqlParameters"
     );
+    doc["flow"]["steps"][0]["sql"] = json!("SELECT 'sql-literal-canary'");
+    let check = call(
+        &mut input,
+        11,
+        "tools/call",
+        json!({"name":"check","arguments":{"document":doc}}),
+    );
+    assert_eq!(check["structuredContent"]["valid"], true);
     doc["flow"]["steps"][0]["sql"] = json!("SELECT 42");
     fs::write(root.join("answer.flow.yml"), doc.to_string()).unwrap();
     let checked = call(
@@ -147,4 +161,7 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
     assert_eq!(reply["error"]["code"], -32002);
     drop(input);
     assert!(child.wait().unwrap().success());
+    assert!(!fs::read_to_string(log)
+        .unwrap()
+        .contains("sql-literal-canary"));
 }

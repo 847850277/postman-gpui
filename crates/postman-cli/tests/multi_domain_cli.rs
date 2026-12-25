@@ -35,7 +35,10 @@ fn report(output: &Output, exit: i32) -> Value {
     assert_eq!(suite["success"], exit == 0);
     suite["files"][0]["report"].clone()
 }
-fn serve(stream: TcpStream, service: &Service) {
+fn serve(
+    stream: TcpStream,
+    respond: impl FnOnce(&str, &str, &[(String, String)], &[u8]) -> (u16, Value),
+) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -61,7 +64,7 @@ fn serve(stream: TcpStream, service: &Service) {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    let (code, body) = service.respond(method, path, &headers, &body);
+    let (code, body) = respond(method, path, &headers, &body);
     let body = body.to_string();
     write!(reader.into_inner(),"HTTP/1.1 {code} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
 }
@@ -85,7 +88,7 @@ fn run(lab: &Lab, file: &str) -> Value {
             match listener.accept() {
                 Ok((s, _)) => {
                     s.set_nonblocking(false).unwrap();
-                    serve(s, &service);
+                    serve(s, |m, p, h, b| service.respond(m, p, h, b));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(1))
@@ -588,4 +591,238 @@ fn sqlite_code_example_preserves_leading_zeros() {
     assert_eq!(second["outcome"], "succeeded");
     assert_eq!(second["requests"], json!([]));
     assert_eq!(second["outputs"]["code"], "00123");
+}
+
+#[test]
+fn postgres_overrides_are_ordered_offline_and_preflight_before_http() {
+    let lab = Lab::new();
+    let pg = lab.directory.path().join("postgres.yml");
+    let dsn = "postgresql://operator:pg%40canary@127.0.0.1:1/main?sslmode=require";
+    let override_pg = "accounts={dialect: postgres, url_env: ACCOUNTS_DATABASE_URL}";
+    let override_sqlite = "accounts={dialect: sqlite, path: unused.sqlite}";
+    fs::write(
+        &pg,
+        format!("datasources: {{accounts: {{dialect: postgres, url: '{dsn}'}}}}"),
+    )
+    .unwrap();
+    let flow = fixture("accounts");
+    for (action, flags) in [("check", vec![]), ("run", vec!["--check"])] {
+        let check = || {
+            let mut cmd = command(action, &flow);
+            cmd.args(&flags).env("ACCOUNTS_DATABASE_URL", dsn);
+            cmd
+        };
+        report(&check().output().unwrap(), 0);
+        report(
+            &check()
+                .arg("--datasources")
+                .arg(&lab.config)
+                .arg("--datasources")
+                .arg(&pg)
+                .output()
+                .unwrap(),
+            0,
+        );
+        let out = check()
+            .args(["--datasource", override_sqlite, "--datasource", override_pg])
+            .arg("--datasources")
+            .arg(&pg)
+            .arg("--datasources")
+            .arg(&lab.config)
+            .output()
+            .unwrap();
+        assert_eq!(report(&out, 0)["step_count"], 3);
+        for bytes in [&out.stdout, &out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("canary"));
+        }
+        report(
+            &check()
+                .args(["--datasource", override_pg, "--datasource", override_sqlite])
+                .output()
+                .unwrap(),
+            2,
+        );
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for flags in [
+        vec![],vec!["--datasource",override_sqlite],vec!["--datasource",override_pg],
+        vec!["--datasource","accounts={dialect: postgres, url: 'postgres://operator:private-canary@host/db?sslmode=bad'}"],
+    ] {
+        let out = command("run",&flow).args(flags).env_remove("ACCOUNTS_DATABASE_URL")
+            .args(["--input",&format!("host=http://{}",listener.local_addr().unwrap()),"--timeout-ms","250"])
+            .output().unwrap();
+        assert_eq!(out.status.code(),Some(2));
+        for bytes in [&out.stdout,&out.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("canary"));
+        }
+        assert_eq!(listener.accept().unwrap_err().kind(),std::io::ErrorKind::WouldBlock);
+    }
+}
+
+#[path = "../../sql-flow/tests/support/postgres.rs"]
+mod postgres;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_loopback_accounts_match_cli_and_mcp() {
+    use postman_flow_mcp::{FlowMcpConfig, FlowMcpServer};
+    let Some(admin) = postgres::fixture_connection().await else {
+        return;
+    };
+    let admin = Arc::new(admin);
+    let table = format!("sql_flow_accounts_{}", std::process::id());
+    admin
+        .batch_execute(&format!(
+            "CREATE TABLE {table}(id BIGINT PRIMARY KEY, name TEXT, state TEXT)"
+        ))
+        .await
+        .unwrap();
+    let lab = Lab::new();
+    let root = lab.directory.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let file = root.join("accounts.flow.yaml");
+    let source = fs::read_to_string(fixture("accounts"))
+        .unwrap()
+        .replace("FROM accounts WHERE", &format!("FROM {table} WHERE"));
+    fs::write(&file, source).unwrap();
+    fs::write(
+        &lab.config,
+        "datasources: {accounts: {dialect: postgres, url_env: SQL_FLOW_TEST_POSTGRES_URL}}",
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let service = lab.service.clone();
+    let db = admin.clone();
+    let insert = format!("INSERT INTO {table} VALUES (1, $1, 'active')");
+    let handle = tokio::runtime::Handle::current();
+    let server = thread::spawn(move || {
+        for expected in ["/accounts", "/verify", "/accounts", "/verify"] {
+            serve(
+                listener.accept().unwrap().0,
+                |method, path, headers, body| {
+                    assert_eq!((method, path), ("POST", expected));
+                    if path == "/accounts" {
+                        let request: Value = serde_json::from_slice(body).unwrap();
+                        let name = request["name"].as_str().unwrap();
+                        handle.block_on(db.execute(&insert, &[&name])).unwrap();
+                        (201, json!({"id":1,"token":TOKEN}))
+                    } else {
+                        service.respond(method, path, headers, body)
+                    }
+                },
+            );
+        }
+    });
+    let out = command("run", &file)
+        .arg("--datasources")
+        .arg(&lab.config)
+        .args(["--input", &format!("host={host}")])
+        .env("RUST_LOG", "tokio_postgres=debug,sqlparser::parser=debug")
+        .output()
+        .unwrap();
+    let cli = report(&out, 0);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("SELECT name"));
+    assert_eq!(
+        cli["outputs"],
+        json!({"id":1,"customer":"Ada","state":"active","token":"[REDACTED]"})
+    );
+    admin
+        .batch_execute(&format!("DELETE FROM {table}"))
+        .await
+        .unwrap();
+    let mcp = FlowMcpServer::with_config(FlowMcpConfig {
+        root,
+        datasources: vec![lab.config.clone()],
+        ..Default::default()
+    })
+    .unwrap();
+    let transport = postman_request::RequestClient::try_new_stateless("postgres-test").unwrap();
+    let args = serde_json::from_value(json!({"path":"accounts.flow.yaml","inputs":{"host":host}}))
+        .unwrap();
+    let result = mcp.run_with_transport(args, transport).await.unwrap();
+    assert_eq!(result.outcome, "succeeded", "{:?}", result.diagnostics);
+    assert!(!serde_json::to_string(&result).unwrap().contains(TOKEN));
+    assert_eq!(json!(result.outputs), cli["outputs"]);
+    assert_eq!(json!(result.redacted_outputs), cli["redacted_outputs"]);
+    server.join().unwrap();
+    admin
+        .batch_execute(&format!("DROP TABLE {table}"))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn postgres_credentials_in_public_flow_outputs_are_masked_without_connecting() {
+    let lab = Lab::new();
+    let file = lab.directory.path().join("echo.flow.yaml");
+    let url = "postgres://reader:p%40ssCanary@host.invalid/db";
+    fs::write(
+        &file,
+        json!({
+            "schema_version":2,
+            "flow":{"name":"echo","steps":[{"id":"state","kind":"iteration_outcome"}],
+            "outputs":[
+                {"name":"plain","value":{"literal":"p@ssCanary"}},
+                {"name":"encoded","value":{"literal":"p%40ssCanary"}},
+                {"name":"endpoint","value":{"literal":url}},
+                {"name":"number","value":{"literal":314159}},
+                {"name":"safe","value":{"literal":"public"}}
+            ]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out = command("run", &file)
+        .args([
+            "--datasource",
+            "db={dialect: postgres, url_env: CLI_TEST_URL}",
+            "--datasource",
+            "other={dialect: postgres, url: 'postgresql://operator:314159@host.invalid/db'}",
+        ])
+        .env("CLI_TEST_URL", url)
+        .env("RUST_LOG", "debug")
+        .output()
+        .unwrap();
+    for bytes in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(
+            !text.contains("Canary") && !text.contains("314159") && !text.contains("host.invalid")
+        );
+    }
+    let r = report(&out, 0);
+    assert_eq!(
+        r["outputs"],
+        json!({"plain":"[REDACTED]","encoded":"[REDACTED]","number":"[REDACTED]","endpoint":"[REDACTED]","safe":"public"})
+    );
+}
+
+#[test]
+fn postgres_check_suppresses_debug_logs_of_sql_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("secret.flow.yaml");
+    fs::write(
+        &file,
+        r#"
+schema_version: 2
+datasources: {db: {dialect: postgres}}
+flow:
+  name: read
+  steps:
+    - id: q
+      kind: sql
+      datasource: db
+      dialect: postgres
+      sql: SELECT 'sql-literal-canary'::text AS echo
+"#,
+    )
+    .unwrap();
+    let out = command("check", &file)
+        .env("RUST_LOG", "debug,sqlparser::parser=trace")
+        .output()
+        .unwrap();
+    report(&out, 0);
+    for bytes in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(bytes).contains("sql-literal-canary"));
+    }
 }

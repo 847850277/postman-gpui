@@ -177,6 +177,7 @@ fn schema_variants_and_references_are_local_and_domain_scoped() {
         assert!(!validator.is_valid(&flow(json!([{"id":"other","kind":"other"}]))));
         for source in [
             include_str!("../examples/multi_domain/api_db_verification.flow.yaml"),
+            include_str!("../examples/multi_domain/accounts.flow.yaml"),
             include_str!("../examples/multi_domain/binance_price_monitor.flow.yaml"),
             include_str!("../examples/multi_domain/controlled_batch_renewal.flow.yaml"),
         ] {
@@ -611,4 +612,52 @@ flow:
         }
     }
     assert!(terminal);
+}
+
+#[test]
+fn postgres_catalog_keeps_connections_out_of_flow_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profiles.yaml");
+    for scheme in ["postgres", "postgresql"] {
+        let url = format!("{scheme}://role:private%40canary@127.0.0.1:1/accounts?sslmode=require");
+        std::fs::write(&path,format!("datasources:\n  live: {{dialect: postgres, url: '{url}', sensitive: true}}\n  draft: {{dialect: postgres}}")).unwrap();
+        let mut protected = vec![];
+        let (config, catalog) = DatasourceConfig::load_catalog(std::slice::from_ref(&path), |s| {
+            protected.push(s.to_owned())
+        })
+        .unwrap();
+        assert!(protected.contains(&url));
+        assert_eq!(catalog.profiles.len(), 2);
+        assert_eq!(catalog.profiles["live"].dialect, sql::SqlDialect::Postgres);
+        assert!(catalog.profiles["live"].sensitive);
+        assert_eq!(config.runtime().catalog().profiles.len(), 1);
+        assert!(!format!("{config:?} {catalog:?}").contains("canary"));
+    }
+    for fields in [
+        "",
+        ", url_env: POSTMAN_FLOW_MISSING_PG_364",
+        ", url: 'postgres://host/db', url_env: SECRET",
+        ", url: null",
+        ", url: 'postgres://host/db', url_env: null",
+        ", url: 'mysql://role:canary@host/db'",
+        ", url: 'postgres://role:canary@host/db?sslmode=bogus'",
+        ", path: canary",
+    ] {
+        let mut cfg = DatasourceConfig::default();
+        let err = cfg
+            .add_file(
+                &format!("datasources: {{db: {{dialect: postgres{fields}}}}}"),
+                dir.path(),
+            )
+            .unwrap_err();
+        assert!(!err.contains("canary"));
+    }
+    for key in ["url", "url_env"] {
+        let mut doc = flow(json!([http_get()]));
+        doc["datasources"] = json!({"db":{"dialect":"postgres",key:"private-canary"}});
+        let err = multi::parse_document(&doc.to_string())
+            .err()
+            .expect("metadata only");
+        assert!(!err.to_string().contains("canary"));
+    }
 }

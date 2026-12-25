@@ -118,7 +118,12 @@ Text 原样保留 `00123` 这样的字符串。JSON 保留类型，包括 `null`
 打开 [v2 示例](../crates/postman-flow/examples/multi_domain) 可组合 HTTP、SQL 和事务。
 通过 **Datasources…** 加载[数据源配置](../crates/postman-cli/README.md#datasource-profiles-and-reports)，
 供本次会话后续运行使用。加载时不会连接数据库。SQLite 相对路径以配置文件所在目录为基准，
-MySQL 接受 `url` 或 `url_env`。含 SQL 的流程开始执行前，须提供匹配且权限足够的配置。
+MySQL 和 PostgreSQL 须在 `url_env` 与 `url` 中二选一。含 SQL 的流程开始执行前，须提供匹配且权限足够的配置。
+
+[PostgreSQL 账户验证示例](../crates/postman-flow/examples/multi_domain/accounts.flow.yaml)
+通过 `:id::bigint` 绑定 HTTP 返回的账户 ID。在[主机配置](../crates/postman-flow-mcp/examples/postgres.yml)
+中用 `url_env` 引用环境变量 `ACCOUNTS_DATABASE_URL`。请使用最小权限角色和可信的
+`search_path`，远程连接请指定 `sslmode=require`。回滚 SQL 事务无法撤销 HTTP 请求或已提交的操作。
 
 可在表单中编辑受支持的内联 HTTP 字段。SQL、事务、带锚点或复杂的步骤及 v2 步骤顺序
 需要在源文件中修改后重新打开。未知步骤类型可以保存和导出，但会阻止整个文档的 Check 和 Run。

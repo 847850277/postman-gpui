@@ -79,7 +79,7 @@ pub async fn run_compiled_flow<T: HttpTransport>(
     session: MultiSession,
     mut progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::new(&plan);
+    let mut report = ReportBuilder::new(&plan, session.sql.clone());
     let inputs = variables
         .iter()
         .map(|(name, value)| (name.clone(), parse_flow_input_value(value)));

@@ -34,3 +34,29 @@ An unset variable does not constitute live MySQL verification.
 Run all verification commands listed in the crate README. Dependency-tree gates
 also verify that common-flow remains protocol independent and sql-flow has no
 GPUI, native-tls, or openssl-sys dependency.
+
+## PostgreSQL
+
+The offline compiler, policy, codec and URL tests require no database. The driver
+test, [integration suite](postgres_integration.rs) and [CLI/MCP loopback test](../../postman-cli/tests/multi_domain_cli.rs)
+always compile with default features. They print a skip message under `--nocapture`
+when `SQL_FLOW_TEST_POSTGRES_URL` is unset. A configured but unusable database fails the tests.
+
+Use a disposable database and a test-only role with permission to create and drop
+tables in a dedicated, trusted schema. Set `SQL_FLOW_TEST_POSTGRES_URL` privately
+to the role's PostgreSQL URL. Use `sslmode=require` for remote hosts. For an
+isolated loopback server without TLS use `sslmode=disable`. Tested with PostgreSQL 17.12.
+
+```sh
+cargo test --locked -p sql-flow -p postman-cli -p postman-flow-mcp postgres -- --nocapture
+```
+
+Trusted fixture connections create permanent tables named `sql_flow_read_only_<pid>`,
+`sql_flow_test_<pid>` and `sql_flow_accounts_<pid>`. The driver test bypasses the
+compiler to check database read-only enforcement at each isolation level. The
+integration test checks exact values, conflicts, transaction cleanup and lock
+release from a second backend. The loopback service inserts an account before
+returning its ID. CLI and MCP must both verify that row and mask the token.
+The suites drop their own tables on success. Drop the disposable database after
+testing to clean up any leftovers from interrupted runs. Production flow roles
+do not need fixture DDL privileges.
