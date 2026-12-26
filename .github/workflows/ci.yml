@@ -50,6 +50,29 @@ jobs:
       name: Test installer without network or Cargo
       run: python -m unittest discover -s scripts/tests -p test_install.py -v
 
+  npm-mcp:
+    if: *regular-ci
+    name: MCP npm package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 18
+          - os: windows-latest
+            node: 24
+    defaults:
+      run:
+        working-directory: npm/postman-flow-mcp
+    steps:
+    - *checkout
+    - uses: actions/setup-node@v7
+      with:
+        node-version: ${{ matrix.node }}
+        package-manager-cache: false
+    - run: node --test
+    - run: npm pack --dry-run
+
   request-scenarios:
     if: *regular-ci
     name: Request Scenario Contract

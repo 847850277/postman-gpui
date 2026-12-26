@@ -1,0 +1,54 @@
+{
+  "name": "postman-flow-mcp",
+  "version": "0.1.7",
+  "mcpName": "io.github.847850277/postman-flow",
+  "description": "Single-binary MCP server for HTTP + SQL E2E API testing in Claude Code, Codex and Cursor. Run API regression tests with SQLite or MySQL assertions in Git-native YAML flows.",
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "api-testing",
+    "api-regression",
+    "e2e-testing",
+    "http",
+    "sql",
+    "sql-assertions",
+    "sqlite",
+    "mysql",
+    "postgresql",
+    "claude-code",
+    "codex",
+    "cursor",
+    "git-native",
+    "yaml-flows",
+    "single-binary",
+    "postman-g"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/847850277/postman-gpui.git",
+    "directory": "npm/postman-flow-mcp"
+  },
+  "homepage": "https://github.com/847850277/postman-gpui/tree/main/npm/postman-flow-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/847850277/postman-gpui/issues"
+  },
+  "type": "commonjs",
+  "bin": {
+    "postman-flow-mcp": "bin/postman-flow-mcp.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "bin/postman-flow-mcp.js",
+    "lib/archive.js",
+    "lib/install.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -26,6 +26,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "Cargo.toml"
+NPM_PACKAGE_PATH = ROOT / "npm/postman-flow-mcp/package.json"
 APP_BINARY = "postman-gpui"
 PRODUCT_NAME = "Postman GPUI"
 IDENTIFIER = "io.github.847850277.postman-gpui"
@@ -626,6 +627,17 @@ def verify_release(tag: str) -> dict[str, str]:
     package = load_manifest()
     manifest_version = str(package["version"])
     prerelease, version = parse_release_tag(tag, manifest_version)
+
+    try:
+        npm_package = json.loads(NPM_PACKAGE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ReleaseError(f"cannot read {NPM_PACKAGE_PATH}: {error}") from error
+    npm_version = npm_package.get("version") if isinstance(npm_package, dict) else None
+    if npm_version != manifest_version:
+        raise ReleaseError(
+            f"npm/postman-flow-mcp/package.json version {npm_version!r} "
+            f"does not match Cargo.toml version {manifest_version}"
+        )
 
     verify_release_platform_features()
 

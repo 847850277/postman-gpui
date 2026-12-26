@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "MCP interface to postman-g flow schemas, validation and execution"
+description = "Single-binary MCP server for HTTP + SQL E2E API testing with Git-native YAML flows and SQLite or MySQL assertions"
 license.workspace = true
 repository.workspace = true
 

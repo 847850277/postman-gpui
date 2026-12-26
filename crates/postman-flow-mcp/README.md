@@ -1,7 +1,10 @@
 # postman-flow-mcp
 
-`postman-g mcp` serves three tools for YAML flows over stdio. It uses the same
-Flow compiler, input binding and runtime as [postman-g run](../postman-cli/README.md).
+After a backend change, an agent in Claude Code, Codex or Cursor can run an API
+regression test in one Git-native YAML flow. Send an HTTP request, capture the
+returned ID and [assert what the API stored](../postman-flow/examples/multi_domain/api_db_verification.flow.yaml)
+with SQL in SQLite or MySQL. The `postman-g` CLI provides this stdio MCP server in
+a single binary without Electron, using the same runtime as [postman-g run](../postman-cli/README.md).
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
