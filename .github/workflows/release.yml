@@ -173,7 +173,8 @@ jobs:
             target/x86_64-apple-darwin/release/postman-g \
             target/aarch64-apple-darwin/release/postman-g
           chmod +x dist/postman-g-bin/postman-g
-          tar -czf dist/postman-g-macos-universal.tar.gz -C dist/postman-g-bin postman-g
+          # Keep the single-file archive free of macOS metadata and AppleDouble entries.
+          COPYFILE_DISABLE=1 tar --format=ustar -czf dist/postman-g-macos-universal.tar.gz -C dist/postman-g-bin postman-g
           rm -rf dist/postman-g-bin
 
       - name: Build and package Windows installer
@@ -540,6 +541,58 @@ jobs:
             -F draft=false \
             -F prerelease="$PRERELEASE" \
             >/dev/null
+
+  publish-npm:
+    name: Publish postman-flow-mcp to npm
+    needs: [validate, publish]
+    if: github.repository == '847850277/postman-gpui'
+    runs-on: ubuntu-latest
+    env:
+      HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
+      RELEASE_TAG: ${{ needs.validate.outputs.tag }}
+      PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+    steps:
+      - name: Skip unconfigured npm publication
+        if: env.HAS_NPM_TOKEN != 'true'
+        run: echo "::notice::Skipping npm publication because NPM_TOKEN is not configured."
+
+      - name: Checkout validated npm package
+        if: env.HAS_NPM_TOKEN == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+          persist-credentials: false
+          sparse-checkout: npm/postman-flow-mcp
+
+      - name: Set up Node.js
+        if: env.HAS_NPM_TOKEN == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org/
+          package-manager-cache: false
+
+      - name: Verify npm version and test the release package
+        if: env.HAS_NPM_TOKEN == 'true'
+        working-directory: npm/postman-flow-mcp
+        shell: bash
+        run: |
+          test "v$(node -p 'require("./package.json").version')" = "${RELEASE_TAG%%-*}"
+          # Cargo records the base version. Only the disposable checkout gets the suffix.
+          if [[ "$PRERELEASE" == true ]]; then
+            npm version "${RELEASE_TAG#v}" --no-git-tag-version --ignore-scripts
+          fi
+          test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
+          node --test
+          npm pack --dry-run
+
+      - name: Publish release package
+        if: env.HAS_NPM_TOKEN == 'true'
+        working-directory: npm/postman-flow-mcp
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ needs.validate.outputs.prerelease == 'true' && 'next' || 'latest' }}
+        run: npm publish --access public --tag "$DIST_TAG" --ignore-scripts
 
   homebrew:
     name: Update Homebrew tap

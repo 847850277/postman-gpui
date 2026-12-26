@@ -9,6 +9,7 @@ To check documentation links and anchors independently, run
 
 - `[workspace.package].version` in `Cargo.toml` determines the base version. Use
   `vMAJOR.MINOR.PATCH` for a final release or append `-PRERELEASE` for a prerelease.
+  Keep [package.json](../npm/postman-flow-mcp/package.json) at the same base version.
   Signing status is independent of release kind.
 - Validation checks the tag, [changelog](../CHANGELOG.md), release files, embedded fonts
   and production GPUI platform features. For each checked target, `gpui_platform` must enable
@@ -69,9 +70,24 @@ python3 scripts/render_homebrew.py --tag v0.1.7 --checksums SHA256SUMS > postman
 ruby -c postman-g.rb
 ```
 
+### npm publication
+
+To enable automatic publication in `847850277/postman-gpui`, set the Actions secret
+`NPM_TOKEN` to a [granular npm token](https://docs.npmjs.com/using-private-packages-in-a-ci-cd-workflow/)
+with write access to `postman-flow-mcp` and permission to bypass 2FA for unattended
+publishing. Limit its scope and rotate it before expiry. For a first publication,
+use the manual procedure below if the token cannot create the package.
+
+Without the secret, `publish-npm` logs a skip notice. With it, the job waits for the
+public GitHub Release, tests the validated commit and checks the exact npm version
+against the tag. Stable releases use `latest`. For prereleases the job adds the tag
+suffix in its disposable checkout and publishes to `next`. This makes the launcher
+download assets from the matching prerelease. Only `npm publish` receives the token.
+
 ## Publish a release
 
-1. Choose an unused version, update `Cargo.toml` and add a dated `## [VERSION]` section
+1. Choose an unused version, update `Cargo.toml` and `npm/postman-flow-mcp/package.json`
+   together and add a dated `## [VERSION]` section
    to the changelog. Run `cargo update --offline --workspace` and review `Cargo.lock` for
    unrelated changes. Review [current limitations](guide.md#current-limitations) and
    [editor regression checks](editor-state.md#regression-checks).
@@ -83,6 +99,7 @@ ruby -c postman-g.rb
    # For a prerelease, append the suffix before verifying, e.g. release_tag="${release_tag}-rc.1"
    python3 -m unittest discover -s scripts/tests -v
    python3 scripts/release.py verify --tag "$release_tag"
+   (cd npm/postman-flow-mcp && node --test && npm pack --dry-run)
    ```
 
 3. Confirm all required files are tracked and CI and agreed smoke checks pass on the
@@ -105,6 +122,66 @@ ruby -c postman-g.rb
 6. [Verify the downloads](installation.md#verify-a-download) and complete the
    [candidate evidence record](release-smoke-test.md#candidate-evidence-record).
    Record installed-app, native IME and clean-account results separately from CI checks.
+
+## Publish or verify the npm package
+
+For a manual first publish or an npm-only retry, confirm that all four CLI archives
+and `SHA256SUMS` are public under `$release_tag` and that the npm version is unused.
+Use a fresh checkout of that tag with Node.js 18+ and an authenticated npm account.
+Run the following from the repository root with `release_tag` set as above.
+
+```bash
+(
+  set -eu
+  cd npm/postman-flow-mcp
+  test "v$(node -p 'require("./package.json").version')" = "${release_tag%%-*}"
+  dist_tag=latest
+  if [[ "$release_tag" == *-* ]]; then
+    npm version "${release_tag#v}" --no-git-tag-version --ignore-scripts
+    dist_tag=next
+  fi
+  test "v$(node -p 'require("./package.json").version')" = "$release_tag"
+  node --test
+  npm pack --dry-run
+  npm publish --access public --tag "$dist_tag" --ignore-scripts
+)
+```
+
+After publication, check `npm view "postman-flow-mcp@${release_tag#v}" version mcpName`
+and `npm view postman-flow-mcp dist-tags`. Smoke-test the published version with
+`npx -y "postman-flow-mcp@${release_tag#v}" --root "$PWD" --disable-run` in a client.
+Wait for a verified `latest` release before adding the unversioned command to the
+main installation guides. See the [npm client examples](../npm/postman-flow-mcp/README.md).
+
+## Update the Official MCP Registry
+
+After npm resolves the new version, update the existing `server.json` for
+`io.github.847850277/postman-flow`. The [Registry checks npm ownership](https://modelcontextprotocol.io/registry/package-types)
+against the published `mcpName`. Preserve the server name and other listing metadata.
+Use a [new server version](https://modelcontextprotocol.io/registry/versioning) and
+the exact npm package version without `v`. This example assumes `0.1.8` is public.
+
+```json
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.847850277/postman-flow",
+  "description": "HTTP + SQL E2E API testing for agents with Git-native YAML flows and SQLite/MySQL assertions.",
+  "repository": { "url": "https://github.com/847850277/postman-gpui", "source": "github" },
+  "version": "0.1.8",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "postman-flow-mcp",
+      "version": "0.1.8",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
+```
+
+From the directory containing `server.json`, follow the [publisher quickstart](https://modelcontextprotocol.io/registry/quickstart).
+Run `mcp-publisher login github` as the namespace owner, then `mcp-publisher publish`.
+Verify the version, description and npm package in the [live listing](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.847850277%2Fpostman-flow/versions/latest).
 
 ## Retry a failed publication
 

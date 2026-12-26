@@ -53,16 +53,19 @@ def broken_links(root: Path) -> list[str]:
     docs = root / "docs"
     contributing = root / "CONTRIBUTING.md"
     workflow = root / ".github/workflows/release.yml"
-    crate_readmes = sorted(root.glob("crates/*/README.md"))
+    package_readmes = sorted(root.glob("crates/*/README.md")) + sorted(root.glob("npm/*/README.md"))
     sources = [
         root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
-        *crate_readmes, *sorted(docs.glob("*.md")),
+        *package_readmes, *sorted(docs.glob("*.md")),
     ]
     broken = []
     for source in sources:
         for number, line in markdown_lines(source):
             if source == workflow:
                 line = line.replace("https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/", "../../")
+            elif source.parent.parent == root / "npm":
+                # npmjs.org needs absolute links. Check their local targets too.
+                line = line.replace("https://github.com/847850277/postman-gpui/blob/main/", "../../")
             for href in re.findall(r"\]\(([^)\s]+)\)", line):
                 url = urlsplit(href)
                 if url.scheme or url.netloc:
@@ -70,7 +73,7 @@ def broken_links(root: Path) -> list[str]:
                 target = (source.parent / unquote(url.path)).resolve() if url.path else source
                 if (
                     source.parent != docs
-                    and source not in crate_readmes
+                    and source not in package_readmes
                     and not target.is_relative_to(docs)
                     and contributing not in (source, target)
                 ):
@@ -89,12 +92,25 @@ def broken_links(root: Path) -> list[str]:
 
 
 class ReleaseDocumentationTests(unittest.TestCase):
+    def test_registry_example_matches_npm_identity(self) -> None:
+        runbook = (release.ROOT / "docs/releasing.md").read_text(encoding="utf-8")
+        section = runbook.split("## Update the Official MCP Registry", 1)[1]
+        server = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
+        package = json.loads(release.NPM_PACKAGE_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(server["name"], "io.github.847850277/postman-flow")
+        self.assertEqual(package["mcpName"], server["name"])
+        self.assertLessEqual(len(server["description"]), 100)
+        entry, = server["packages"]
+        self.assertEqual(entry["identifier"], package["name"])
+        self.assertEqual(entry["registryType"], "npm")
+        self.assertEqual(entry["transport"]["type"], "stdio")
+
     def test_documentation_links(self) -> None:
         broken = broken_links(release.ROOT)
         if broken:
             self.fail("\n".join(broken))
 
-    def test_documentation_links_in_crate_readmes(self) -> None:
+    def test_documentation_links_in_package_readmes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             for name, text in {
@@ -120,6 +136,7 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 "crates/a/examples/my flow.yaml": "",
                 "crates/b/README.md": "# Crate b\n",
                 "crates/b/src/lib.rs": "",
+                "npm/example/README.md": "[doc](https://github.com/847850277/postman-gpui/blob/main/missing.md)\n",
             }.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -131,6 +148,7 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 "crates/a/README.md:10: ../b/README.md#gone: missing heading",
                 "crates/a/README.md:11: OLD.MD#gone: missing heading",
                 "crates/a/README.md:11: old.markdown#gone: missing heading",
+                "npm/example/README.md:1: ../../missing.md: missing target",
             ])
 
 
@@ -146,6 +164,19 @@ class ReleaseConfigurationTests(unittest.TestCase):
         for tag in ("0.1.0", "v0.1.1", "v0.2.0", "v0.1.0;echo-bad"):
             with self.subTest(tag=tag), self.assertRaises(release.ReleaseError):
                 release.parse_release_tag(tag, "0.1.0")
+
+    def test_npm_package_must_match_workspace_even_for_prereleases(self) -> None:
+        version = release.load_manifest()["version"]
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory) / "package.json"
+            with mock.patch.object(release, "NPM_PACKAGE_PATH", package):
+                for contents in (None, "{", "{}", "[]", '{"version":"99.0.0"}',
+                                 json.dumps({"version": f"{version}-rc.1"})):
+                    with self.subTest(contents=contents):
+                        if contents is not None:
+                            package.write_text(contents, encoding="utf-8")
+                        with self.assertRaisesRegex(release.ReleaseError, r"package\.json"):
+                            release.verify_release(f"v{version}-rc.1")
 
     def test_each_platform_has_native_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -279,6 +310,24 @@ class ReleaseConfigurationTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
 class ReleasePublicationTests(unittest.TestCase):
+    def test_npm_publication_waits_for_assets_and_limits_credentials(self) -> None:
+        workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
+        job = re.split(r"\n  \S", workflow.split("  publish-npm:\n", 1)[1], maxsplit=1)[0]
+        self.assertIn("needs: [validate, publish]", job)
+        self.assertIn("secrets.NPM_TOKEN != ''", job)
+        self.assertIn("if: env.HAS_NPM_TOKEN != 'true'", job)
+        steps = job.split("      - name: ")[2:]
+        for step in steps:
+            self.assertIn("if: env.HAS_NPM_TOKEN == 'true'", step)
+        self.assertIn("ref: ${{ needs.validate.outputs.commit }}", job)
+        self.assertIn("node --test", steps[-2])
+        self.assertIn("npm pack --dry-run", steps[-2])
+        token = "NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}"
+        self.assertEqual(job.count(token), 1)
+        self.assertIn(token, steps[-1])
+        self.assertIn("prerelease == 'true' && 'next' || 'latest'", steps[-1])
+        self.assertIn('npm publish --access public --tag "$DIST_TAG"', steps[-1])
+
     def test_linux_aarch64_job_packages_only_the_native_cli(self) -> None:
         workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
         job, publish = workflow.split("  package-linux-aarch64:\n", 1)[1].split("  publish:\n", 1)
