@@ -133,7 +133,12 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
         assert!(output["properties"].is_object(), "{name}");
         assert_described(output, output);
         if name == "schema" {
-            let input = &tool["inputSchema"]["properties"];
+            let input_schema = &tool["inputSchema"];
+            if let Some(required) = input_schema["required"].as_array() {
+                assert!(!required.contains(&json!("schema_version")));
+                assert!(!required.contains(&json!("domains")));
+            }
+            let input = &input_schema["properties"];
             let version = &input["schema_version"]["anyOf"];
             assert_eq!(version[0]["type"], "integer");
             assert_eq!(version[0]["enum"], json!([1, 2]));
@@ -141,6 +146,10 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
             let domains = &input["domains"]["anyOf"];
             assert_eq!(domains[0]["type"], "array");
             assert_eq!(domains[0]["items"]["enum"], json!(["http", "sql"]));
+            assert!(
+                domains[0].get("minItems").is_none(),
+                "empty domains are valid"
+            );
             assert_eq!(domains[1]["type"], "null");
         }
     }

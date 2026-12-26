@@ -16,7 +16,7 @@ pub struct RunFlowOutput {
     pub flow_name: String,
     /// Observed step IDs and outcomes in execution order.
     pub steps: Vec<RunStep>,
-    /// Named flow outputs, with sensitive values replaced by [REDACTED].
+    /// Named flow outputs, with sensitive values replaced by `[REDACTED]`.
     /// Sensitive names are masked too, so multiple names can share one key.
     pub outputs: BTreeMap<String, Value>,
     /// Names of outputs whose values were redacted, with sensitive names masked.
