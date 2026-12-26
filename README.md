@@ -118,7 +118,7 @@ Replace `<DIR>` with the absolute path to your Flow directory. On Windows, use f
 
 </details>
 
-See [server options](crates/postman-flow-mcp/README.md#host-configuration) or the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/postman-gpui).
+See [server options](crates/postman-flow-mcp/README.md#host-configuration), the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/postman-gpui), or the [Awesome MCP Servers listing](https://mcpservers.org/servers/847850277/postman-gpui).
 Existing `postman-flow-mcp` configurations still work.
 
 ---

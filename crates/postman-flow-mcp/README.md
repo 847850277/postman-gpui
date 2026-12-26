@@ -73,7 +73,8 @@ The server sends its workflow, active domains, step limit and execution status i
 `resources/read` and `{"uri":"flow://protocol"}`. Each tool also describes its
 usage in `tools/list`.
 
-Browse the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/postman-gpui)
+Browse the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/postman-gpui),
+the [Awesome MCP Servers listing](https://mcpservers.org/servers/847850277/postman-gpui),
 or the [Official MCP Registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.847850277%2Fpostman-flow/versions/latest).
 
 ## Run the examples

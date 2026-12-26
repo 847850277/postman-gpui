@@ -117,7 +117,7 @@ Cursor 使用项目下的 `.cursor/mcp.json`。其他客户端可在 `mcpServers
 
 </details>
 
-更多选项请参考[服务参数](crates/postman-flow-mcp/README.md#host-configuration)。
+更多选项请参考[服务参数](crates/postman-flow-mcp/README.md#host-configuration)，也可查看 [Glama MCP 收录页](https://glama.ai/mcp/servers/847850277/postman-gpui) 或 [Awesome MCP Servers 收录页](https://mcpservers.org/zh-CN/servers/847850277/postman-gpui)。
 原有的独立 `postman-flow-mcp` 配置仍然可用。
 
 ---
