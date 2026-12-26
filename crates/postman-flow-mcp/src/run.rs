@@ -6,18 +6,30 @@ use std::time::Duration;
 use tokio::time::{timeout, Instant};
 
 #[derive(Debug, Serialize, JsonSchema)]
+/// Execution result and redacted outputs for a flow.
 pub struct RunFlowOutput {
+    /// Final execution outcome, such as succeeded, failed or timed_out.
     pub outcome: String,
+    /// Schema version of the executed flow.
     pub schema_version: u64,
+    /// Name of the flow, masked if sensitive.
     pub flow_name: String,
+    /// Observed step IDs and outcomes in execution order.
     pub steps: Vec<RunStep>,
+    /// Named flow outputs, with sensitive values replaced by `[REDACTED]`.
+    /// Sensitive names are masked too, so multiple names can share one key.
     pub outputs: BTreeMap<String, Value>,
+    /// Names of outputs whose values were redacted, with sensitive names masked.
     pub redacted_outputs: Vec<String>,
+    /// Diagnostics for execution failures or timeouts.
     pub diagnostics: Vec<FlowDiagnostic>,
 }
 #[derive(Debug, Serialize, JsonSchema)]
+/// Observed result of a single step.
 pub struct RunStep {
+    /// Step ID, masked if sensitive.
     pub id: String,
+    /// Observed step outcome, such as succeeded, failed or skipped.
     pub outcome: String,
 }
 

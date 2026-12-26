@@ -56,6 +56,47 @@ fn schemas_respect_the_host_scope() {
         assert!(schema(Some(1), Some(vec!["sql"])).is_err());
         assert!(schema(Some(3), None).is_err());
         assert!(schema(None, Some(vec!["unknown"])).is_err());
+        assert!(schema(Some(1), Some(vec![])).is_err());
+        assert!(schema(Some(1), Some(vec!["http", "sql"])).is_err());
+        assert!(schema(None, Some(vec!["none", "http"])).is_err());
+        assert_eq!(
+            schema(None, Some(vec!["none"])).unwrap().0.domains,
+            Vec::<String>::new()
+        );
+        assert!(serde_json::from_value::<SchemaArguments>(json!({"extra":true})).is_err());
+        let nullable: SchemaArguments =
+            serde_json::from_value(json!({"schema_version":null,"domains":null})).unwrap();
+        assert!(nullable.schema_version.is_none() && nullable.domains.is_none());
+        assert_eq!(
+            schema(Some(3), None).err().as_deref(),
+            Some("unsupported schema_version (expected 1 or 2)")
+        );
+        assert_eq!(
+            schema(None, Some(vec!["unknown"])).err().as_deref(),
+            Some("unknown domain (expected http, sql or none)")
+        );
+        assert_eq!(
+            schema(None, Some(vec!["none", "http"])).err().as_deref(),
+            Some("none must be the only domain")
+        );
+        assert_eq!(
+            schema(Some(1), Some(vec![])).err().as_deref(),
+            Some("schema_version 1 requires the HTTP domain alone")
+        );
+        for (name, enabled) in [("http", domains.http), ("sql", domains.sql)] {
+            if !enabled {
+                assert_eq!(
+                    schema(Some(2), Some(vec![name])).err().as_deref(),
+                    Some("requested domain is disabled on this server")
+                );
+            }
+        }
+        if domains == DomainSet::ALL {
+            assert_eq!(
+                schema(Some(1), Some(vec!["http", "sql"])).err().as_deref(),
+                Some("schema_version 1 requires the HTTP domain alone")
+            );
+        }
         assert_eq!(schema(Some(2), Some(vec!["sql"])).is_ok(), domains.sql);
         assert_eq!(schema(None, Some(vec!["http"])).is_ok(), domains.http);
         assert_eq!(
