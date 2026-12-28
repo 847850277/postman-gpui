@@ -8,12 +8,13 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
 [下载 macOS、Windows 与 Linux 版本](https://github.com/847850277/postman-gpui/releases) · [安装说明](docs/installation.md) · [MCP 快速接入](#接入-mcp-客户端) · [English](README.md)
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-zh-static.svg">
-  <img src="assets/readme/tour-zh.svg" alt="界面导览：首页、HTTP、Body、历史、搜索、环境、cURL、保存、Cookie、快捷键、分屏与 Flows">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/app-tour-poster.png">
+  <img src="assets/readme/app-tour.gif" alt="Postman GPUI 桌面导览，展示 HTTP 请求与响应、本地历史、搜索、主题切换，以及可视化 Flow 编辑器和逐步执行结果。">
 </picture>
 
-*导览使用示例数据。发布包可能尚未包含[最新源码](https://github.com/847850277/postman-gpui)中的功能。
-请以所用版本的发布说明和构建信息为准。另见[发布流程](docs/releasing.md)。*
+[高清 MP4（22 秒）](assets/readme/app-tour.mp4) · 调试 HTTP 请求，再用可视化编辑器编排并运行 Flow。
+
+*导览使用示例数据。发布版可能落后于[最新源码](https://github.com/847850277/postman-gpui)，详见[发布流程](docs/releasing.md)。*
 
 - **原生 GPUI 桌面端** — 交互式调试 HTTP 请求，操作流畅，无 Electron 运行时开销。
   在可视化编辑器中编排并运行 Flow，查看每一步的耗时和响应。
@@ -49,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 在 GitHub Actions 中可用 [setup-postman-g](docs/installation.md#github-actions) 一步安装。
 安装后运行 `postman-g --help` 验证。
 
-## 20 行串起 HTTP → SQL → HTTP
+## 24 行串起 HTTP → SQL → HTTP
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/e2e-demo-poster.png">
@@ -58,8 +59,9 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 
 [高清 MP4（25 秒）](assets/readme/e2e-demo.mp4) · 在 CI 中做后端 E2E 回归。串联 HTTP 请求，用 JSONPath 校验响应，再用参数化 SQL 验证 SQLite、MySQL 或 PostgreSQL 中的落库数据。
 
-从结账响应中提取 `order_id`，在 SQLite 中断言该订单恰好有一张发票，
-再用查到的发票号（`scalar`）通过 HTTP 获取发票详情。
+确认结账响应的状态为 `paid` 并提取 `order_id`。在 SQLite 中校验该订单恰好有一张发票，
+且 `status` 为 `issued`、`amount_cents` 为 `4900`。将发票号导出为 `invoice_no`，
+再通过 HTTP 回读发票，核对订单 ID 和发票状态。
 
 ```yaml
 schema_version: 2
@@ -68,20 +70,24 @@ flow:
   name: Verify checkout
   steps:
     - {id: checkout, kind: http, method: POST,
-       url: "https://shop.example/checkout",
-       checks: [{kind: status, equals: 201}],
+       url: "http://127.0.0.1:8080/checkout",
+       headers: [{name: Content-Type, value: application/json}],
+       body: {kind: json, value: {literal: {amount_cents: 4900}}},
+       checks: [{kind: status, equals: 201},
+                {kind: jsonpath, path: $.status, equals: {literal: paid}}],
        exports: [{name: order_id, path: $.order_id}]}
-    - id: invoice
-      kind: sql
-      datasource: db
-      dialect: sqlite
-      sql: SELECT number FROM invoices WHERE order_id = :id
-      params: {id: {step: checkout, output: order_id}}
-      assertions:
-        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+    - {id: invoice, kind: sql, datasource: db, dialect: sqlite,
+       sql: "SELECT number, status, amount_cents FROM invoices WHERE order_id = :id",
+       params: {id: {step: checkout, output: order_id}},
+       assertions: [{actual: {kind: row_count}, predicate: eq, expected: {literal: 1}},
+         {actual: {kind: cell, row: 0, column: status}, predicate: eq, expected: {literal: issued}},
+         {actual: {kind: cell, row: 0, column: amount_cents}, predicate: eq, expected: {literal: 4900}}],
+       exports: {invoice_no: {projection: {kind: cell, row: 0, column: number}}}}
     - {id: fetch, kind: http, method: GET,
-       url: {concat: ["https://shop.example/invoices/", {step: invoice, output: scalar}]},
-       checks: [{kind: status, equals: 200}]}
+       url: {concat: ["http://127.0.0.1:8080/invoices/", {step: invoice, output: invoice_no}]},
+       checks: [{kind: status, equals: 200},
+                {kind: jsonpath, path: $.order_id, equals: {step: checkout, output: order_id}},
+                {kind: jsonpath, path: $.status, equals: {literal: issued}}]}
 ```
 
 保存为 `checkout.flow.yaml`，用以下命令校验这三个步骤。校验期间不会发送请求或连接数据库。
