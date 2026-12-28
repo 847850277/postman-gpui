@@ -86,16 +86,14 @@ postman-g check checkout.flow.yaml
 
 ## Connect an MCP client
 
-The [prebuilt CLI](#install-the-cli) includes the stdio server.
-Check that `postman-g --help` lists `mcp` and your client can find `postman-g` on its `PATH`.
-For Codex or Claude Code, run the matching command from your Flow directory.
+With Node.js 18+, run the [verified `npx` launcher](npm/postman-flow-mcp/README.md) with no manual CLI install (it downloads, SHA-256 verifies and caches `postman-g` automatically):
 
 ```sh
-codex mcp add postman-flow -- postman-g mcp --root "$PWD"
+claude mcp add postman-flow -- npx -y postman-flow-mcp --root "$PWD"
 ```
 
 ```sh
-claude mcp add postman-flow -- postman-g mcp --root "$PWD"
+codex mcp add postman-flow -- npx -y postman-flow-mcp --root "$PWD"
 ```
 
 <details>
@@ -109,17 +107,19 @@ Replace `<DIR>` with the absolute path to your Flow directory. On Windows, use f
   "mcpServers": {
     "postman-flow": {
       "type": "stdio",
-      "command": "postman-g",
-      "args": ["mcp", "--root", "<DIR>"]
+      "command": "npx",
+      "args": ["-y", "postman-flow-mcp", "--root", "<DIR>"]
     }
   }
 }
 ```
 
+Already installed the [prebuilt CLI](#install-the-cli) or prefer not to use Node.js? Replace `npx -y postman-flow-mcp` with `postman-g mcp` (`"command": "postman-g"`, `"args": ["mcp", "--root", "<DIR>"]`).
+
 </details>
 
 See [server options](crates/postman-flow-mcp/README.md#host-configuration), the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/postman-gpui), or the [Awesome MCP Servers listing](https://mcpservers.org/servers/847850277/postman-gpui).
-Existing `postman-flow-mcp` configurations still work.
+Existing `postman-g mcp` and `postman-flow-mcp` configurations still work.
 
 ---
 
