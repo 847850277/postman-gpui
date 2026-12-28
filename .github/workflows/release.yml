@@ -547,17 +547,50 @@ jobs:
     needs: [validate, publish]
     if: github.repository == '847850277/postman-gpui'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       HAS_NPM_TOKEN: ${{ secrets.NPM_TOKEN != '' }}
       RELEASE_TAG: ${{ needs.validate.outputs.tag }}
       PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+      DIST_TAG: ${{ needs.validate.outputs.prerelease == 'true' && 'next' || 'latest' }}
     steps:
-      - name: Skip unconfigured npm publication
-        if: env.HAS_NPM_TOKEN != 'true'
-        run: echo "::notice::Skipping npm publication because NPM_TOKEN is not configured."
+      - name: Check the public npm registry
+        id: registry
+        shell: bash
+        run: |
+          metadata="$RUNNER_TEMP/postman-flow-mcp.json"
+          status=$(curl -q --silent --show-error --max-time 30 \
+            --output "$metadata" --write-out '%{http_code}' \
+            https://registry.npmjs.org/postman-flow-mcp)
+          case "$status" in
+            200)
+              published=$(jq -sr --arg version "${RELEASE_TAG#v}" '
+                if length == 1 and (.[0].versions | type) == "object"
+                then .[0].versions | has($version)
+                else error("Invalid npm registry metadata") end' "$metadata")
+              if [[ "$published" == true ]]; then
+                echo "::notice::postman-flow-mcp@${RELEASE_TAG#v} is already published. Skipping npm publication."
+                exit 0
+              fi
+              ;;
+            404)
+              if [[ "$HAS_NPM_TOKEN" != true ]]; then
+                echo "::notice::Skipping the first npm publication. Run npm publish --access public once in npm/postman-flow-mcp at $RELEASE_TAG," \
+                  "then configure the npm Trusted Publisher for 847850277 / postman-gpui / release.yml."
+                exit 0
+              fi
+              ;;
+            *)
+              echo "::error::Unexpected npm registry response (HTTP $status)."
+              exit 1
+              ;;
+          esac
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Checkout validated npm package
-        if: env.HAS_NPM_TOKEN == 'true'
+        if: steps.registry.outputs.publish == 'true'
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.commit }}
@@ -565,15 +598,14 @@ jobs:
           sparse-checkout: npm/postman-flow-mcp
 
       - name: Set up Node.js
-        if: env.HAS_NPM_TOKEN == 'true'
+        if: steps.registry.outputs.publish == 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org/
           package-manager-cache: false
 
       - name: Verify npm version and test the release package
-        if: env.HAS_NPM_TOKEN == 'true'
+        if: steps.registry.outputs.publish == 'true'
         working-directory: npm/postman-flow-mcp
         shell: bash
         run: |
@@ -586,13 +618,31 @@ jobs:
           node --test
           npm pack --dry-run
 
-      - name: Publish release package
-        if: env.HAS_NPM_TOKEN == 'true'
+      - name: Publish with npm Trusted Publishing (OIDC)
+        if: steps.registry.outputs.publish == 'true' && env.HAS_NPM_TOKEN != 'true'
+        working-directory: npm/postman-flow-mcp
+        shell: bash
+        run: |
+          npm_version=$(npm --version)
+          if [[ ! "$npm_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+             ! dpkg --compare-versions "$npm_version" ge 11.5.1; then
+            echo "::error::npm Trusted Publishing requires npm >= 11.5.1 (found $npm_version)."
+            exit 1
+          fi
+          npm publish --access public --provenance --tag "$DIST_TAG" --ignore-scripts
+
+      - name: Publish with the optional npm token
+        if: steps.registry.outputs.publish == 'true' && env.HAS_NPM_TOKEN == 'true'
         working-directory: npm/postman-flow-mcp
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          DIST_TAG: ${{ needs.validate.outputs.prerelease == 'true' && 'next' || 'latest' }}
-        run: npm publish --access public --tag "$DIST_TAG" --ignore-scripts
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npm-publish.npmrc
+        shell: bash
+        run: |
+          # npm prefers OIDC when both authentication methods are available.
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          npm publish --access public --tag "$DIST_TAG" --ignore-scripts
 
   homebrew:
     name: Update Homebrew tap
