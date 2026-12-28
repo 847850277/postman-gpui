@@ -21,10 +21,6 @@ All notable changes to Postman GPUI are documented in this file. The project fol
   latest stable CLI or pin a version in CI. Refs #369.
 - Install the [native Linux aarch64 CLI](docs/installation.md#download-prebuilt-binary)
   and its built-in MCP server without compiling from source. Refs #370.
-- Prepared the [`postman-flow-mcp` launcher](npm/postman-flow-mcp/) for npm publication.
-  It verifies and caches the matching CLI for `npx`. After the first manual publish,
-  the [release workflow](docs/releasing.md#npm-publication) supports npm Trusted
-  Publishing via OIDC. Refs #373.
 
 ### Changed
 

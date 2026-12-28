@@ -53,19 +53,16 @@ def broken_links(root: Path) -> list[str]:
     docs = root / "docs"
     contributing = root / "CONTRIBUTING.md"
     workflow = root / ".github/workflows/release.yml"
-    package_readmes = sorted(root.glob("crates/*/README.md")) + sorted(root.glob("npm/*/README.md"))
+    crate_readmes = sorted(root.glob("crates/*/README.md"))
     sources = [
         root / "README.md", root / "README-zh.md", contributing, root / "CHANGELOG.md", workflow,
-        *package_readmes, *sorted(docs.glob("*.md")),
+        *crate_readmes, *sorted(docs.glob("*.md")),
     ]
     broken = []
     for source in sources:
         for number, line in markdown_lines(source):
             if source == workflow:
                 line = line.replace("https://github.com/${GITHUB_REPOSITORY}/blob/${RELEASE_TAG}/", "../../")
-            elif source.parent.parent == root / "npm":
-                # npmjs.org needs absolute links. Check their local targets too.
-                line = line.replace("https://github.com/847850277/postman-gpui/blob/main/", "../../")
             for href in re.findall(r"\]\(([^)\s]+)\)", line):
                 url = urlsplit(href)
                 if url.scheme or url.netloc:
@@ -73,7 +70,7 @@ def broken_links(root: Path) -> list[str]:
                 target = (source.parent / unquote(url.path)).resolve() if url.path else source
                 if (
                     source.parent != docs
-                    and source not in package_readmes
+                    and source not in crate_readmes
                     and not target.is_relative_to(docs)
                     and contributing not in (source, target)
                 ):
@@ -92,35 +89,12 @@ def broken_links(root: Path) -> list[str]:
 
 
 class ReleaseDocumentationTests(unittest.TestCase):
-    def test_npm_publication_documentation_links(self) -> None:
-        path = release.ROOT / "docs/releasing.md"
-        runbook = path.read_text(encoding="utf-8")
-        for anchor in ("npm-publication", "publish-or-verify-the-npm-package"):
-            self.assertIn(anchor, heading_slugs(path))
-            self.assertIn(f"](#{anchor})", runbook)
-        self.assertIn("https://docs.npmjs.com/trusted-publishers/", runbook)
-        self.assertIn("npm publish --access public", runbook)
-        self.assertIn("`release.yml`", runbook)
-
-    def test_registry_example_matches_npm_identity(self) -> None:
-        runbook = (release.ROOT / "docs/releasing.md").read_text(encoding="utf-8")
-        section = runbook.split("## Update the Official MCP Registry", 1)[1]
-        server = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
-        package = json.loads(release.NPM_PACKAGE_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(server["name"], "io.github.847850277/postman-flow")
-        self.assertEqual(package["mcpName"], server["name"])
-        self.assertLessEqual(len(server["description"]), 100)
-        entry, = server["packages"]
-        self.assertEqual(entry["identifier"], package["name"])
-        self.assertEqual(entry["registryType"], "npm")
-        self.assertEqual(entry["transport"]["type"], "stdio")
-
     def test_documentation_links(self) -> None:
         broken = broken_links(release.ROOT)
         if broken:
             self.fail("\n".join(broken))
 
-    def test_documentation_links_in_package_readmes(self) -> None:
+    def test_documentation_links_in_crate_readmes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             for name, text in {
@@ -146,7 +120,6 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 "crates/a/examples/my flow.yaml": "",
                 "crates/b/README.md": "# Crate b\n",
                 "crates/b/src/lib.rs": "",
-                "npm/example/README.md": "[doc](https://github.com/847850277/postman-gpui/blob/main/missing.md)\n",
             }.items():
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -158,7 +131,6 @@ class ReleaseDocumentationTests(unittest.TestCase):
                 "crates/a/README.md:10: ../b/README.md#gone: missing heading",
                 "crates/a/README.md:11: OLD.MD#gone: missing heading",
                 "crates/a/README.md:11: old.markdown#gone: missing heading",
-                "npm/example/README.md:1: ../../missing.md: missing target",
             ])
 
 
@@ -174,19 +146,6 @@ class ReleaseConfigurationTests(unittest.TestCase):
         for tag in ("0.1.0", "v0.1.1", "v0.2.0", "v0.1.0;echo-bad"):
             with self.subTest(tag=tag), self.assertRaises(release.ReleaseError):
                 release.parse_release_tag(tag, "0.1.0")
-
-    def test_npm_package_must_match_workspace_even_for_prereleases(self) -> None:
-        version = release.load_manifest()["version"]
-        with tempfile.TemporaryDirectory() as directory:
-            package = Path(directory) / "package.json"
-            with mock.patch.object(release, "NPM_PACKAGE_PATH", package):
-                for contents in (None, "{", "{}", "[]", '{"version":"99.0.0"}',
-                                 json.dumps({"version": f"{version}-rc.1"})):
-                    with self.subTest(contents=contents):
-                        if contents is not None:
-                            package.write_text(contents, encoding="utf-8")
-                        with self.assertRaisesRegex(release.ReleaseError, r"package\.json"):
-                            release.verify_release(f"v{version}-rc.1")
 
     def test_each_platform_has_native_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -316,126 +275,6 @@ class ReleaseConfigurationTests(unittest.TestCase):
         )
         self.assertIn('deb=$(realpath "$deb")', workflow)
         self.assertIn('sudo apt-get install --yes "$deb"', workflow)
-
-
-@unittest.skipIf(os.name == "nt", "npm publication runs in bash on Linux")
-class NpmPublicationTests(unittest.TestCase):
-    workflow = (release.ROOT / ".github/workflows/release.yml").read_text()
-    job = re.split(r"\n  \S", workflow.split("  publish-npm:\n", 1)[1], maxsplit=1)[0]
-    steps = job.split("      - name: ")[1:]
-
-    def test_npm_publication_waits_for_assets_and_limits_credentials(self) -> None:
-        self.assertIn("needs: [validate, publish]", self.job)
-        self.assertIn("if: github.repository == '847850277/postman-gpui'", self.job)
-        self.assertIn("permissions:\n      contents: read\n      id-token: write", self.job)
-        self.assertIn("secrets.NPM_TOKEN != ''", self.job)
-        self.assertIn("prerelease == 'true' && 'next' || 'latest'", self.job)
-        registry, checkout, setup, verify, oidc, token = self.steps
-        self.assertIn("id: registry", registry)
-        for step in self.steps[1:]:
-            self.assertIn("if: steps.registry.outputs.publish == 'true'", step)
-        self.assertIn("ref: ${{ needs.validate.outputs.commit }}", checkout)
-        self.assertIn("persist-credentials: false", checkout)
-        self.assertIn("actions/setup-node@v7", setup)
-        self.assertIn("node-version: 24", setup)
-        self.assertIn("package-manager-cache: false", setup)
-        self.assertNotIn("registry-url:", setup)
-        self.assertIn("node --test", verify)
-        self.assertIn("npm pack --dry-run", verify)
-        self.assertIn("&& env.HAS_NPM_TOKEN != 'true'", oidc)
-        self.assertIn("&& env.HAS_NPM_TOKEN == 'true'", token)
-        self.assertNotIn("NODE_AUTH_TOKEN", self.job.removesuffix(token))
-        self.assertIn("NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}", token)
-
-    def run_step(self, step, command, stub, **env):
-        """Run the workflow Bash with a local stand-in for curl or npm."""
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            tool = root / command
-            tool.write_text("#!/bin/bash\nset -eu\n" + textwrap.dedent(stub))
-            tool.chmod(0o755)
-            output = root / "output"
-            output.touch()
-            result = subprocess.run(
-                ["bash", "-eo", "pipefail", "-c", script], cwd=root, capture_output=True, text=True,
-                env=dict(PATH=directory + os.pathsep + os.environ["PATH"], RUNNER_TEMP=directory,
-                         GITHUB_OUTPUT=str(output), **env),
-            )
-            return result, output.read_text()
-
-    def check_registry(self, status, body="", *, token=False, tag="v1.2.3", curl_exit=0):
-        return self.run_step(self.steps[0], "curl", """\
-            [[ "$1" == -q && "${!#}" == https://registry.npmjs.org/postman-flow-mcp ]]
-            while [[ "$1" != --output ]]; do shift; done
-            printf '%s' "$BODY" > "$2"
-            printf '%s' "$STATUS"
-            exit "$CURL_EXIT"
-        """, RELEASE_TAG=tag, HAS_NPM_TOKEN=str(token).lower(), STATUS=str(status),
-            BODY=body, CURL_EXIT=str(curl_exit))
-
-    def test_npm_bootstrap_and_exact_version_skips(self) -> None:
-        first, output = self.check_registry(404)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertEqual(output, "")
-        for text in ("::notice::", "npm publish --access public", "Trusted Publisher",
-                     "847850277", "postman-gpui", "release.yml"):
-            self.assertIn(text, first.stdout)
-
-        metadata = '{"versions":{"1.2.3":{}}}'
-        for token in (False, True):
-            existing, output = self.check_registry(200, metadata, token=token)
-            self.assertEqual(existing.returncode, 0, existing.stderr)
-            self.assertIn("::notice::", existing.stdout)
-            self.assertIn("1.2.3", existing.stdout)
-            self.assertEqual(output, "")
-            candidate, output = self.check_registry(200, metadata, token=token, tag="v1.2.3-rc.1")
-            self.assertEqual(candidate.returncode, 0, candidate.stderr)
-            self.assertEqual(output, "publish=true\n")
-
-        bootstrap, output = self.check_registry(404, token=True)
-        self.assertEqual(bootstrap.returncode, 0, bootstrap.stderr)
-        self.assertEqual(output, "publish=true\n")
-
-    def test_registry_outages_and_invalid_metadata_stop_publication(self) -> None:
-        for status, body, code in (
-            (301, "", 0), (401, "", 0), (429, "", 0), (503, "", 0), (404, "", 28),
-            (200, "{", 0), (200, "{}", 0), (200, '{"versions":[]}', 0),
-        ):
-            with self.subTest(status=status, body=body, code=code):
-                result, output = self.check_registry(status, body, curl_exit=code)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(output, "")
-
-    @unittest.skipUnless(shutil.which("dpkg"), "OIDC version check runs on Ubuntu")
-    def test_oidc_verifies_npm_and_publishes_with_provenance(self) -> None:
-        for version in ("11.5.0", "11.5.1", "11.10.0", "12.0.0"):
-            with self.subTest(version=version):
-                result, _ = self.run_step(self.steps[-2], "npm", """\
-                    if [[ "$1" == --version ]]; then echo "$VERSION"; exit 0; fi
-                    echo "$*"
-                """, VERSION=version, DIST_TAG="next")
-                if version == "11.5.0":
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("11.5.1", result.stdout)
-                    self.assertNotIn("publish --access", result.stdout)
-                else:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(),
-                                     "publish --access public --provenance --tag next --ignore-scripts")
-
-    def test_token_fallback_scopes_auth_to_npmjs(self) -> None:
-        result, _ = self.run_step(self.steps[-1], "npm", """\
-            [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL-}" && -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN-}" ]]
-            cat "$NPM_CONFIG_USERCONFIG"
-            echo "$*"
-        """, NODE_AUTH_TOKEN="test-only", NPM_CONFIG_USERCONFIG="publish.npmrc", DIST_TAG="latest",
-            ACTIONS_ID_TOKEN_REQUEST_URL="unused", ACTIONS_ID_TOKEN_REQUEST_TOKEN="unused")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [
-            "//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}",
-            "publish --access public --tag latest --ignore-scripts",
-        ])
 
 
 @unittest.skipIf(os.name == "nt", "release publication runs in bash on Linux")
