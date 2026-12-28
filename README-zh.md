@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
   <img src="assets/readme/e2e-demo.gif" alt="Codex 通过 postman-g mcp 校验结账 Flow，依次检查 POST 响应、SQLite 发票记录和 GET 回读结果。落库金额差一分就会让 CI 失败。">
 </picture>
 
-[高清 MP4（25 秒）](assets/readme/e2e-demo.mp4) · 在 CI 中做后端 E2E 回归。串联 HTTP 请求，用 JSONPath 校验响应，再用参数化 SQL 验证 SQLite、MySQL 或 PostgreSQL 中的落库数据。
+[高清 MP4（23 秒）](assets/readme/e2e-demo.mp4) · 在 CI 中做后端 E2E 回归。串联 HTTP 请求，用 JSONPath 校验响应，再用参数化 SQL 验证 SQLite、MySQL 或 PostgreSQL 中的落库数据。
 
 确认结账响应的状态为 `paid` 并提取 `order_id`。在 SQLite 中校验该订单恰好有一张发票，
 且 `status` 为 `issued`、`amount_cents` 为 `4900`。将发票号导出为 `invoice_no`，

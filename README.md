@@ -56,7 +56,7 @@ Run `postman-g --help` to check the installation.
   <img src="assets/readme/e2e-demo.gif" alt="Codex validates a checkout Flow via postman-g mcp. The test checks the POST response, the SQLite invoice row and the GET response. A one-cent error fails CI.">
 </picture>
 
-[HD MP4 (25s)](assets/readme/e2e-demo.mp4) · Run backend E2E tests in CI. Chain HTTP requests, check responses with JSONPath and verify stored rows with parameterized SQL on SQLite, MySQL or PostgreSQL.
+[HD MP4 (23s)](assets/readme/e2e-demo.mp4) · Run backend E2E tests in CI. Chain HTTP requests, check responses with JSONPath and verify stored rows with parameterized SQL on SQLite, MySQL or PostgreSQL.
 
 Check that checkout returns `paid` and extract `order_id`. In SQLite, verify that the order has
 exactly one invoice with `status: issued` and `amount_cents: 4900`. Export its number as `invoice_no`,
