@@ -85,14 +85,16 @@ postman-g check checkout.flow.yaml
 
 ## 接入 MCP 客户端
 
-如果本机有 Node.js 18+，可直接用 [`npx` 启动器](npm/postman-flow-mcp/README.md) 零安装启动（首次自动下载、SHA-256 校验并缓存原生 `postman-g` 二进制）。进入 Flow 所在目录后执行：
+[预编译的 CLI](#安装-cli) 已包含 stdio 服务。
+运行 `postman-g --help`，确认命令列表包含 `mcp`，并确保客户端能在 `PATH` 中找到 `postman-g`。
+使用 Codex 或 Claude Code 时，进入 Flow 所在目录，执行对应的命令。
 
 ```sh
-claude mcp add postman-flow -- npx -y postman-flow-mcp --root "$PWD"
+codex mcp add postman-flow -- postman-g mcp --root "$PWD"
 ```
 
 ```sh
-codex mcp add postman-flow -- npx -y postman-flow-mcp --root "$PWD"
+claude mcp add postman-flow -- postman-g mcp --root "$PWD"
 ```
 
 <details>
@@ -106,19 +108,17 @@ Cursor 使用项目下的 `.cursor/mcp.json`。其他客户端可在 `mcpServers
   "mcpServers": {
     "postman-flow": {
       "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "postman-flow-mcp", "--root", "<DIR>"]
+      "command": "postman-g",
+      "args": ["mcp", "--root", "<DIR>"]
     }
   }
 }
 ```
 
-如果已安装[预编译的 CLI](#安装-cli) 或不希望依赖 Node.js，将 `npx -y postman-flow-mcp` 替换为 `postman-g mcp`（`"command": "postman-g"`，`"args": ["mcp", "--root", "<DIR>"]`）即可。
-
 </details>
 
 更多选项请参考[服务参数](crates/postman-flow-mcp/README.md#host-configuration)，也可查看 [Glama MCP 收录页](https://glama.ai/mcp/servers/847850277/postman-gpui) 或 [Awesome MCP Servers 收录页](https://mcpservers.org/zh-CN/servers/847850277/postman-gpui)。
-原有的 `postman-g mcp` 和独立 `postman-flow-mcp` 配置仍然可用。
+原有的独立 `postman-flow-mcp` 配置仍然可用。
 
 ---
 
