@@ -66,23 +66,29 @@ For a manual update, download the stable release's `SHA256SUMS` and render the f
 from the project root. Review the result before replacing `Formula/postman-g.rb` in the tap.
 
 ```bash
-python3 scripts/render_homebrew.py --tag v0.1.7 --checksums SHA256SUMS > postman-g.rb
+python3 scripts/render_homebrew.py --tag v0.1.8 --checksums SHA256SUMS > postman-g.rb
 ruby -c postman-g.rb
 ```
 
 ### npm publication
 
-To enable automatic publication in `847850277/postman-gpui`, set the Actions secret
-`NPM_TOKEN` to a [granular npm token](https://docs.npmjs.com/using-private-packages-in-a-ci-cd-workflow/)
-with write access to `postman-flow-mcp` and permission to bypass 2FA for unattended
-publishing. Limit its scope and rotate it before expiry. For a first publication,
-use the manual procedure below if the token cannot create the package.
+Use [npm Trusted Publishing (OIDC)](https://docs.npmjs.com/trusted-publishers/)
+for `postman-flow-mcp`. Leave `NPM_TOKEN` unset. After the
+[one-time setup](#publish-or-verify-the-npm-package), GitHub Actions exchanges its
+workflow identity for short-lived credentials and publishes with signed provenance.
+There is no npm secret to store or rotate. The job uses Node.js 24 and npm 11.5.1 or newer.
 
-Without the secret, `publish-npm` logs a skip notice. With it, the job waits for the
-public GitHub Release, tests the validated commit and checks the exact npm version
-against the tag. Stable releases use `latest`. For prereleases the job adds the tag
-suffix in its disposable checkout and publishes to `next`. This makes the launcher
-download assets from the matching prerelease. Only `npm publish` receives the token.
+After the GitHub Release is public, `publish-npm` checks the public npm registry.
+It skips an already published version. On HTTP 404 with no token, it logs a notice
+and exits successfully so the maintainer can publish the first version manually.
+Unexpected responses, network failures and invalid metadata fail the job.
+Stable releases use `latest`. Prereleases use `next`
+and get the full tag suffix in the disposable checkout so the launcher downloads
+the matching CLI.
+
+As an optional fallback, set `NPM_TOKEN` to a [granular publish token](https://docs.npmjs.com/using-private-packages-in-a-ci-cd-workflow/)
+with write access and permission to bypass 2FA. Only the fallback publish step
+receives it. Remove the secret to resume OIDC.
 
 ## Publish a release
 
@@ -91,7 +97,7 @@ download assets from the matching prerelease. Only `npm publish` receives the to
    to the changelog. Run `cargo update --offline --workspace` and review `Cargo.lock` for
    unrelated changes. Review [current limitations](guide.md#current-limitations) and
    [editor regression checks](editor-state.md#regression-checks).
-2. From the repository root, use Python 3.11+ and the pinned Rust 1.100.0 toolchain. Derive the
+2. From the repository root, use Python 3.11+, Node.js 24 and the pinned Rust 1.100.0 toolchain. Derive the
    tag from Cargo metadata. For a prerelease, append the chosen suffix before verification.
 
    ```bash
@@ -125,27 +131,39 @@ download assets from the matching prerelease. Only `npm publish` receives the to
 
 ## Publish or verify the npm package
 
-For a manual first publish or an npm-only retry, confirm that all four CLI archives
-and `SHA256SUMS` are public under `$release_tag` and that the npm version is unused.
-Use a fresh checkout of that tag with Node.js 18+ and an authenticated npm account.
-Run the following from the repository root with `release_tag` set as above.
+1. **Publish the first version manually.** Once all four CLI archives and
+   `SHA256SUMS` are public on the `v0.1.8` GitHub Release, confirm the package name
+   is still available. From the root of a clean checkout of that tag, run
 
-```bash
-(
-  set -eu
-  cd npm/postman-flow-mcp
-  test "v$(node -p 'require("./package.json").version')" = "${release_tag%%-*}"
-  dist_tag=latest
-  if [[ "$release_tag" == *-* ]]; then
-    npm version "${release_tag#v}" --no-git-tag-version --ignore-scripts
-    dist_tag=next
-  fi
-  test "v$(node -p 'require("./package.json").version')" = "$release_tag"
-  node --test
-  npm pack --dry-run
-  npm publish --access public --tag "$dist_tag" --ignore-scripts
-)
-```
+   ```bash
+   release_tag=v0.1.8
+   (
+     set -eu
+     cd npm/postman-flow-mcp
+     test "v$(node -p 'require("./package.json").version')" = "$release_tag"
+     node --test
+     npm pack --dry-run
+     npm login
+     npm publish --access public --ignore-scripts
+   )
+   ```
+
+2. **Configure the Trusted Publisher.** On npmjs.com, open the `postman-flow-mcp`
+   package settings, select Trusted Publishing and add GitHub Actions. Allow direct
+   `npm publish` and save these settings.
+
+   | Field | Value |
+   | --- | --- |
+   | Organization or user (owner) | `847850277` |
+   | Repository | `postman-gpui` |
+   | Workflow filename | `release.yml` |
+   | Environment | Leave blank |
+
+3. **Verify subsequent releases.** Starting with `v0.1.9`, the
+   [Release workflow](../.github/workflows/release.yml) publishes automatically
+   via [OIDC](#npm-publication). Check the provenance on npmjs.com. To retry a
+   failed npm publication after fixing the publisher settings, re-run only the
+   failed `publish-npm` job. The GitHub assets are already public.
 
 After publication, check `npm view "postman-flow-mcp@${release_tag#v}" version mcpName`
 and `npm view postman-flow-mcp dist-tags`. Smoke-test the published version with
@@ -185,7 +203,9 @@ Verify the version, description and npm package in the [live listing](https://re
 
 ## Retry a failed publication
 
-For a transient failure, use **Re-run all jobs** or dispatch **Release** with the same tag.
+For a transient failure before the GitHub Release is public, use **Re-run all jobs**
+or dispatch **Release** with the same tag. For an [npm-only retry](#publish-or-verify-the-npm-package),
+re-run just `publish-npm`.
 Runs for a tag are serialized. Attempt-specific artifact names prevent mixing packages.
 
 | Existing release | Behavior |
