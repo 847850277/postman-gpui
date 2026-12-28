@@ -106,7 +106,7 @@ class ReleaseError(RuntimeError):
 
 
 @lru_cache(maxsize=1)
-def load_manifest() -> dict[str, Any]:
+def load_workspace_metadata(manifest_path: Path) -> dict[str, Any]:
     """Read package metadata through Cargo so Python 3.9 remains supported."""
 
     result = subprocess.run(
@@ -117,13 +117,17 @@ def load_manifest() -> dict[str, Any]:
             "--format-version",
             "1",
             "--manifest-path",
-            str(MANIFEST_PATH),
+            str(manifest_path),
         ],
         check=True,
         capture_output=True,
         text=True,
     )
-    metadata = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def load_manifest() -> dict[str, Any]:
+    metadata = load_workspace_metadata(MANIFEST_PATH)
     manifest = str(MANIFEST_PATH.resolve())
     for package in metadata.get("packages", []):
         if str(Path(package["manifest_path"]).resolve()) == manifest:
@@ -595,6 +599,40 @@ def parse_release_tag(tag: str, manifest_version: str) -> tuple[bool, str]:
     return bool(match.group("prerelease")), match.group("base")
 
 
+def verify_fuzz_lockfile(manifest_version: str) -> None:
+    """Check the separate lockfile for the excluded fuzz workspace."""
+
+    fuzz_dir = MANIFEST_PATH.parent / "fuzz"
+    if not (fuzz_dir / "Cargo.lock").is_file():
+        raise ReleaseError("fuzz/Cargo.lock is missing")
+
+    # Cargo checks the entire lockfile even when downloads are limited to the host.
+    try:
+        result = subprocess.run(
+            [
+                "cargo", "metadata", "--locked", "--format-version", "1",
+                "--manifest-path", str(fuzz_dir / "Cargo.toml"),
+                "--filter-platform", rust_host_target(),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except subprocess.CalledProcessError as error:
+        raise ReleaseError(
+            f"cannot verify fuzz/Cargo.lock for version {manifest_version}: {error.stderr.strip()}"
+        ) from error
+
+    # Match package IDs so the fuzz harness and unrelated dependencies keep their own versions.
+    members = set(load_workspace_metadata(MANIFEST_PATH)["workspace_members"])
+    for package in json.loads(result.stdout)["packages"]:
+        if package["id"] in members and package["version"] != manifest_version:
+            raise ReleaseError(
+                f"fuzz/Cargo.lock lists {package['name']} at {package['version']}, "
+                f"expected Cargo.toml version {manifest_version}"
+            )
+
+
 def verify_release_platform_features() -> None:
     """Check production platform features, including those enabled through Kit."""
 
@@ -627,6 +665,7 @@ def verify_release(tag: str) -> dict[str, str]:
     manifest_version = str(package["version"])
     prerelease, version = parse_release_tag(tag, manifest_version)
 
+    verify_fuzz_lockfile(manifest_version)
     verify_release_platform_features()
 
     required_files = [

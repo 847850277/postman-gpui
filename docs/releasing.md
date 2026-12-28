@@ -10,9 +10,10 @@ To check documentation links and anchors independently, run
 - `[workspace.package].version` in `Cargo.toml` determines the base version. Use
   `vMAJOR.MINOR.PATCH` for a final release or append `-PRERELEASE` for a prerelease.
   Signing status is independent of release kind.
-- Validation checks the tag, [changelog](../CHANGELOG.md), release files, embedded fonts
-  and production GPUI platform features. For each checked target, `gpui_platform` must enable
-  `font-kit`, `wayland` and `x11` through normal or build dependencies. Dev features cannot satisfy this.
+- Validation checks the tag, [changelog](../CHANGELOG.md), both Cargo lockfiles, release files,
+  embedded fonts and production GPUI platform features. For each checked target, `gpui_platform`
+  must enable `font-kit`, `wayland` and `x11` through normal or build dependencies. Dev features
+  cannot satisfy this.
 - All jobs package the commit resolved from the tag. Publication waits for desktop and CLI
   packages on macOS universal, Windows x86_64 and Linux x86_64, plus the Linux aarch64 CLI.
   Use artifacts from a single workflow attempt.
@@ -71,9 +72,17 @@ ruby -c postman-g.rb
 
 ## Publish a release
 
-1. Choose an unused version, update `Cargo.toml` and add a dated `## [VERSION]` section
-   to the changelog. Run `cargo update --offline --workspace` and review `Cargo.lock` for
-   unrelated changes. Review [current limitations](guide.md#current-limitations) and
+1. Choose an unused version, update `[workspace.package].version` in `Cargo.toml` and add
+   a dated `## [VERSION]` section to the changelog. The root workspace excludes `fuzz`,
+   so update both lockfiles from the repository root.
+
+   ```bash
+   cargo update --offline --workspace
+   cargo update --offline --manifest-path fuzz/Cargo.toml --workspace
+   ```
+
+   Check `Cargo.lock` and `fuzz/Cargo.lock` for unrelated changes before committing.
+   Review [current limitations](guide.md#current-limitations) and
    [editor regression checks](editor-state.md#regression-checks).
 2. From the repository root, use Python 3.11+ and the pinned Rust 1.100.0 toolchain. Derive the
    tag from Cargo metadata. For a prerelease, append the chosen suffix before verification.

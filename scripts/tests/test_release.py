@@ -147,6 +147,54 @@ class ReleaseConfigurationTests(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(release.ReleaseError):
                 release.parse_release_tag(tag, "0.1.0")
 
+    def test_fuzz_lockfile_must_track_the_workspace_version(self) -> None:
+        tag = "v1.2.3-rc.1"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest = root / "Cargo.toml"
+            fuzz = root / "fuzz"
+            fuzz_manifest = fuzz / "Cargo.toml"
+            for directory in (root, fuzz):
+                (directory / "src").mkdir(parents=True)
+                (directory / "src/lib.rs").write_text("")
+            manifest.write_text(textwrap.dedent('''\
+                [workspace]
+                exclude = ["fuzz"]
+                [workspace.package]
+                version = "1.2.3"
+                [package]
+                name = "local-crate"
+                version.workspace = true
+                edition = "2021"
+                '''))
+            fuzz_manifest.write_text(textwrap.dedent('''\
+                [workspace]
+                [package]
+                name = "fuzz"
+                version = "0.0.0"
+                edition = "2021"
+                [dependencies]
+                local-crate = { path = ".." }
+                '''))
+            with mock.patch.object(release, "MANIFEST_PATH", manifest):
+                with self.assertRaisesRegex(release.ReleaseError, r"fuzz/Cargo\.lock"):
+                    release.verify_release(tag)
+
+                subprocess.run(
+                    ["cargo", "generate-lockfile", "--offline", "--manifest-path", str(fuzz_manifest)],
+                    check=True, capture_output=True, text=True,
+                )
+                release.verify_fuzz_lockfile("1.2.3")
+                with self.assertRaisesRegex(release.ReleaseError, r"fuzz/Cargo\.lock.*local-crate"):
+                    release.verify_fuzz_lockfile("1.2.4")
+
+                lockfile = fuzz / "Cargo.lock"
+                stale = lockfile.read_text().replace('version = "1.2.3"', 'version = "1.2.2"')
+                lockfile.write_text(stale)
+                with self.assertRaisesRegex(release.ReleaseError, r"fuzz/Cargo\.lock"):
+                    release.verify_release(tag)
+                self.assertEqual(lockfile.read_text(), stale)
+
     def test_each_platform_has_native_configuration(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
