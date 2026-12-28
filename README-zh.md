@@ -8,13 +8,11 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
 [下载 macOS、Windows 与 Linux 版本](https://github.com/847850277/postman-gpui/releases) · [安装说明](docs/installation.md) · [MCP 快速接入](#接入-mcp-客户端) · [English](README.md)
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/app-tour-poster.png">
-  <img src="assets/readme/app-tour.gif" alt="Postman GPUI 桌面导览，展示 HTTP 请求与响应、本地历史、搜索、主题切换，以及可视化 Flow 编辑器和逐步执行结果。">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-zh-poster.png">
+  <img src="assets/readme/tour-zh.gif" alt="界面导览：首页、HTTP、Body、历史、搜索、环境、cURL、保存、Cookie、快捷键、分屏与 Flows">
 </picture>
 
-[高清 MP4（22 秒）](assets/readme/app-tour.mp4) · 调试 HTTP 请求，再用可视化编辑器编排并运行 Flow。
-
-*导览使用示例数据。发布版可能落后于[最新源码](https://github.com/847850277/postman-gpui)，详见[发布流程](docs/releasing.md)。*
+[高清 MP4](assets/readme/tour-zh.mp4) · *导览使用示例数据。发布包可能尚未包含[最新源码](https://github.com/847850277/postman-gpui)中的功能。请以所用版本的发布说明和构建信息为准。另见[发布流程](docs/releasing.md)。*
 
 - **原生 GPUI 桌面端** — 交互式调试 HTTP 请求，操作流畅，无 Electron 运行时开销。
   在可视化编辑器中编排并运行 Flow，查看每一步的耗时和响应。

@@ -8,13 +8,11 @@ with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) 
 [Download for macOS, Windows & Linux](https://github.com/847850277/postman-gpui/releases) · [Installation](docs/installation.md) · [MCP Quick Start](#connect-an-mcp-client) · [中文](README-zh.md)
 
 <picture>
-  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/app-tour-poster.png">
-  <img src="assets/readme/app-tour.gif" alt="Postman GPUI desktop tour of HTTP requests and responses, local history, search, themes and the visual Flow editor with per-step results.">
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/tour-en-poster.png">
+  <img src="assets/readme/tour-en.gif" alt="Interface tour: Home, HTTP, Body, History, Search, Environments, cURL, Save, Cookies, Shortcuts, layouts and Flows">
 </picture>
 
-[HD MP4 (22s)](assets/readme/app-tour.mp4) · Debug HTTP requests, then build and run a Flow in the visual editor.
-
-*The tour uses sample data. Published builds may lag behind [the source](https://github.com/847850277/postman-gpui). See the [release runbook](docs/releasing.md).*
+[HD MP4](assets/readme/tour-en.mp4) · *The tour uses sample data. Published builds may lag behind [the source](https://github.com/847850277/postman-gpui). Check your version’s release notes and build metadata. See the [release runbook](docs/releasing.md).*
 
 - **Native GPUI desktop** — Get fast, interactive HTTP debugging without Electron overhead.
   Build and run Flows in the visual editor, then inspect each step’s timing and response.
