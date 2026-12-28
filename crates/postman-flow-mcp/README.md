@@ -25,41 +25,42 @@ Starting the server and validating flows never send requests.
 
 ## Connect an MCP client
 
-Install `postman-g` on macOS or Linux with the command below. On Windows,
-[download the CLI ZIP](../../docs/installation.md#download-prebuilt-binary).
-The prebuilt CLI includes the server.
+With Node.js 18+, the fastest way to connect is the [verified `npx` launcher](../../npm/postman-flow-mcp/README.md),
+which downloads, SHA-256 verifies and caches the matching `postman-g` binary automatically:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
-```
-
-Check that `postman-g --help` lists `mcp` and the client can find `postman-g` on its
-`PATH`. Choose one command and replace `<DIR>` with the absolute path to your Flow
-directory, keeping the quotes. From that directory, you can also use `"$PWD"`.
-
-```sh
-codex mcp add postman-flow -- postman-g mcp --root "<DIR>"
+claude mcp add postman-flow -- npx -y postman-flow-mcp --root "<DIR>"
 ```
 
 ```sh
-claude mcp add postman-flow -- postman-g mcp --root "<DIR>"
+codex mcp add postman-flow -- npx -y postman-flow-mcp --root "<DIR>"
 ```
 
 For Cursor, use `.cursor/mcp.json` in your project. For other clients, add `postman-flow`
-under `mcpServers`. Replace `<DIR>` with the absolute path. In JSON, `$PWD` stays literal.
-On Windows, use forward slashes, e.g. `C:/work/flows`.
+under `mcpServers`. Replace `<DIR>` with the absolute path to your Flow directory. In JSON,
+`$PWD` stays literal. On Windows, use forward slashes, e.g. `C:/work/flows`.
 
 ```json
 {
   "mcpServers": {
     "postman-flow": {
       "type": "stdio",
-      "command": "postman-g",
-      "args": ["mcp", "--root", "<DIR>"]
+      "command": "npx",
+      "args": ["-y", "postman-flow-mcp", "--root", "<DIR>"]
     }
   }
 }
 ```
+
+To run without Node.js, install `postman-g` on macOS or Linux with the command below (or on
+Windows, [install via PowerShell](../../docs/installation.md#windows-powershell) or [download the CLI ZIP](../../docs/installation.md#download-prebuilt-binary)) and
+use `postman-g mcp --root "<DIR>"` instead of `npx -y postman-flow-mcp --root "<DIR>"`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh | bash
+```
+
+Check that `postman-g --help` lists `mcp` and the client can find `postman-g` on its `PATH`.
 
 Existing clients can keep using the standalone `postman-flow-mcp` binary. Both entry
 points accept the same flags. Append any extra flags after `--root "<DIR>"` or to the
