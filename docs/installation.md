@@ -106,7 +106,7 @@ To pin a release or prerelease and choose a destination, set the variables in th
 PowerShell session before running the installer. Relative paths and spaces are supported.
 
 ```powershell
-$env:POSTMAN_VERSION = 'v0.1.7'
+$env:POSTMAN_VERSION = 'v0.1.8'
 $env:POSTMAN_INSTALL_DIR = "$HOME\CLI tools\bin"
 irm https://raw.githubusercontent.com/847850277/postman-gpui/main/install.ps1 | iex
 ```
@@ -126,7 +126,7 @@ or export them before running the pipeline.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install.sh \
-  | POSTMAN_VERSION=v0.1.7 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
+  | POSTMAN_VERSION=v0.1.8 POSTMAN_INSTALL_DIR="$HOME/CLI tools/bin" bash
 ```
 
 - `POSTMAN_VERSION` accepts `vX.Y.Z` or `vX.Y.Z-prerelease`. By default the script resolves
@@ -154,7 +154,7 @@ Add these two steps to a job on Linux x86_64, macOS (Apple silicon or Intel) or 
 
 [setup-postman-g](https://github.com/847850277/setup-postman-g) verifies the latest stable
 CLI archive against the release's `SHA256SUMS` and adds `postman-g` to `PATH`.
-To pin the CLI version, add `with: { version: v0.1.7 }` to the `uses` step.
+To pin the CLI version, add `with: { version: v0.1.8 }` to the `uses` step.
 
 ### Install with Cargo
 
@@ -162,7 +162,7 @@ Choose a release tag or install from a local checkout. Direct Cargo commands use
 installation root and ignore the installer variables above.
 
 ```bash
-cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.7 \
+cargo install --git https://github.com/847850277/postman-gpui --tag v0.1.8 \
   postman-cli --bin postman-g --locked
 
 cargo install --path crates/postman-cli --bin postman-g --locked

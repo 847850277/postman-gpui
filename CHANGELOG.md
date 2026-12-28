@@ -5,6 +5,45 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-28
+
+### Added
+
+- Use PostgreSQL datasources in `sql-flow`, the CLI and the MCP server. The
+  [account verification example](crates/postman-cli/README.md#postgresql-account-verification)
+  binds the ID returned by an HTTP request to a SQL query and checks the saved row. Refs #365.
+- Apply `map` and `filter` to [JSON objects](crates/postman-flow/examples/multi_domain/object_transform.flow.yaml)
+  in Flow v2. Both visit `{key, value}` pairs in key order and return arrays. Refs #367.
+- The [PowerShell installer](docs/installation.md#windows-powershell) verifies the CLI
+  archive against `SHA256SUMS` on x86_64 Windows. A [Homebrew tap](docs/installation.md#homebrew)
+  provides `postman-g` on macOS and x86_64 Linux. Refs #368.
+- Follow the [GitHub Actions guide](docs/installation.md#github-actions) to install the
+  latest stable CLI or pin a version in CI. Refs #369.
+- Install the [native Linux aarch64 CLI](docs/installation.md#download-prebuilt-binary)
+  and its built-in MCP server without compiling from source. Refs #370.
+- Prepared the [`postman-flow-mcp` launcher](npm/postman-flow-mcp/) for npm publication.
+  It verifies and caches the matching CLI for `npx`. After the first manual publish,
+  the [release workflow](docs/releasing.md#npm-publication) supports npm Trusted
+  Publishing via OIDC. Refs #373.
+
+### Changed
+
+- MCP clients can see that `schema` and `check` are read-only and that `run` may send
+  HTTP requests or write to databases. Tool schemas now describe supported versions,
+  domains and result fields. Refs #372.
+- The [MCP guide](crates/postman-flow-mcp/README.md#connect-an-mcp-client) links to
+  the Official MCP Registry, Glama and Awesome MCP Servers listings.
+
+### Fixed
+
+- Mask datasource credentials in HTTP previews, CLI reports and logs. Reports keep
+  outputs distinct even when several names need redaction. Refs #365.
+
+### Known limitations
+
+- Full clean-install and native input checks across all supported desktops remain pending.
+  See [current limitations](docs/guide.md#current-limitations) for editor and response viewer limits.
+
 ## [0.1.7] - 2026-12-24
 
 ### Added
@@ -350,7 +389,8 @@ All notable changes to Postman GPUI are documented in this file. The project fol
   streaming progress are not implemented.
 - Unsigned candidate packages can trigger macOS Gatekeeper or Windows SmartScreen warnings.
 
-[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.7...HEAD
+[Unreleased]: https://github.com/847850277/postman-gpui/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/847850277/postman-gpui/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/847850277/postman-gpui/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/847850277/postman-gpui/compare/v0.1.5...v0.1.6
 [0.1.1]: https://github.com/847850277/postman-gpui/compare/v0.1.0...v0.1.1

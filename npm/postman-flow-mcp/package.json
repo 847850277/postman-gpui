@@ -1,6 +1,6 @@
 {
   "name": "postman-flow-mcp",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "mcpName": "io.github.847850277/postman-flow",
   "description": "Single-binary MCP server for HTTP + SQL E2E API testing in Claude Code, Codex and Cursor. Run API regression tests with SQLite or MySQL assertions in Git-native YAML flows.",
   "keywords": [

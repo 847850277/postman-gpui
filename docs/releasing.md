@@ -66,7 +66,7 @@ For a manual update, download the stable release's `SHA256SUMS` and render the f
 from the project root. Review the result before replacing `Formula/postman-g.rb` in the tap.
 
 ```bash
-python3 scripts/render_homebrew.py --tag v0.1.7 --checksums SHA256SUMS > postman-g.rb
+python3 scripts/render_homebrew.py --tag v0.1.8 --checksums SHA256SUMS > postman-g.rb
 ruby -c postman-g.rb
 ```
 
