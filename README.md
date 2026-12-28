@@ -54,10 +54,10 @@ Run `postman-g --help` to check the installation.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/e2e-demo-poster.png">
-  <img src="assets/readme/e2e-demo.gif" alt="An AI agent drafts and checks checkout.flow.yaml, then runs a checkout POST, a SQLite invoice assertion and an invoice GET. All three steps pass.">
+  <img src="assets/readme/e2e-demo.gif" alt="Codex validates a checkout Flow via postman-g mcp. The test checks the POST response, the SQLite invoice row and the GET response. A one-cent error fails CI.">
 </picture>
 
-[HD MP4 (26s)](assets/readme/e2e-demo.mp4) · Watch an AI agent use `postman-g mcp` to draft, check and run the HTTP → SQL → HTTP E2E Flow.
+[HD MP4 (25s)](assets/readme/e2e-demo.mp4) · Run backend E2E tests in CI. Chain HTTP requests, check responses with JSONPath and verify stored rows with parameterized SQL on SQLite, MySQL or PostgreSQL.
 
 Take `order_id` from the checkout response, assert that SQLite has exactly one invoice
 for that order, then reuse the invoice number (`scalar`) to fetch it over HTTP.

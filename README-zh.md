@@ -53,10 +53,10 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/e2e-demo-poster.png">
-  <img src="assets/readme/e2e-demo.gif" alt="AI 助手编写并校验 checkout.flow.yaml，随后提交结账请求、在 SQLite 中断言发票记录并通过 HTTP 获取发票，三步全部通过。">
+  <img src="assets/readme/e2e-demo.gif" alt="Codex 通过 postman-g mcp 校验结账 Flow，依次检查 POST 响应、SQLite 发票记录和 GET 回读结果。落库金额差一分就会让 CI 失败。">
 </picture>
 
-[高清 MP4（26 秒）](assets/readme/e2e-demo.mp4) · 看 AI 助手通过 `postman-g mcp` 编写、校验并运行 HTTP → SQL → HTTP 端到端 Flow。
+[高清 MP4（25 秒）](assets/readme/e2e-demo.mp4) · 在 CI 中做后端 E2E 回归。串联 HTTP 请求，用 JSONPath 校验响应，再用参数化 SQL 验证 SQLite、MySQL 或 PostgreSQL 中的落库数据。
 
 从结账响应中提取 `order_id`，在 SQLite 中断言该订单恰好有一张发票，
 再用查到的发票号（`scalar`）通过 HTTP 获取发票详情。
