@@ -52,6 +52,13 @@ Run `postman-g --help` to check the installation.
 
 ## HTTP → SQL → HTTP in 20 lines
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme/e2e-demo-poster.png">
+  <img src="assets/readme/e2e-demo.gif" alt="An AI agent drafts and checks checkout.flow.yaml, then runs a checkout POST, a SQLite invoice assertion and an invoice GET. All three steps pass.">
+</picture>
+
+[HD MP4 (26s)](assets/readme/e2e-demo.mp4) · Watch an AI agent use `postman-g mcp` to draft, check and run the HTTP → SQL → HTTP E2E Flow.
+
 Take `order_id` from the checkout response, assert that SQLite has exactly one invoice
 for that order, then reuse the invoice number (`scalar`) to fetch it over HTTP.
 
