@@ -352,7 +352,7 @@ done
 
 ## HTTP v1 compatibility
 
-The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and migration details](../http-flow/F2-MIGRATION.md)
+The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)
 
 Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
 GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an

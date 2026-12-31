@@ -45,6 +45,9 @@ JSON/Debug/Display output. The shared sensitive-name policy exempts CORS
 redacted. The inspection hook supplies active lexical values without requiring
 an HTTP copy of the loop engine.
 
+HTTP execution intentionally keeps the `postman_flow::runtime` tracing target, so
+existing CLI logging filters continue to work.
+
 [`flow-v1.schema.json`](flow-v1.schema.json) and `http_flow::FLOW_DOCUMENT_SCHEMA_JSON`
 remain pure HTTP v1 schemas. The facade's existing
 [`postman-flow/flow-v1.schema.json`](../postman-flow/flow-v1.schema.json) URL now serves
@@ -72,9 +75,8 @@ Run `cargo test --offline -p http-flow` without a concrete HTTP client.
   sensitivity with golden snapshots recorded from base commit `e692ea7` using
   the same runner. Cases include both committed `tests/fixtures/flows` documents.
   Golden expectations must be generated with the base engine, never the new one.
+  The second golden fixture, `v1-ordered-sha256.json`, was recorded against
+  `postman-flow` at commit `0d857c8` with `serde_json/preserve_order` enabled.
 - `session.rs` tests an indefinitely pending mock transport, enclosing deadlines,
   lazy start, synchronous stream-drop cancellation, and schema equality.
 - The moved unit tests cover bounded inspection and credential discovery.
-
-The [migration report](F2-MIGRATION.md) records the downstream audit, exact file
-inventory and local verification, including the container's OpenSSL limitation.
