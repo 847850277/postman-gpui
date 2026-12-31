@@ -261,25 +261,8 @@ jobs:
       if: steps.audit-cache.outputs.cache-hit != 'true'
       run: cargo install cargo-audit --version "=$CARGO_AUDIT_VERSION" --locked
 
-    - name: Verify zbus backport version while RustSec/advisory-db#3841 is pending
-      run: |
-        python3 - <<'PY'
-        import pathlib, tomllib
-
-        lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
-        versions = [pkg["version"] for pkg in lock["package"] if pkg["name"] == "zbus"]
-        assert versions, "expected zbus entries in Cargo.lock"
-        for ver in versions:
-            major, minor, patch = (int(part) for part in ver.split("-", 1)[0].split(".")[:3])
-            patched = (major == 5 and (minor, patch) >= (19, 1)) or (major == 6 and (minor, patch) >= (9, 0)) or major > 6
-            assert patched, f"unpatched zbus version in Cargo.lock: {ver}"
-        print("Verified patched zbus versions:", ", ".join(versions))
-        PY
-
     - name: Run security audit
-      # zbus 5.19.1 backports the RUSTSEC-2026-0724 fix (z-galaxy/zbus#2264),
-      # while zbus 6.x is on >=6.9.0. Remove --ignore once RustSec/advisory-db#3841 merges.
-      run: cargo audit --ignore RUSTSEC-2026-0724
+      run: cargo audit
 
   macos-arm64:
     if: github.event_name == 'schedule'
