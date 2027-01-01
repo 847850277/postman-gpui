@@ -9,6 +9,7 @@
 ## 安装
 
 从 [GitHub Releases](https://github.com/847850277/postman-gpui/releases) 选择 macOS、Windows 或 Linux 安装包。
+在 Windows 上也可以[用 WinGet 安装桌面端](installation.md#windows)。
 系统要求、签名提示、`SHA256SUMS` 校验和独立 CLI 安装步骤见[安装指南](installation.md)。
 本指南介绍当前源码的功能。请对照所下载版本的发布说明与构建信息确认可用功能。
 
