@@ -27,6 +27,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "Cargo.toml"
 APP_BINARY = "postman-gpui"
+CLI_BINARY = "postman-g"
 PRODUCT_NAME = "Postman GPUI"
 IDENTIFIER = "io.github.847850277.postman-gpui"
 MACOS_MINIMUM_VERSION = "10.15.7"
@@ -283,11 +284,13 @@ def packager_config(
         config["linux"] = {"generateDesktopEntry": True}
         config["deb"] = {
             "packageName": APP_BINARY,
+            "files": {str((binaries_dir / CLI_BINARY).resolve()): f"usr/bin/{CLI_BINARY}"},
             "section": "devel",
             "priority": "optional",
             "depends": [
                 "libasound2",
                 "libfontconfig1",
+                "libssl3",
                 "libvulkan1",
                 "libwayland-client0",
                 "libxcb1",
@@ -440,7 +443,7 @@ def run(
     subprocess.run(command, cwd=ROOT, env=environment, check=True, umask=umask)
 
 
-def build_release(platform_name: str, target: str, universal_macos: bool) -> Path:
+def build_release(platform_name: str, target: str, universal_macos: bool, *, build_cli: bool) -> Path:
     environment = os.environ.copy()
     if platform_name == "macos":
         environment.setdefault("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM_VERSION)
@@ -485,6 +488,12 @@ def build_release(platform_name: str, target: str, universal_macos: bool) -> Pat
         ["cargo", "build", "--locked", "--release", "--target", target],
         environment=environment,
     )
+    if build_cli:
+        run(
+            ["cargo", "build", "--locked", "--release", "-p", "postman-cli",
+             "--bin", CLI_BINARY, "--target", target],
+            environment=environment,
+        )
     return release_binary_directory(target)
 
 
@@ -522,6 +531,7 @@ def package_release(args: argparse.Namespace) -> None:
     )
     formats = parse_formats(platform_name, args.formats)
     out_dir = Path(args.out_dir).resolve()
+    includes_deb = "deb" in formats
     includes_appimage = platform_name == "linux" and "appimage" in formats
     if includes_appimage and normalize_platform(None) != "linux":
         raise ReleaseError("AppImage packages must be created on a Linux host")
@@ -529,13 +539,16 @@ def package_release(args: argparse.Namespace) -> None:
     if args.skip_build:
         binaries_dir = release_binary_directory(target)
     else:
-        binaries_dir = build_release(platform_name, target, universal_macos)
+        binaries_dir = build_release(platform_name, target, universal_macos, build_cli=includes_deb)
 
     executable = binaries_dir / (
         f"{APP_BINARY}.exe" if platform_name == "windows" else APP_BINARY
     )
     if not executable.is_file():
         raise ReleaseError(f"release binary does not exist: {executable}")
+
+    if includes_deb and not (binaries_dir / CLI_BINARY).is_file():
+        raise ReleaseError(f"Debian CLI binary does not exist: {binaries_dir / CLI_BINARY}")
 
     if shutil.which("cargo-packager") is None:
         raise ReleaseError(

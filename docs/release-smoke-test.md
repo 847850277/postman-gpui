@@ -167,4 +167,8 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
 - [ ] Run `python3 scripts/release.py verify-appimage FILE.AppImage` with the downloaded path. Check CI ran the
   root-owned extracted AppRun as another user without changing its packaged permissions.
 - [ ] Launch the executable AppImage and installed Debian desktop entry on Wayland and X11.
-  Verify dependencies, icons and portal file pickers. Remove the Debian package.
+  Verify dependencies, icons and portal file pickers.
+- [ ] After installing the Debian package, check that `dpkg-query -L postman-gpui` lists
+  `/usr/bin/postman-g`, that `postman-g --help` lists `mcp`, and that `postman-g mcp --help` succeeds.
+- [ ] Remove the Debian package. Verify `/usr/bin/postman-g`, `/usr/bin/postman-gpui`
+  and `/usr/lib/postman-gpui` are gone.

@@ -224,8 +224,67 @@ class ReleaseConfigurationTests(unittest.TestCase):
                             for resource in config["resources"]
                         )
                     )
+                    self.assertEqual(config["binaries"], [{"path": "postman-gpui", "main": True}])
+                    if platform_name == "linux":
+                        self.assertEqual(config["deb"]["files"], {
+                            str((root / "bin/postman-g").resolve()): "usr/bin/postman-g",
+                        })
+                        self.assertNotIn("files", config["appimage"])
+                    else:
+                        self.assertNotIn("deb", config)
                     if platform_name == "windows":
                         self.assertTrue(config["windows"]["tsp"])
+
+    def test_linux_builds_cli_only_for_deb(self) -> None:
+        target = "x86_64-unknown-linux-gnu"
+        cli_build = ["cargo", "build", "--locked", "--release", "-p", "postman-cli",
+                     "--bin", "postman-g", "--target", target]
+        for formats in ("deb", "appimage,deb", "appimage"):
+            with self.subTest(formats=formats), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "postman-gpui").touch()
+                if "deb" in formats:
+                    (root / "postman-g").touch()
+                args = release.create_parser().parse_args([
+                    "package", "--platform", "linux", "--target", target,
+                    "--formats", formats, "--out-dir", str(root / "dist"),
+                ])
+                with (
+                    mock.patch.object(release, "release_binary_directory", return_value=root),
+                    mock.patch.object(release, "ROOT", root),
+                    mock.patch.object(release.platform, "system", return_value="Linux"),
+                    mock.patch.object(release.shutil, "which", return_value="/bin/cargo-packager"),
+                    mock.patch.object(release, "prepare_appimage_launcher"),
+                    mock.patch.object(release, "verify_appimage"),
+                    mock.patch.object(release, "run") as run,
+                ):
+                    release.package_release(args)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual(commands[:-1],
+                                 [["cargo", "build", "--locked", "--release", "--target", target]]
+                                 + ([cli_build] if "deb" in formats else []))
+                self.assertEqual(commands[-1][-2:], ["--formats", formats])
+
+    def test_skip_build_fails_before_packaging_without_deb_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "postman-gpui").touch()
+            out_dir = root / "dist"
+            args = release.create_parser().parse_args([
+                "package", "--platform", "linux", "--target", "x86_64-unknown-linux-gnu",
+                "--formats", "appimage,deb", "--skip-build", "--out-dir", str(out_dir),
+            ])
+            with (
+                mock.patch.object(release, "release_binary_directory", return_value=root),
+                mock.patch.object(release.platform, "system", return_value="Linux"),
+                mock.patch.object(release, "prepare_appimage_launcher") as prepare,
+                mock.patch.object(release, "run") as run,
+                self.assertRaisesRegex(release.ReleaseError, r"postman-g$"),
+            ):
+                release.package_release(args)
+            self.assertFalse(out_dir.exists())
+            prepare.assert_not_called()
+            run.assert_not_called()
 
     def test_formats_cannot_cross_platform_boundaries(self) -> None:
         self.assertEqual(release.parse_formats("linux", "appimage,deb"), ("appimage", "deb"))

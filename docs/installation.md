@@ -57,12 +57,16 @@ chmod +x ./postman-gpui_*.AppImage
 sudo apt install ./postman-gpui*.deb
 ```
 
+Starting with v0.1.9, this package also installs `/usr/bin/postman-g`, including its
+built-in MCP server. Run `postman-g --help` or `postman-g mcp --help` to see the options.
+Removing `postman-gpui` removes both executables. The AppImage is still desktop-only.
+
 The Debian package declares ALSA, Fontconfig, the Vulkan loader, Wayland client, XCB and
-XKB Common/X11 runtime dependencies. To install the libraries and desktop portal manually, run
+XKB Common/X11 runtime dependencies, plus OpenSSL 3 for the CLI. To install the libraries and desktop portal manually, run
 
 ```bash
 sudo apt install libasound2 libfontconfig1 libvulkan1 libwayland-client0 \
-  libxcb1 libxkbcommon0 libxkbcommon-x11-0 xdg-desktop-portal
+  libxcb1 libxkbcommon0 libxkbcommon-x11-0 libssl3 xdg-desktop-portal
 ```
 
 ### File dialogs and source builds
