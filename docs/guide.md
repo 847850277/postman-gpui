@@ -9,6 +9,7 @@ runs. The desktop app and CLI contact real services during execution.
 ## Install
 
 Choose a macOS, Windows or Linux package from [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+On Windows, you can also [install the desktop app with WinGet](installation.md#windows).
 See [installation](installation.md) for requirements, signatures, `SHA256SUMS` and the CLI.
 This guide covers current source. Check the release notes and build information for your package.
 

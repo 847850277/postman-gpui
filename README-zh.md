@@ -24,6 +24,15 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
   HTTP 默认可执行，SQL 通过 `--datasources` 配置连接后即可执行。
   用 `--policy` 限制访问范围，或用 `--disable-run` 关闭执行。
 
+## 安装桌面端
+
+从 [GitHub Releases](https://github.com/847850277/postman-gpui/releases) 下载适用于 macOS、Windows 或 Linux 的 Postman GPUI 桌面端。
+在 Windows（x86_64）上也可以用 **WinGet** 安装。
+
+```powershell
+winget install 847850277.PostmanGPUI
+```
+
 ## 安装 CLI
 
 **Homebrew**（macOS 或 x86_64 Linux）

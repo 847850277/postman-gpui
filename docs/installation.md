@@ -1,6 +1,6 @@
 # Installation
 
-Download the desktop package or standalone CLI and `SHA256SUMS` from the same
+For manual downloads, get the desktop package or standalone CLI and `SHA256SUMS` from the same
 [GitHub release](https://github.com/847850277/postman-gpui/releases).
 [Verify the download](#verify-a-download) before opening it. Final releases and prereleases
 can both be unsigned. Check the release notes and build information for signing status.
@@ -20,10 +20,21 @@ unnotarized apps. Verify the source, checksum and release notes before proceedin
 
 ## Windows
 
-On Windows 10 or later (x86_64), download the NSIS installer ending in `-setup.exe`.
+On Windows 10 or later (x86_64), install the Postman GPUI desktop app with WinGet.
+
+```powershell
+winget install 847850277.PostmanGPUI
+```
+
+To upgrade, run `winget upgrade 847850277.PostmanGPUI`.
+
+For a manual installation, download the NSIS installer ending in `-setup.exe` from
+[GitHub Releases](https://github.com/847850277/postman-gpui/releases).
 Run it as the current user, then open Postman GPUI from the Start menu. The default
 installation needs no administrator access. Unsigned installers can trigger SmartScreen.
 Check the publisher and the release's signing status.
+
+To install the `postman-g` CLI separately, use the [PowerShell installer](#windows-powershell).
 
 ## Linux
 

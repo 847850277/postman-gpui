@@ -24,6 +24,15 @@ with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) 
   HTTP runs by default. Supply SQL connections with `--datasources`, restrict targets with
   `--policy`, or use `--disable-run` for authoring only.
 
+## Install the desktop app
+
+Download Postman GPUI for macOS, Windows or Linux from [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
+On Windows (x86_64), you can also install it with **WinGet**.
+
+```powershell
+winget install 847850277.PostmanGPUI
+```
+
 ## Install the CLI
 
 **Homebrew** on macOS or x86_64 Linux
