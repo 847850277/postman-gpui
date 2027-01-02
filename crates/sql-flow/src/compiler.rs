@@ -104,9 +104,6 @@ impl SqlStep {
                 },
             );
         }
-        let unverified_dependencies = reads
-            .values()
-            .any(crate::inspection::has_unverified_dependencies);
         Ok(StepContract {
             reads,
             writes,
@@ -114,7 +111,6 @@ impl SqlStep {
                 definition: d.clone(),
                 sql: binding.sql,
                 operation,
-                unverified_dependencies,
                 order: binding.order,
                 read_names,
                 spec: spec.clone(),

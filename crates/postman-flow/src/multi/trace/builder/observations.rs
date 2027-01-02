@@ -26,7 +26,12 @@ struct Batch {
     // Count even omitted starts. Replay must wait for the same lifecycle
     // position before assigning the next retained start to a span.
     starts: usize,
+    kernel_count: usize,
+    #[cfg(feature = "sql")]
     sql_count: usize,
+    #[cfg(feature = "sql")]
+    discard_count: usize,
+    #[cfg(feature = "sql")]
     cleanup_count: usize,
     #[cfg(feature = "sql")]
     in_step: bool,
@@ -37,17 +42,24 @@ impl Batch {
     fn push(&mut self, record: Record) {
         self.records.push_back((self.starts, record));
     }
-}
 
-#[cfg(feature = "sql")]
-fn is_cleanup(record: sql_flow::SqlObservation) -> bool {
-    matches!(
-        record,
-        sql_flow::SqlObservation::Transaction {
-            scope: sql_flow::TransactionScope::Cleanup,
-            ..
+    // Statement discards belong to their step. Neither they nor ordinary
+    // SQL records can consume the separate run-finish cleanup reserve.
+    #[cfg(feature = "sql")]
+    fn sql_budget(&mut self, record: sql_flow::SqlObservation) -> (&mut usize, usize) {
+        use sql_flow::{SqlObservation::Transaction, TransactionOutcome, TransactionScope};
+        match record {
+            Transaction {
+                scope: TransactionScope::Cleanup,
+                ..
+            } => (&mut self.cleanup_count, 16),
+            Transaction {
+                outcome: TransactionOutcome::Discarded,
+                ..
+            } => (&mut self.discard_count, 16),
+            _ => (&mut self.sql_count, 256),
         }
-    )
+    }
 }
 
 struct Buffer {
@@ -65,8 +77,7 @@ impl RunObserver for Buffer {
             record,
             Observation::Read { .. } | Observation::Decision { .. }
         );
-        let kernel_count = batch.records.len() - batch.sql_count - batch.cleanup_count;
-        let retain = kernel_count < if detail { 256 } else { 272 };
+        let retain = batch.kernel_count < if detail { 256 } else { 272 };
         if let Observation::Started { operation, .. } = record {
             if operation != Operation::Flow {
                 batch.starts += 1;
@@ -84,6 +95,7 @@ impl RunObserver for Buffer {
             }
         }
         if retain {
+            batch.kernel_count += 1;
             batch.push(Record::Kernel(record));
         } else {
             batch.lost += 1;
@@ -95,17 +107,20 @@ impl RunObserver for Buffer {
 impl sql_flow::SqlObserver for Buffer {
     fn observe(&self, record: sql_flow::SqlObservation) {
         let mut batch = self.batch.lock().expect("observation buffer");
-        let cleanup = is_cleanup(record);
-        // Finish hooks have a separate bounded reserve. No number of
-        // assertions in a single statement can consume cleanup slots.
-        if cleanup && batch.cleanup_count < 16 {
-            batch.cleanup_count += 1;
-        } else if !cleanup && batch.in_step && batch.sql_count < 256 {
-            batch.sql_count += 1;
-        } else {
+        let owned = batch.in_step
+            || matches!(
+                record,
+                sql_flow::SqlObservation::Transaction {
+                    scope: sql_flow::TransactionScope::Cleanup,
+                    ..
+                }
+            );
+        let (used, limit) = batch.sql_budget(record);
+        if !owned || *used >= limit {
             batch.lost += 1;
             return;
         }
+        *used += 1;
         batch.push(Record::Sql(record));
     }
 }
@@ -170,11 +185,8 @@ impl ExecutionTraceBuilder<'_> {
             let record = match record {
                 Record::Kernel(record) => record,
                 Record::Sql(record) => {
-                    if is_cleanup(record) {
-                        batch.cleanup_count -= 1;
-                    } else {
-                        batch.sql_count -= 1;
-                    }
+                    let (used, _) = batch.sql_budget(record);
+                    *used -= 1;
                     let root = self.frames[0].span;
                     if let Some(frame) = self.frames.get_mut(self.depth) {
                         self.recorder.sql(record, frame, root);
@@ -184,6 +196,7 @@ impl ExecutionTraceBuilder<'_> {
                     continue;
                 }
             };
+            batch.kernel_count -= 1;
             match record {
                 Observation::Started {
                     site, offset_ms, ..
@@ -403,5 +416,105 @@ fn operator_name(operator: Operator) -> &'static str {
         Carry => "carry",
         Deadline => "deadline",
         IterationLimit => "iteration_limit",
+    }
+}
+
+#[cfg(all(test, feature = "sql"))]
+mod tests {
+    use super::*;
+    use sql_flow::{
+        ExecutionMode, SqlDialect, SqlObservation, SqlObserver, SqlOperation, TransactionAction,
+        TransactionOutcome, TransactionScope,
+    };
+
+    #[test]
+    fn discarded_statement_has_its_own_reserve_and_keeps_its_step_after_64_queries() {
+        let buffer = Arc::new(Buffer {
+            batch: Mutex::default(),
+            control: Arc::default(),
+        });
+        let transaction = |scope, outcome| SqlObservation::Transaction {
+            dialect: SqlDialect::MySql,
+            mode: ExecutionMode::ReadOnly,
+            dry_run: false,
+            scope,
+            requested: if outcome == TransactionOutcome::Began {
+                TransactionAction::Begin
+            } else {
+                TransactionAction::Rollback
+            },
+            outcome,
+            prior_failure: outcome == TransactionOutcome::Discarded,
+        };
+        let statement = SqlObservation::Statement {
+            dialect: SqlDialect::MySql,
+            operation: SqlOperation::Select,
+            mode: ExecutionMode::ReadOnly,
+            dry_run: false,
+            parameter_count: 0,
+        };
+        // Model retained step starts without requiring a live server to
+        // break a connection in the middle of a query.
+        for position in 1..=81 {
+            {
+                let mut batch = buffer.batch.lock().unwrap();
+                batch.starts = position;
+                batch.in_step = true;
+            }
+            if position <= 64 {
+                for record in [
+                    statement,
+                    transaction(TransactionScope::Statement, TransactionOutcome::Began),
+                    SqlObservation::Result {
+                        row_count: 1,
+                        affected_rows: 0,
+                        column_count: 1,
+                    },
+                    transaction(TransactionScope::Statement, TransactionOutcome::RolledBack),
+                ] {
+                    SqlObserver::observe(&*buffer, record);
+                }
+            } else {
+                SqlObserver::observe(&*buffer, statement);
+                SqlObserver::observe(
+                    &*buffer,
+                    transaction(TransactionScope::Statement, TransactionOutcome::Discarded),
+                );
+            }
+        }
+        buffer.batch.lock().unwrap().in_step = false;
+        SqlObserver::observe(
+            &*buffer,
+            transaction(TransactionScope::Cleanup, TransactionOutcome::RolledBack),
+        );
+        let plan = crate::multi::compile_flow(r#"{"schema_version":2,"datasources":{"db":{"dialect":"mysql"}},"flow":{"name":"test","steps":[{"id":"read","kind":"sql","datasource":"db","dialect":"mysql","sql":"SELECT 1"}]}}"#, &Default::default()).unwrap();
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        builder.engine = Some(Engine {
+            buffer,
+            openings: 0,
+            before_finish: Default::default(),
+            spans: BTreeMap::new(),
+        });
+        for _ in 0..81 {
+            builder.push("read", None);
+            builder.pop(true);
+        }
+        let trace = builder.finish();
+        // The 17 new statements and one excess discard exceeded their caps.
+        assert_eq!(trace.summary.omitted.observations, 18);
+        for span in &trace.spans[65..81] {
+            let [event] = &span.events[..] else {
+                panic!("missing discard event")
+            };
+            assert_eq!(event.name, "flow.sql.transaction.cleanup");
+            assert!(event
+                .attributes
+                .contains(&Attribute::SqlTransactionOutcome("discarded")));
+        }
+        assert!(trace.spans[81].events.is_empty());
+        assert_eq!(trace.spans[0].events.len(), 1);
+        assert!(trace.spans[0].events[0]
+            .attributes
+            .contains(&Attribute::SqlTransactionScope("cleanup")));
     }
 }

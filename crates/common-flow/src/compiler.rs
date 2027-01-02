@@ -466,6 +466,7 @@ impl Compiler {
                         timeout_ms: l.timeout_ms,
                         until: l.until.clone(),
                         fail_when: l.fail_when.clone(),
+                        continuation_sensitive: false,
                         carry: l.carry.clone(),
                         steps,
                     }
@@ -510,14 +511,18 @@ fn value_sensitive(value: &ValueReference, scope: &Scope) -> bool {
     let _ = analysis.value(value, 0);
     analyzed_sensitive(analysis, scope)
 }
+fn condition_sensitive(condition: &ConditionExpr, scope: &Scope) -> bool {
+    let mut analysis = Analysis::default();
+    let _ = analysis.condition(condition, 0);
+    analyzed_sensitive(analysis, scope)
+}
+
 fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
     for step in steps {
         let step = Arc::make_mut(step);
         let mut taint = parent || step.sensitive;
         if let Some(condition) = &step.when {
-            let mut analysis = Analysis::default();
-            let _ = analysis.condition(condition, 0);
-            taint |= analyzed_sensitive(analysis, scope);
+            taint |= condition_sensitive(condition, scope);
         }
         match &mut step.action {
             ActionPlan::Domain { reads, writes, .. } => {
@@ -555,7 +560,14 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                         .insert((step.id.clone(), c.name.clone()), sensitive);
                 }
             }
-            ActionPlan::RepeatUntil { carry, steps, .. } => {
+            ActionPlan::RepeatUntil {
+                carry,
+                steps,
+                until,
+                fail_when,
+                continuation_sensitive,
+                ..
+            } => {
                 let mut child = scope.clone();
                 for c in carry.iter() {
                     child
@@ -577,6 +589,12 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                         break;
                     }
                 }
+                // Predicates may reference a body output or a carry that only
+                // became sensitive during the fixed-point pass.
+                *continuation_sensitive = condition_sensitive(until, &child)
+                    || fail_when
+                        .as_ref()
+                        .is_some_and(|c| condition_sensitive(c, &child));
             }
         }
         step.sensitive = taint;

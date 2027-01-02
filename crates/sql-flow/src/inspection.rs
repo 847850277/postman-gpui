@@ -2,8 +2,9 @@
 //! result is public suppresses its counts and all assertion types, including
 //! those of assertions evaluated before an error.
 
-use crate::{values::QueryData, SqlParams, SqlStepDefinition};
-use common_flow::{sensitive_name, FlowInputs, FlowValue, FlowValueKind, ValueReference};
+use crate::{values::QueryData, Projection, SqlParams, SqlStepDefinition};
+use common_flow::{sensitive_name, FlowInputs, FlowValue, FlowValueKind};
+use std::collections::BTreeSet;
 
 // Bound the extra work in one poll independently of driver and expression
 // limits. Charge nested values before any typed formatting or host callback.
@@ -11,13 +12,25 @@ const MAX_NODES: usize = 1024;
 const MAX_BYTES: usize = 32 * 1024;
 const MAX_DEPTH: usize = 32;
 
-#[derive(Default)]
-struct Inspection {
+struct Inspection<'a> {
+    host: &'a dyn Fn(&FlowValue) -> bool,
     nodes: usize,
     text: String,
 }
 
-impl Inspection {
+impl Inspection<'_> {
+    fn charge(&mut self, nodes: usize) -> Option<()> {
+        self.nodes = self.nodes.checked_add(nodes)?;
+        (self.nodes <= MAX_NODES).then_some(())
+    }
+
+    // A projected string can contain a credential that isn't present in
+    // any individual scalar. Check it as text with both classifiers.
+    fn candidate(&mut self, text: &str) -> Option<()> {
+        self.append(text)?;
+        (!(self.host)(&FlowValue::from(text))).then_some(())
+    }
+
     fn append(&mut self, text: &str) -> Option<()> {
         if text.len() >= MAX_BYTES - self.text.len() {
             return None;
@@ -28,8 +41,8 @@ impl Inspection {
     }
 
     fn visit(&mut self, value: &FlowValue, depth: usize) -> Option<()> {
-        self.nodes += 1;
-        if self.nodes > MAX_NODES || depth > MAX_DEPTH || value.is_sensitive() {
+        self.charge(1)?;
+        if depth > MAX_DEPTH || value.is_sensitive() {
             return None;
         }
         // Include raw strings and keys as well as the whole-value projection.
@@ -47,7 +60,17 @@ impl Inspection {
                 }
             }
             FlowValueKind::String(text) => return self.append(text),
-            FlowValueKind::Bytes(bytes) if bytes.len() > MAX_BYTES / 2 => return None,
+            FlowValueKind::Bytes(bytes) => {
+                // The tagged JSON representation contains only hex. Inspect
+                // both encodings, withholding metadata for ambiguous binary.
+                if bytes.len() > MAX_BYTES / 2 {
+                    return None;
+                }
+                self.candidate(std::str::from_utf8(bytes).ok()?)?;
+                let encoded = value.to_json();
+                self.candidate(encoded.get("value")?.as_str()?)?;
+                return self.append(&encoded.to_string());
+            }
             FlowValueKind::Timestamp {
                 timezone: Some(zone),
                 ..
@@ -60,12 +83,14 @@ impl Inspection {
             }
             _ => {}
         }
-        if depth == 0
-            || !matches!(
-                value.value(),
-                FlowValueKind::Array(_) | FlowValueKind::Object(_)
-            )
-        {
+        if matches!(
+            value.value(),
+            FlowValueKind::Array(_) | FlowValueKind::Object(_)
+        ) {
+            if depth == 0 {
+                self.candidate(&value.as_text())?;
+            }
+        } else {
             self.append(&value.as_text())?;
         }
         Some(())
@@ -78,7 +103,7 @@ impl QueryData {
         definition: &SqlStepDefinition,
         inputs: &FlowInputs,
         contains_secret: impl Fn(&FlowValue) -> bool,
-        redact: impl FnOnce(&str) -> String,
+        kernel_secret: impl FnOnce(&str) -> bool,
     ) -> bool {
         if self.rows.len().saturating_mul(self.columns.len()) > MAX_NODES
             || inputs.len() > MAX_NODES
@@ -87,12 +112,13 @@ impl QueryData {
         {
             return false;
         }
-        let mut inspection = Inspection::default();
-        let mut private_name = |name: &String| {
-            inspection.append(name).is_none()
-                || sensitive_name(name)
-                || contains_secret(&FlowValue::from(name.as_str()))
+        let mut inspection = Inspection {
+            host: &contains_secret,
+            nodes: 0,
+            text: String::new(),
         };
+        let mut private_name =
+            |name: &String| inspection.candidate(name).is_none() || sensitive_name(name);
         if definition
             .exports
             .iter()
@@ -117,35 +143,53 @@ impl QueryData {
                 return false;
             }
         }
-        // The kernel sorts its secret set on every redact call. Inspect the
-        // bounded projection once, then drop it before invoking any observer.
-        redact(&inspection.text) == inspection.text
+        self.inspect_projections(definition, &mut inspection)
+            .is_some()
+            && !kernel_secret(&inspection.text)
     }
-}
 
-// A skipped producer's declared sensitivity isn't represented by the value
-// returned from a fallback. Only direct, evaluated reads prove their own
-// provenance. Keep optional metadata private for expressions with lazy paths.
-pub(crate) fn has_unverified_dependencies(value: &ValueReference) -> bool {
-    unverified(value, 0)
-}
-
-fn unverified(value: &ValueReference, depth: usize) -> bool {
-    use ValueReference::*;
-    if depth >= MAX_DEPTH {
-        return true;
-    }
-    let child = |item: &ValueReference| unverified(item, depth + 1);
-    match value {
-        Literal(_) | Input(_) | StepOutput { .. } | Calc(_) | IterationFailures => false,
-        Array(items) | Merge(items) => items.iter().any(child),
-        Object(fields) => fields.values().any(child),
-        String(text) => text
-            .parts
-            .iter()
-            .any(|p| matches!(p, common_flow::TemplatePart::Coalesce(_))),
-        Get { value, default, .. } => default.is_some() || child(value),
-        Coalesce(_) | Map(_) | Filter(_) | Scope { .. } => true,
+    fn inspect_projections(
+        &self,
+        definition: &SqlStepDefinition,
+        inspection: &mut Inspection<'_>,
+    ) -> Option<()> {
+        // Cells have already been charged. Account for each row container
+        // and for repeating its keys before constructing the rows projection.
+        inspection.charge(self.rows.len() + 1)?;
+        let key_bytes: usize = self.columns.iter().map(String::len).sum();
+        if key_bytes.saturating_mul(self.rows.len()) > MAX_BYTES - inspection.text.len() {
+            return None;
+        }
+        let mut rows = BTreeSet::new();
+        let mut columns = BTreeSet::new();
+        inspection.candidate(&self.project(&Projection::Rows).ok()?.as_text())?;
+        for projection in std::iter::once(&Projection::FirstRow)
+            .chain(definition.exports.values().map(|export| &export.projection))
+            .chain(
+                definition
+                    .assertions
+                    .iter()
+                    .map(|assertion| &assertion.actual),
+            )
+        {
+            // Existing cells, counts and expectations were visited above.
+            // Missing cells can synthesize null. Inspect those and each
+            // distinct compound projection before evaluating the assertions.
+            match projection {
+                Projection::FirstRow if rows.insert(0) => {}
+                Projection::Row { index } if rows.insert(*index) => {}
+                Projection::Column { column } if columns.insert(column) => {}
+                Projection::Cell { row, .. } if *row >= self.rows.len() => {}
+                _ => continue,
+            }
+            inspection.charge(1)?;
+            // An absent column has no value to inspect. Leave error ordering
+            // and attribution to the normal assertion/export pass.
+            if let Ok(value) = self.project(projection) {
+                inspection.candidate(&value.as_text())?;
+            }
+        }
+        Some(())
     }
 }
 
@@ -168,7 +212,7 @@ mod tests {
 
     #[test]
     fn typed_and_nested_values_are_checked_before_and_after_escaping() {
-        let bytes = FlowValue::new(FlowValueKind::Bytes(vec![0, 255]));
+        let bytes = FlowValue::new(FlowValueKind::Bytes(vec![0, 127]));
         let time = timestamp("2026-06-02T01:02:03Z").unwrap();
         let key = "key\"CANARY";
         let text = "value\nCANARY";
@@ -189,9 +233,60 @@ mod tests {
                 &definition(),
                 &FlowInputs::new(),
                 |_| false,
-                |candidate| candidate.replace(&secret, "[REDACTED]")
+                |candidate| candidate.contains(&secret)
             ));
         }
+    }
+
+    #[test]
+    fn nested_bytes_are_checked_as_raw_text_and_hex_by_both_classifiers() {
+        let bytes = FlowValue::new(FlowValueKind::Bytes(b"503".to_vec()));
+        let value = FlowValue::new(FlowValueKind::Object(
+            [(
+                "x".into(),
+                FlowValue::new(FlowValueKind::Array(vec![bytes])),
+            )]
+            .into(),
+        ));
+        let result = data(value);
+        assert!(result.public_result(&definition(), &FlowInputs::new(), |_| false, |_| false));
+        for secret in ["503", "353033"] {
+            assert!(!result.public_result(
+                &definition(),
+                &FlowInputs::new(),
+                |v| matches!(v.value(), FlowValueKind::String(text) if text == secret),
+                |_| false
+            ));
+            assert!(!result.public_result(
+                &definition(),
+                &FlowInputs::new(),
+                |_| false,
+                |text| text.contains(secret)
+            ));
+        }
+        for bytes in [vec![0xff], vec![0; MAX_BYTES]] {
+            assert!(
+                !data(FlowValue::new(FlowValueKind::Bytes(bytes))).public_result(
+                    &definition(),
+                    &FlowInputs::new(),
+                    |_| false,
+                    |_| false
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_column_names_cannot_exceed_the_projection_budget() {
+        let mut result = data(1_i64.into());
+        result.columns[0] = "x".repeat(1024);
+        result.rows.resize(100, vec![1_i64.into()]);
+        assert!(!result.public_result(
+            &definition(),
+            &FlowInputs::new(),
+            |_| false,
+            |_| panic!("oversized projection reached kernel matcher")
+        ));
     }
 
     #[test]
@@ -202,18 +297,18 @@ mod tests {
             &definition(),
             &FlowInputs::new(),
             |v| v.as_text() == "opaqueCANARY",
-            str::to_owned
+            |_| false
         ));
         assert!(!result.public_result(
             &definition(),
             &FlowInputs::new(),
             |_| false,
-            |s| s.replace("opaqueCANARY", "[REDACTED]")
+            |s| s.contains("opaqueCANARY")
         ));
     }
 
     #[test]
-    fn budget_exhaustion_skips_redaction_and_bounded_results_need_only_one_pass() {
+    fn budget_exhaustion_skips_matching_and_bounded_results_need_only_one_pass() {
         let mut result = data(1_i64.into());
         result.rows.resize(10_000, vec![1_i64.into()]);
         assert!(!result.public_result(
@@ -228,9 +323,9 @@ mod tests {
             &definition(),
             &FlowInputs::new(),
             |_| false,
-            |s| {
+            |_| {
                 calls += 1;
-                s.to_owned()
+                false
             }
         ));
         assert_eq!(calls, 1);

@@ -90,6 +90,9 @@ fn start_observed(
                     SensitiveString::new(match private {
                         "count" => "mysql://userSYNTH:3@host.invalid/dbSYNTH",
                         "unsupported" => "mysql://reader:503@host.invalid/db?unsupported=1",
+                        "query_password" => {
+                            "mysql://reader@host.invalid/db?password=503&unsupported=1"
+                        }
                         _ => "mysql://userSYNTH:opaqueSYNTH@host.invalid/dbSYNTH",
                     }),
                     Default::default(),
@@ -102,11 +105,20 @@ fn start_observed(
         Some(observer) => runtime.with_observer(observer),
         None => runtime,
     };
+    let inputs = match private {
+        "stop" => json!([{"name":"stop","default":false,"sensitive":true}]),
+        "bindings" => Value::Array(
+            (0..62)
+                .map(|i| json!({"name":format!("v{i}"),"default":i}))
+                .collect(),
+        ),
+        _ => json!([{"name":"v","default":if private == "guard" {"guardSYNTH"} else {"boundSYNTH"},
+            "sensitive":matches!(private, "input" | "expectation" | "guard" | "echo")}]),
+    };
     let document = json!({
         "schema_version":2,
         "datasources":{"sourceSYNTH":{"dialect":"sqlite","write_policy":{"insert":true,"table_allowlist":["tableSYNTH"]}}},
-        "flow":{"name":"flowSYNTH", "inputs":[{"name":"v","default":if private == "guard" {"guardSYNTH"} else {"boundSYNTH"},
-            "sensitive":matches!(private, "input" | "expectation" | "guard" | "echo")}],"steps":steps}
+        "flow":{"name":"flowSYNTH","inputs":inputs,"steps":steps}
     });
     let plan = multi::compile_flow(&document.to_string(), &Default::default()).unwrap();
     let run = multi::execute_document(
@@ -503,16 +515,18 @@ fn counted_query() -> Value {
 async fn unsupported_mysql_options_cannot_disable_numeric_password_masking() {
     let public = trace(json!([counted_query()]), "", Default::default()).await;
     assert!(public.spans[1].attributes.contains(&A::SqlRowCount(503)));
-    let masked = trace(json!([counted_query()]), "unsupported", Default::default()).await;
-    assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
-    assert_eq!(assertions(&masked.spans[1]).len(), 1);
+    for profile in ["unsupported", "query_password"] {
+        let masked = trace(json!([counted_query()]), profile, Default::default()).await;
+        assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
+        assert_eq!(assertions(&masked.spans[1]).len(), 1);
+    }
 }
 
 #[cfg(feature = "http")]
 #[tokio::test]
 async fn http_credentials_mask_sql_counts_bindings_values_and_aliases_before_publication() {
     let http = json!({"kind":"http","id":"fetch","method":"GET","url":{"literal":"https://example.test/"}});
-    for candidate in ["count", "binding", "cell", "alias"] {
+    for candidate in ["count", "binding", "cell", "alias", "blob"] {
         let mut sql = counted_query();
         match candidate {
             "binding" => {
@@ -520,6 +534,10 @@ async fn http_credentials_mask_sql_counts_bindings_values_and_aliases_before_pub
                 sql["sql"] = json!("SELECT :p - 500 AS colSYNTH");
             }
             "cell" => sql["sql"] = json!("SELECT 503 AS colSYNTH"),
+            "blob" => {
+                sql["sql"] = json!("SELECT X'353033' AS v");
+                sql["assertions"] = json!([{"actual":{"kind":"scalar"},"predicate":"ne","expected":{"literal":null}}]);
+            }
             "alias" => sql["sql"] = json!("SELECT 1 AS \"503\""),
             _ => {}
         }
@@ -731,4 +749,149 @@ async fn cleanup_ignores_recovered_errors_before_begin_and_counts_later_kernel_e
                     .contains(&A::SqlTransactionPriorFailure(later))
         }));
     }
+}
+
+#[tokio::test]
+async fn repeat_predicates_protect_later_sql_even_when_the_decision_is_dropped() {
+    for overflow in [false, true] {
+        for fail_when in [false, true] {
+            let mut read = counted_query();
+            read["sql"] = json!("SELECT 1 AS n");
+            let mut repeat = json!({
+                "kind":"repeat_until","id":"poll","max_iterations":2,"timeout_ms":5000,"interval_ms":1,
+                "steps":[read],"until":{"eq":[{"literal":false},{"literal":true}]}
+            });
+            // A dropped public predicate must also veto later metadata.
+            if !overflow {
+                repeat[if fail_when { "fail_when" } else { "until" }] =
+                    json!({"eq":[{"input":"stop"},{"literal":true}]});
+            } else if fail_when {
+                repeat["fail_when"] = repeat["until"].clone();
+            }
+            let steps = after_skips(if overflow { 85 } else { 0 }, repeat);
+            let (_dir, plan, run) = start(steps, if overflow { "" } else { "stop" });
+            let mut builder = ExecutionTraceBuilder::new(
+                &plan,
+                TraceOptions {
+                    inspection: TraceInspection::OutputTypes,
+                    ..Default::default()
+                },
+            );
+            assert!(builder.attach(&run));
+            let items = run.collect::<Vec<_>>().await;
+            let mut private = Boundary { private: true };
+            let mut iteration = 0;
+            for item in &items {
+                if let Ok(MultiEvent::Kernel(K::IterationStarted { index, .. })) = item {
+                    iteration = *index;
+                }
+                for update in builder.observe_updates(item, None) {
+                    if iteration == 1
+                        && update.span.is_some_and(|span| span.name == "flow.step.sql")
+                    {
+                        private.on_update(&update).unwrap();
+                    }
+                }
+            }
+            let trace = builder.finish();
+            assert_safe(&trace);
+            let queries: Vec<_> = trace
+                .spans
+                .iter()
+                .filter(|s| s.name == "flow.step.sql")
+                .collect();
+            assert_eq!(queries.len(), 2);
+            assert!(queries[0].attributes.contains(&A::SqlRowCount(1)));
+            assert!(assertions(queries[0])[0]
+                .attributes
+                .contains(&A::AssertionActualType("integer")));
+            assert_eq!(assertions(queries[1]).len(), 1);
+            private.check(queries[1]);
+            assert_eq!(trace.summary.omitted.observations > 0, overflow);
+        }
+    }
+}
+
+#[tokio::test]
+async fn replayed_step_failure_before_begin_does_not_taint_cleanup() {
+    let mut read = counted_query();
+    read["when"] = json!({"eq":[{"input":"item"},{"literal":true}]});
+    read["sql"] = json!("SELECT * FROM missingSYNTH");
+    let steps = json!([{
+        "kind":"for_each","id":"outer","max_iterations":2,"as":"item",
+        "on_error":"continue","items":{"literal":[false,true]},
+        "steps":[{
+            "kind":"repeat_until","id":"poll","max_iterations":1,"timeout_ms":5000,"interval_ms":1,
+            "steps":[read],"until":{"eq":[{"literal":false},{"literal":true}]}
+        }]
+    },tx("begin")]);
+    let (_dir, plan, mut run) = start(steps, "");
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    let mut emitted = 0;
+    while let Some(item) = run.next().await {
+        builder.observe(&item, Some(&run));
+        if matches!(item.unwrap(), MultiEvent::Kernel(K::StepFailed { .. })) {
+            emitted += 1;
+        }
+    }
+    let trace = builder.finish();
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::CompletedWithErrors));
+    assert_eq!(trace.summary.failure_count, 2);
+    assert_eq!(emitted, 3);
+    assert!(trace.spans[0]
+        .events
+        .iter()
+        .any(|event| event.name == "flow.sql.transaction.cleanup"
+            && event
+                .attributes
+                .contains(&A::SqlTransactionPriorFailure(false))));
+}
+
+#[tokio::test]
+async fn failed_second_assertion_and_failure_displace_binding_detail_at_default_limit() {
+    let mut step = counted_query();
+    let mut params = json!({});
+    let mut fields = Vec::new();
+    for i in 0..62 {
+        params[format!("p{i}")] = json!({"input":format!("v{i}")});
+        fields.push(format!(":p{i} AS c{i}"));
+    }
+    step["sql"] = json!(format!("SELECT {}", fields.join(", ")));
+    step["params"] = params;
+    step["assertions"] = json!([
+        {"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}},
+        {"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":2}}
+    ]);
+    let (_dir, plan, mut run) = start(json!([step]), "bindings");
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    let mut boundary = Boundary { private: false };
+    while let Some(item) = run.next().await {
+        for update in builder.observe_updates(&item, Some(&run)) {
+            boundary.on_update(&update).unwrap();
+            if let Some(span) = update.span {
+                assert!(span.events.len() <= 64);
+            }
+        }
+        item.unwrap();
+    }
+    let trace = builder.finish();
+    boundary.export(&trace).unwrap();
+    let span = &trace.spans[1];
+    assert_eq!(span.events.len(), 64);
+    assert_eq!(
+        trace.summary.first_failure.unwrap().category,
+        "sql_assertion"
+    );
+    assert!(span.events.iter().any(|e| e.name == "flow.failure"));
+    let checks = assertions(span);
+    assert_eq!(checks.len(), 2);
+    assert!(checks[1].attributes.contains(&A::AssertionIndex(1)));
+    assert!(checks[1]
+        .attributes
+        .contains(&A::AssertionOutcome("failed")));
+    assert_eq!(trace.summary.omitted.failures, 0);
+    // Two displaced binding reads and one omitted statement rollback.
+    assert_eq!(trace.summary.omitted.events, 3);
 }

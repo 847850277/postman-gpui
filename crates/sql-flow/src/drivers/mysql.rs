@@ -25,6 +25,33 @@ impl MySqlPool {
         // A profile unusable for checkout may still contain a real password.
         let mut secrets = std::collections::BTreeSet::new();
         if let Ok(uri) = url::Url::parse(url.expose()) {
+            // Retain the original, URL-normalized and decoded spellings.
+            let original = url
+                .expose()
+                .split('#')
+                .next()
+                .and_then(|raw| raw.split_once('?'));
+            for query in [original.map(|(_, query)| query), uri.query()]
+                .into_iter()
+                .flatten()
+            {
+                for ((key, value), pair) in uri
+                    .query_pairs()
+                    .zip(query.split('&').filter(|s| !s.is_empty()))
+                {
+                    if common_flow::sensitive_name(&key)
+                        || matches!(
+                            key.to_ascii_lowercase().as_str(),
+                            "user" | "username" | "uid" | "pass" | "pwd" | "passwd"
+                        )
+                    {
+                        if let Some((_, raw)) = pair.split_once('=') {
+                            secrets.insert(raw.to_owned());
+                        }
+                        secrets.insert(value.into_owned());
+                    }
+                }
+            }
             for part in [Some(uri.username()), uri.password()].into_iter().flatten() {
                 secrets.insert(part.to_owned());
                 // Userinfo treats '+' and '&' as data, unlike form decoding.
@@ -546,6 +573,28 @@ mod tests {
             assert!(pool.contains_secret(&FlowValue::from(503_i64)));
             assert!(pool.contains_secret(&FlowValue::from("reader")));
             assert!(!pool.contains_secret(&FlowValue::from(502_i64)));
+        }
+    }
+
+    #[test]
+    fn query_credentials_are_remembered_in_raw_and_decoded_forms() {
+        for key in [
+            "password",
+            "p%61ss",
+            "pwd",
+            "Passwd",
+            "user",
+            "username",
+            "uid",
+            "access_token",
+        ] {
+            let pool = MySqlPool::new(SensitiveString::new(format!(
+                "mysql://reader@host.invalid/db?{key}=%35%30%33&unsupported=1"
+            )));
+            assert!(pool.opts.is_none());
+            assert!(pool.contains_secret(&FlowValue::from(503_i64)), "{key}");
+            assert!(pool.contains_secret(&FlowValue::from("%35%30%33")), "{key}");
+            assert!(!pool.contains_secret(&FlowValue::from(1_i64)));
         }
     }
 

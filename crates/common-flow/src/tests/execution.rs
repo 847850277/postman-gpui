@@ -989,3 +989,85 @@ fn nested_lexical_scopes_cannot_bypass_expression_bounds() {
     let flow = definition(vec![echo("scope", value)]);
     assert!(compile_flow(&flow, &CompileEnvironment::default()).is_err());
 }
+
+#[tokio::test]
+async fn repeat_continuation_taint_applies_to_later_iterations_without_an_observer() {
+    for fail_when in [false, true] {
+        for compiled in [false, true] {
+            let predicate =
+                ConditionExpr::Eq(ValueReference::input("stop"), ValueReference::literal(true));
+            let mut step = repeat(
+                vec![echo("body", ValueReference::literal(7_i64))],
+                predicate.clone(),
+                2,
+            );
+            if fail_when {
+                let StepAction::RepeatUntil(def) = &mut step.action else {
+                    unreachable!()
+                };
+                def.fail_when = Some(predicate);
+                def.until = ConditionExpr::Eq(
+                    ValueReference::literal(1_i64),
+                    ValueReference::literal(2_i64),
+                );
+            }
+            let mut flow = definition(vec![step]);
+            let mut env = environment();
+            if compiled {
+                flow.inputs.push(FlowInputSpec::with_default(
+                    "stop",
+                    FlowValue::from(false).sensitive(),
+                ));
+                env.inputs.insert("stop".into(), false.into());
+            } else {
+                flow.inputs.push(FlowInputSpec::required("stop"));
+                env.inputs
+                    .insert("stop".into(), FlowValue::from(false).sensitive());
+            }
+            let (events, report) = run(&flow, env).await;
+            assert_eq!(report.failures[0].code, "MaxIterations");
+            let protected: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    FlowEvent::OutputExported { value, .. } => Some(value.is_sensitive()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(protected, [false, true]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn step_context_distinguishes_compiled_privacy_and_remembered_secrets() {
+    let check = mock(
+        "check",
+        [("v".into(), ValueReference::input("v"))].into(),
+        &[],
+        |cx| {
+            Box::pin(async move {
+                assert!(!cx.inputs["v"].is_sensitive());
+                assert!(cx.is_sensitive());
+                assert!(cx.contains_secret("prefix [REDACTED] suffix"));
+                assert!(!cx.contains_secret("unrelated"));
+                Ok(FlowOutputs::new())
+            })
+        },
+    );
+    let private_write = mock("write", Reads::new(), &[("item", true)], |cx| {
+        Box::pin(async move {
+            assert!(cx.is_sensitive());
+            Ok([("item".into(), FlowValue::null())].into())
+        })
+    });
+    let mut flow = definition(vec![check, private_write]);
+    flow.inputs.push(FlowInputSpec::with_default(
+        "v",
+        FlowValue::from(true).sensitive(),
+    ));
+    flow.inputs
+        .push(FlowInputSpec::with_default("mask", "[REDACTED]").sensitive());
+    let mut env = environment();
+    env.inputs.insert("v".into(), true.into());
+    assert_eq!(run(&flow, env).await.1.outcome, RunOutcome::Succeeded);
+}

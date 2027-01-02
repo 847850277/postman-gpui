@@ -14,9 +14,10 @@ connection or credential lookup.
    `DatasourceProfileSpec` metadata) to `SqlStep::new` / `TransactionStep::new`.
 3. Embed those domain steps in `common_flow::StepDefinition`, then `compile_flow`.
 4. Install `Arc::new(runtime)` as `FlowSessionEnvironment::hooks`, then execute.
-   A multi-domain host can delegate both lifecycle methods from its composite
-   hooks. The current kernel calls this trait `RunHooks`; its timestamp variant
-   is `FlowValueKind::Timestamp { value, timezone }`.
+   A multi-domain host should delegate `on_run_start` and
+   `on_run_finish_with_failures` from its composite `RunHooks` implementation
+   so cleanup receives the exact failure count. The kernel's timestamp
+   variant is `FlowValueKind::Timestamp { value, timezone }`.
 
 ```rust
 use common_flow::{DomainStep, DiagnosticLocation};
@@ -79,7 +80,7 @@ failed assertion still has result metadata. A binding failure identifies its
 expectation without reporting any predicates as passed. Assertion indices
 start at zero. Sensitive bindings, profiles and exports suppress result
 counts and both assertion types for the whole statement. The same applies
-to sensitive control flow, unverified fallback dependencies, credential echoes
+to sensitive control flow, compiled dependencies, credential echoes
 and results exceeding the bounded inspection budget.
 
 Transaction observations distinguish the requested action from the confirmed

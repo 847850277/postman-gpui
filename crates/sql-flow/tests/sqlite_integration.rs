@@ -1774,3 +1774,251 @@ async fn missing_kernel_evidence_fails_closed_without_losing_assertion_identity(
         }
     )));
 }
+
+fn checked_read(statement: &str) -> SqlStepDefinition {
+    let mut read = query(statement, SqlDialect::Sqlite);
+    read.assertions
+        .push(assert_eq_projection(Projection::RowCount, 1_i64));
+    read
+}
+
+fn polling(steps: Vec<StepDefinition>, until: ConditionExpr) -> RepeatUntilDefinition {
+    RepeatUntilDefinition {
+        max_iterations: 2,
+        interval_ms: 1,
+        timeout_ms: 5_000,
+        until,
+        fail_when: None,
+        carry: vec![],
+        steps,
+    }
+}
+
+#[tokio::test]
+async fn private_repeat_predicates_mask_subsequent_observations() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    for fail_when in [false, true] {
+        let stop = ConditionExpr::Eq(ValueReference::input("stop"), ValueReference::literal(true));
+        let mut poll = polling(
+            vec![sql("read", checked_read("SELECT 1 AS n"), &runtime)],
+            stop.clone(),
+        );
+        if fail_when {
+            poll.fail_when = Some(stop);
+            poll.until = ConditionExpr::Eq(
+                ValueReference::literal(false),
+                ValueReference::literal(true),
+            );
+        }
+        let mut plan = flow(vec![StepDefinition::new(
+            "poll",
+            StepAction::RepeatUntil(poll),
+        )]);
+        plan.inputs
+            .push(FlowInputSpec::with_default("stop", false).sensitive());
+        let (events, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            FlowEvent::LoopFinished {
+                total_executed: 2,
+                reason: LoopFinishReason::MaxIterations,
+                ..
+            }
+        )));
+        let records = recording.take();
+        let next = records
+            .iter()
+            .rposition(|r| matches!(r, SqlObservation::Statement { .. }))
+            .unwrap();
+        assert!(records[..next]
+            .iter()
+            .any(|r| matches!(r, SqlObservation::Result { row_count: 1, .. })));
+        assert_private_assertion(&records[next..]);
+    }
+}
+
+#[tokio::test]
+async fn public_override_does_not_declassify_a_sensitive_default() {
+    use futures::StreamExt;
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let mut read = checked_read("SELECT ? AS n");
+    read.params = SqlParams::Positional(vec![ValueReference::input("v").into()]);
+    let mut plan = flow(vec![sql("read", read, &runtime)]);
+    plan.inputs.push(FlowInputSpec::with_default(
+        "v",
+        FlowValue::from(true).sensitive(),
+    ));
+    let mut stream = runtime
+        .execute_flow(
+            compile_flow(&plan, &Default::default()).unwrap(),
+            FlowSessionEnvironment {
+                inputs: [("v".into(), FlowValue::from(true))].into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let events = stream.by_ref().collect::<Vec<_>>().await;
+    assert_eq!(stream.report().unwrap().outcome, RunOutcome::Succeeded);
+    assert!(exported(&events, "read", "row_count").is_sensitive());
+    assert_private_assertion(&recording.take());
+}
+
+#[tokio::test]
+async fn sensitive_carry_update_protects_consumer_even_on_first_iteration() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let mut read = checked_read("SELECT ? AS n");
+    read.params = SqlParams::Positional(vec![ValueReference::input("n").into()]);
+    let mut update = query("SELECT 13 AS next", SqlDialect::Sqlite);
+    update.exports.insert(
+        "next".into(),
+        SqlExport {
+            projection: Projection::Scalar,
+            sensitive: true,
+        },
+    );
+    let mut poll = polling(
+        vec![sql("read", read, &runtime), sql("update", update, &runtime)],
+        ConditionExpr::Eq(ValueReference::literal(true), ValueReference::literal(true)),
+    );
+    poll.carry.push(LoopCarry {
+        name: "n".into(),
+        initial: ValueReference::literal(7_i64),
+        step_id: "update".into(),
+        output: "next".into(),
+    });
+    let (events, report) = run(
+        &flow(vec![StepDefinition::new(
+            "poll",
+            StepAction::RepeatUntil(poll),
+        )]),
+        &runtime,
+    )
+    .await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert_eq!(exported(&events, "read", "scalar").as_text(), "7");
+    assert!(exported(&events, "read", "row_count").is_sensitive());
+    assert_private_assertion(&recording.take());
+}
+
+#[tokio::test]
+async fn derived_projection_secrets_are_private_even_before_assertions() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    for (secret, actual, expected) in [
+        (r#"{"n":7}"#, Projection::FirstRow, FlowValue::null()),
+        (r#"[{"n":7}]"#, Projection::Rows, FlowValue::null()),
+        (
+            "[7]",
+            Projection::Column { column: "n".into() },
+            FlowValue::null(),
+        ),
+        (
+            "null",
+            Projection::Cell {
+                row: 1,
+                column: "n".into(),
+            },
+            1_i64.into(),
+        ),
+    ] {
+        let mut read = query("SELECT 7 AS n", SqlDialect::Sqlite);
+        read.assertions.push(SqlAssertion {
+            actual,
+            predicate: Predicate::Ne,
+            expected: SqlValueRef::literal(expected),
+        });
+        let mut plan = flow(vec![sql("read", read, &runtime)]);
+        plan.inputs
+            .push(FlowInputSpec::with_default("protected", secret).sensitive());
+        let (_, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert_private_assertion(&recording.take());
+    }
+}
+
+#[tokio::test]
+async fn observation_matching_handles_the_marker_and_short_secrets_without_replacement() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    for text in [
+        "[REDACTED]".to_owned(),
+        "R".repeat(4096),
+        "R".repeat(32 * 1024),
+    ] {
+        fixture
+            .connection()
+            .execute(
+                "INSERT OR REPLACE INTO items(id,name) VALUES(1, ?)",
+                [&text],
+            )
+            .unwrap();
+        let mut plan = flow(vec![sql(
+            "read",
+            checked_read("SELECT name FROM items"),
+            &runtime,
+        )]);
+        let secrets: &[&str] = if text == "[REDACTED]" {
+            &["[REDACTED]"]
+        } else {
+            &["R", "E", "D", "A", "C", "T", "[", "]"]
+        };
+        for (index, secret) in secrets.iter().enumerate() {
+            plan.inputs
+                .push(FlowInputSpec::with_default(format!("v{index}"), *secret).sensitive());
+        }
+        let (_, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert_private_assertion(&recording.take());
+    }
+}
+
+#[tokio::test]
+async fn standalone_cleanup_counts_recovered_guard_failures_only_after_begin() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let recovered = |id: &str| {
+        let invalid = ValueReference::Calc(
+            common_flow::calc::Expression::parse_decimal("1 / 0", Default::default()).unwrap(),
+        );
+        let mut child = pending().when(ConditionExpr::Eq(invalid, ValueReference::literal(0_i64)));
+        child.id = format!("{id}_guard");
+        let mut step = continue_once(vec![child]);
+        step.id = id.to_owned();
+        step
+    };
+    for later in [false, true] {
+        let mut plan = flow(vec![
+            recovered("before"),
+            tx(
+                "begin",
+                TransactionAction::Begin,
+                ExecutionMode::Write,
+                false,
+                SqlDialect::Sqlite,
+                &runtime,
+            ),
+        ]);
+        if later {
+            plan.steps.push(recovered("after"));
+        }
+        let (_, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::CompletedWithErrors);
+        assert_eq!(report.failures.len(), 1 + usize::from(later));
+        assert!(report.failures.iter().all(|f| f.code == "ConditionFailed"));
+        assert!(
+            matches!(recording.take().last(), Some(SqlObservation::Transaction {
+            scope: TransactionScope::Cleanup, prior_failure, ..
+        }) if *prior_failure == later)
+        );
+    }
+}

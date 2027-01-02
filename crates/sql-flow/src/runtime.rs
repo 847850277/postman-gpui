@@ -221,7 +221,6 @@ struct Transaction {
 struct RunState {
     runtime: SqlRuntime,
     transactions: BTreeMap<String, Transaction>,
-    failures_seen: usize,
 }
 impl RunState {
     fn transaction(&mut self, id: &str) -> Result<&mut Transaction, StepError> {
@@ -277,7 +276,6 @@ impl RunHooks for SqlRuntime {
                 ));
             }
             bag.insert(RunState {
-                failures_seen: 0,
                 runtime: self.clone(),
                 transactions: BTreeMap::new(),
             });
@@ -289,20 +287,25 @@ impl RunHooks for SqlRuntime {
         outcome: RunOutcome,
         bag: &'a mut ResourceBag,
     ) -> BoxFuture<'a, Result<(), StepError>> {
+        // Older composite hosts only forward the outcome. They can still
+        // release leases, with the minimum number of failures it proves.
+        let minimum = usize::from(matches!(
+            outcome,
+            RunOutcome::Failed | RunOutcome::CompletedWithErrors
+        ));
+        self.on_run_finish_with_failures(outcome, minimum, bag)
+    }
+
+    fn on_run_finish_with_failures<'a>(
+        &'a self,
+        outcome: RunOutcome,
+        run_failure_count: usize,
+        bag: &'a mut ResourceBag,
+    ) -> BoxFuture<'a, Result<(), StepError>> {
         Box::pin(async move {
             let Some(state) = bag.get_mut::<RunState>() else {
                 return Ok(());
             };
-            // CompletedWithErrors alone only proves a new failure for
-            // transactions opened before the first error. Otherwise use
-            // the latest kernel count and SQL failures since begin.
-            let failures = state.failures_seen.max(
-                state
-                    .runtime
-                    .control
-                    .as_ref()
-                    .map_or(0, |control| control.failures()),
-            );
             let unclosed = !state.transactions.is_empty();
             let mut failure = None;
             // Moving the guard out of the bag retains Drop safety across awaits.
@@ -315,11 +318,8 @@ impl RunHooks for SqlRuntime {
                     scope: TransactionScope::Cleanup,
                     requested: TransactionAction::Rollback,
                     outcome: confirmed(&result),
-                    prior_failure: transaction.failed
-                        || failures > transaction.failures_at_begin
-                        || outcome == RunOutcome::Failed
-                        || (outcome == RunOutcome::CompletedWithErrors
-                            && transaction.failures_at_begin == 0),
+                    prior_failure: run_failure_count > transaction.failures_at_begin
+                        || transaction.failed,
                 });
                 if let Err(e) = result {
                     failure = Some(e);
@@ -370,7 +370,6 @@ pub(crate) struct CompiledQuery {
     pub sql: String,
     pub order: Vec<String>,
     pub operation: SqlOperation,
-    pub unverified_dependencies: bool,
     pub read_names: BTreeMap<String, Option<usize>>,
     pub(crate) spec: DatasourceProfileSpec,
 }
@@ -415,7 +414,7 @@ impl CompiledQuery {
                     .control
                     .as_ref()
                     .is_some_and(|control| control.public_step())
-                || self.unverified_dependencies
+                || cx.is_sensitive()
                 || !data.public_result(
                     d,
                     &reads,
@@ -426,7 +425,7 @@ impl CompiledQuery {
                                 .as_ref()
                                 .is_some_and(|check| check(value))
                     },
-                    |text| cx.redact(text),
+                    |text| cx.contains_secret(text),
                 );
             data.outputs(d, &reads, observers, private)
         };
@@ -480,10 +479,9 @@ impl CompiledQuery {
         }
     }
 
-    async fn execute_query(&self, cx: &mut StepContext<'_>) -> Result<FlowOutputs, StepError> {
+    async fn execute_query(&self, mut cx: StepContext<'_>) -> Result<FlowOutputs, StepError> {
         let d = &self.definition;
         let state = state(cx.resources)?;
-        state.failures_seen = cx.run_failure_count;
         let runtime = state.runtime.clone();
         let dry_run = d.dry_run
             || d.transaction
@@ -511,7 +509,7 @@ impl CompiledQuery {
             validate_sql(&self.sql, d.mode, d.dialect, policy).map_err(guard_error)?;
         }
         let mut sensitive = self.spec.sensitive || profile.spec.sensitive;
-        let result = self.query(cx, profile, &runtime, &mut sensitive).await;
+        let result = self.query(&mut cx, profile, &runtime, &mut sensitive).await;
         protect_result(result, sensitive, |_, value| {
             profile.pool.contains_secret(value)
         })
@@ -523,13 +521,7 @@ impl StepExecutor for CompiledQuery {
     }
 
     fn execute<'a>(&'a self, cx: StepContext<'a>) -> BoxFuture<'a, Result<FlowOutputs, StepError>> {
-        Box::pin(async move {
-            let mut cx = cx;
-            let result = self.execute_query(&mut cx).await;
-            state(cx.resources)?.failures_seen =
-                cx.run_failure_count + usize::from(result.is_err());
-            result
-        })
+        Box::pin(self.execute_query(cx))
     }
 }
 
@@ -539,7 +531,6 @@ impl StepExecutor for CompiledTransaction {
         Box::pin(async move {
             let d = &self.0;
             let state = state(cx.resources)?;
-            state.failures_seen = cx.run_failure_count;
             let tx = state
                 .transactions
                 .get(&d.transaction)
@@ -562,14 +553,9 @@ impl StepExecutor for CompiledTransaction {
                 outcome: confirmed(&result),
                 prior_failure: failed,
             });
-            let rejected = failed && d.action == TransactionAction::Commit;
-            state.failures_seen += usize::from(result.is_err() || rejected);
-            result?;
-            if rejected {
-                return Err(error(
-                    "SqlTransactionFailed",
-                    "failed transaction was rolled back instead of committed",
-                ));
+            let outcome = result?;
+            if failed && d.action == TransactionAction::Commit {
+                return Err(rejected_commit(outcome));
             }
             Ok(BTreeMap::new())
         })
@@ -637,6 +623,17 @@ impl CompiledTransaction {
     }
 }
 
+fn rejected_commit(outcome: TransactionOutcome) -> StepError {
+    let message = match outcome {
+        TransactionOutcome::Discarded => {
+            "failed transaction connection was discarded instead of committed"
+        }
+        TransactionOutcome::RolledBack => "failed transaction was rolled back instead of committed",
+        _ => "failed transaction could not be committed",
+    };
+    error("SqlTransactionFailed", message)
+}
+
 fn confirmed(result: &Result<TransactionOutcome, StepError>) -> TransactionOutcome {
     result
         .as_ref()
@@ -670,6 +667,24 @@ mod tests {
         StepDefinition, ValueReference,
     };
     use futures::StreamExt;
+    #[test]
+    fn rejected_commit_only_claims_an_acknowledged_rollback() {
+        for (outcome, message) in [
+            (
+                TransactionOutcome::Discarded,
+                "failed transaction connection was discarded instead of committed",
+            ),
+            (
+                TransactionOutcome::RolledBack,
+                "failed transaction was rolled back instead of committed",
+            ),
+        ] {
+            let failure = rejected_commit(outcome);
+            assert_eq!(failure.code, "SqlTransactionFailed");
+            assert_eq!(failure.message.as_text(), message);
+        }
+    }
+
     struct BypassCompile(Arc<CompiledQuery>);
     impl DomainStep for BypassCompile {
         fn compile(&self, _: &DiagnosticLocation) -> Result<StepContract, Vec<Diagnostic>> {
@@ -819,7 +834,6 @@ mod tests {
                 definition,
                 order: vec![],
                 operation: SqlOperation::Select,
-                unverified_dependencies: false,
                 read_names: BTreeMap::new(),
                 spec: profile.spec.clone(),
             };

@@ -423,3 +423,33 @@ async fn elapsed_time_is_sampled_before_yielding_results_and_includes_in_progres
     ));
     assert_eq!(stream.report().unwrap().elapsed_ms, 36);
 }
+
+#[tokio::test]
+async fn finish_receives_the_same_failure_count_as_the_last_executor() {
+    struct Count;
+    impl RunHooks for Count {
+        fn on_run_finish_with_failures<'a>(
+            &'a self,
+            outcome: RunOutcome,
+            failures: usize,
+            _: &'a mut ResourceBag,
+        ) -> BoxFuture<'a, Result<(), StepError>> {
+            assert_eq!(outcome, RunOutcome::CompletedWithErrors);
+            assert_eq!(failures, 2);
+            Box::pin(async { Err(StepError::new("Finish", "finish error")) })
+        }
+    }
+    let last = mock("last", Reads::new(), &[], |cx| {
+        assert_eq!(cx.run_failure_count, 2);
+        Box::pin(async { Ok(FlowOutputs::new()) })
+    });
+    let flow = definition(vec![
+        each(vec![fail("failed")], LoopErrorPolicy::Continue, 2),
+        last,
+    ]);
+    let mut env = environment();
+    env.hooks = Arc::new(Count);
+    let (_, report) = run(&flow, env).await;
+    assert_eq!(report.failures.len(), 3);
+    assert_eq!(report.failures[2].code, "Finish");
+}

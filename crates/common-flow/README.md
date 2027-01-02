@@ -1,7 +1,7 @@
 # common-flow
 
 This kernel owns compilation, expressions, typed values, ordered execution,
-bounded loops and run resources. It has no HTTP or SQL drivers. Author HTTP
+bounded loops and run resources. Domain adapters own their drivers. Author HTTP
 workflows in [Flow DSL v2](../postman-flow/README.md#http-workflows-in-v2) with
 `schema_version: 2` and step-level `kind: http`. The `postman_flow::multi` facade
 compiles the document to a typed kernel plan. Use `postman-g check` for offline
@@ -97,6 +97,11 @@ and UTF-8 names/keys). Analysis and evaluation share the operation counter;
 analysis storage and result payload have separate counters. The 64-level depth
 limit still applies. Expressions without transforms retain their evaluation
 limits and also receive the bounded structural analysis.
+
+`StepContext::is_sensitive()` includes compiled dependencies, active control
+flow and declared sensitive writes. A sensitive repeat predicate protects
+subsequent iterations. `StepContext::contains_secret(text)` checks remembered
+secrets without constructing a redacted copy.
 
 `RunHooks::on_inspection_context` receives borrowed, raw lexical bindings before
 domain execution and value events. An authorized host can build its existing
@@ -247,9 +252,11 @@ event API without reproducing scheduling or inferring failures from log strings.
 
 Execution is a lazy, bounded `Stream`; no background task is spawned. All polling,
 work, hooks, and cleanup occur in the caller's task. `on_run_start` and
-`on_run_finish(outcome)` share a fresh `ResourceBag` for each execution. Finish
-runs after success, failure, failed start, or explicit cancellation; its errors
-are reported. Resources are destroyed before the final FlowFinished event.
+`on_run_finish_with_failures` share a fresh `ResourceBag` for each execution.
+The finish hook receives the outcome and the total recorded failure count
+before cleanup. By default it delegates to `on_run_finish`. Finish runs after
+success, failure, failed start, or explicit cancellation and reports its errors.
+Resources are destroyed before the final FlowFinished event.
 
 `stream.cancel().await` signals cancellation, drops pending execution, and drains
 the stream until finish completes. A cloned `CancellationToken` can signal from

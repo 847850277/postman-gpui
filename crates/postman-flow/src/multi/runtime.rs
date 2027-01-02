@@ -104,15 +104,6 @@ impl Stream for MultiRun<'_> {
         }
         #[cfg_attr(not(feature = "http"), allow(unused_mut))]
         let mut event = self.events.as_mut().poll_next(cx);
-        #[cfg(feature = "sql")]
-        if matches!(
-            event,
-            Poll::Ready(Some(Ok(MultiEvent::Kernel(
-                core::FlowEvent::StepFailed { .. }
-            ))))
-        ) {
-            self.sql_observer.control.note_step_failure();
-        }
         // Final expressions can introduce credentials absent from all earlier
         // bindings. Discover them before any host or Debug consumer inspects
         // sibling outputs or report labels.
@@ -180,14 +171,16 @@ impl core::RunHooks for Hooks {
         })
     }
     #[cfg(feature = "sql")]
-    fn on_run_finish<'a>(
+    fn on_run_finish_with_failures<'a>(
         &'a self,
         outcome: core::RunOutcome,
+        run_failure_count: usize,
         resources: &'a mut core::ResourceBag,
     ) -> BoxFuture<'a, Result<(), core::StepError>> {
         Box::pin(async move {
             if let Some(sql) = &self.sql {
-                sql.on_run_finish(outcome, resources).await?;
+                sql.on_run_finish_with_failures(outcome, run_failure_count, resources)
+                    .await?;
             }
             Ok(())
         })

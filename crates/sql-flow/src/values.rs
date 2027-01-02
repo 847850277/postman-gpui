@@ -134,7 +134,7 @@ impl QueryData {
             )
         })
     }
-    fn project(&self, projection: &Projection) -> Result<FlowValue, StepError> {
+    pub(crate) fn project(&self, projection: &Projection) -> Result<FlowValue, StepError> {
         Ok(match projection {
             Projection::Rows => FlowValue::new(FlowValueKind::Array(
                 (0..self.rows.len()).map(|i| self.row(i)).collect(),

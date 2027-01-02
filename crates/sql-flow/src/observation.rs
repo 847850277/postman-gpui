@@ -104,7 +104,6 @@ struct Control {
     in_step: bool,
     private: Option<InvocationId>,
     decisions: usize,
-    failures: usize,
     started: bool,
     ambiguous: bool,
 }
@@ -133,8 +132,14 @@ impl SqlControl {
                 ..
             } => {
                 state.decisions += 1;
-                if matches!(field, Field::When | Field::Items | Field::CarryInitial(_))
-                    && (!retained || result == DecisionResult::Redacted)
+                if matches!(
+                    field,
+                    Field::When
+                        | Field::Items
+                        | Field::CarryInitial(_)
+                        | Field::Until
+                        | Field::FailWhen
+                ) && (!retained || result == DecisionResult::Redacted)
                 {
                     // The outermost protected invocation covers its entire subtree.
                     state.private.get_or_insert(site.invocation);
@@ -148,16 +153,6 @@ impl SqlControl {
             }
             _ => {}
         }
-    }
-
-    /// Record a kernel StepFailed event without retaining the failure. This
-    /// lets composite hosts account for other domains after the last SQL step.
-    pub fn note_step_failure(&self) {
-        self.0.lock().expect("SQL control").failures += 1;
-    }
-
-    pub(crate) fn failures(&self) -> usize {
-        self.0.lock().expect("SQL control").failures
     }
 
     pub(crate) fn public_step(&self) -> bool {

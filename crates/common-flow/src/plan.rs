@@ -65,6 +65,8 @@ pub(crate) enum ActionPlan {
         timeout_ms: u64,
         until: ConditionExpr,
         fail_when: Option<ConditionExpr>,
+        // Only later iterations depend on the continuation predicates.
+        continuation_sensitive: bool,
         carry: Vec<LoopCarry>,
         steps: Vec<Arc<StepPlan>>,
     },
