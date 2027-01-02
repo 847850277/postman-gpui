@@ -493,3 +493,85 @@ async fn decomposed_sensitive_text_and_structured_credentials_protect_neutral_ec
         json!({"a":"[REDACTED]","b":"[REDACTED]","page":1})
     );
 }
+
+#[tokio::test]
+async fn flow_finished_event_masks_final_bearer_token_aliases_for_debug_consumers() {
+    let doc = json!({
+        "schema_version": 2,
+        "flow": {
+            "name": "Final bearer alias",
+            "inputs": [{"name": "raw", "default": "BEARER-CANARY"}],
+            "steps": [request(json!({"kind": "none"}))],
+            "outputs": [
+                {"name": "other", "value": {"input": "raw"}},
+                {"name": "authorization", "value": {"concat": ["Bearer ", {"input": "raw"}]}},
+                {"name": "public", "value": {"literal": "visible"}}
+            ]
+        }
+    });
+    let plan = compile(&doc).unwrap();
+    let events = multi::execute_document(plan, Reply(json!({})), MultiSession::default())
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let finished = events.last().unwrap().as_ref().unwrap();
+    assert!(!format!("{finished:?}").contains("BEARER-CANARY"));
+    let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) = finished else {
+        panic!("missing FlowFinished");
+    };
+    assert!(report.outputs["authorization"].is_sensitive());
+    assert!(report.outputs["other"].is_sensitive());
+    assert!(!report.outputs["public"].is_sensitive());
+}
+
+#[tokio::test]
+async fn mixed_interpolation_masks_decoded_percent_and_json_fragments_without_tainting_public_fields(
+) {
+    // 1. Percent-encoded secret embedded with a literal prefix in form & URL query.
+    let mut form_step = request(json!({
+        "kind": "url_encoded",
+        "value": {"concat": ["page=1&note=prefix-", {"input": "encoded_token"}]}
+    }));
+    form_step["url"] = json!({
+        "concat": ["https://example.test/?page=1&note=prefix-", {"input": "encoded_token"}]
+    });
+    let mut form_doc = flow(form_step);
+    form_doc["flow"]["inputs"] = json!([
+        {"name": "encoded_token", "default": "%43ANARY", "sensitive": true}
+    ]);
+    let (req, resp) = previews(
+        form_doc,
+        json!({"page": 1, "id": "order-132", "prefixed": "prefix-CANARY", "bare": "CANARY"}),
+    )
+    .await;
+    assert_eq!(req["query"], json!([{"page": "1"}, {"note": "[REDACTED]"}]));
+    assert_eq!(
+        req["body"]["value"],
+        json!([{"page": "1"}, {"note": "[REDACTED]"}])
+    );
+    assert_eq!(
+        resp["body"]["value"],
+        json!({"page": 1, "id": "order-132", "prefixed": "[REDACTED]", "bare": "[REDACTED]"})
+    );
+
+    // 2. Embedded private JSON object fragment in a mixed json_template body.
+    let json_step = request(json!({
+        "kind": "json_template",
+        "value": {"concat": [r#"{"page":1,"data":"#, {"input": "frag"}, "}"]}
+    }));
+    let mut json_doc = flow(json_step);
+    json_doc["flow"]["inputs"] = json!([
+        {"name": "frag", "default": r#"{"nested":"FRAG-CANARY"}"#, "sensitive": true}
+    ]);
+    let (req, resp) = previews(
+        json_doc,
+        json!({"page": 1, "id": "order-132", "echo": "FRAG-CANARY"}),
+    )
+    .await;
+    assert_eq!(req["body"]["value"]["page"], 1);
+    assert_eq!(req["body"]["value"]["data"], "[REDACTED]");
+    assert_eq!(
+        resp["body"]["value"],
+        json!({"page": 1, "id": "order-132", "echo": "[REDACTED]"})
+    );
+}

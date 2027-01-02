@@ -93,7 +93,7 @@ impl Redactor {
         }
     }
 
-    fn remember_text(&mut self, text: &str) {
+    fn insert_secret_variants(&mut self, text: &str) {
         if text.is_empty() || self.exhausted {
             return;
         }
@@ -118,11 +118,39 @@ impl Redactor {
             self.secrets.insert(pattern.to_owned());
         }
     }
+    fn remember_text(&mut self, text: &str) {
+        self.remember_text_depth(text, 0);
+    }
+    fn remember_text_depth(&mut self, text: &str, depth: usize) {
+        self.insert_secret_variants(text);
+        if self.exhausted || depth >= 4 {
+            return;
+        }
+        if text.contains('%') {
+            let decoded = percent_encoding::percent_decode_str(text).decode_utf8_lossy();
+            if decoded.as_ref() != text {
+                self.insert_secret_variants(decoded.as_ref());
+            }
+        }
+        if !self.exhausted && text.contains('\\') {
+            let quoted = format!("\"{text}\"");
+            if let Ok(unescaped) = serde_json::from_str::<String>(&quoted) {
+                if unescaped != text {
+                    self.insert_secret_variants(&unescaped);
+                }
+            }
+        }
+        let trimmed = text.trim_start();
+        if !self.exhausted
+            && (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                self.remember_depth(&parsed, depth + 1);
+            }
+        }
+    }
     fn remember_url_component(&mut self, raw: &str) {
         self.remember_text(raw);
-        if !self.exhausted {
-            self.remember_text(&percent_encoding::percent_decode_str(raw).decode_utf8_lossy());
-        }
     }
     pub(crate) fn body(&mut self, body: &postman_http::request::RequestBody) {
         use postman_http::request::{MultipartValue, RequestBody};
@@ -163,32 +191,38 @@ impl Redactor {
                 continue;
             };
             let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
-            if whole || self.secrets.contains(raw_name) {
+            if whole || self.contains_secret(raw_name) {
                 self.remember_text(&name);
             }
-            if whole || sensitive_name(&name) || self.secrets.contains(raw_value) {
+            if whole || sensitive_name(&name) || self.contains_secret(raw_value) {
                 self.remember_text(raw_value);
                 self.remember_text(&value);
             }
         }
     }
     pub(crate) fn remember(&mut self, value: &Value) {
+        self.remember_depth(value, 0);
+    }
+    fn remember_depth(&mut self, value: &Value, depth: usize) {
+        if self.exhausted || depth >= 8 {
+            return;
+        }
         match value {
             Value::Object(v) => {
                 for (key, value) in v {
-                    self.remember_text(key);
-                    self.remember(value);
+                    self.remember_text_depth(key, depth);
+                    self.remember_depth(value, depth + 1);
                 }
             }
             Value::Array(v) => {
                 for value in v {
-                    self.remember(value);
+                    self.remember_depth(value, depth + 1);
                 }
             }
             // Null stays masked at its private slot but is not a text alias.
             Value::Null => {}
-            Value::String(v) => self.remember_text(v),
-            v => self.remember_text(&v.to_string()),
+            Value::String(v) => self.remember_text_depth(v, depth),
+            v => self.insert_secret_variants(&v.to_string()),
         }
     }
     pub(crate) fn discover(&mut self, value: &Value) {

@@ -81,16 +81,23 @@ impl MultiRun<'_> {
 impl Stream for MultiRun<'_> {
     type Item = Result<MultiEvent, String>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let event = self.events.as_mut().poll_next(cx);
+        #[cfg_attr(not(feature = "http"), allow(unused_mut))]
+        let mut event = self.events.as_mut().poll_next(cx);
         // Final expressions can introduce credentials absent from all earlier
-        // bindings. Discover them before any host classifies siblings or labels.
+        // bindings. Discover them before any host or Debug consumer inspects
+        // sibling outputs or report labels.
         #[cfg(feature = "http")]
         if let Poll::Ready(Some(Ok(MultiEvent::Kernel(core::FlowEvent::FlowFinished { report })))) =
-            &event
+            &mut event
         {
             let mut inspector = self.inspector.lock().expect("HTTP inspection");
             for (name, value) in report.outputs.iter().filter(|(_, v)| v.is_sensitive()) {
                 super::http::observe_flow_value(&mut inspector, name, value);
+            }
+            for (name, value) in &mut report.outputs {
+                if !value.is_sensitive() && inspector.is_sensitive(name, &value.to_json()) {
+                    *value = value.clone().sensitive();
+                }
             }
         }
         event
