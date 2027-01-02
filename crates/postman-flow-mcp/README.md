@@ -1,16 +1,23 @@
 # postman-flow-mcp
 
-After a backend change, an agent in Claude Code, Codex or Cursor can run an API
-regression test in one Git-native YAML flow. Send an HTTP request, capture the
-returned ID and [assert what the API stored](../postman-flow/examples/multi_domain/api_db_verification.flow.yaml)
-with SQL in SQLite or MySQL. The `postman-g` CLI provides this stdio MCP server in
-a single binary without Electron, using the same runtime as [postman-g run](../postman-cli/README.md).
+Start an HTTP workflow with **Flow DSL v2** (`schema_version: 2`). Declare `kind: http`
+on the step with `method` and `url`, or `api` and `bindings`. No SQL configuration is
+needed. Optionally [verify stored data with SQL](../postman-flow/examples/multi_domain/api_db_verification.flow.yaml).
+The `postman-g mcp` stdio server shares the [CLI](../postman-cli/README.md) runtime
+and exposes exactly three tools.
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `schema` | `{}` for v2, `{"schema_version":1}` for legacy HTTP, or `{"domains":["sql"]}` for a v2 subset | JSON Schema and usage rules for the selected domains |
+| `schema` | `{}` for v2 with enabled domains or `{"domains":["http"]}` for HTTP alone | JSON Schema and usage rules for the selected domains |
 | `check` | `{"path":"composed_includes.flow.yml"}` | `valid`, a summary with version, name and step count, or diagnostics with source locations and repair hints |
 | `run` | `{"path":"minimal_http.flow.yml","inputs":{"token":"demo-only"}}` | Outcome, step results, outputs and diagnostics |
+
+Use `schema {}` to discover the server's v2 schema. The checked-in
+[editor schema](../postman-flow/flow-v1.schema.json) selects v2 by document version.
+For the planned v0.1.9 cutover, [upgrade v1 files manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+and fix diagnostics with `check` or `postman-g check`. MCP summaries and run results
+identify the document version. The CLI's `SuiteReport.schema_version` identifies
+the JSON report format and remains 1.
 
 Edit files in your editor. Both `check` and `run` take exactly one of `path`,
 `yaml` (full YAML text) or `document` (a complete JSON object). Both resolve
@@ -80,9 +87,30 @@ Browse the [Glama MCP server listing](https://glama.ai/mcp/servers/847850277/pos
 the [Awesome MCP Servers listing](https://mcpservers.org/servers/847850277/postman-gpui),
 or the [Official MCP Registry entry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.847850277%2Fpostman-flow/versions/latest).
 
+## Check the HTTPBingo examples offline
+
+From the repository root, use the CLI or point an MCP client at the same directory.
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+postman-g mcp --root crates/postman-flow/examples/flows --domains http --disable-run
+```
+
+With this root, `schema {}` returns HTTP-only v2. Send these `tools/call` parameters
+to check the [two-step example](../postman-flow/examples/flows/httpbingo_minimal.http.yml).
+
+```json
+{"name":"check","arguments":{"path":"httpbingo_minimal.http.yml"}}
+```
+
+```json
+{"valid":true,"summary":{"schema_version":2,"name":"httpbingo-minimal","step_count":2},"diagnostics":[]}
+```
+
 ## Run the examples
 
-From a checkout, set `<DIR>` to the absolute path of the [example workspace](examples/workspace/).
+For the remaining examples, restart the server with the [example workspace](examples/workspace/)
+as `--root` and the default domains and execution settings.
 All six entry files pass `check` with just `--root`. Paths in tool arguments
 and includes are relative to that workspace. To test the examples offline,
 run `cargo test --locked --offline -p postman-flow-mcp --test examples`.
@@ -94,7 +122,7 @@ run `cargo test --locked --offline -p postman-flow-mcp --test examples`.
 | [sqlite_tx_write.flow.yml](examples/workspace/sqlite_tx_write.flow.yml) | Insert inventory, read it inside the transaction, roll back and count the remaining rows. |
 | [http_sql_e2e.flow.yml](examples/workspace/http_sql_e2e.flow.yml) | Extract an ID with `get`, verify the name in SQLite, fetch orders `when` active and `merge` the results. |
 | [composed_includes.flow.yml](examples/workspace/composed_includes.flow.yml) | Import [common/apis.yml](examples/workspace/common/apis.yml) with `includes`. Reuse [common/verify_step.yml](examples/workspace/common/verify_step.yml) twice with `- include`. The second use sets `prefix: again` to produce `again_verify`. |
-| [legacy_v1_http.http.yml](examples/workspace/legacy_v1_http.http.yml) | Compare v1 `request` and `output` syntax with v2. Use `schema` with `{"schema_version":1}`. |
+| [legacy_v1_http.http.yml](examples/workspace/legacy_v1_http.http.yml) | Historical v1 compatibility fixture. Use the v2 `minimal_http.flow.yml` for new flows. |
 
 For HTTP, serve only the [account](examples/http/account.json) and
 [orders](examples/http/orders/7.json) fixtures from a separate terminal at the
@@ -277,7 +305,7 @@ The entire MCP `result` is a tool error with no `structuredContent`.
 | --- | --- |
 | `--root DIRECTORY` | Existing directory for reading flows and includes. Defaults to the current directory. |
 | `--max-steps N` | Maximum number of step definitions including nested steps. Positive integer, default 256. |
-| `--domains LIST` | `http`, `sql`, `http,sql` (default), or `none`. Kernel steps remain available in v2. Version 1 requires HTTP. |
+| `--domains LIST` | `http`, `sql`, `http,sql` (default), or `none`. Kernel steps remain available in v2. |
 | `--datasources FILE` | SQL connections or compile-time metadata in YAML or JSON. Repeat for distinct profile names. |
 | `--policy FILE` | Optional host restrictions, SQL connections and budgets. HTTP requires an explicit matching rule in this mode. |
 | `--disable-run` | Disable `run` while keeping `schema` and `check` available. |
@@ -316,10 +344,11 @@ and one exact ASCII host or IP. Omitted or empty `ports` uses the scheme default
 
 A SQLite profile requires `path`. MySQL and PostgreSQL profiles require exactly one of `url_env` or `url`. All three accept `sensitive` (default false) and `write_policy`. All four write switches default to false and the table list defaults to empty. Enabling writes requires exact table names and the corresponding operation. An overwriting upsert requires insert, update and upsert permission. Grant the database login only the privileges needed by its flows.
 
+After the [example setup](#run-the-examples), use the copied policy in `$host`.
+
 ```sh
-postman-g mcp \
-  --root ./flows --max-steps 100 --domains http,sql \
-  --policy /etc/postman-flow/host.yaml
+postman-g mcp --root crates/postman-flow-mcp/examples/workspace \
+  --max-steps 100 --domains http,sql --policy "$host/policy.yaml"
 ```
 
 The default `http-client` feature supplies the live RequestClient. A build with `--no-default-features` supports authoring, SQL execution and an embedding application's injected HTTP transport without OpenSSL. Injected transports pass through the same policy wrapper and must honor its single-exchange DoNotFollow setting.

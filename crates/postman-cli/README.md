@@ -1,15 +1,22 @@
 # postman-cli
 
-YAML flows support static [local file composition](../postman-flow/README.md#local-file-composition-v1-and-v2).
-Use `postman-g check entry.flow.yml --root ./flows --print-merged` to validate and
-export one standard merged YAML document. This explicit source export includes
-authored literal values, so store it like the source files. `run` uses the same
-merge and compiler. `--root` requires explicit relative file paths and protects
-both entries and imports; without it, each entry's parent is its import root.
+Use **Flow DSL v2** (`schema_version: 2`) for HTTP-only and mixed HTTP/SQL workflows.
+Define `kind: http` on each request step, with either `method` and `url` or `api` and
+`bindings`. Plain `.http` files are also supported. The CLI shares the
+[Flow compiler](../postman-flow/README.md) with the desktop editor and
+[serves three tools over MCP](#connect-an-mcp-client).
 
-`postman-g` runs plain HTTP files, HTTP v1 documents and multi-domain v2 flows. It also
-[serves Flow tools over MCP](#connect-an-mcp-client). All three commands use the
-[shared Flow library](../postman-flow/README.md).
+From the repository root, check the eight [HTTPBingo examples](../postman-flow/examples/flows/)
+offline without datasource configuration.
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
+
+The [editor schema](../postman-flow/flow-v1.schema.json) selects v2 by document version.
+For the planned v0.1.9 retirement of v1, [upgrade manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2).
+There is no `migrate` subcommand. Use MCP `schema {}` for the enabled v2 domains and
+`postman-g check` to locate errors in the edited file.
 
 ## Installation
 
@@ -95,14 +102,19 @@ Existing standalone `postman-flow-mcp` configurations remain supported.
 
 ## Run files
 
-Run one or more files/directories and override a binding:
+From the repository root, check a mixed suite, then send the catalog requests to HTTPBingo
+with a sample input. The Cargo commands work without installing the CLI.
 
-```bash
-cargo run --locked -p postman-cli -- run path/to/api.http --var host=https://httpbingo.org
-cargo run --locked -p postman-cli -- run path/to/flow.http.yml --input client=hello
-cargo run --locked -p postman-cli -- run tests/smoke.http tests/regression/
-cargo run --locked -p postman-cli -- run path/to/flow.http.yml --check
+```sh
+cargo run --locked -p postman-cli -- check crates/postman-cli/examples/cursor-pagination.http crates/postman-flow/examples/flows/
+cargo run --locked -p postman-cli -- run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --input client=hello
 ```
+
+YAML flows support [local file composition](../postman-flow/README.md#local-file-composition-v1-and-v2).
+To validate and export the [split example](../postman-flow/examples/includes/entry.flow.yml), run
+`postman-g check entry.flow.yml --root crates/postman-flow/examples/includes --print-merged`.
+The output includes authored literal values, so store it like the source files. With `--root`,
+supply explicit relative paths for entries and imports. Otherwise each entry's parent is its import root.
 
 `--var` and `--input` are aliases. Directories are searched recursively for `.http`, `.http.yml`,
 `.http.yaml`, `.flow.yml`, and `.flow.yaml` files and run in sorted path order. Plain `.yml` files
@@ -116,8 +128,9 @@ expanded. For example, with `@url = {{host}}/original`, `--var url=https://examp
 replaces the entire URL in requests and assertions, including references through another file
 variable. Override values are literal strings; `{{...}}` inside an override is not interpolated.
 
-`--check` parses and compiles without creating a transport or sending requests. Add `--json` for a
-versioned machine-readable suite report, `--timeout-ms N` for a default request deadline,
+`postman-g check` parses and compiles without creating a transport or sending requests.
+The `--check` flag on `run` has the same effect. Add `--json` for a versioned
+machine-readable suite report, `--timeout-ms N` for a default request deadline,
 `--no-follow-redirects` to return the first redirect response, or `-v`/`--verbose` for Flow debug
 logs on stderr. A passing file exits with code `0`, an assertion or transport failure exits with
 code `1`, and invalid CLI/file/compile input exits with code `2`.
@@ -125,15 +138,13 @@ code `1`, and invalid CLI/file/compile input exits with code `2`.
 ## Datasource profiles and reports
 
 ```sh
-postman-g check flows/ --json
-postman-g check flows/ --datasources profiles.yaml
-postman-g run flows/controlled_batch_renewal.flow.yaml --check --datasources profiles.yaml
-postman-g run flows/controlled_batch_renewal.flow.yaml --datasources profiles.yaml --input host=http://127.0.0.1:8080 --json
+postman-g check crates/postman-flow/examples/multi_domain/controlled_batch_renewal.flow.yaml --json
 ```
 
 Check mode accepts the document's credential-free datasource declarations on their own. A runtime profile must match the declared dialect, permit every declared write operation and table, and preserve any required sensitivity. A shared profile can grant additional permissions or mark more data sensitive. Each flow still enforces its own write policy. Run mode requires a profile for every declared datasource. The CLI compiles the whole suite before sending any requests or queries.
 
-Runtime configuration accepts YAML or JSON. Relative SQLite paths resolve against the configuration file's directory. MySQL and PostgreSQL require exactly one of `url_env` (preferred) or a literal `url`, held as a sensitive string. Profile files are applied in command-line order, followed by repeatable `--datasource 'name={profile}'` overrides. Later definitions replace earlier definitions of the same name. SQLite paths in inline overrides resolve against the working directory.
+For the renewal example, save these two SQLite profiles as `profiles.yaml`.
+Add `--datasources profiles.yaml` to the check above to validate the profiles offline.
 
 ```yaml
 datasources:
@@ -144,6 +155,23 @@ datasources:
   service_db:
     dialect: sqlite
     path: data/service.sqlite
+```
+
+To execute the workflow, first prepare the [databases and grant service](../postman-flow/README.md#reference-flows),
+then run the following command with the service URL.
+
+```sh
+postman-g run crates/postman-flow/examples/multi_domain/controlled_batch_renewal.flow.yaml \
+  --datasources profiles.yaml --input host=http://127.0.0.1:8080 --json
+```
+
+Runtime configuration accepts YAML or JSON. Relative SQLite paths resolve against the configuration file's directory. MySQL and PostgreSQL require exactly one of `url_env` (preferred) or a literal `url`, held as a sensitive string. Profile files are applied in command-line order, followed by repeatable `--datasource 'name={profile}'` overrides. Later definitions replace earlier definitions of the same name. SQLite paths in inline overrides resolve against the working directory.
+
+These additional profiles illustrate SQLite writes and MySQL credentials.
+Loading this file requires `BILLING_DATABASE_URL` even in check mode.
+
+```yaml
+datasources:
   quotes:
     dialect: sqlite
     path: data/quotes.sqlite
@@ -211,10 +239,14 @@ redirect-limit behavior can be tested without making the whole suite fail.
 
 ## Flow return values
 
-Each file's report includes an outputs object and a redacted_outputs array. These are additive
-fields in the version 1 suite report. Native YAML returns the values declared in flow.outputs;
-the .http adapter declares its captures as flow outputs, so those values are now reported too.
-Objects, arrays, numbers, booleans, null and strings retain their JSON types.
+With `--json`, the top-level `SuiteReport.schema_version` is **1** for both `check`
+and `run`. This versions the CLI report format. The input Flow document independently
+declares **`schema_version: 2`**.
+
+For a run, each file's report includes `outputs` and `redacted_outputs`. YAML returns
+`flow.outputs` and the plain `.http` adapter returns captures. V2 reports use tagged JSON
+for Decimal values, such as `{"$flow":"decimal","value":"19.95"}`. Structured HTTP
+request bodies encode the same Decimal as the JSON string `"19.95"`.
 
 ~~~json
 {
@@ -228,20 +260,18 @@ Objects, arrays, numbers, booleans, null and strings retain their JSON types.
 }
 ~~~
 
-In --json mode, read these fields at files[i].report.outputs and
-files[i].report.redacted_outputs. Human-readable reports print an OUTPUT line for each return.
-Sensitive values, as marked by a Flow input or export's sensitive: true, are replaced with
-the string "[REDACTED]" before the RunReport is constructed. The redacted_outputs list
-distinguishes these from an ordinary literal "[REDACTED]" value. An output object marked
-sensitive is redacted as a whole; unmarked output values are returned unchanged.
-Failed flows and flows without declared returns have empty output maps.
+Read `files[i].report.outputs` and `files[i].report.redacted_outputs` in JSON mode.
+Human-readable reports print an OUTPUT line for each return. Explicit `sensitive: true`
+flags, credential names and sensitive dependencies can all cause an entire output to
+be replaced with `"[REDACTED]"`. The redacted names distinguish those replacements
+from literal strings. Failed flows and flows without declared returns have empty output maps.
 
-The HTTPBingo order-chain example simulates an order workflow using echoed JSON.
-It requires no account or credentials. To run the YAML:
+The [catalog example](../postman-flow/examples/flows/httpbingo_catalog.http.yml) returns
+`correlation_id` and `document`. Run it with sample data to inspect both values.
 
 ~~~sh
 cargo run --locked -p postman-cli -- run \
-  crates/postman-flow/examples/flows/httpbingo_order_chain.http.yml --json
+  crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --json
 ~~~
 
 ## Loop progress and reports
@@ -285,7 +315,8 @@ version 1 fields remain; files with loops additionally include `files[i].report.
 }
 ```
 
-Iteration numbers are **one-based** in both CLI text and JSON. Nested loop reports include their
+CLI progress and loop reports use **one-based** iteration numbers. The v2
+`failures[].iteration[].index` field uses a zero-based index. Nested loop reports include their
 enclosing iterations in `loop_path`; each invocation has its own report, even when its step ID
 repeats. Requests inside loops have the same `loop_path` field, including their immediate loop.
 Flat request reports omit it, and files without loops omit `loops`.
@@ -294,8 +325,9 @@ Termination reasons are `completed`, `condition_met`, `failure_condition`, `max_
 `timeout`, `step_failed`, and `cancelled`. A skipped loop has `skipped: true`, `reason: null`, and
 no iterations. The iteration's `success` describes its body: successful HTTP requests can still
 lead to a failed loop because its condition failed, its limit was exhausted, or its deadline
-expired. Use the loop reason and file-level `success` to assess the whole result. A failure
-handled by `on_error: continue` remains visible in the report even if the enclosing flow passes.
+expired. Use the loop reason and file-level `success` to assess the whole result. With
+`on_error: continue`, later steps in the same iteration can recover and return outputs.
+A batch that completes with recorded failures reports `completed_with_errors` and exits 1.
 
 Loop timing is wall-clock time observed by the CLI; body timing excludes the following polling
 wait, and the actual wait may be shorter than the configured interval at the loop deadline.
@@ -306,7 +338,7 @@ retaining the same final `RunReport` returned by `run_flow`.
 ## Execution and Exit Codes
 
 - `0`: All flows in the suite completed successfully under their configured error policies.
-- `1`: A flow failed, including an unhandled assertion/transport failure or loop failure/timeout.
+- `1`: A flow failed, was cancelled or completed with errors.
 - `2`: CLI argument error, file read failure, or YAML/HTTP syntax compilation error.
 
 This exit code contract allows `postman-g` to integrate seamlessly into CI/CD pipelines (e.g. GitHub Actions) and automated test platforms.

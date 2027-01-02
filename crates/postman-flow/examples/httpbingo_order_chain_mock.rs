@@ -1,108 +1,22 @@
-#[path = "support/compile.rs"]
-mod compile;
-use futures::StreamExt;
-use postman_flow::{
-    execute_flow, FlowDefinition, FlowEvent, FlowInputSpec, FlowInputs, FlowSessionEnvironment,
-    HttpRequestTemplate, HttpStepDefinition, JsonTemplate, ResponseCheck, ResponseExport,
-    TemplatePart, TextTemplate,
-};
-use postman_http::request::HttpMethod;
-use postman_request::RequestClient;
+#[path = "support/run.rs"]
+mod runner;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // 初始化日志订阅器（可通过 RUST_LOG=debug 控制日志级别）
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("postman_flow=debug,info")),
-        )
-        .init();
-
-    // 初始化网络传输客户端
-    let transport = RequestClient::try_new("postman-flow-order-example/0.1.0")?;
-
-    // 执行流
-    let events = execute_flow(
-        compile::compile_example(&order_business_chain_definition())?,
-        transport,
-        FlowSessionEnvironment::new(FlowInputs::new()),
-    )?;
-    let mut events = std::pin::pin!(events);
-
-    let mut succeeded = false;
-
-    tracing::info!("启动业务流程链：登录 -> 筛选订单 -> 关联下单");
-
-    // 观察事件流推进
-    while let Some(event) = events.next().await {
-        let event = event?;
-        match &event {
-            FlowEvent::FlowStarted { name, total_steps } => {
-                tracing::info!(flow_name = %name, total_steps, "Flow 启动");
-            }
-            FlowEvent::StepStarted { step_id, name } => {
-                tracing::info!(step_id = %step_id, step_name = %name, "▶ 步骤开始");
-            }
-            FlowEvent::ResponseReceived {
-                step_id,
-                status,
-                elapsed_ms,
-                ..
-            } => {
-                tracing::info!(step_id = %step_id, status, elapsed_ms, "↳ 收到响应");
-            }
-            FlowEvent::OutputExported { step_id, name, .. } => {
-                tracing::info!(step_id = %step_id, export_name = %name, "↳ 提取并导出变量");
-            }
-            FlowEvent::CheckFinished {
-                step_id,
-                check,
-                success,
-                message,
-                ..
-            } => {
-                if *success {
-                    tracing::info!(step_id = %step_id, check = %check, "↳ 断言检查通过 ✔");
-                } else {
-                    tracing::warn!(step_id = %step_id, check = %check, message = ?message, "↳ 断言检查失败 ✘");
-                }
-            }
-            FlowEvent::StepFinished { step_id, outcome } => {
-                tracing::info!(step_id = %step_id, ?outcome, "⏹ 步骤完成");
-            }
-            FlowEvent::StepSkipped {
-                step_id,
-                name,
-                reason,
-            } => {
-                tracing::info!(step_id = %step_id, step_name = %name, reason = %reason, "⏭ 步骤跳过");
-            }
-            FlowEvent::RequestPrepared { .. }
-            | FlowEvent::LoopStarted { .. }
-            | FlowEvent::IterationStarted { .. }
-            | FlowEvent::IterationFinished { .. }
-            | FlowEvent::LoopWaiting { .. }
-            | FlowEvent::LoopFinished { .. } => {}
-            FlowEvent::FlowFinished { success, .. } => {
-                succeeded = *success;
-                if *success {
-                    tracing::info!("Flow 全部步骤执行完毕，状态：成功");
-                } else {
-                    tracing::error!("Flow 执行终止，状态：失败");
-                }
-            }
-        }
-    }
-
-    if !succeeded {
-        return Err("业务流程链执行失败，请检查上方日志".into());
-    }
-
-    tracing::info!("✅ 业务流程链路执行成功：登录 -> 筛选订单 -> 提交下单 全链路闭环！");
-    Ok(())
+    let plan = runner::compile_http(include_str!("flows/httpbingo_order_chain.http.yml"))?;
+    runner::run_live(plan, Default::default()).await
 }
 
+// Retain the original programmatic v1 definition for compatibility tests.
+#[cfg(test)]
+use postman_flow::{
+    FlowDefinition, FlowInputSpec, HttpRequestTemplate, HttpStepDefinition, JsonTemplate,
+    ResponseCheck, ResponseExport, TemplatePart, TextTemplate,
+};
+#[cfg(test)]
+use postman_http::request::HttpMethod;
+
+#[cfg(test)]
 pub(crate) fn order_business_chain_definition() -> FlowDefinition {
     FlowDefinition {
         name: "order-business-chain-simulation".to_owned(),
@@ -219,10 +133,11 @@ pub(crate) fn order_business_chain_definition() -> FlowDefinition {
 }
 
 #[test]
-fn native_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
-    let document =
-        postman_flow::parse_flow_yaml(include_str!("flows/httpbingo_order_chain.http.yml"))
-            .unwrap();
+fn legacy_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
+    let document = postman_flow::parse_flow_yaml(include_str!(
+        "../tests/fixtures/v1/httpbingo_order_chain.yml"
+    ))
+    .unwrap();
     let environment = postman_flow::CompileEnvironment::default();
     let native = postman_flow::compile_flow(&document.flow, &document.apis, &environment).unwrap();
     let constructed = postman_flow::compile_flow(

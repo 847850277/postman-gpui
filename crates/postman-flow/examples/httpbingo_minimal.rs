@@ -1,39 +1,22 @@
-#[path = "support/compile.rs"]
-mod compile;
-use futures::StreamExt;
-use postman_flow::{
-    execute_flow, FlowDefinition, FlowEvent, FlowInputSpec, FlowInputs, FlowSessionEnvironment,
-    HttpRequestTemplate, HttpStepDefinition, JsonTemplate, ResponseCheck, ResponseExport,
-    TemplatePart, TextTemplate,
-};
-use postman_http::request::HttpMethod;
-use postman_request::RequestClient;
+#[path = "support/run.rs"]
+mod runner;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let transport = RequestClient::try_new("postman-flow-example/0.1.0")?;
-    let events = execute_flow(
-        compile::compile_example(&httpbingo_definition())?,
-        transport,
-        FlowSessionEnvironment::new(FlowInputs::new()),
-    )?;
-    let mut events = std::pin::pin!(events);
-    let mut succeeded = false;
-
-    while let Some(event) = events.next().await {
-        let event = event?;
-        println!("{event:?}");
-        if let FlowEvent::FlowFinished { success, .. } = event {
-            succeeded = success;
-        }
-    }
-
-    if !succeeded {
-        return Err("httpbingo Flow failed; inspect the events above".into());
-    }
-    Ok(())
+    let plan = runner::compile_http(include_str!("flows/httpbingo_minimal.http.yml"))?;
+    runner::run_live(plan, Default::default()).await
 }
 
+// Retain the original programmatic v1 definition for compatibility tests.
+#[cfg(test)]
+use postman_flow::{
+    FlowDefinition, FlowInputSpec, HttpRequestTemplate, HttpStepDefinition, JsonTemplate,
+    ResponseCheck, ResponseExport, TemplatePart, TextTemplate,
+};
+#[cfg(test)]
+use postman_http::request::HttpMethod;
+
+#[cfg(test)]
 pub(crate) fn httpbingo_definition() -> FlowDefinition {
     FlowDefinition {
         name: "httpbingo-minimal".to_owned(),
@@ -105,9 +88,10 @@ pub(crate) fn httpbingo_definition() -> FlowDefinition {
 }
 
 #[test]
-fn native_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
+fn legacy_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
     let document =
-        postman_flow::parse_flow_yaml(include_str!("flows/httpbingo_minimal.http.yml")).unwrap();
+        postman_flow::parse_flow_yaml(include_str!("../tests/fixtures/v1/httpbingo_minimal.yml"))
+            .unwrap();
     let environment = postman_flow::CompileEnvironment::default();
     let native = postman_flow::compile_flow(&document.flow, &document.apis, &environment).unwrap();
     let constructed = postman_flow::compile_flow(

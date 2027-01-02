@@ -1,10 +1,11 @@
 # common-flow
 
-The F1 microkernel for Epic #267 / Issue #268. This crate owns compilation,
-expressions, typed values, ordered execution, bounded loops, and run resources.
-It has no HTTP/SQL drivers or domain dependencies. F2 (#269) adds the
-[`http-flow`](../http-flow/README.md) adapter and keeps `postman-flow` as the
-compatible v1 facade above it.
+This kernel owns compilation, expressions, typed values, ordered execution,
+bounded loops and run resources. It has no HTTP or SQL drivers. Author HTTP
+workflows in [Flow DSL v2](../postman-flow/README.md#http-workflows-in-v2) with
+`schema_version: 2` and step-level `kind: http`. The `postman_flow::multi` facade
+compiles the document to a typed kernel plan. Use `postman-g check` for offline
+validation and MCP `schema {}` for the enabled v2 domains.
 
 ## Compile and domain contract
 
@@ -191,17 +192,15 @@ its value also becomes a redaction pattern for subsequent echoes in the same run
 
 ## Arithmetic and v1 compatibility
 
+Flow DSL v2 uses Decimal arithmetic. For HTTP, the structured JSON encoder
+sends Decimal as a string, while the kernel uses the tagged report projection
+above. Numeric strings must be converted before use in `calc`. See the
+[manual upgrade table](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+for changes to arithmetic, sensitivity, built-ins and loop recovery.
+
 `calc::Expression` is a bounded, flat arithmetic AST shared by reference analysis
 and evaluation: at most 64 nested levels, 4096 tokens, and 64 KiB source.
 
-- `Expression::parse`, `evaluate`, and `evaluate_calc` preserve v1 **f64** behavior,
-  including finite checks, division by zero errors, quoted names, subtraction,
-  input-before-output lookup, and single-argument `round(x)` (ties away from zero).
-  Text templates preserve v1 f64 formatting. `evaluate_legacy_json` explicitly
-  reproduces v1 JSON number projection for adapters; do not silently replace it
-  with Decimal projection during F2. A typed legacy calc result stores the finite
-  f64 result's shortest decimal representation, so subsequent legacy evaluation
-  round-trips back to that same f64. This does not imply exact decimal arithmetic.
 - `Expression::parse_decimal(source, DecimalContext)` selects Decimal semantics.
   Operands must be Int or Decimal; domains must explicitly convert numeric strings.
   Addition, subtraction, and multiplication are exact. `precision` is a maximum
@@ -214,13 +213,20 @@ and evaluation: at most 64 nested levels, 4096 tokens, and 64 KiB source.
   Intermediate coefficient digits and absolute scale are bounded to 4096.
   `round(max / current, 4)` is supported; the division scale still applies first.
   Floor/ceil/abs are available in both modes. Modes cannot be mixed implicitly.
+- `Expression::parse`, `evaluate`, and `evaluate_calc` preserve v1 **f64** behavior,
+  including finite checks, division by zero errors, quoted names, subtraction,
+  input-before-output lookup, and single-argument `round(x)` (ties away from zero).
+  Text templates preserve v1 f64 formatting. `evaluate_legacy_json` explicitly
+  reproduces v1 JSON number projection for adapters. A typed legacy calc result stores the finite
+  f64 result's shortest decimal representation, so subsequent legacy evaluation
+  round-trips back to that same f64. This does not imply exact decimal arithmetic.
 
 `compile_legacy_flow` is an explicit compatibility policy on the same compiler
-and runtime, not a second engine. It permits v1 built-in shadowing, preserves
+and runtime. It permits v1 built-in shadowing, preserves
 explicit sensitivity flags and JSON comparison/error semantics, and makes
 `Continue` skip the rest of a failed iteration before advancing to the next.
 Successful completion of such a loop remains successful even with captured
-failures. Default `compile_flow` retains the typed F1 behavior described below.
+failures. Default `compile_flow` uses the v2 behavior described below.
 
 `FlowValue::from_legacy_json` retains JSON numeric provenance (including `1.0`,
 `-0.0` and full `u64` integers). `to_legacy_json` and `legacy_text` are explicit,
@@ -245,8 +251,8 @@ explicit carries, tests `fail_when` before `until`, and fails on exhaustion or
 timeout. Intervals are 1..=60000 ms and timeouts 1..=86400000 ms. Parent deadlines
 also bound nested bodies and pending domain futures.
 
-F1 extends `on_error: continue`: later steps in the **same** iteration continue
-and can read `StepContext::failures` or `ValueReference::IterationFailures`.
+In v2, `on_error: continue` allows later steps in the **same** iteration to run.
+They can read `StepContext::failures` or `ValueReference::IterationFailures`.
 Failures contain the failed step, code, sanitized message, and full nested
 iteration path. Successful recovery outputs can be collected. All failures stay
 in `RunReport::failures`, and a completed batch with failures reports

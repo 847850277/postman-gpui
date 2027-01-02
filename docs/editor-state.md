@@ -30,9 +30,17 @@ owning view so rendering a frame never overwrites an edit.
 
 ### Flow documents and execution
 
-- `FlowLibrary` owns a `FlowDraft` per `FlowId`. Its `Snapshot` holds the editable HTTP
-  document and, for source-preserving files such as v2, the full YAML source. Patch only
-  the edited field. Compile and serialize the complete snapshot, including read-only steps.
+- New HTTP drafts, including those created by **Add to flow**, use native Flow DSL v2
+  (`schema_version: 2`). Keep `kind: http` and request fields on the step. A catalog
+  call uses `api` and `bindings`. HTTP-only drafts need no datasource profiles.
+- `FlowLibrary` owns a `FlowDraft` per `FlowId`. Its snapshot includes the editable
+  document and any source YAML. Patch only the edited field. Check, Run, YAML preview,
+  Copy, Save and Export must use the same complete document, including read-only steps.
+  Preserve unrelated source and comments when patching an opened file.
+- Use the v2 branch of the [editor schema](../crates/postman-flow/flow-v1.schema.json)
+  for structure and `postman-g check` for offline compiler diagnostics. See the
+  [manual v1 upgrade](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+  for differences that affect the inspector, inputs and run outcomes.
 - Retain each request inspector by flow and step ID. Keep raw text, errors, scroll and
   stable check/export row IDs across switches. Valid edits update the corresponding field.
   Invalid edits advance the revision and keep the last valid value alongside the draft.
@@ -97,7 +105,8 @@ Check Flow conversion, editing, file operations, execution and the shared expres
 cargo test --locked -p postman-gpui --lib models::flow_request
 cargo test --locked -p postman-gpui --lib app::postman_app::flows
 cargo test --locked -p postman-gpui --test ui_flows
-cargo test --locked -p postman-flow --test field_expressions
+cargo test --locked -p postman-flow --test field_expressions --test versioned_schema
+postman-g check crates/postman-flow/examples/flows/
 ```
 
 Transport tests need local loopback sockets. For native IME, file pickers and interactions

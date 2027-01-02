@@ -1,6 +1,147 @@
 # postman-flow
 
-`postman_flow::multi` parses versioned flow documents and compiles immutable plans for CLI, MCP and GPUI hosts. Both HTTP and SQL are enabled by default. Cargo features select the available adapters. A host can further restrict an individual compilation or editor schema with `DomainSet::HTTP`, `SQL`, `ALL` or `NONE`.
+Use **Flow DSL v2** (`schema_version: 2`) for HTTP workflows, including flows that never
+use SQL. The desktop editor, [CLI](../postman-cli/README.md) and
+[MCP server](../postman-flow-mcp/README.md) share the versioned compiler.
+
+## HTTP workflows in v2
+
+A request is a step with `kind: http`. This flow checks the response status, extracts a UUID
+and returns it to the caller. It needs no datasource configuration.
+
+```yaml
+schema_version: 2
+flow:
+  name: uuid
+  inputs:
+    - {name: host, default: https://httpbingo.org}
+  steps:
+    - id: seed
+      kind: http
+      method: GET
+      url: {concat: [{input: host}, /uuid]}
+      checks: [{kind: status, equals: 200}]
+      exports: [{name: id, path: $.uuid}]
+  outputs:
+    - {name: id, value: {step: seed, output: id}}
+```
+
+Save as `uuid.flow.yml` and run `postman-g check uuid.flow.yml` to parse and compile offline.
+Use `postman-g run uuid.flow.yml` to send the request. The file suffix controls discovery.
+The `schema_version` field selects the DSL, including in `.http.yml` files.
+
+See [HTTP steps and inputs](#http-steps-and-inputs), [JSON bodies](#structured-json-bodies),
+[loops](#bounded-iteration-and-polling) and [catalog calls](#api-catalog) for more examples.
+
+## Running workflows
+
+Check all eight [HTTPBingo examples](examples/flows/) from the repository root.
+Only the last command contacts HTTPBingo. Use sample inputs only.
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+cargo run --locked -p postman-flow --example run_yaml -- \
+  crates/postman-flow/examples/flows/httpbingo_minimal.http.yml --check
+postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --input client=hello
+```
+
+| v2 example | What it demonstrates |
+| --- | --- |
+| [httpbingo_minimal.http.yml](examples/flows/httpbingo_minimal.http.yml) | Extract a UUID and reuse it in a URL and JSON body. |
+| [httpbingo_order_chain.http.yml](examples/flows/httpbingo_order_chain.http.yml) | Pass a token and order ID between requests. |
+| [httpbingo_multi_hop.http.yml](examples/flows/httpbingo_multi_hop.http.yml) | Combine exports across five steps. |
+| [httpbingo_dynamic_chain.http.yml](examples/flows/httpbingo_dynamic_chain.http.yml) | Generate independent IDs across eight steps. |
+| [httpbingo_json_values.http.yml](examples/flows/httpbingo_json_values.http.yml) | Check escaping, Decimal strings, integers, nulls and nested values. |
+| [httpbingo_catalog.http.yml](examples/flows/httpbingo_catalog.http.yml) | Bind an API parameter, return named outputs and save node positions. |
+| [httpbingo_loops.http.yml](examples/flows/httpbingo_loops.http.yml) | Collect results and poll an idempotent endpoint. |
+| [httpbingo_branching.http.yml](examples/flows/httpbingo_branching.http.yml) | Select a branch with `when` and combine results with `coalesce`. |
+
+In the CLI, `--input` and `--var` are aliases. JSON values keep their types and `00123`
+remains text. Undeclared inputs are ignored. The outer CLI JSON field
+`SuiteReport.schema_version` is **1** for the report format. Keep **2** in the Flow document.
+
+In Rust, use `postman_flow::multi` like the [example runner](examples/support/run.rs).
+Both HTTP and SQL are enabled by default. Select `DomainSet::HTTP` in `CompileOptions` to
+check an HTTP-only document, or build with `--no-default-features --features http`.
+Domain selection can only narrow the compiled features.
+
+## Upgrading HTTP flows from v1 to v2
+
+The planned v0.1.9 cutover retires v1. Upgrade existing YAML manually. The CLI has no
+`migrate` subcommand. Keep the same step IDs and move the request fields up one
+level, including inside loops. These two documents send the same request.
+
+<table>
+<tr><th>v1 (legacy)</th><th>v2</th></tr>
+<tr>
+<td valign="top"><pre>schema_version: 1
+flow:
+  name: uuid
+  steps:
+    - id: seed
+      request:
+        kind: http
+        method: GET
+        url: {literal: https://httpbingo.org/uuid}</pre></td>
+<td valign="top"><pre>schema_version: 2
+flow:
+  name: uuid
+  steps:
+    - id: seed
+      kind: http
+      method: GET
+      url: https://httpbingo.org/uuid</pre></td>
+</tr>
+</table>
+
+| Review | v1 | v2 |
+| --- | --- | --- |
+| Document | `schema_version: 1` | Set `schema_version: 2` on the entry and any versioned fragments. |
+| Inline HTTP | `request.kind: http` | Put `kind: http`, `method`, `url`, headers, body, auth and options on the step. Keep `checks` and `exports` there. |
+| Catalog call | `request.kind: api` | Use step-level `kind: http`, `api` and `bindings`. Keep the template under `apis.<id>.request`. |
+| Loop limits | Omitted values used defaults. | Set `max_iterations` on both loops. To keep the old defaults use 100 for `for_each`, and 20 plus `interval_ms: 1000` and `timeout_ms: 60000` for `repeat_until`. |
+| Arithmetic | `calc` used `f64` and `round(x)` rounded ties away from zero. | Decimal arithmetic defaults to half-even rounding. Check precision and use `round(x, scale)` where needed. |
+| HTTP JSON | Decimal numbers were JSON numbers. | Structured bodies encode Decimal as a JSON string. For an echo, compare with `{string: {input: price}}`. Ordinary integers stay numbers. |
+| Numeric strings | `calc` accepted numeric text. | Supply Int or Decimal operands. Keep IDs like `"00123"` quoted. JSONPath checks distinguish strings from numbers. |
+| Sensitivity | Execution used explicit flags. | Keep `sensitive: true` for secrets. Credential names, guards and dependencies also propagate sensitivity. Recheck redacted exports and outputs. |
+| Built-ins | Inputs could shadow built-ins. | Rename bindings that shadow `$timestamp`, `$timestamp_ms`, `$uuid`, `$guid` or `$randomInt`. |
+| `on_error: continue` | A failed item skipped its remaining steps and the batch could succeed. | Later steps in the same iteration run. Guard side effects, handle missing exports and expect `completed_with_errors` if failures were recorded. |
+
+For the old skip-on-failure behavior, guard each later action with
+`when: {eq: [{iteration_failures: true}, {literal: []}]}`. Use `iteration_outcome` for
+recovery logic. Recheck the result and exit code even when recovery succeeds.
+
+Ask MCP for `schema {}`, edit the file, then run `postman-g check` on the entry and
+fix the reported fields. Static checks cannot predict response types or side effects.
+Review those against a test service before running against a live target.
+
+## Editor schema and MCP discovery
+
+Point the editor at [flow-v1.schema.json](flow-v1.schema.json). Its historical filename
+is stable. This Draft 2020-12 `oneOf` schema selects the **v2** branch for
+`schema_version: 2`, with HTTP, SQL, includes and typed expressions. It also contains
+the legacy HTTP branch. For YAML language servers, add this comment above the version.
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json
+```
+
+Pin a release tag or commit in place of `main` for reproducible validation, or use
+the local file. The schema checks document structure. Use `postman-g check` for
+reference resolution, bindings and scope errors. An editable draft with empty steps
+can fail the executable schema. Runtime inputs and responses are checked separately.
+
+The [MCP server](../postman-flow-mcp/README.md) exposes three tools. `schema {}`
+returns the v2 schema for enabled domains. Use `schema {"domains":["http"]}` for
+HTTP alone. `check` compiles offline and returns diagnostics. `run` executes the flow.
+
+In Rust, `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON` embeds the editor schema.
+`multi_flow_schema_json(DomainSet::HTTP)` generates the HTTP-only v2 schema.
+`FLOW_DOCUMENT_SCHEMA_JSON` is the [legacy HTTP schema](../http-flow/flow-v1.schema.json).
+The [schema tests](tests/versioned_schema.rs) check both branches against their generators
+and validate the examples. Keep all references under the root `$defs` and synchronize
+the editor schema when changing the generator. The checked-in `max_items` bounds use
+64-bit `usize::MAX`. Only those two bounds may differ on 32-bit hosts.
 
 ## Local file composition (v1 and v2)
 
@@ -67,9 +208,9 @@ also bounded. The ordinary parser still validates YAML nesting and the compiler
 still validates steps and domain restrictions.
 
 ```sh
-postman-g check entry.flow.yml --root ./flows
-postman-g check entry.flow.yml --root ./flows --print-merged > merged.flow.yml
-postman-g run entry.flow.yml --root ./flows
+postman-g check entry.flow.yml --root crates/postman-flow/examples/includes
+postman-g check entry.flow.yml --root crates/postman-flow/examples/includes --print-merged > merged.flow.yml
+postman-g run entry.flow.yml --root crates/postman-flow/examples/includes
 ```
 
 An explicit CLI root accepts explicit relative file paths and constrains the entry
@@ -153,8 +294,7 @@ operation from executing.
 
 This syntax is available throughout the shared **v2** expressions used by CLI,
 MCP and the desktop YAML editor, including API bindings, requests, conditions,
-loop inputs, SQL parameters and flow outputs. The v1 DSL/schema are unchanged
-and do not accept `get`. V1 response exports continue to use JSONPath. For
+loop inputs, SQL parameters and flow outputs. Response exports use JSONPath. For
 iteration, see [array and object filtering and mapping](#array-and-object-filtering-and-mapping-v2).
 
 The [cart example](examples/multi_domain/json_get.flow.yaml) reads a cart response
@@ -208,7 +348,7 @@ HTTP body or SQL parameter failures prevent the corresponding operation.
 
 `merge` works in all v2 value-expression positions, including API bindings,
 conditions, SQL parameters and flow outputs, through CLI, MCP and the desktop
-YAML editor. The v1 DSL/schema do not accept it. The
+YAML editor. The
 [order example](examples/multi_domain/json_merge.flow.yaml) demonstrates shallow
 overrides and explicit nested merging; its [offline test](tests/merge_expression.rs)
 checks the exact request JSON, unchanged defaults and exactly two requests
@@ -280,8 +420,7 @@ dependencies taint the result even when a map drops sensitive fields, returns
 These expressions work in all v2 value slots, including API bindings, request
 bodies, conditions, SQL parameters and flow outputs, through CLI, MCP and the
 desktop YAML editor. Include prefixes rewrite source/body step references while
-preserving local names, object keys and literals. The v1 DSL/schema do not accept
-`map` or `filter`; existing v1 behavior is unchanged.
+preserving local names, object keys and literals.
 The [shopping-cart example](examples/multi_domain/json_transform.flow.yaml)
 combines `filter`, `map`, `get` and `merge`. Its [offline test](tests/array_transform.rs)
 checks the exact order JSON, retained duplicates, unchanged defaults, two source
@@ -334,7 +473,9 @@ The reference tests provision temporary file-backed databases for each run. They
 
 ### Running the monitor periodically
 
-Each invocation records one sample. Periodic scheduling stays outside `common-flow`. For the monitor, provision the quotes database once with `CREATE TABLE prices(symbol TEXT, minute_bucket INTEGER, price TEXT NOT NULL, PRIMARY KEY(symbol, minute_bucket))`. With the binary on the cron PATH, `BARK_URL` supplied by the job environment and absolute file paths, this crontab entry uses a non-overlapping lock.
+Each invocation records one sample. Periodic scheduling stays outside `common-flow`. The commands below assume you have copied the [monitor](examples/multi_domain/binance_price_monitor.flow.yaml)
+to `/srv/flows/` and put the [quotes profile](../postman-cli/README.md#datasource-profiles-and-reports)
+in `/srv/flows/profiles.yaml`. Provision the quotes database once with `CREATE TABLE prices(symbol TEXT, minute_bucket INTEGER, price TEXT NOT NULL, PRIMARY KEY(symbol, minute_bucket))`. With the binary on the cron PATH, `BARK_URL` supplied by the job environment and absolute file paths, this crontab entry uses a non-overlapping lock.
 
 ```cron
 * * * * * flock -n /var/lock/spot-monitor.lock postman-g run /srv/flows/binance_price_monitor.flow.yaml --datasources /srv/flows/profiles.yaml --input "bark_url=$BARK_URL" --json
@@ -410,147 +551,12 @@ Check `summary.stream_error` to distinguish an error from an incomplete
 stream. Pass the live run to `observe` for the v1 kernel outcome. Offline
 v1 events alone can identify cancellation only from a cancelled loop.
 
-## HTTP v1 compatibility
+## HTTP steps and inputs
 
-The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)
-
-Native HTTP workflows use `.http.yml` document specifications. Plain-text YAML files and future
-GUI canvases compile to the same format-independent `FlowDefinition`. Compilation produces an
-immutable `FlowPlan`, which is then executed by supplying an HTTP transport and session inputs.
-
-```rust
-pub fn parse_flow_yaml(source: &str) -> Result<FlowDocument, DocumentError>;
-pub fn write_flow_yaml(document: &FlowDocument) -> Result<String, DocumentError>;
-
-pub fn compile_flow(
-    source: &FlowDefinition,
-    api_catalog: &ApiCatalog,
-    environment: &CompileEnvironment,
-) -> Result<FlowPlan, Vec<Diagnostic>>;
-
-pub fn execute_flow<T: HttpTransport>(
-    plan: FlowPlan,
-    transport: T,
-    session: FlowSessionEnvironment,
-) -> Result<impl Stream<Item = Result<FlowEvent, FlowError>> + Send, FlowError>;
-```
-
-## Running Workflows
-
-The product entry point is `postman-g` (crate: `postman-cli`). Both `.http` and `.http.yml`
-compile into the same `FlowPlan`:
-
-```bash
-# Static check: parses and compiles without creating a transport or sending requests
-cargo run --locked -p postman-cli -- run \
-  crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --check
-
-# Execute: compiles, connects to HTTP endpoints, and streams events and outputs
-cargo run --locked -p postman-cli -- run \
-  crates/postman-flow/examples/flows/httpbingo_catalog.http.yml \
-  --input client=hello
-```
-
-`--input` and `--var` are interchangeable aliases. Objects, arrays, booleans, `null`, quoted
-JSON strings, and integers without leading zeros preserve their JSON types; numeric-like strings
-such as `00123` remain strings. Undeclared inputs are ignored. `--check` only compiles without
-sending network requests.
-
-The `run_yaml` example can also drive the crate API directly, matching `postman-g run` behavior.
-
-Eight example documents are available in `examples/flows/`:
-
-- `httpbingo_minimal.http.yml`: Two-step UUID extraction and reuse.
-- `httpbingo_order_chain.http.yml`: Three-step order scenario simulation.
-- `httpbingo_multi_hop.http.yml`: Five-step pipeline with multi-hop references.
-- `httpbingo_dynamic_chain.http.yml`: Eight-step flow with IDs generated by independent `/uuid` responses.
-- `httpbingo_json_values.http.yml`: Chaining JSON values across requests, preserving escaping and data types.
-- `httpbingo_catalog.http.yml`: Reusable API catalog, named outputs, and visual canvas coordinates.
-- `httpbingo_loops.http.yml`: Bounded collection iteration, aggregation, and idempotent polling.
-- `httpbingo_branching.http.yml`: Conditional branches selected by a value from an earlier response.
-
-HTTPBingo scenarios provide request echoing and UUID generation to verify orchestration behavior
-without invoking external state changes or billing effects.
-
-## YAML v1 Specification
-
-[flow-v1.schema.json](flow-v1.schema.json) retains its established URL and is now a
-Draft 2020-12 `oneOf` editor schema for **both v1 and v2**, selected by `schema_version`.
-The v1 branch preserves the pure HTTP protocol; the v2 branch includes HTTP, SQL,
-datasources, includes and typed expressions such as `get`, `merge`, `filter` and `map`.
-Rust callers can access this union through `postman_flow::VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
-All definitions live at the document root under `v1_` / `v2_` names, and all
-references resolve from that root, including in `yaml-language-server` 1.19.2.
-The branches contain no nested `$schema`, `$id` or `$defs` resources.
-
-`postman_flow::FLOW_DOCUMENT_SCHEMA_JSON` remains the pure v1 HTTP re-export from
-[`http-flow/flow-v1.schema.json`](../http-flow/flow-v1.schema.json).
-`multi_flow_schema_json(DomainSet::ALL)` generates the v2 schema for all compiled domains;
-other domain selections restrict it accordingly. The MCP server's `schema`
-defaults to this dynamic v2 schema. It accepts `schema_version: 1` for pure HTTP v1
-only when the server enables HTTP and the request selects HTTP alone. For v1,
-omitting `domains` selects HTTP; an explicit selection must be `["http"]`.
-Other selections or a SQL-only server (`--domains sql`) reject the v1 request.
-It does not return the editor union for a version-specific request.
-
-Contract tests restore each branch's standalone definition names and metadata,
-compare it strictly with its authoritative schema, and
-validate every shipped v1/v2 document. When changing the v2 generator, synchronize
-the v2 branch here too. The checked-in schema uses the 64-bit `usize` maximum for
-`max_items`; a runtime schema uses its host's maximum. The drift test permits only
-those two platform-dependent bounds to differ on a 32-bit build.
-
-For editors supporting YAML language-server schema comments, add this line at the top of
-your v1 or v2 YAML flow file:
-
-```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json
-```
-
-This URL follows `main`. For reproducible validation, replace `main` with the commit or release
-tag matching your Flow version, or configure your editor to use a local copy of the schema.
-
-The Schema checks fields, types, required properties and variants. References and lexical scopes
-still require `Document::compile` for versioned documents or `compile_flow` for the HTTP v1 API.
-Some editable drafts accepted by the parser (such as empty steps)
-intentionally fail the executable-document Schema. Runtime inputs and HTTP results are not validated
-by this document Schema. The runtime does not load a JSON Schema validator on each execution.
-
-```yaml
-schema_version: 1
-flow:
-  name: uuid
-  inputs:
-    - name: host
-      default: https://httpbingo.org
-  steps:
-    - id: seed
-      request:
-        kind: http
-        method: GET
-        url:
-          concat:
-            - input: host
-            - literal: /uuid
-      checks:
-        - kind: status
-          equals: 200
-      exports:
-        - name: id
-          path: $.uuid
-  outputs:
-    - name: id
-      value:
-        output: { step: seed, name: id }
-editor:
-  nodes:
-    seed: { x: 100, y: 150 }
-```
-
-The top-level structure consists of `schema_version`, `flow`, optional `apis`, and optional
-`editor`. `flow` contains `name`, `inputs`, `steps`, and `outputs`. Step `name` is optional
-and defaults to `id`. Steps execute in declaration order; output references must point to exports
-declared by earlier steps. Headers are defined as a list of `{name, value}` pairs, preserving
+For a standalone HTTP flow, set `schema_version: 2` and define `flow.name` and `flow.steps`.
+Add `flow.inputs` and `flow.outputs` as needed. Use `apis` for reusable requests and
+`editor` for canvas layout. Step `name` defaults to `id`. Steps execute in declaration order.
+Output references must point to exports declared by earlier steps. Headers are defined as a list of `{name, value}` pairs, preserving
 order and duplicate keys.
 
 Inputs without a `default` are required; `default: null` sets the default to JSON null. Session
@@ -594,10 +600,9 @@ explicit text parts without URL-encoding; encoded values must be supplied direct
 Built-ins do not need input declarations. Use `{input: $timestamp_ms}` for Unix milliseconds,
 `{input: $timestamp}` for Unix seconds, `{input: $uuid}` / `{input: $guid}` for UUID v4, and
 `{input: $randomInt}` for an integer from 0 through 999. Each reference is evaluated when used;
-export a returned value if it must be reused across steps. Explicitly declared inputs override
-the corresponding built-ins, which also permits deterministic tests. In `.http` files the same
-variables use interpolation, for example `{{$timestamp_ms}}` or `{{$uuid}}`; an explicit
-`@$timestamp_ms = 1234` declaration can provide an overridable default.
+export a returned value if it must be reused across steps. These names are reserved.
+For deterministic Rust tests, supply a clock and random provider in `MultiSession`.
+Plain `.http` files use their own interpolation syntax, such as `{{$timestamp_ms}}`.
 
 Text and JSON expressions both accept `calc`:
 
@@ -606,8 +611,9 @@ calc: 'floor((step-1.balance * 0.9 * 3) / step-2.price)'
 ```
 
 Calculations support `+`, `-`, `*`, `/`, unary signs, parentheses, scientific notation, and the
-single-argument functions `floor`, `ceil`, `round`, and `abs`. Inputs and previous-step exports
-must contain numbers or numeric strings. Bare input names use letters, digits, `_`, and `$`;
+functions `floor`, `ceil`, `round` and `abs`. Use `round(value, scale)` for a specific scale.
+Supply Int or Decimal inputs and exports. Numeric strings must be converted before
+use in `calc`. Bare input names use letters, digits, `_`, and `$`;
 hyphenated step names retain the `step-1.balance` syntax. Subtraction such as `balance-1` and
 `step-1.balance-1` works without spaces. Wrap unusual references in backticks, e.g.
 `` `risk-factor`-1 ``. When a subtraction could also be a hyphenated step reference, use spaces
@@ -615,14 +621,14 @@ hyphenated step names retain the `step-1.balance` syntax. Subtraction such as `b
 step-output notation with the same name.
 
 Syntax, function names and references are checked before execution. Expressions are limited to
-64 nested levels, 4096 tokens and 64 KiB. Division by zero, non-finite inputs and arithmetic
-overflow fail the step before its request is sent. Arithmetic uses IEEE-754 `f64`, not exact
-decimal arithmetic; decimal rounding at a boundary requires care.
+64 nested levels, 4096 tokens and 64 KiB. The [Decimal context](../common-flow/README.md)
+defaults to 38 significant digits, division at scale 18 and half-even rounding.
+Division by zero and precision overflow fail the expression.
 
 ### HMAC-SHA256 signing
 
 ```yaml
-request:
+- id: signed-account
   kind: http
   method: GET
   url:
@@ -632,7 +638,7 @@ request:
   auth:
     type: hmac_sha256
     secret: {input: api_secret}
-    param: signature  # optional; defaults to signature
+    param: signature  # optional, defaults to signature
 ```
 
 This is Binance-style parameter signing: HMAC-SHA256 over the serialized URL query followed
@@ -647,7 +653,7 @@ the query or form. Other body kinds are rejected for this signing mode. This is 
 OAuth2, AWS or arbitrary-body signing implementation. Mark secret inputs `sensitive: true` as
 with other credentials.
 
-Structured JSON bodies:
+### Structured JSON bodies
 
 ```yaml
 body:
@@ -671,10 +677,10 @@ body:
         literal: { input: this-is-data-not-a-reference }
 ```
 
-JSON expressions support `literal`, `input`, `output`, `object`, `array`, and `string`.
-Input and output references preserve their underlying JSON types; `string` explicitly encodes
-concatenated text as a JSON string scalar. Ordinary object data can be wrapped in `literal` to avoid
-keyword collisions. Object keys are never evaluated as templates.
+References preserve typed values until HTTP encoding. Use `string` to convert a value to
+text and `literal` for ordinary data that resembles an expression. Object keys stay literal.
+In a structured JSON body, Decimal values become strings, including inside objects and arrays.
+See [JSON values](examples/flows/httpbingo_json_values.http.yml) for matching echo assertions.
 
 Other body modes:
 
@@ -702,7 +708,9 @@ and a `StepSkipped` event is emitted.
     eq:
       - output: { step: query-status, name: status }
       - literal: 2
-  request: ...
+  kind: http
+  method: POST
+  url: https://httpbingo.org/anything/fulfill
 ```
 
 Supported condition operators:
@@ -752,14 +760,9 @@ body, and can collect selected child exports for later steps:
   on_error: fail_fast # or continue
   steps:
     - id: fetch-order
-      request:
-        kind: http
-        method: GET
-        url:
-          concat:
-            - { input: host }
-            - { literal: /orders/ }
-            - { input: current_order }
+      kind: http
+      method: GET
+      url: {concat: [{input: host}, /orders/, {input: current_order}]}
       exports:
         - { name: detail, path: $.data }
   exports:
@@ -773,11 +776,13 @@ order of its executed sources, so collections from different conditional branche
 different lengths. If all sources for a collection are skipped, its result is an empty array.
 Actual request, check, or export failures still follow the loop's error policy.
 
-With `on_error: continue`, later items still run and failed iterations contribute no collected
-value. An unhandled transport cancellation stops the loop and propagates through enclosing loops
-even with `continue`; no later iterations or steps run. `fail_fast` stops at the first failed
-iteration. Item/index bindings are loop-local, and sensitivity on collected child exports
-propagates to the resulting array.
+With `on_error: continue`, the remaining steps in the **same item** can recover and
+their successful outputs can be collected. A failed step has no exports. Use
+`coalesce` for a fallback or inspect `{iteration_failures: true}` before reading them.
+A completed batch with failures reports `completed_with_errors`. Cancellation and
+enclosing loop deadlines still stop execution. The default `fail_fast` stops at the
+first failure. Item/index bindings are local to the loop. Sensitivity propagates
+to the collected array.
 
 `repeat_until` executes its body immediately and evaluates `fail_when` after each successful
 iteration. If it matches, the loop ends with `FailureCondition` without evaluating `until` or
@@ -801,10 +806,9 @@ The first body execution counts toward
       - { literal: failed }
   steps:
     - id: query-receipt
-      request:
-        kind: http
-        method: GET
-        url: { input: receipt_url }
+      kind: http
+      method: GET
+      url: { input: receipt_url }
       exports:
         - { name: status, path: $.status }
 ```
@@ -820,9 +824,9 @@ carry:
     from: { step: fetch-page, name: next_cursor }
 ```
 
-Loops may nest three levels. `max_iterations` is limited to 10,000, polling intervals to 1–60,000
-ms, and polling timeouts to 1–86,400,000 ms. Dropping the execution stream cancels an active wait or
-request and prevents later iterations. Use polling only for idempotent reads such as receipt/status
+Loops may nest three levels. Both kinds require `max_iterations` (1–10,000).
+Polling also requires `interval_ms` (1–60,000) and `timeout_ms` (1–86,400,000).
+Dropping the execution stream cancels an active wait or request and prevents later iterations. Use polling only for idempotent reads such as receipt/status
 queries; the runtime never implicitly retries approval, signing, or transaction broadcast.
 
 A request's `options.timeout_ms: 0` disables its own timeout. Inside a loop, the remaining loop
@@ -841,26 +845,44 @@ checks:
 ```
 
 The `equals` field in `jsonpath` is a typed JSON expression; string `"123"` does not match integer
-`123`. `jsonpath_template` accepts text expressions and preserves text-to-JSON coercion semantics.
-New documents should prefer `jsonpath`.
+`123`. For a Decimal sent as a JSON string, check the echoed string explicitly.
 
 JSONPath selectors support root `$`, dot-separated object keys, and array indices (e.g.
 `$.items[0].id`), excluding wildcards and filters. Step `exports` extract values from responses,
 and flow `outputs` declare which inputs or step exports are returned to the caller.
 
-Every declared check executes; any check failure or export extraction failure halts the flow.
-Step exports commit only after all checks and extractions for that step succeed. The terminal
-event is `FlowFinished { success, outputs }`, with empty outputs on failure. Transport errors are
-standard failed run outcomes rather than stream-level errors.
+An HTTP step publishes exports only if all checks and extractions succeed. A failure
+stops execution unless the surrounding loop handles it. In v2 the terminal kernel
+event is `FlowFinished { report }`. Read `report.outcome`, `report.failures` and
+`report.outputs` to distinguish success, partial completion, failure and cancellation.
 
 ## API Catalog
 
-Reusable operations can be declared under `apis` in the document or supplied directly to
-`compile_flow` as an independent catalog. See `httpbingo_catalog.http.yml` for an example.
+Declare reusable operations in `apis`. The template keeps its `request` key. Put
+`kind: http`, `api` and `bindings` directly on the calling step, as in the
+[catalog example](examples/flows/httpbingo_catalog.http.yml).
 
-Catalog `parameters` define local names referenced via `input` within the definition. Calling steps
-use `request: { kind: api, api: ID, bindings: ... }`, where bindings evaluate in the caller's scope.
-Compilation snapshots and validates both scopes. Bindings resolve lazily in the caller's scope,
+```yaml
+schema_version: 2
+apis:
+  uuid:
+    parameters: [host]
+    request:
+      method: GET
+      url: {concat: [{input: host}, /uuid]}
+flow:
+  name: catalog
+  inputs: [{name: host, default: https://httpbingo.org}]
+  steps:
+    - id: seed
+      kind: http
+      api: uuid
+      bindings: {host: {input: host}}
+      checks: [{kind: status, equals: 200}]
+```
+
+Catalog `parameters` define local names referenced via `input` within the definition.
+Compilation snapshots and validates both scopes. Bindings resolve in the caller's scope,
 while all expressions in the API request, including `calc` and `auth.secret`, resolve against
 the API parameters and built-ins. Direct input/output bindings preserve their JSON types;
 text bindings render as strings. The request cannot implicitly capture unrelated flow inputs.
@@ -873,51 +895,49 @@ with isolated variable state.
 
 ## Diagnostics, Persistence, and Limits
 
-- `DocumentError`: YAML syntax errors include line and column numbers; version and shape errors include field paths.
-- `Vec<Diagnostic>`: All compilation errors discovered across normalized definitions, step IDs, and API IDs.
-- `FlowError::InvalidInputs`: Missing required inputs or undeclared inputs supplied at runtime.
-- Stream `InvariantViolation`: Internal invariant violation of a compiled plan.
+Use `multi::parse_document` and `Document::compile`. Both report errors through
+`FlowProblem::diagnostics()` with a code, location, message and hint. For includes,
+use the merged document's source map to identify the file to edit.
 
-Step shapes are checked before normalization: HTTP steps require `request`, `for_each` requires
-`items`, `as`, and `steps`, and `repeat_until` requires `until` and `steps`. Missing or null required
-fields and fields belonging to another step kind produce schema errors with their field paths.
-HTTP exports require `path`; collection exports require `collect`. Structurally complete drafts
-(such as empty loop bodies or unresolved references) can still round-trip and are rejected by the
-compiler until completed.
+Inline HTTP steps require `method` and `url`. Catalog steps use `api` and must bind
+every declared parameter. HTTP exports require `path` and collection exports require
+`collect`. The compiler checks references and scopes even in skipped branches.
 
 Unknown fields, unsupported versions, duplicate mapping keys, custom YAML tags, non-string mapping keys,
 and non-finite numbers are rejected. YAML merge keys (`<<`) are not expanded and remain ordinary keys in
 literal JSON objects. Document size is limited to 2 MiB and 96 nesting levels; JSON expressions are
-limited to 64 levels. Step count can be constrained via `CompileEnvironment::max_steps`.
+limited to 64 levels. Set `CompileOptions::max_steps` to bound step definitions.
 
-`write_flow_yaml` emits canonical formatting and verifies roundtrip loadability. It preserves
-definition and layout semantics without preserving original comments, whitespace, key ordering, or
-number representations.
+`multi::write_document_yaml` emits canonical YAML. It preserves definition and layout
+semantics but can change comments, whitespace, key order and number representations.
+Dropping the `multi::execute_document` stream stops subsequent steps. HTTP operations
+that have already completed cannot be rolled back.
 
-Version 1 implements sequential HTTP execution, conditional branches, bounded collection loops,
-and bounded condition polling. Parallelism, implicit retries, API type schemas, and GUI canvas
-interaction remain separate future additions.
+## HTTP v1 compatibility
 
-`execute_flow` returns a statically dispatched `impl Stream`. Creating the stream does not send
-requests; dropping it stops subsequent steps without rolling back already completed HTTP operations.
+The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)
+
+The [original v1 fixtures](tests/fixtures/v1/) are kept outside the executable example
+directory for codec and Rust plan parity tests.
 
 ## Verification
 
 ```bash
 cargo test --locked -p postman-flow --all-targets
+cargo test --locked -p postman-flow --no-default-features --features http --all-targets
 cargo clippy --locked -p postman-flow --all-targets -- -D warnings
 cargo fmt -p postman-flow -- --check
 ```
 
-All unit tests run offline. Running `run_yaml` against HTTPBingo sends real requests; use `--check`
-for offline validation.
+The HTTPBingo examples run against a mock transport in tests. The two tests in
+`tests/transport.rs` require loopback sockets. Use `run_yaml FILE --check` to check
+a standalone document offline. Running HTTPBingo examples live sends real requests.
 
 ### Safe interactive inspection
 
-`OutputExported` now includes the actual extraction as a bounded `InspectionValue`; `FlowValue::inspection()`
-provides the corresponding final-return projection. Raw `value()` and sensitivity propagation retain their
-execution/CLI meaning. `CheckFinished.inspection` is safe categorical/numeric detail, independent of CLI
-assertion text. Consumers must not reconstruct extraction values or reevaluate assertions from templates.
+V2 emits kernel `OutputExported` events with typed values. Use `FlowValue::inspection()`
+for a safe projection. HTTP `CheckFinished.inspection` provides categorical and numeric
+detail independently of CLI assertion text.
 
 Inspection preserves JSON types and explicit redacted JSON pointers (empty pointer means whole-value
 redaction). No value means size/depth/node limit, not JSON null. It removes annotated secrets, sensitive
@@ -932,9 +952,9 @@ are not raw wire captures: automatic transport headers/cookies and intermediate 
 not captured. Userinfo/fragments, file paths and binary/file contents are omitted. Duplicate parameter
 and header names keep their order. Body previews use at most 8 KiB of source text; parameter collections
 use at most 64 entries / 4 KiB. Oversized sections carry an omission reason; the complete snapshot still
-obeys the 16 KiB inspection limit. HTTP snapshots also retain an unredacted preview, accessible only
-through `InspectionValue::original_json()` for explicit local reveal/copy. Originals independently
-obey the 16 KiB / 2,048-node / depth-32 limits and keep the same content omissions; an unavailable
+obeys the 16 KiB inspection limit. Local callers that set `MultiSession::retain_local_http_originals`
+can access an unredacted preview through `InspectionValue::original_json()` for explicit local
+reveal or copy. Originals independently obey the 16 KiB / 2,048-node / depth-32 limits and keep the same content omissions; an unavailable
 original returns `None`. `value()`, `json()` and `Debug` remain sanitized. Non-HTTP inspection
 values never retain originals. GUI consumers keep request/response evidence session-only and use
 `retained_byte_len()` to count both JSON representations against their separate HTTP retention

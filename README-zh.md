@@ -16,11 +16,11 @@ Postman GPUI 既是 **基于 Rust + GPUI 的原生跨平台接口客户端**，
 
 - **原生 GPUI 桌面端** — 交互式调试 HTTP 请求，操作流畅，无 Electron 运行时开销。
   在可视化编辑器中编排并运行 Flow，查看每一步的耗时和响应。
-- **Git 原生的 HTTP + SQL E2E 测试** — 用 [Flow DSL](crates/postman-flow/README.md) 串联 HTTP 请求与 SQL 断言。
+- **Git 原生的 HTTP + SQL E2E 测试** — 用 [Flow DSL v2](crates/postman-flow/README.md) 串联 HTTP 请求与 SQL 断言。
   在 PR 中直接审阅纯文本 `.http` 请求和 `.flow.yaml` 流程，
   用无头 CLI `postman-g` 在 CI 中跑回归测试。
 - **为 AI 协作而设计** — `postman-g mcp` 提供 `schema`、`check`、`run` 三个工具，
-  供 AI 查询[统一的 JSON Schema](crates/postman-flow/flow-v1.schema.json)、校验和执行 E2E 流程。
+  先用 `schema {}` 获取当前启用域的 v2 Schema，再用 `check` 校验，最后用 `run` 执行。
   HTTP 默认可执行，SQL 通过 `--datasources` 配置连接后即可执行。
   用 `--policy` 限制访问范围，或用 `--disable-run` 关闭执行。
 
@@ -56,6 +56,19 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 也可以[用 Cargo 安装](docs/installation.md#install-with-cargo)或[下载预编译压缩包](docs/installation.md#download-prebuilt-binary)。
 在 GitHub Actions 中可用 [setup-postman-g](docs/installation.md#github-actions) 一步安装。
 安装后运行 `postman-g --help` 验证。
+
+## 离线校验 HTTP 流程
+
+纯 HTTP 流程也使用 `schema_version: 2`。[最小示例](crates/postman-flow/examples/flows/httpbingo_minimal.http.yml)
+将 `kind: http` 直接写在步骤下，先提取 UUID，再通过 POST 复用它。
+在仓库根目录运行以下命令即可校验全部八个示例，无需配置 SQL，也不会发送请求。
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
+
+[编辑器 Schema](crates/postman-flow/flow-v1.schema.json) 按文档版本选择 v2 分支。
+已有 v1 流程请参考[手动升级指南](docs/guide-zh.md#从-v1-手动升级-http-流程到-v2)。
 
 ## 24 行串起 HTTP → SQL → HTTP
 

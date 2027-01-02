@@ -102,6 +102,35 @@ fn every_workspace_entry_checks_offline_and_under_the_example_policy() {
 }
 
 #[test]
+fn httpbingo_workspace_checks_with_the_documented_http_only_server() {
+    let root = examples()
+        .join("../../postman-flow/examples/flows")
+        .canonicalize()
+        .unwrap();
+    let server = FlowMcpServer::with_config(FlowMcpConfig {
+        root: root.clone(),
+        domains: DomainSet::HTTP,
+        enable_run: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let args = readme_call("schema", None)["arguments"].take();
+    let schema = server
+        .schema(Parameters(serde_json::from_value(args).unwrap()))
+        .unwrap()
+        .0;
+    assert_eq!(schema.schema_version, 2);
+    assert_eq!(schema.domains, ["http"]);
+    let args = readme_call("check", Some("httpbingo_minimal.http.yml"))["arguments"].take();
+    let result = server
+        .check(Parameters(serde_json::from_value(args).unwrap()))
+        .unwrap()
+        .0;
+    assert_documented(result);
+    assert_eq!(check_entries(&server, &root, &root), 8);
+}
+
+#[test]
 fn schema_and_include_diagnostics_match_the_readme() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

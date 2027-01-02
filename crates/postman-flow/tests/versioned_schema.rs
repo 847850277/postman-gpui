@@ -189,11 +189,15 @@ fn absent_or_empty_includes_require_local_steps_in_both_versions() {
 fn every_shipped_v1_and_v2_document_validates_with_the_editor_schema() {
     let schema = schema();
     let validator = jsonschema::validator_for(&schema).unwrap();
-    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let mut paths = vec![examples.join("includes/entry.flow.yml")];
-    for (directory, suffix) in [("flows", ".yml"), ("multi_domain", ".flow.yaml")] {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut paths = vec![(root.join("examples/includes/entry.flow.yml"), 2)];
+    for (directory, suffix, version) in [
+        ("examples/flows", ".yml", 2),
+        ("examples/multi_domain", ".flow.yaml", 2),
+        ("tests/fixtures/v1", ".yml", 1),
+    ] {
         let mut count = 0;
-        for entry in std::fs::read_dir(examples.join(directory)).unwrap() {
+        for entry in std::fs::read_dir(root.join(directory)).unwrap() {
             let path = entry.unwrap().path();
             if path
                 .file_name()
@@ -202,21 +206,65 @@ fn every_shipped_v1_and_v2_document_validates_with_the_editor_schema() {
                 .unwrap()
                 .ends_with(suffix)
             {
-                paths.push(path);
+                paths.push((path, version));
                 count += 1;
             }
         }
         assert!(count > 0);
     }
     paths.sort();
-    for path in paths {
+    for (path, version) in paths {
         let value: Value = yaml_serde::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["schema_version"], version, "{}", path.display());
         let errors: Vec<_> = validator
             .iter_errors(&value)
             .map(|e| e.to_string())
             .collect();
         assert!(errors.is_empty(), "{}: {errors:?}", path.display());
     }
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn httpbingo_examples_compile_and_round_trip_with_only_http_enabled() {
+    use postman_flow::multi::{self, CompileOptions, DomainSet};
+
+    let options = CompileOptions {
+        domains: DomainSet::HTTP,
+        ..Default::default()
+    };
+    let http = jsonschema::validator_for(&multi::multi_flow_schema_json(options.domains)).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/flows");
+    let mut count = 0;
+    for entry in std::fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if postman_flow::files::classify_file(&path).is_none() {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("httpbingo_") && name.ends_with(".http.yml"),
+            "{name}"
+        );
+        let source = std::fs::read_to_string(&path).unwrap();
+        let parse = |yaml: &str| {
+            let value: Value = yaml_serde::from_str(yaml).unwrap();
+            http.validate(&value)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            multi::parse_document(yaml).unwrap_or_else(|e| panic!("{name}: {e}"))
+        };
+        let doc = parse(&source);
+        let restored = parse(&multi::write_document_yaml(&doc).unwrap());
+        assert_eq!(doc.summary(), restored.summary(), "{name}");
+        for doc in [doc, restored] {
+            let plan = doc
+                .compile(&options)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(plan.schema_version(), 2, "{name}");
+        }
+        count += 1;
+    }
+    assert_eq!(count, 8);
 }
 
 #[test]

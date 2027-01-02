@@ -61,10 +61,12 @@ HTTP(S) 基础地址。地址可含路径，不能含凭据、查询参数或片
 
 ## 原生 Flow 编辑器
 
-通过 **Flows → New flow** 命名并创建流程，再选 **Add step → New HTTP request**。
-也可用 **Open…**（Cmd/Ctrl+O）打开[回显链示例](../tests/fixtures/flows/echo-chain.http.yml)。
-第一步提取 UUID，后两步复用它。运行前请核对目标地址。示例默认访问 HTTPBingo，
-可覆盖 `base_url` 改用兼容的本地服务。
+纯 HTTP 流程也使用 Flow DSL v2（`schema_version: 2`）。通过 **Flows → New flow** 命名并创建流程，
+再选 **Add step → New HTTP request**。在 YAML 预览中，`kind: http`、`method` 和 `url` 都写在步骤下。
+
+用 **Open…**（Cmd/Ctrl+O）打开 [HTTPBingo 示例](../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml)。
+第一步提取 UUID，第二步在 URL 和 JSON 请求体中复用它。运行前请核对目标地址，
+也可覆盖 `host` 改用兼容的本地服务。
 
 ### 编辑步骤
 
@@ -126,8 +128,8 @@ MySQL 和 PostgreSQL 须在 `url_env` 与 `url` 中二选一。含 SQL 的流程
 中用 `url_env` 引用环境变量 `ACCOUNTS_DATABASE_URL`。请使用最小权限角色和可信的
 `search_path`，远程连接请指定 `sslmode=require`。回滚 SQL 事务无法撤销 HTTP 请求或已提交的操作。
 
-可在表单中编辑受支持的内联 HTTP 字段。SQL、事务、带锚点或复杂的步骤及 v2 步骤顺序
-需要在源文件中修改后重新打开。未知步骤类型可以保存和导出，但会阻止整个文档的 Check 和 Run。
+可在表单中编辑受支持的内联 HTTP 字段。修改 SQL、事务、带锚点或复杂的步骤时，请编辑源文件后重新打开。
+编辑器无法调整步骤顺序时也可这样操作。未知步骤类型可以保存和导出，但会阻止整个文档的 Check 和 Run。
 
 ### 运行、取消与查看结果
 
@@ -153,8 +155,8 @@ MySQL 和 PostgreSQL 须在 `url_env` 与 `url` 中二选一。含 SQL 的流程
 ### Flow 文件与未保存保护
 
 - **Save**（Cmd/Ctrl+S）首次保存时选择路径。**Save as…**（Cmd/Ctrl+Shift+S）切换关联文件。
-  **Export…** 写入副本，保留关联路径与保存状态。标准 HTTP v1 文件使用规范 YAML。
-  v2 编辑保留无关源码和注释。
+  **Export…** 写入副本，保留关联路径与保存状态。新建的 HTTP 草稿保存为 v2 YAML。
+  编辑已有的 v2 文件时保留无关源码和注释。
 - 文件被外部修改时，可明确选择 **Replace file**，或取消后用 **Save as…** 保留两个版本。
   重启后用 **Recent flows…** 打开已保存路径。移除条目不会删除文件。索引损坏可修复后点击 **Reload**。
 - 请求体文件在执行时读取。相对路径以进程工作目录为基准。另存和导出不改写路径。
@@ -182,16 +184,41 @@ Flow YAML 以明文保存显式凭据和敏感默认值。运行覆盖值、环�
 
 ## Flow DSL、CLI 与 MCP
 
-[Flow 参考](../crates/postman-flow/README.md) 涵盖 HTTP v1 和多域 v2。
-[postman-g](../crates/postman-cli/README.md) 可校验或执行 `.http` 文件和 YAML 流程。
-在仓库根目录执行 `postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --check`
-可校验内置的 [v1 示例](../crates/postman-flow/examples/flows)，不会发送请求。
+纯 HTTP、纯 SQL 和混合流程都使用 [Flow DSL v2](../crates/postman-flow/README.md)。
+[postman-g](../crates/postman-cli/README.md) 也支持纯文本 `.http` 文件。
+[编辑器 Schema](../crates/postman-flow/flow-v1.schema.json) 沿用原文件名，`schema_version: 2` 选择 v2 分支。
+在仓库根目录执行以下命令即可离线检查[八个 HTTP 示例](../crates/postman-flow/examples/flows/)，
+无需配置数据源，也不会发送请求。
 
-[安装 CLI 并接入客户端](installation.md#connect-an-mcp-client)后，客户端会通过 `postman-g mcp --root <DIR>`
-启动 [stdio 服务](../crates/postman-flow-mcp/README.md)，用 `schema`、`check` 和 `run` 查询 Flow 语法、校验和执行。
-原有的独立 `postman-flow-mcp` 配置仍然可用。
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
+
+[安装 CLI 并接入客户端](installation.md#connect-an-mcp-client)后，客户端通过 `postman-g mcp --root <DIR>`
+启动 [stdio 服务](../crates/postman-flow-mcp/README.md)。服务提供三个工具。先用 `schema {}`
+获取当前启用域的 v2 Schema，再用 `check` 离线校验，只有 `run` 会执行流程。
 默认可向本机能访问的 HTTP 和 HTTPS 地址发送请求。通过 `--datasources FILE` 配置 SQL 连接，
 用 `--policy FILE` 限制访问范围，或用 `--disable-run` 关闭执行。
+
+### 从 v1 手动升级 HTTP 流程到 v2
+
+v0.1.9 计划停止支持 v1。CLI 没有 `migrate` 子命令，请手动修改 YAML，同时检查循环体和引用的文件。
+可参考[完整文档对照](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)和下表。
+
+| 检查项 | v1 | v2 |
+| --- | --- | --- |
+| 版本 | `schema_version: 1` | `schema_version: 2` |
+| 内联步骤 | `{id: ping, request: {kind: http, method: GET, url: {literal: https://httpbingo.org/get}}}` | `{id: ping, kind: http, method: GET, url: https://httpbingo.org/get}` |
+| 调用 API | `request.kind: api` | 把 `kind: http`、`api` 和 `bindings` 写在步骤下，保留 `apis.<id>.request`。 |
+| 循环 | 可省略限制值 | 两种循环都要写 `max_iterations`，`repeat_until` 还要写 `interval_ms` 和 `timeout_ms`。 |
+| 数值 | `calc` 使用 `f64`，接受数字字符串 | `calc` 使用 Decimal 运算，只接受 Int 或 Decimal。结构化 HTTP JSON 把 Decimal 编码为字符串。编号保留引号，断言时核对响应类型。 |
+| 敏感信息 | 显式标记 | 保留敏感标记。敏感名称、输入和条件也会把敏感性传递给派生输出。 |
+| 内置变量 | 可覆盖 | 重命名与保留名称 `$timestamp`、`$timestamp_ms`、`$uuid`、`$guid`、`$randomInt` 冲突的绑定。 |
+| `on_error: continue` | 跳过本轮剩余步骤 | 本轮后续步骤仍可执行恢复操作。用 `iteration_failures` 保护有副作用的步骤。批次完成但有失败记录时，结果为 `completed_with_errors`。 |
+
+对修改后的入口文件执行 `postman-g check`，按诊断修复后再运行。
+[CLI JSON 报告](../crates/postman-cli/README.md#flow-return-values)中的 `SuiteReport.schema_version`
+表示报告格式版本，当前为 **1**。Flow 文档版本仍填 **2**。
 
 ## 从源码构建
 
