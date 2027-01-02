@@ -271,7 +271,11 @@ impl RequestInspector {
                 .child(div().id(("flow-field-anchor", 1usize)).anchor_scroll(Some(self.request_anchors[1].clone())).child(self.headers_control(cx)))
                 .child(div().id(("flow-field-anchor", 2usize)).anchor_scroll(Some(self.request_anchors[2].clone())).child(field("BODY EXPRESSION", source("flow-body-source", &self.body, 11.), cx)))
                 .when_some(self.body_error.clone(), |d, error| d.child(hint(format!("{error} Draft retained; body not applied."), true, cx)))
-                .child(hint("JSON expressions preserve types and references. Empty means no body. Shape checks do not compile or run the flow.", false, cx)))
+                .child(hint(if self.v2 {
+                    "Empty means no body. In json, decimals become strings. Use json_template for literal decimal numbers."
+                } else {
+                    "JSON expressions preserve types and references. Empty means no body. Shape checks do not compile or run the flow."
+                }, false, cx)))
             .child(div().id(("flow-field-anchor", 3usize)).anchor_scroll(Some(self.request_anchors[3].clone())).child(self.condition_control(cx))).into_any_element()
     }
     fn condition_control(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -245,3 +245,42 @@ fn oversized_native_drafts_cannot_overwrite_a_reopenable_file() {
     ));
     assert!(encode(&doc).is_err());
 }
+
+#[test]
+fn bom_prefixed_legacy_and_v2_files_preserve_unicode_source_ranges() {
+    use crate::{app::postman_app::flows::model::StepEdit, models::HttpMethod};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unicode.flow.yml");
+    let legacy =
+        "{id: fetch, request: {kind: http, method: GET, url: {literal: 'https://example.test'}}}";
+    let native = "{id: fetch, kind: http, method: GET, url: 'https://example.test'}";
+    for (version, step) in [(1, legacy), (2, native)] {
+        let other = step.replace("fetch", "other");
+        for steps in [
+            format!("[{step}]"),
+            format!("\n    # 🦀\n    - {step}\n    # 🦀\n    - {other}"),
+        ] {
+            let text =
+                format!("schema_version: {version}\nflow:\n  name: 流程\n  steps: {steps}\n");
+            let yaml = format!("\u{feff}{text}");
+            fs::write(&path, &yaml).unwrap();
+            let loaded = open(&path).unwrap();
+            assert_eq!(loaded.bytes, yaml.as_bytes());
+            let mut doc = loaded.document;
+            assert_eq!(doc.flow().name, "流程");
+            assert_eq!(doc.flow().steps[0].id, "fetch");
+            if version == 1 {
+                assert_eq!(doc, Snapshot::Legacy(parse_flow_yaml(&text).unwrap()));
+            } else {
+                doc.edit_raw("fetch", &StepEdit::Method(HttpMethod::POST))
+                    .unwrap();
+                assert_eq!(
+                    doc.yaml().unwrap(),
+                    yaml.replacen("method: GET", "method: \"POST\"", 1)
+                );
+                doc.compile(&Default::default()).unwrap();
+            }
+        }
+    }
+}

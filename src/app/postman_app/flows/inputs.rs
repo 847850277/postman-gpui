@@ -35,6 +35,24 @@ struct Row {
     anchor: gpui_kit::ScrollAnchor,
     _subscriptions: Vec<Subscription>,
 }
+impl Row {
+    fn declaration_sensitive(&self) -> bool {
+        self.sensitive || self.applied.as_ref().is_some_and(|spec| spec.sensitive)
+    }
+
+    fn sync_runtime_sensitivity(&self, v2: bool, cx: &mut App) {
+        self.runtime.update(cx, |editor, cx| {
+            let sensitive = self.declaration_sensitive()
+                || (v2
+                    && editor
+                        .parsed
+                        .as_ref()
+                        .is_ok_and(super::document::v2_value_sensitive));
+            editor.sensitive(sensitive, cx);
+        });
+    }
+}
+
 pub(super) struct InputsInspector {
     rows: Vec<Row>,
     v2: bool,
@@ -127,7 +145,12 @@ impl InputsInspector {
                     this.apply(cx);
                 }
             }),
-            cx.subscribe(&runtime, |_, _, _: &value::Changed, cx| cx.notify()),
+            cx.subscribe(&runtime, move |this, _, _: &value::Changed, cx| {
+                if let Some(row) = this.rows.iter().find(|row| row.id == id) {
+                    row.sync_runtime_sensitivity(this.v2, cx);
+                    cx.notify();
+                }
+            }),
         ];
         Row {
             id,
@@ -172,10 +195,9 @@ impl InputsInspector {
             if let Ok(value) = result {
                 row.applied = Some(value);
             }
-            let sensitive = row.sensitive || row.applied.as_ref().is_some_and(|v| v.sensitive);
-            for editor in [&row.default, &row.runtime] {
-                editor.update(cx, |v, cx| v.sensitive(sensitive, cx));
-            }
+            row.default
+                .update(cx, |v, cx| v.sensitive(row.declaration_sensitive(), cx));
+            row.sync_runtime_sensitivity(self.v2, cx);
         }
         cx.emit(InputsEvent::Definitions {
             values: self.rows.iter().filter_map(|r| r.applied.clone()).collect(),
@@ -261,6 +283,7 @@ impl InputsInspector {
             row.runtime
                 .update(cx, |v, cx| v.set_value(value, window, cx));
         }
+        row.sync_runtime_sensitivity(self.v2, cx);
         row.runtime.update(cx, |v, cx| v.conceal(cx));
         self.rows
             .iter_mut()

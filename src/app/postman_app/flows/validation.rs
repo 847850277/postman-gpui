@@ -162,9 +162,7 @@ impl FlowsView {
                 console.document_changed(draft.id(), draft.revision(), cx)
             });
         }
-        if self.yaml_open {
-            self.refresh_yaml(window, cx);
-        }
+        self.refresh_yaml(window, cx);
     }
     pub(super) fn show_yaml(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.conceal_inputs(cx);
@@ -179,14 +177,27 @@ impl FlowsView {
             return;
         };
         let flow = draft.id();
+        let readonly = draft
+            .selected_id()
+            .filter(|_| draft.snapshot().is_raw() && draft.selected().is_none());
+        if !self.yaml_open && readonly.is_none() {
+            return;
+        }
         let pending = !self.draft_issues(flow, cx).is_empty();
-        let preview = self
-            .previews
-            .entry(flow)
-            .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
-        preview.update(cx, |preview, cx| {
-            preview.refresh(draft.snapshot(), draft.revision(), pending, window, cx)
-        });
+        if self.yaml_open {
+            let preview = self
+                .previews
+                .entry(flow)
+                .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
+            preview.update(cx, |v, cx| v.refresh(draft, pending, None, window, cx));
+        }
+        if let Some(row) = readonly.and_then(|id| draft.rows().iter().find(|row| row.id == id)) {
+            let preview = self
+                .generic_previews
+                .entry((flow, row.id.clone()))
+                .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
+            preview.update(cx, |v, cx| v.refresh(draft, pending, Some(row), window, cx));
+        }
     }
     pub(super) fn locate_diagnostic(
         &mut self,

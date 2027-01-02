@@ -1,7 +1,7 @@
 //! Inline HTTP fields share a codec with the request inspector. Unsupported
 //! expressions stay in the original YAML, outside the editable projection.
 use super::*;
-use postman_flow::{HttpRequestSource, HttpStepDefinition};
+use postman_flow::HttpStepDefinition;
 
 fn expr(value: &Value) -> Option<Value> {
     if value.is_string() {
@@ -20,7 +20,15 @@ fn expr(value: &Value) -> Option<Value> {
     Some(match kind.as_str() {
         "literal" | "input" | "output" | "calc" => value.clone(),
         "concat" | "coalesce" | "array" => {
-            json!({kind:v.as_array()?.iter().map(expr).collect::<Option<Vec<_>>>()?})
+            let items = v.as_array()?;
+            // TextTemplate flattens nested concats and unwraps a single part.
+            // In v2 an explicit concat also performs a typed conversion to text.
+            if kind == "concat"
+                && (items.len() == 1 || items.iter().any(|item| item.get("concat").is_some()))
+            {
+                return None;
+            }
+            json!({kind:items.iter().map(expr).collect::<Option<Vec<_>>>()?})
         }
         "object" => {
             json!({kind:v.as_object()?.iter().map(|(k,v)| Some((k.clone(),expr(v)?))).collect::<Option<serde_json::Map<_,_>>>()?})
@@ -44,7 +52,9 @@ fn condition(value: &Value) -> Option<Value> {
     })
 }
 pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> {
-    let mut step: Value = yaml_serde::from_str(source).ok()?;
+    // YAML mappings reject duplicate keys before conversion to a JSON object.
+    let tree: yaml_serde::Value = yaml_serde::from_str(source).ok()?;
+    let mut step: Value = yaml_serde::from_value(tree).ok()?;
     if version == 2 {
         if step["kind"] != "http" || step.get("api").is_some() {
             return None;
@@ -93,8 +103,7 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
             }
         }
     }
-    let step = postman_flow::decode_http_step(step).ok()?;
-    matches!(step.request, HttpRequestSource::Inline(_)).then_some(step)
+    postman_flow::decode_http_step(step).ok()
 }
 /// Serialize the complete native subset. Keep empty steps and unfinished
 /// fields in the draft. Only Check and Run require a compilable document.
@@ -116,9 +125,6 @@ pub(super) fn yaml(flow: &FlowDefinition) -> Result<String, String> {
     }
     let mut steps = Vec::with_capacity(flow.steps.len());
     for step in &flow.steps {
-        if !matches!(step.request, HttpRequestSource::Inline(_)) {
-            return Err("Expected an inline HTTP request.".into());
-        }
         let Value::Object(mut fields) =
             postman_flow::encode_http_step(step).map_err(|e| e.to_string())?
         else {

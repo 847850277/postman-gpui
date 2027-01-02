@@ -175,3 +175,28 @@ fn explicit_null_expression_is_distinct_from_a_missing_items_field() {
     let yaml = write_flow_yaml(&document).unwrap();
     assert_eq!(parse_flow_yaml(&yaml).unwrap(), document);
 }
+
+#[test]
+fn standalone_http_codec_rejects_loop_fields_instead_of_dropping_them() {
+    use postman_flow::{decode_http_step, encode_http_step, ResponseCheck, ResponseExport};
+
+    let inline = decode_http_step(http()).unwrap();
+    assert_eq!(
+        decode_http_step(encode_http_step(&inline).unwrap()).unwrap(),
+        inline
+    );
+    for step in [each(), poll()] {
+        let definition = parse_flow_yaml(&source(step.clone()))
+            .unwrap()
+            .flow
+            .steps
+            .remove(0);
+        assert!(decode_http_step(step).is_err());
+        assert!(
+            encode_http_step(&definition.clone().check(ResponseCheck::StatusEquals(200))).is_err()
+        );
+        assert!(
+            encode_http_step(&definition.export(ResponseExport::json("item", "$.id"))).is_err()
+        );
+    }
+}

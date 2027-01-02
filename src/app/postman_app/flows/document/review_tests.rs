@@ -290,3 +290,101 @@ flow:
     assert_eq!(doc.summary().unwrap().step_count, 4);
     assert_eq!(doc.compile(&Default::default()).unwrap().step_count(), 4);
 }
+
+#[test]
+fn singleton_and_nested_concat_keep_their_v2_text_conversion() {
+    let checks = "checks: [{kind: status, equals: 200}, {kind: body_contains, equals: {concat: [{input: payload}]}}]";
+    for field in [
+        checks,
+        "body: {kind: raw, value: {concat: [{input: payload}]}}",
+        "headers: [{name: X-Test, value: {concat: [{input: payload}]}}]",
+        "headers: [{name: X-Test, value: {concat: [{concat: [a, b]}, {input: payload}]}}]",
+    ] {
+        let yaml = source(&format!(
+            "{HTTP}      {field}\n{}",
+            HTTP.replace("fetch", "other")
+        ))
+        .replace(
+            "  steps:",
+            "  inputs: [{name: payload, default: 9.99}]\n  steps:",
+        );
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        doc.compile(&Default::default()).unwrap();
+        assert_eq!(doc.flow().steps.len(), 1, "{field}");
+        assert!(doc
+            .edit_raw(
+                "fetch",
+                &StepEdit::Checks(vec![postman_flow::ResponseCheck::StatusEquals(201)])
+            )
+            .is_err());
+        doc.edit_raw("other", &StepEdit::Method(HttpMethod::POST))
+            .unwrap();
+        assert!(doc.yaml().unwrap().contains(field));
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn duplicate_yaml_check_keys_are_readonly_but_repeated_header_rows_are_editable() {
+    let yaml = source(&format!(
+        "{HTTP}      checks: [{{kind: status, equals: 200, equals: 204}}]\n{}      headers: [{{name: X-Tag, value: one}}, {{name: X-Tag, value: two}}]\n",
+        HTTP.replace("fetch", "other")
+    ));
+    let mut doc = Snapshot::parse(&yaml).unwrap();
+    assert!(doc.compile(&Default::default()).is_err());
+    assert_eq!(doc.flow().steps.len(), 1);
+    assert!(doc.edit_raw("fetch", &StepEdit::Checks(vec![])).is_err());
+    let postman_flow::HttpRequestSource::Inline(request) = &doc.flow().steps[0].request else {
+        panic!()
+    };
+    assert_eq!(request.headers.len(), 2);
+    doc.edit_raw("other", &StepEdit::Method(HttpMethod::POST))
+        .unwrap();
+    assert!(doc.yaml().unwrap().contains("equals: 200, equals: 204"));
+    assert!(doc.compile(&Default::default()).is_err());
+}
+
+#[test]
+fn clearing_inline_conditions_keeps_adjacent_comments_and_commas() {
+    let condition = "when: {eq: [{literal: 1}, {literal: 1}]}";
+    for fields in [
+        format!("id: fetch, {condition}, # keep, this\n       kind: http"),
+        format!("id: fetch, kind: http, # keep, this\n       {condition}"),
+        format!("id: fetch, {condition} # keep, this\n       , kind: http"),
+    ] {
+        let yaml = source(&format!(
+            "    - {{method: GET, url: 'https://example.test', {fields}}}\n"
+        ));
+        let mut doc = Snapshot::parse(&yaml).unwrap();
+        doc.edit_raw("fetch", &StepEdit::Condition(None)).unwrap();
+        let saved = doc.yaml().unwrap();
+        assert!(saved.contains("# keep, this"), "{saved}");
+        assert!(!saved.contains("when:"));
+        doc.compile(&Default::default()).unwrap();
+    }
+}
+
+#[test]
+fn preview_masks_raw_defaults_and_refuses_sensitive_alias_targets() {
+    let yaml = source(HTTP).replace("  steps:", "  inputs:\n    - name: value\n      sensitive: true\n      default: |\n        secret-404\n    - {name: visible, default: 5}\n  steps:");
+    let doc = Snapshot::parse(&yaml).unwrap();
+    let preview = doc.preview_yaml(None).unwrap();
+    assert!(!preview.contains("secret-404"));
+    assert!(preview.contains("default: 5"));
+    assert!(Snapshot::parse(&preview).is_ok());
+    assert_eq!(doc.yaml().unwrap(), yaml);
+
+    let shared = r#"schema_version: 2
+flow:
+  name: Shared
+  inputs:
+    - name: value
+      sensitive: true
+      default: &shared {id: hidden, kind: unknown, secret: secret-404}
+  steps: [*shared]
+"#;
+    let doc = Snapshot::parse(shared).unwrap();
+    assert!(doc.preview_yaml(None).is_err());
+    assert!(doc.preview_yaml(Some("hidden")).is_err());
+    assert_eq!(doc.yaml().unwrap(), shared);
+}

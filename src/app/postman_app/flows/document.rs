@@ -2,6 +2,7 @@
 //! persistence always consume the complete source, never the editable subset.
 mod http;
 mod inputs;
+mod preview;
 #[cfg(test)]
 mod review_tests;
 mod syntax;
@@ -69,16 +70,13 @@ impl Snapshot {
         }
     }
     pub fn parse(source: &str) -> Result<Self, String> {
-        let root = match syntax::parse(source) {
-            Ok(root) => root,
-            // Retain the legacy codec's detailed syntax errors and support for
-            // files the source range parser cannot represent.
-            Err(error) => {
-                return postman_flow::parse_flow_yaml(source)
-                    .map(Into::into)
-                    .map_err(|detail| format!("{error} · {detail}"))
-            }
+        // Valid legacy documents do not depend on source-range support.
+        let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let legacy_error = match postman_flow::parse_flow_yaml(text) {
+            Ok(document) => return Ok(document.into()),
+            Err(error) => error,
         };
+        let root = syntax::parse(source).map_err(|error| format!("{error} · {legacy_error}"))?;
         let version = root
             .get("schema_version")
             .and_then(|n| yaml_serde::from_str::<u64>(&excerpt(source, n.resolved())).ok())
@@ -89,12 +87,8 @@ impl Snapshot {
         let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
         let steps = flow.get("steps");
         let includes = root.get("includes").is_some() || steps.is_some_and(has_includes);
-        if version == 1 {
-            match postman_flow::parse_flow_yaml(source) {
-                Ok(document) => return Ok(document.into()),
-                Err(_) if includes || steps.is_some_and(unknown_legacy_step) => {}
-                Err(error) => return Err(error.to_string()),
-            }
+        if version == 1 && !includes && !steps.is_some_and(unknown_legacy_step) {
+            return Err(legacy_error.to_string());
         }
         if steps.is_none() && !includes {
             return Err("Flow YAML needs flow.steps.".into());
@@ -102,7 +96,7 @@ impl Snapshot {
         if steps.is_some_and(|s| !s.is_sequence()) {
             return Err("flow.steps must be a sequence.".into());
         }
-        let decoded: Option<Value> = yaml_serde::from_str(source).ok();
+        let decoded: Option<Value> = yaml_serde::from_str(text).ok();
         let mut http = FlowDefinition::new(flow.field("name"));
         if let Some(inputs) = flow.get("inputs") {
             for (index, input) in inputs.items().iter().enumerate() {
@@ -280,7 +274,7 @@ impl Snapshot {
             }
             Self::Source { raw, .. } => {
                 check_includes(raw.includes)?;
-                multi::parse_document(&raw.source)
+                multi::parse_document(raw.source.strip_prefix('\u{feff}').unwrap_or(&raw.source))
             }
         }
     }
@@ -342,7 +336,7 @@ impl Snapshot {
         }
         names
     }
-    pub fn step_yaml(&self, id: &str) -> Option<String> {
+    fn step_yaml(&self, id: &str) -> Option<String> {
         let raw = self.raw()?;
         let ix = raw.rows.iter().position(|r| r.id == id)?;
         let node = raw.root.get("flow")?.get("steps")?.items().get(ix)?;
@@ -414,11 +408,11 @@ impl Snapshot {
 pub(super) fn v2_sensitive(spec: &FlowInputSpec) -> bool {
     spec.sensitive
         || postman_flow::kernel::sensitive_name(&spec.name)
-        || spec
-            .default
-            .as_ref()
-            .and_then(|v| multi::input_value(v.clone()).ok())
-            .is_some_and(|v| v.is_sensitive())
+        || spec.default.as_ref().is_some_and(v2_value_sensitive)
+}
+
+pub(super) fn v2_value_sensitive(value: &Value) -> bool {
+    multi::input_value(value.clone()).is_ok_and(|value| value.is_sensitive())
 }
 
 fn excerpt(source: &str, node: &syntax::Node) -> String {

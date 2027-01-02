@@ -353,33 +353,21 @@ impl FlowsView {
                 input.set_value(name.clone(), window, cx);
             }
         });
-        if draft.selected().is_none() {
-            if let Some(id) = draft.selected_id() {
-                if let Some(source) = draft.snapshot().step_yaml(id) {
-                    let preview = self
-                        .generic_previews
-                        .entry((draft.id(), id.into()))
-                        .or_insert_with(|| cx.new(|cx| yaml::YamlPreview::new(window, cx)));
-                    let label = draft
-                        .rows()
-                        .iter()
-                        .find(|r| r.id == id)
-                        .map(|r| r.description.clone())
-                        .unwrap_or_default();
-                    preview.update(cx, |v, cx| {
-                        v.refresh_text(Ok(source), draft.revision(), false, window, cx);
-                        v.status = label;
-                    });
-                }
-            }
-        }
         if let Some(step) = draft.selected() {
             let flow = draft.id();
             let id = step.id.clone();
             let key = (flow, id.clone());
             if !self.inspectors.contains_key(&key) {
                 let variables = draft.snapshot().variables(&id);
-                let inspector = cx.new(|cx| RequestInspector::new(step, variables, window, cx));
+                let inspector = cx.new(|cx| {
+                    RequestInspector::new(
+                        step,
+                        draft.snapshot().version() == 2,
+                        variables,
+                        window,
+                        cx,
+                    )
+                });
                 let subscription =
                     cx.subscribe_in(&inspector, window, move |this, _, edit, window, cx| {
                         this.library.edit_step(flow, &id, edit);

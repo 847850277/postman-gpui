@@ -411,7 +411,23 @@ fn editing_a_typed_sensitive_default_masks_both_editors_before_check(cx: &mut Te
         assert_eq!(&reopened, snapshot);
         assert_eq!(
             reopened.flow().inputs,
-            [FlowInputSpec::with_default("value", typed).sensitive()]
+            [FlowInputSpec::with_default("value", typed.clone()).sensitive()]
+        );
+    });
+    // Override owns a copy of the typed default even after the default is removed.
+    click(cx, "flow-inputs-definitions-tab");
+    row_click(cx, "flow-input-has-default", 0);
+    click(cx, "flow-inputs-run-tab");
+    settle(cx);
+    cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0").is_none()));
+    assert_eq!(
+        editor(&flows, cx).read_with(cx, |v, cx| v.prepare(cx).unwrap().get("value").cloned()),
+        Some(typed)
+    );
+    flows.read_with(cx, |v, _| {
+        assert_eq!(
+            v.library.active().unwrap().flow().inputs,
+            [FlowInputSpec::required("value")]
         );
     });
 }
@@ -700,4 +716,76 @@ fn file_save_excludes_runtime_values_and_blocks_hidden_invalid_defaults(cx: &mut
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("runtime-secret-not-in-yaml"));
+}
+
+const TYPED_SECRET: &str =
+    r#"{"typed":{"sensitive":true,"value":{"type":"string","value":"secret-404"}}}"#;
+
+#[gpui_kit::test]
+fn typed_defaults_are_redacted_in_preview_and_copy_but_saved_intact(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secret.flow.yml");
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Preview");
+    click(cx, "flow-inputs");
+    named_click(cx, "flow-input-add");
+    name(cx, 0, "payload");
+    row_click(cx, "flow-input-has-default", 0);
+    named_click(cx, "flow-input-default-0-json");
+    source(cx, "default", 0, TYPED_SECRET);
+    click(cx, "flow-yaml-tab");
+    settle(cx);
+    let shown = flows.read_with(cx, |v, cx| {
+        let preview = v.previews[&v.library.active().unwrap().id()].read(cx);
+        assert!(preview.current && preview.status.contains("redacted"));
+        preview.editor.read(cx).value().to_string()
+    });
+    assert!(!shown.contains("secret-404"));
+    assert!(shown.contains("[REDACTED]"));
+    click(cx, "flow-yaml-copy");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), shown);
+    click(cx, "flow-save");
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    settle(cx);
+    let saved = std::fs::read_to_string(path).unwrap();
+    let doc = super::super::document::Snapshot::parse(&saved).unwrap();
+    assert_eq!(
+        doc.flow().inputs[0].default.as_ref().unwrap(),
+        &serde_json::from_str::<Value>(TYPED_SECRET).unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn pasted_typed_override_masks_only_the_run_editor_and_never_changes_the_declaration(
+    cx: &mut TestAppContext,
+) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Override");
+    click(cx, "flow-inputs");
+    named_click(cx, "flow-input-add");
+    name(cx, 0, "payload");
+    let before = revision(&flows, cx);
+    click(cx, "flow-inputs-run-tab");
+    row_click(cx, "flow-input-override", 0);
+    named_click(cx, "flow-input-runtime-0-json");
+    source(cx, "runtime", 0, TYPED_SECRET);
+    cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0").is_none()));
+    assert_eq!(revision(&flows, cx), before);
+    click(cx, "flow-inputs-definitions-tab");
+    name(cx, 0, "renamed");
+    flows.read_with(cx, |v, _| {
+        let draft = v.library.active().unwrap();
+        assert_eq!(draft.flow().inputs, [FlowInputSpec::required("renamed")]);
+        assert!(!draft.snapshot().yaml().unwrap().contains("secret-404"));
+    });
+    click(cx, "flow-inputs-run-tab");
+    settle(cx);
+    cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0").is_none()));
+    named_click(cx, "flow-input-runtime-0-reveal");
+    source(cx, "runtime", 0, "123");
+    cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0-reveal").is_none()));
 }

@@ -37,6 +37,7 @@ const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OP
 
 pub(super) struct RequestInspector {
     step_id: String,
+    v2: bool,
     name: Entity<InputState>,
     url: Entity<InputState>,
     method: Entity<MethodState>,
@@ -109,8 +110,33 @@ impl RequestInspector {
     pub(super) fn url(&self) -> &Entity<InputState> {
         &self.url
     }
+    // A v2 edit must survive the form codec, including explicit conversions
+    // such as a one-part concat. Leave lossy edits pending in their source buffer.
+    fn checked_field<T>(
+        &self,
+        source: &str,
+        parsed: Result<T, postman_flow::DocumentError>,
+        write: impl FnOnce(&T) -> Result<String, postman_flow::DocumentError>,
+    ) -> Result<T, String> {
+        let value = parsed.map_err(|error| error.to_string())?;
+        if self.v2 && !source.trim().is_empty() {
+            let json = |text: &str| {
+                serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())
+            };
+            let encoded = write(&value).map_err(|e| e.to_string())?;
+            if json(source)? != json(&encoded)? {
+                return Err(
+                    "This v2 expression cannot be preserved by the form. Edit it in the YAML file."
+                        .into(),
+                );
+            }
+        }
+        Ok(value)
+    }
+
     pub(super) fn new(
         step: &HttpStepDefinition,
+        v2: bool,
         variables: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -230,8 +256,15 @@ impl RequestInspector {
                 return;
             }
             let MultilineInputEvent::ValueChanged(source) = event;
-            let parsed = parse_condition_expression(source);
-            this.condition_error = parsed.as_ref().err().map(ToString::to_string);
+            let parsed =
+                this.checked_field(source, parse_condition_expression(source), |condition| {
+                    condition
+                        .as_ref()
+                        .map(write_condition_expression)
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                });
+            this.condition_error = parsed.as_ref().err().cloned();
             if let Ok(value) = &parsed {
                 this.condition_enabled = value.is_some();
             }
@@ -268,13 +301,14 @@ impl RequestInspector {
                 return;
             }
             let MultilineInputEvent::ValueChanged(source) = event;
-            let parsed = parse_text_expression(source);
+            let parsed =
+                this.checked_field(source, parse_text_expression(source), write_text_expression);
             this.simple_url_available = parsed
                 .as_ref()
                 .ok()
                 .and_then(literal_url)
                 .is_some_and(|s| !s.contains(['\r', '\n']));
-            this.url_error = parsed.as_ref().err().map(ToString::to_string);
+            this.url_error = parsed.as_ref().err().cloned();
             cx.emit(parsed.map(StepEdit::Url).unwrap_or(StepEdit::Invalid));
             cx.notify();
         }));
@@ -285,7 +319,9 @@ impl RequestInspector {
                 }
                 let MultilineInputEvent::ValueChanged(source) = event;
                 let parsed = if expression {
-                    parse_header_expressions(source).map_err(|e| e.to_string())
+                    this.checked_field(source, parse_header_expressions(source), |v| {
+                        write_header_expressions(v)
+                    })
                 } else {
                     request_source::parse_headers(source)
                 };
@@ -307,13 +343,15 @@ impl RequestInspector {
                 return;
             }
             let MultilineInputEvent::ValueChanged(source) = event;
-            let parsed = parse_body_expression(source);
-            this.body_error = parsed.as_ref().err().map(ToString::to_string);
+            let parsed =
+                this.checked_field(source, parse_body_expression(source), write_body_expression);
+            this.body_error = parsed.as_ref().err().cloned();
             cx.emit(parsed.map(StepEdit::Body).unwrap_or(StepEdit::Invalid));
             cx.notify();
         }));
         Self {
             step_id: step.id.clone(),
+            v2,
             name,
             url,
             method,
