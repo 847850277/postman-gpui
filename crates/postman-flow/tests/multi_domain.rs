@@ -65,9 +65,14 @@ async fn observe(lab: &Lab, file: &str) -> Value {
         clock: clock.clone(),
         ..Default::default()
     };
-    let mut events = multi::execute_document(plan, InProcess(&lab.service), session).unwrap();
+    let mut builder = multi::ExecutionTraceBuilder::new(&plan, Default::default());
+    let mut events =
+        multi::execute_document(plan.clone(), InProcess(&lab.service), session).unwrap();
     let mut steps = Vec::new();
     while let Some(event) = events.next().await {
+        if let Some(update) = builder.observe(&event, Some(&events)) {
+            assert!(!serde_json::to_string(&update).unwrap().contains(TOKEN));
+        }
         let event = event.unwrap();
         assert!(
             !format!("{event:?}").contains(TOKEN),
@@ -82,6 +87,21 @@ async fn observe(lab: &Lab, file: &str) -> Value {
                 steps.push(json!({"step_id": step_id, "status": status}));
             }
             MultiEvent::Kernel(FlowEvent::FlowFinished { report }) => {
+                let trace = builder.finish();
+                assert_eq!(trace.summary.outcome, Some(report.outcome));
+                assert_eq!(trace.summary.failure_count, report.failures.len());
+                assert!(!format!("{trace:?}").contains(TOKEN));
+                if file == API {
+                    let [root, register, query, verify] = &trace.spans[..] else {
+                        panic!("expected one invocation per step")
+                    };
+                    assert_eq!(register.name, "flow.step.http");
+                    assert_eq!(query.name, "flow.step.sql");
+                    assert_eq!(verify.name, "flow.step.http");
+                    for step in [register, query, verify] {
+                        assert_eq!(step.parent_span_id, Some(root.span_id));
+                    }
+                }
                 if file == MONITOR {
                     assert_eq!(clock.0.load(Ordering::SeqCst), 1);
                 }

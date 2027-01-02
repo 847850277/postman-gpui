@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Clone, Default)]
@@ -191,6 +191,36 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
     ),
     FlowError,
 > {
+    execute_flow_with_metadata(plan, http_transport, session_environment, host_secret, None)
+}
+
+/// Optional side channel for hosts that need the kernel outcome before the
+/// stable v1 projection reduces it to a success flag. Use one per run.
+#[derive(Clone, Default)]
+pub struct RunMetadata(Arc<OnceLock<core::RunOutcome>>);
+
+impl RunMetadata {
+    /// Available when the stream yields its terminal item.
+    pub fn outcome(&self) -> Option<core::RunOutcome> {
+        self.0.get().copied()
+    }
+}
+
+/// Same stream and cancellation semantics as [`execute_flow_with_host_secrets`].
+/// Pass a clone of the run's metadata to observe completion without a callback.
+pub fn execute_flow_with_metadata<T: HttpTransport>(
+    plan: FlowPlan,
+    http_transport: T,
+    session_environment: FlowSessionEnvironment,
+    host_secret: impl Fn(&core::FlowValue) -> bool + Send + Sync + 'static,
+    run_metadata: Option<RunMetadata>,
+) -> Result<
+    (
+        core::CancellationToken,
+        impl Stream<Item = Result<FlowEvent, FlowError>> + Send,
+    ),
+    FlowError,
+> {
     let host_secret = Arc::new(host_secret);
     let mut inspection = crate::inspection::Redactor::with_host_secret(host_secret.clone());
     let mut inputs = core::FlowInputs::new();
@@ -260,6 +290,7 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
     let token = kernel.cancellation_token();
     let state = Pump {
         kernel,
+        run_metadata,
         receiver,
         transport: http_transport,
         session,
@@ -312,6 +343,7 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
 }
 struct Pump<T> {
     kernel: core::RunStream,
+    run_metadata: Option<RunMetadata>,
     receiver: mpsc::Receiver<Operation>,
     transport: T,
     session: Session,
@@ -441,6 +473,9 @@ impl<T> Pump<T> {
             },
             core::FlowEvent::FlowFinished { report } => {
                 self.finished = true;
+                if let Some(metadata) = &self.run_metadata {
+                    let _ = metadata.0.set(report.outcome);
+                }
                 if let Some(error) = report
                     .failures
                     .iter()

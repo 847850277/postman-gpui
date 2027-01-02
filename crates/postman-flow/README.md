@@ -350,6 +350,43 @@ while :; do
 done
 ```
 
+## Observing a run in Rust
+
+The [in-memory recording example](examples/execution_trace.rs) implements both
+`multi::TraceSink` and `multi::TraceExporter`. Run it without external services.
+
+```sh
+cargo run --locked -p postman-flow --example execution_trace
+```
+
+Create one `multi::ExecutionTraceBuilder` from the compiled plan and
+`TraceOptions`. After each poll, call `builder.observe(&item, Some(&run))`.
+Each returned update replaces the snapshot for that span ID. Call a sink
+explicitly and keep it fast. Handle sink errors independently and continue
+driving the stream through cleanup. Call `builder.finish()` for the retained
+trace, including any observations missed by the sink. Dropping the builder
+has no effect on the run.
+
+The trace uses one root, one span per step invocation (including loops), and
+one child span per iteration. Resolve a numeric `flow.step.id` locally with
+`plan.steps().keys().nth(id)`. The ordinal stays the same across iterations.
+Trace records omit user labels, diagnostic text and execution values.
+`multi::trace::TraceInspection::OutputTypes` opts into small categorical
+previews. HTTP method, status and transport elapsed time come from the
+redacted inspection. Missing or protected fields stay absent.
+
+`TraceLimits` budgets retained records and cumulative updates separately.
+`retained_bytes` includes a fixed 768-byte reserve for the outcome, failure
+count, first failure location and omission counters. Smaller requests use
+this minimum, exposed by `TraceLimits::effective_max_bytes()`. Check
+`summary.omitted` for detail lost to limits. Ignored events and repeated
+failure reports consume no update budget.
+
+An absent outcome means observation ended without a terminal event.
+Check `summary.stream_error` to distinguish an error from an incomplete
+stream. Pass the live run to `observe` for the v1 kernel outcome. Offline
+v1 events alone can identify cancellation only from a cancelled loop.
+
 ## HTTP v1 compatibility
 
 The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)

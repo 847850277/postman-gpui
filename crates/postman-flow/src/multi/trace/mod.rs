@@ -1,0 +1,34 @@
+//! Caller-driven, in-memory traces for both versions of the Flow event stream.
+//!
+//! Pass each stream item to [`ExecutionTraceBuilder::observe`] after polling.
+//! The builder never polls the stream or invokes user code. An update is a
+//! replacement snapshot of one span, keyed by ID, not another invocation.
+//! The finalized trace is authoritative even if updates were omitted.
+//!
+//! No input text is trusted, including labels that might only be recognized as
+//! credentials *later* in the run. Step identifiers are zero-based positions in
+//! [`super::CompiledFlow::steps`] (sorted by DSL ID). A host with the plan can
+//! resolve them locally. Only closed categories and numeric evidence cross the
+//! extension boundary. See `examples/execution_trace.rs`.
+
+mod builder;
+mod limits;
+mod model;
+
+pub use builder::ExecutionTraceBuilder;
+pub use limits::{TraceInspection, TraceLimits, TraceOptions};
+pub use model::*;
+
+/// Call explicitly outside the execution engine and inspection locks. Return
+/// promptly. Buffering, transport and handling errors are the caller's concern.
+pub trait TraceSink {
+    type Error;
+    fn on_update(&mut self, update: &TraceUpdate<'_>) -> Result<(), Self::Error>;
+}
+
+/// A caller can export after dropping the stream. Export errors have no effect
+/// on the execution outcome, cancellation or transaction cleanup.
+pub trait TraceExporter {
+    type Error;
+    fn export(&mut self, trace: &ExecutionTrace) -> Result<(), Self::Error>;
+}

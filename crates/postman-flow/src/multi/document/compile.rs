@@ -20,10 +20,12 @@ impl Document {
                 )
                 .map_err(FlowProblem::LegacyCompile)?;
                 let mut steps = BTreeMap::new();
-                legacy_steps(&d.flow.steps, &mut steps);
+                let mut legacy_continue = Default::default();
+                legacy_steps(&d.flow.steps, &mut steps, &mut legacy_continue);
                 Ok(CompiledFlow {
                     plan: VersionedPlan::Legacy(plan),
                     steps,
+                    legacy_continue,
                 })
             }
             Self::V2(d) => d.compile(options),
@@ -31,15 +33,22 @@ impl Document {
     }
 }
 #[cfg(feature = "http")]
-fn legacy_steps(source: &[http_flow::HttpStepDefinition], steps: &mut BTreeMap<String, StepInfo>) {
+fn legacy_steps(
+    source: &[http_flow::HttpStepDefinition],
+    steps: &mut BTreeMap<String, StepInfo>,
+    legacy_continue: &mut std::collections::BTreeSet<String>,
+) {
     for step in source {
         let (kind, limit) = match &step.request {
             http_flow::HttpRequestSource::ForEach(l) => {
-                legacy_steps(&l.steps, steps);
+                if l.on_error == http_flow::LoopErrorPolicy::Continue {
+                    legacy_continue.insert(step.id.clone());
+                }
+                legacy_steps(&l.steps, steps, legacy_continue);
                 (StepKind::ForEach, Some(l.max_iterations))
             }
             http_flow::HttpRequestSource::RepeatUntil(l) => {
-                legacy_steps(&l.steps, steps);
+                legacy_steps(&l.steps, steps, legacy_continue);
                 (StepKind::RepeatUntil, Some(l.max_iterations))
             }
             _ => (StepKind::Http, None),
@@ -197,6 +206,8 @@ impl MultiDocument {
                 datasources: catalog,
             },
             steps: compiler.info,
+            #[cfg(feature = "http")]
+            legacy_continue: Default::default(),
         })
     }
 }
