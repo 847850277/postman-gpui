@@ -2,11 +2,12 @@ use crate::{
     compiler::validate_sql,
     drivers::{DriverPool, Lease, QueryRequest},
     model::*,
-    values::{protect_result, resolve_bindings},
+    observation::*,
+    values::{protect_result, resolve_bindings, QueryData},
 };
 use common_flow::{
-    DirtyResource, FlowOutputs, FlowValue, ResourceBag, RunHooks, RunOutcome, RunResource,
-    StepContext, StepError, StepExecutor,
+    DirtyResource, FlowOutputs, FlowValue, FlowValueKind, ResourceBag, RunHooks, RunOutcome,
+    RunResource, StepContext, StepError, StepExecutor,
 };
 use futures::future::BoxFuture;
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -115,20 +116,43 @@ pub struct PoolSnapshot {
 /// an aggregator's composite hook. The catalog contains no credentials.
 #[derive(Clone)]
 pub struct SqlRuntime {
+    observers: Observers,
     profiles: Arc<BTreeMap<String, DatasourceProfile>>,
 }
 impl SqlRuntime {
     pub fn new(profiles: BTreeMap<String, DatasourceProfile>) -> Self {
         Self {
             profiles: Arc::new(profiles),
+            observers: Observers::default(),
         }
     }
+    /// Add a value-free observer to runs using this runtime. Other clones
+    /// continue to share the same pools without inheriting this attachment.
+    pub fn with_observer(mut self, observer: Arc<dyn SqlObserver>) -> Self {
+        self.observers.add(observer);
+        self
+    }
+
     /// Check final host outputs too. A credential can be echoed by another
     /// datasource or by an HTTP step without passing through the SQL adapter.
     pub fn contains_secret(&self, value: &FlowValue) -> bool {
         self.profiles
             .values()
             .any(|p| p.pool.contains_secret(value))
+    }
+
+    // Include credentials known to other profiles and echoes of earlier
+    // protected values in the kernel. Never stringify whole rows or collections.
+    fn private_observation(&self, cx: &StepContext<'_>, value: &FlowValue) -> bool {
+        self.contains_secret(value)
+            || match value.value() {
+                FlowValueKind::String(text) => cx.redact(text) != *text,
+                FlowValueKind::Int(_) | FlowValueKind::Decimal(_) | FlowValueKind::Bool(_) => {
+                    let text = value.as_text();
+                    cx.redact(&text) != text
+                }
+                _ => false,
+            }
     }
 
     pub fn catalog(&self) -> Arc<SqlCompileCatalog> {
@@ -155,20 +179,23 @@ struct Transaction {
     lease: DirtyResource<Lease>,
 }
 struct RunState {
-    profiles: Arc<BTreeMap<String, DatasourceProfile>>,
+    runtime: SqlRuntime,
     transactions: BTreeMap<String, Transaction>,
 }
 impl RunState {
+    fn transaction(&mut self, id: &str) -> Result<&mut Transaction, StepError> {
+        self.transactions
+            .get_mut(id)
+            .ok_or_else(|| guard_error("SqlTransaction"))
+    }
+
     fn arm_query(
         &mut self,
         d: &SqlStepDefinition,
         run_failure_count: usize,
     ) -> Result<(), StepError> {
         if let Some(id) = &d.transaction {
-            let tx = self
-                .transactions
-                .get_mut(id)
-                .ok_or_else(|| guard_error("SqlTransaction"))?;
+            let tx = self.transaction(id)?;
             let was_failed = std::mem::replace(&mut tx.failed, true);
             if was_failed
                 || run_failure_count != tx.failures_at_begin
@@ -209,7 +236,7 @@ impl RunHooks for SqlRuntime {
                 ));
             }
             bag.insert(RunState {
-                profiles: self.profiles.clone(),
+                runtime: self.clone(),
                 transactions: BTreeMap::new(),
             });
             Ok(())
@@ -228,11 +255,22 @@ impl RunHooks for SqlRuntime {
             let mut failure = None;
             // Moving the guard out of the bag retains Drop safety across awaits.
             while let Some((_, mut transaction)) = state.transactions.pop_first() {
-                match finish(&mut transaction.lease, false).await {
-                    Ok(()) => {}
-                    Err(e) => {
-                        failure = Some(e);
-                    }
+                let result = finish(&mut transaction.lease, false).await;
+                state.runtime.observers.emit(SqlObservation::Transaction {
+                    dialect: state.runtime.profiles[&transaction.datasource].spec.dialect,
+                    mode: transaction.mode,
+                    dry_run: transaction.dry_run,
+                    scope: TransactionScope::Cleanup,
+                    requested: TransactionAction::Rollback,
+                    outcome: confirmed(&result),
+                    prior_failure: transaction.failed
+                        || matches!(
+                            outcome,
+                            RunOutcome::Failed | RunOutcome::CompletedWithErrors
+                        ),
+                });
+                if let Err(e) = result {
+                    failure = Some(e);
                 }
             }
             if let Some(e) = failure {
@@ -279,7 +317,8 @@ pub(crate) struct CompiledQuery {
     pub definition: SqlStepDefinition,
     pub sql: String,
     pub order: Vec<String>,
-    pub read_names: Vec<String>,
+    pub operation: SqlOperation,
+    pub read_names: BTreeMap<String, Option<usize>>,
     pub(crate) spec: DatasourceProfileSpec,
 }
 impl CompiledQuery {
@@ -287,48 +326,84 @@ impl CompiledQuery {
         &self,
         cx: StepContext<'_>,
         profile: &DatasourceProfile,
-        is_query: bool,
+        runtime: &SqlRuntime,
         sensitive: &mut bool,
     ) -> Result<FlowOutputs, StepError> {
         let d = &self.definition;
+        let observers = &runtime.observers;
         let reads = resolve_bindings(
-            &self.read_names,
+            self.read_names.keys(),
             sensitive,
-            |name| cx.resolve(name),
+            |name| {
+                cx.resolve(name).inspect_err(|_| {
+                    if let Some(index) = self.read_names[name] {
+                        observers.assertion(
+                            index,
+                            &d.assertions[index],
+                            None,
+                            None,
+                            Some(AssertionFailure::UnavailableInput),
+                        );
+                    }
+                })
+            },
             |value| profile.pool.contains_secret(value),
         )?;
         let request = QueryRequest {
             sql: self.sql.clone(),
             params: self.order.iter().map(|name| reads[name].clone()).collect(),
             column_types: d.column_types.clone(),
-            is_query,
+            is_query: self.operation.is_query(),
+        };
+        let outputs = |cx: &StepContext<'_>, data: QueryData| {
+            let private = observers.is_empty()
+                || *sensitive
+                || data.private_result(d, &reads, |value| runtime.private_observation(cx, value));
+            data.outputs(d, &reads, observers, private)
         };
         if let Some(id) = &d.transaction {
-            // Reborrow the scope after resolving reads through the step context.
-            let tx = state(cx.resources)?
-                .transactions
-                .get_mut(id)
-                .ok_or_else(|| guard_error("SqlTransaction"))?;
+            let tx = state(cx.resources)?.transaction(id)?;
             let data = tx.lease.dirty_mut().query(request).await?;
-            let outputs = data.outputs(d, &reads)?;
-            tx.failed = false;
+            let outputs = outputs(&cx, data)?;
+            // Keep the scope armed until both execution and projection succeed.
+            state(cx.resources)?.transaction(id)?.failed = false;
             Ok(outputs)
         } else {
             let mut lease = DirtyResource::new_dirty(profile.pool.acquire().await?);
             let scoped = d.dry_run || d.mode == ExecutionMode::ReadOnly;
+            let observe = |requested, outcome, prior_failure| {
+                observers.emit(SqlObservation::Transaction {
+                    dialect: d.dialect,
+                    mode: d.mode,
+                    dry_run: d.dry_run,
+                    scope: TransactionScope::Statement,
+                    requested,
+                    outcome,
+                    prior_failure,
+                });
+            };
             if scoped {
-                lease
+                let result = lease
                     .dirty_mut()
                     .begin(d.mode, IsolationLevel::Serializable)
-                    .await?;
+                    .await
+                    .map(|()| TransactionOutcome::Began);
+                observe(TransactionAction::Begin, confirmed(&result), false);
+                result?;
             }
             let result = lease
                 .dirty_mut()
                 .query(request)
                 .await
-                .and_then(|data| data.outputs(d, &reads));
+                .and_then(|data| outputs(&cx, data));
             if scoped {
-                finish(&mut lease, false).await?;
+                let rollback = finish(&mut lease, false).await;
+                observe(
+                    TransactionAction::Rollback,
+                    confirmed(&rollback),
+                    result.is_err(),
+                );
+                rollback?;
             } else if result.is_ok() {
                 lease.mark_clean();
             }
@@ -345,15 +420,27 @@ impl StepExecutor for CompiledQuery {
         Box::pin(async move {
             let d = &self.definition;
             let state = state(cx.resources)?;
+            let runtime = state.runtime.clone();
+            let dry_run = d.dry_run
+                || d.transaction
+                    .as_ref()
+                    .and_then(|id| state.transactions.get(id))
+                    .is_some_and(|tx| tx.datasource == d.datasource && tx.dry_run);
+            runtime.observers.emit(SqlObservation::Statement {
+                dialect: d.dialect,
+                operation: self.operation,
+                mode: d.mode,
+                dry_run,
+                parameter_count: self.order.len() as u64,
+            });
             state.arm_query(d, cx.run_failure_count)?;
-            let profile = state
+            let profile = runtime
                 .profiles
                 .get(&d.datasource)
                 .filter(|p| p.spec.dialect == d.dialect)
-                .ok_or_else(|| guard_error("SqlDatasource"))?
-                .clone();
+                .ok_or_else(|| guard_error("SqlDatasource"))?;
             // Re-parse immediately before I/O and intersect compile, runtime and step policies.
-            let is_query = validate_sql(&self.sql, d.mode, d.dialect, &self.spec.write_policy)
+            validate_sql(&self.sql, d.mode, d.dialect, &self.spec.write_policy)
                 .map_err(guard_error)?;
             validate_sql(&self.sql, d.mode, d.dialect, &profile.spec.write_policy)
                 .map_err(guard_error)?;
@@ -361,7 +448,7 @@ impl StepExecutor for CompiledQuery {
                 validate_sql(&self.sql, d.mode, d.dialect, policy).map_err(guard_error)?;
             }
             let mut sensitive = self.spec.sensitive || profile.spec.sensitive;
-            let result = self.query(cx, &profile, is_query, &mut sensitive).await;
+            let result = self.query(cx, profile, &runtime, &mut sensitive).await;
             protect_result(result, sensitive, |_, value| {
                 profile.pool.contains_secret(value)
             })
@@ -374,70 +461,119 @@ impl StepExecutor for CompiledTransaction {
         Box::pin(async move {
             let d = &self.0;
             let state = state(cx.resources)?;
-            let profile = state
-                .profiles
-                .get(&d.datasource)
-                .filter(|p| p.spec.dialect == d.dialect)
-                .ok_or_else(|| guard_error("SqlDatasource"))?
-                .clone();
-            match d.action {
-                TransactionAction::Begin => {
-                    if state.transactions.contains_key(&d.transaction)
-                        || state
-                            .transactions
-                            .values()
-                            .any(|tx| tx.datasource == d.datasource)
-                    {
-                        return Err(error(
-                            "SqlTransaction",
-                            "nested transactions or duplicate transaction scopes are forbidden",
-                        ));
-                    }
-                    let mut lease = DirtyResource::new_dirty(profile.pool.acquire().await?);
-                    lease.dirty_mut().begin(d.mode, d.isolation).await?;
-                    state.transactions.insert(
-                        d.transaction.clone(),
-                        Transaction {
-                            datasource: d.datasource.clone(),
-                            mode: d.mode,
-                            dry_run: d.dry_run,
-                            failures_at_begin: cx.run_failure_count,
-                            failed: false,
-                            lease,
-                        },
-                    );
-                }
-                TransactionAction::Commit | TransactionAction::Rollback => {
-                    if !state
-                        .transactions
-                        .get(&d.transaction)
-                        .is_some_and(|tx| tx.datasource == d.datasource)
-                    {
-                        return Err(guard_error("SqlTransaction"));
-                    }
-                    let mut tx = state
-                        .transactions
-                        .remove(&d.transaction)
-                        .expect("checked transaction");
-                    let failed = tx.failed || cx.run_failure_count != tx.failures_at_begin;
-                    let commit = d.action == TransactionAction::Commit && !tx.dry_run && !failed;
-                    finish(&mut tx.lease, commit).await?;
-                    if failed && d.action == TransactionAction::Commit {
-                        return Err(error(
-                            "SqlTransactionFailed",
-                            "failed transaction was rolled back instead of committed",
-                        ));
-                    }
-                }
+            let tx = state
+                .transactions
+                .get(&d.transaction)
+                .filter(|tx| tx.datasource == d.datasource);
+            let (mode, dry_run, failed) = match (d.action, tx) {
+                (TransactionAction::Begin, _) | (_, None) => (d.mode, d.dry_run, false),
+                (_, Some(tx)) => (
+                    tx.mode,
+                    tx.dry_run,
+                    tx.failed || cx.run_failure_count != tx.failures_at_begin,
+                ),
+            };
+            let result = self.apply(state, cx.run_failure_count, failed).await;
+            state.runtime.observers.emit(SqlObservation::Transaction {
+                dialect: d.dialect,
+                mode,
+                dry_run,
+                scope: TransactionScope::Explicit,
+                requested: d.action,
+                outcome: confirmed(&result),
+                prior_failure: failed,
+            });
+            result?;
+            if failed && d.action == TransactionAction::Commit {
+                return Err(error(
+                    "SqlTransactionFailed",
+                    "failed transaction was rolled back instead of committed",
+                ));
             }
             Ok(BTreeMap::new())
         })
     }
 }
-async fn finish(lease: &mut DirtyResource<Lease>, commit: bool) -> Result<(), StepError> {
+
+impl CompiledTransaction {
+    async fn apply(
+        &self,
+        state: &mut RunState,
+        failures: usize,
+        failed: bool,
+    ) -> Result<TransactionOutcome, StepError> {
+        let d = &self.0;
+        let profile = state
+            .runtime
+            .profiles
+            .get(&d.datasource)
+            .filter(|p| p.spec.dialect == d.dialect)
+            .ok_or_else(|| guard_error("SqlDatasource"))?;
+        match d.action {
+            TransactionAction::Begin => {
+                if state.transactions.contains_key(&d.transaction)
+                    || state
+                        .transactions
+                        .values()
+                        .any(|tx| tx.datasource == d.datasource)
+                {
+                    return Err(error(
+                        "SqlTransaction",
+                        "nested transactions or duplicate transaction scopes are forbidden",
+                    ));
+                }
+                let mut lease = DirtyResource::new_dirty(profile.pool.acquire().await?);
+                lease.dirty_mut().begin(d.mode, d.isolation).await?;
+                state.transactions.insert(
+                    d.transaction.clone(),
+                    Transaction {
+                        datasource: d.datasource.clone(),
+                        mode: d.mode,
+                        dry_run: d.dry_run,
+                        failures_at_begin: failures,
+                        failed: false,
+                        lease,
+                    },
+                );
+                Ok(TransactionOutcome::Began)
+            }
+            TransactionAction::Commit | TransactionAction::Rollback => {
+                if !state
+                    .transactions
+                    .get(&d.transaction)
+                    .is_some_and(|tx| tx.datasource == d.datasource)
+                {
+                    return Err(guard_error("SqlTransaction"));
+                }
+                let mut tx = state
+                    .transactions
+                    .remove(&d.transaction)
+                    .expect("checked transaction");
+                let commit = d.action == TransactionAction::Commit && !tx.dry_run && !failed;
+                finish(&mut tx.lease, commit).await
+            }
+        }
+    }
+}
+
+fn confirmed(result: &Result<TransactionOutcome, StepError>) -> TransactionOutcome {
+    result
+        .as_ref()
+        .copied()
+        .unwrap_or(TransactionOutcome::Failed)
+}
+
+async fn finish(
+    lease: &mut DirtyResource<Lease>,
+    commit: bool,
+) -> Result<TransactionOutcome, StepError> {
     lease.dirty_mut().finish(commit).await?;
     lease.mark_clean();
-    Ok(())
+    Ok(if commit {
+        TransactionOutcome::Committed
+    } else {
+        TransactionOutcome::RolledBack
+    })
 }
 
 #[cfg(test)]
@@ -597,7 +733,8 @@ mod tests {
                 sql: definition.sql.clone(),
                 definition,
                 order: vec![],
-                read_names: vec![],
+                operation: SqlOperation::Select,
+                read_names: BTreeMap::new(),
                 spec: profile.spec.clone(),
             };
             let mut flow = FlowDefinition::new("guard");

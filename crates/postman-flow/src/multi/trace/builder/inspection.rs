@@ -40,7 +40,10 @@ impl ExecutionTraceBuilder<'_> {
     ) -> Option<SpanId> {
         let id = self.active().span;
         let mut attrs = None;
-        if id.is_some() && self.options.inspection == TraceInspection::OutputTypes {
+        if id.is_some()
+            && !self.active().suppress_previews
+            && self.options.inspection == TraceInspection::OutputTypes
+        {
             if let Some(kind) = self
                 .kernel_output_type(name, value, run)
                 .filter(|s| s.len() <= self.options.limits.max_preview_bytes)

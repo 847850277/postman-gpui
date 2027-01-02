@@ -155,6 +155,17 @@ impl Recorder {
     fn allow_attribute(&mut self, count: usize, attr: Attribute) -> bool {
         let text_len = match attr {
             Attribute::HttpMethod(s)
+            | Attribute::DbSystemName(s)
+            | Attribute::DbOperationName(s)
+            | Attribute::SqlMode(s)
+            | Attribute::AssertionProjection(s)
+            | Attribute::AssertionPredicate(s)
+            | Attribute::AssertionOutcome(s)
+            | Attribute::AssertionExpectedType(s)
+            | Attribute::AssertionActualType(s)
+            | Attribute::SqlTransactionRequested(s)
+            | Attribute::SqlTransactionOutcome(s)
+            | Attribute::SqlTransactionScope(s)
             | Attribute::OutputPreview(s)
             | Attribute::DecisionRole(s)
             | Attribute::DecisionOperator(s)

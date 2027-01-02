@@ -119,6 +119,42 @@ pub enum Attribute {
     HttpStatus(u16),
     #[serde(rename = "flow.http.elapsed_ms")]
     HttpElapsedMs(u64),
+    #[serde(rename = "db.system.name")]
+    DbSystemName(&'static str),
+    #[serde(rename = "db.operation.name")]
+    DbOperationName(&'static str),
+    #[serde(rename = "flow.sql.mode")]
+    SqlMode(&'static str),
+    #[serde(rename = "flow.sql.dry_run")]
+    SqlDryRun(bool),
+    #[serde(rename = "flow.sql.parameter_count")]
+    SqlParameterCount(u64),
+    #[serde(rename = "flow.sql.row_count")]
+    SqlRowCount(u64),
+    #[serde(rename = "flow.sql.affected_rows")]
+    SqlAffectedRows(u64),
+    #[serde(rename = "flow.sql.column_count")]
+    SqlColumnCount(u64),
+    #[serde(rename = "flow.assertion.index")]
+    AssertionIndex(u64),
+    #[serde(rename = "flow.assertion.projection")]
+    AssertionProjection(&'static str),
+    #[serde(rename = "flow.assertion.predicate")]
+    AssertionPredicate(&'static str),
+    #[serde(rename = "flow.assertion.outcome")]
+    AssertionOutcome(&'static str),
+    #[serde(rename = "flow.assertion.expected_type")]
+    AssertionExpectedType(&'static str),
+    #[serde(rename = "flow.assertion.actual_type")]
+    AssertionActualType(&'static str),
+    #[serde(rename = "flow.sql.transaction.requested")]
+    SqlTransactionRequested(&'static str),
+    #[serde(rename = "flow.sql.transaction.outcome")]
+    SqlTransactionOutcome(&'static str),
+    #[serde(rename = "flow.sql.transaction.scope")]
+    SqlTransactionScope(&'static str),
+    #[serde(rename = "flow.sql.transaction.prior_failure")]
+    SqlTransactionPriorFailure(bool),
     #[serde(rename = "flow.check.index")]
     CheckIndex(usize),
     #[serde(rename = "flow.check.success")]

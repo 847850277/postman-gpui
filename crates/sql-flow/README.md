@@ -60,6 +60,25 @@ resolve each declared parameter and assertion expectation once per step, after
 checking enlistment. Assertions accept compound values. Driver parameters accept
 scalar values.
 
+## Execution observations
+
+Add a `SqlObserver` with `runtime.with_observer(Arc::new(observer))` before
+installing the runtime as run hooks. Each callback receives a `SqlObservation`
+in the polling task. Use a separate runtime clone per run for correlation.
+Callbacks should return promptly and bound any retained records.
+
+Statement metadata comes from validation. Parameter counts include repeated
+bind positions. Public result counts precede assertion evaluation, so a
+failed assertion still has result metadata. A binding failure identifies its
+expectation without reporting any predicates as passed. Assertion indices
+start at zero. Sensitive bindings, profiles and exports suppress result
+counts and both assertion types for the whole statement.
+
+Transaction observations distinguish the requested action from the confirmed
+outcome. A dry run or a prior failure can turn a commit into a rollback.
+Run-finish cleanup includes explicit cancellation. Direct stream drop discards
+dirty resources synchronously without claiming a confirmed rollback.
+
 ## YAML model
 
 Deserialize `SqlStepDefinition` with serde/YAML. Hosts own the surrounding flow

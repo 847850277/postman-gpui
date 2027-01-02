@@ -11,9 +11,21 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+// Keep the order even when the caller buffers several lifecycle events
+// before passing them to the builder.
+#[derive(Clone, Copy)]
+enum Record {
+    Kernel(Observation),
+    #[cfg(feature = "sql")]
+    Sql(sql_flow::SqlObservation),
+}
+
 #[derive(Default)]
 struct Batch {
-    records: VecDeque<Observation>,
+    records: VecDeque<Record>,
+    sql_count: usize,
+    #[cfg(feature = "sql")]
+    in_step: bool,
     lost: usize,
 }
 
@@ -29,8 +41,40 @@ impl RunObserver for Buffer {
             record,
             Observation::Read { .. } | Observation::Decision { .. }
         );
-        if batch.records.len() < if detail { 256 } else { 272 } {
-            batch.records.push_back(record);
+        let retain = batch.records.len() - batch.sql_count < if detail { 256 } else { 272 };
+        // If a start was omitted, its SQL records cannot safely be assigned
+        // to the last retained invocation during buffered replay.
+        #[cfg(feature = "sql")]
+        match record {
+            Observation::Started { operation, .. } => {
+                batch.in_step = retain && matches!(operation, Operation::Step(_));
+            }
+            Observation::Finished { .. } => batch.in_step = false,
+            _ => {}
+        }
+        if retain {
+            batch.records.push_back(Record::Kernel(record));
+        } else {
+            batch.lost += 1;
+        }
+    }
+}
+
+#[cfg(feature = "sql")]
+impl sql_flow::SqlObserver for Buffer {
+    fn observe(&self, record: sql_flow::SqlObservation) {
+        let mut batch = self.0.lock().expect("observation buffer");
+        // A large read set must not crowd out the result or assertion failure.
+        let cleanup = matches!(
+            record,
+            sql_flow::SqlObservation::Transaction {
+                scope: sql_flow::TransactionScope::Cleanup,
+                ..
+            }
+        );
+        if (batch.in_step || cleanup) && batch.sql_count < 256 {
+            batch.records.push_back(Record::Sql(record));
+            batch.sql_count += 1;
         } else {
             batch.lost += 1;
         }
@@ -57,6 +101,8 @@ impl ExecutionTraceBuilder<'_> {
         if !run.observer.attach(engine.buffer.clone()) {
             return false;
         }
+        #[cfg(feature = "sql")]
+        let _ = run.sql_observer.set(engine.buffer.clone());
         self.engine = Some(engine);
         true
     }
@@ -73,6 +119,28 @@ impl ExecutionTraceBuilder<'_> {
         let mut batch = engine.buffer.0.lock().expect("observation buffer");
         self.recorder.trace.summary.omitted.observations += std::mem::take(&mut batch.lost);
         while let Some(&record) = batch.records.front() {
+            #[cfg(not(feature = "sql"))]
+            let Record::Kernel(record) = record;
+            #[cfg(feature = "sql")]
+            let record = match record {
+                Record::Kernel(record) => record,
+                Record::Sql(record) => {
+                    batch.records.pop_front();
+                    batch.sql_count -= 1;
+                    let private = self
+                        .frames
+                        .iter()
+                        .take(self.depth + 1)
+                        .any(|f| f.private_control);
+                    let root = self.frames[0].span;
+                    if let Some(frame) = self.frames.get_mut(self.depth) {
+                        self.recorder.sql(record, frame, root, private);
+                    } else {
+                        self.recorder.trace.summary.omitted.observations += 1;
+                    }
+                    continue;
+                }
+            };
             if let Observation::Started { operation, .. } = record {
                 // A when may be followed by Started, Skipped or even Failed.
                 // Wait for the lifecycle projection to allocate that exact span.
@@ -149,6 +217,14 @@ impl ExecutionTraceBuilder<'_> {
                     offset_ms,
                 } => {
                     let id = engine.spans.get(&site.invocation).copied();
+                    #[cfg(feature = "sql")]
+                    if result == DecisionResult::Redacted
+                        && matches!(field, Field::When | Field::Items | Field::CarryInitial(_))
+                    {
+                        if let Some(frame) = self.frames.get_mut(self.depth) {
+                            frame.private_control = true;
+                        }
+                    }
                     let attrs = decision(site, field, operator, result);
                     self.recorder
                         .event_at(id, "flow.decision", &attrs, Some(offset_ms));

@@ -5,10 +5,12 @@
 mod compiler;
 mod drivers;
 mod model;
+mod observation;
 mod runtime;
 mod values;
 
 pub use model::*;
+pub use observation::*;
 pub use runtime::{DatasourceProfile, PoolSnapshot, SensitiveString, SqlRuntime};
 
 /// JSON Schema fragment for downstream flow editors. No schema generator dependency.
