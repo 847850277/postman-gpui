@@ -274,7 +274,7 @@ async fn condition_operators_evaluate_accurately() {
 
 #[test]
 fn yaml_branching_roundtrip_preserves_conditions_and_coalesce() {
-    let yaml_src = include_str!("../examples/flows/httpbingo_branching.http.yml");
+    let yaml_src = include_str!("fixtures/v1/httpbingo_branching.yml");
     let document = parse_flow_yaml(yaml_src).expect("branching fixture should parse");
     assert_eq!(document.flow.steps.len(), 5);
     assert!(document.flow.steps[1].when.is_some());

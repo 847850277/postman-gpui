@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 flow:
   name: httpbingo-branching
   inputs:
@@ -9,22 +9,21 @@ flow:
   steps:
     - id: query-status
       name: 1. 查询订单状态
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/order-status
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              order_id: { literal: ORD-2026-8888 }
-              status: { input: status }
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/order-status
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            order_id: { literal: ORD-2026-8888 }
+            status: { input: status }
       checks:
         - kind: status
           equals: 200
@@ -40,23 +39,22 @@ flow:
         eq:
           - output: { step: query-status, name: status }
           - literal: 2
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/fulfill
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              order_id: { output: { step: query-status, name: order_id } }
-              action: { literal: SHIP_IMMEDIATELY }
-              invoice_no: { literal: INV-PAID-999 }
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/fulfill
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            order_id: { output: { step: query-status, name: order_id } }
+            action: { literal: SHIP_IMMEDIATELY }
+            invoice_no: { literal: INV-PAID-999 }
       checks:
         - kind: status
           equals: 200
@@ -72,23 +70,22 @@ flow:
         eq:
           - output: { step: query-status, name: status }
           - literal: 1
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/reminder
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              order_id: { output: { step: query-status, name: order_id } }
-              action: { literal: SEND_REMINDER_SMS }
-              invoice_no: { literal: INV-PENDING-000 }
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/reminder
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            order_id: { output: { step: query-status, name: order_id } }
+            action: { literal: SEND_REMINDER_SMS }
+            invoice_no: { literal: INV-PENDING-000 }
       checks:
         - kind: status
           equals: 200
@@ -105,23 +102,22 @@ flow:
           in:
             - output: { step: query-status, name: status }
             - literal: [1, 2]
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/audit
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              order_id: { output: { step: query-status, name: order_id } }
-              action: { literal: LOG_UNKNOWN_STATUS }
-              invoice_no: { literal: INV-AUDIT-NONE }
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/audit
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            order_id: { output: { step: query-status, name: order_id } }
+            action: { literal: LOG_UNKNOWN_STATUS }
+            invoice_no: { literal: INV-AUDIT-NONE }
       checks:
         - kind: status
           equals: 200
@@ -133,33 +129,32 @@ flow:
 
     - id: notify-summary
       name: 3. 汇总并发送结果通知 (汇聚各分支结果)
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/notify
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              order_id: { output: { step: query-status, name: order_id } }
-              resolved_invoice:
-                coalesce:
-                  - output: { step: branch-paid, name: invoice }
-                  - output: { step: branch-unpaid, name: invoice }
-                  - output: { step: branch-other, name: invoice }
-                  - literal: INV-FALLBACK
-              resolved_action:
-                coalesce:
-                  - output: { step: branch-paid, name: action }
-                  - output: { step: branch-unpaid, name: action }
-                  - output: { step: branch-other, name: action }
-                  - literal: NO_ACTION
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/notify
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            order_id: { output: { step: query-status, name: order_id } }
+            resolved_invoice:
+              coalesce:
+                - output: { step: branch-paid, name: invoice }
+                - output: { step: branch-unpaid, name: invoice }
+                - output: { step: branch-other, name: invoice }
+                - literal: INV-FALLBACK
+            resolved_action:
+              coalesce:
+                - output: { step: branch-paid, name: action }
+                - output: { step: branch-unpaid, name: action }
+                - output: { step: branch-other, name: action }
+                - literal: NO_ACTION
       checks:
         - kind: status
           equals: 200

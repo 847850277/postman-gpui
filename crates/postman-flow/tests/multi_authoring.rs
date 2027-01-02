@@ -194,7 +194,7 @@ fn kernel_schema_rejects_bad_steps_conditions_and_typed_payloads() {
 #[test]
 fn v1_and_v2_http_catalog_hmac_and_bounded_loops_round_trip() {
     assert_round_trip(
-        include_str!("../examples/flows/httpbingo_loops.http.yml"),
+        include_str!("fixtures/v1/httpbingo_loops.yml"),
         DomainSet::HTTP,
     );
     let source = r#"
@@ -226,10 +226,7 @@ flow:
     let summary = multi::parse_document(source).unwrap().summary();
     assert_eq!(summary.steps[0].request_kind, "api");
     assert_eq!(summary.steps[1].steps[0].request_kind, "http");
-    for text in [
-        include_str!("../examples/flows/httpbingo_minimal.http.yml"),
-        source,
-    ] {
+    for text in [include_str!("fixtures/v1/httpbingo_minimal.yml"), source] {
         let d = multi::parse_document(text)
             .unwrap()
             .compile(&CompileOptions {

@@ -63,9 +63,14 @@ sends, History and literal Flow URLs stay intact. Retry failed saves or repair a
 
 ## Native Flow editor
 
-Select **Flows → New flow**, name it and choose **Add step → New HTTP request**. Use **Open…**
-(Cmd/Ctrl+O) to try [the echo chain](../tests/fixtures/flows/echo-chain.http.yml). The first request extracts a UUID
-for the next two. Before Run, check the HTTPBingo URL or override `base_url` for a compatible local server.
+Use Flow DSL v2 (`schema_version: 2`) even for HTTP-only flows. Select **Flows → New flow**,
+name it and choose **Add step → New HTTP request**. In the YAML preview, look for
+`kind: http`, `method` and `url` on the step.
+
+To try a complete flow, use **Open…** (Cmd/Ctrl+O) to open the
+[HTTPBingo example](../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml).
+The first step extracts a UUID. The second reuses it in the URL and JSON body.
+Check the destination before Run or override `host` for a compatible local service.
 
 ### Edit steps
 
@@ -101,7 +106,9 @@ or JSON block conversion. Notes, inactive drafts and session cookies stay out of
 ### Inputs and overrides
 
 **Inputs → Definitions** sets names, sensitivity and defaults. Inputs without defaults are required.
-Text keeps `00123` as a string. JSON preserves `null`, `false`, `0`, arrays and objects. Hints show names only.
+Text keeps `00123` as a string. JSON preserves `null`, `false`, `0`, arrays and ordinary objects.
+See the [upgrade checklist](#upgrade-http-flows-from-v1-to-v2) for the reserved `literal` and `typed` wrappers.
+Hints show names only.
 
 **Run inputs** uses a session **Override**, then the environment URL for a declared `base_url`, then the
 default. **Reset** restores inheritance. Empty Text supplies an empty string. Missing required values or
@@ -132,9 +139,9 @@ the [host profile](../crates/postman-flow-mcp/examples/postgres.yml). Use a
 least-privilege role, a trusted search path and `sslmode=require` for remote
 connections. SQL rollback cannot undo HTTP requests or earlier commits.
 
-Edit supported inline HTTP fields in the form. Change SQL, transactions, anchored or complex
-steps and v2 step order in the source file, then reopen it. Unknown step kinds can be saved
-and exported, but block Check and Run for the entire document.
+Edit supported inline HTTP fields in the form. For SQL, transactions, anchored or complex
+steps, edit the source file and reopen it. Do the same when the editor cannot reorder a step.
+Unknown step kinds can be saved and exported, but block Check and Run for the entire document.
 
 ### Run, cancel and inspect results
 
@@ -162,7 +169,12 @@ commands and Tab completes a unique prefix. Clear removes logs and keeps results
 
 - **Save** (Cmd/Ctrl+S) chooses a path on first use. **Save as…** (Cmd/Ctrl+Shift+S) changes
   the associated file. **Export…** writes a copy without changing that path or saved state.
-  Standard HTTP v1 files use canonical YAML. v2 edits preserve unrelated source and comments.
+  New HTTP drafts save as v2 YAML with a suggested `.flow.yml` suffix. The document's
+  `schema_version` determines the version regardless of the filename.
+- You can reopen a saved v2 draft and add, move or remove steps if the editor can reproduce
+  the entire file byte for byte. Even a comment or formatting change can prevent this.
+  In that case, edit supported fields in the form or change the structure in the source file.
+  The form preserves unrelated YAML and comments.
 - For external changes, choose **Replace file** explicitly or cancel and use **Save as…** to
   keep both versions. **Recent flows…** reopens saved paths after restart. Removing an entry
   leaves the file intact. Repair a damaged index and choose **Reload**.
@@ -195,16 +207,46 @@ and results. `recent-flows.json` stores paths and names. Review files and copies
 
 ## Flow DSL, CLI and MCP
 
-The [Flow reference](../crates/postman-flow/README.md) covers HTTP v1 and multi-domain v2.
-Use [postman-g](../crates/postman-cli/README.md) to check or run `.http` files and YAML workflows.
-Check a [v1 example](../crates/postman-flow/examples/flows) offline from the repository root
-with `postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --check`.
+Use [Flow DSL v2](../crates/postman-flow/README.md) for HTTP, SQL or both.
+[postman-g](../crates/postman-cli/README.md) also accepts plain `.http` files. The
+[editor schema](../crates/postman-flow/flow-v1.schema.json) retains its historical filename.
+`schema_version: 2` selects the v2 branch. From the repository root, check all eight
+[HTTP examples](../crates/postman-flow/examples/flows/) without sending requests or
+configuring a database.
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
 
 [Install the CLI and connect a client](installation.md#connect-an-mcp-client) with
-`postman-g mcp --root <DIR>`. The client starts the [stdio server](../crates/postman-flow-mcp/README.md)
-and can call `schema`, `check` and `run`. Existing `postman-flow-mcp` configurations still work.
-HTTP flows can reach any HTTP(S) host by default. Use `--datasources FILE`
-for SQL connections, `--policy FILE` to restrict access, or `--disable-run` to turn off execution.
+`postman-g mcp --root <DIR>`. The [stdio server](../crates/postman-flow-mcp/README.md)
+offers three tools. Ask for `schema {}` to see v2 for the enabled domains, then use
+`check` for offline diagnostics. Only `run` executes a flow. HTTP can reach any HTTP(S)
+host by default. Use `--datasources FILE` for SQL connections, `--policy FILE` to
+restrict access or `--disable-run` for authoring only.
+
+### Upgrade HTTP flows from v1 to v2
+
+Plan for v1 retirement in v0.1.9. Edit the YAML manually, including any loop bodies
+and included fragments. The CLI has no `migrate` subcommand.
+[Compare complete documents](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+or use this checklist.
+
+| Field | v1 | v2 |
+| --- | --- | --- |
+| Version | `schema_version: 1` | `schema_version: 2` |
+| Inline step | `{id: ping, request: {kind: http, method: GET, url: {literal: https://httpbingo.org/get}}}` | `{id: ping, kind: http, method: GET, url: https://httpbingo.org/get}` |
+| Catalog call | `request.kind: api` | Put `kind: http`, `api` and `bindings` on the step. Keep `apis.<id>.request`. |
+| Loops | Bounds could be omitted. | Set `max_iterations` on both loops, plus `interval_ms` and `timeout_ms` on `repeat_until`. |
+| Input defaults and overrides | `{literal: 42}` and `{typed: hi}` were ordinary objects. | V2 reserves these single-key wrappers. `{literal: 42}` becomes the integer `42`. `{typed: hi}` fails because `hi` is not a typed value. To keep the objects, use `{literal: {literal: 42}}` and `{literal: {typed: hi}}`. |
+| Numbers | `calc` used `f64` and accepted numeric strings. | V2 uses Decimal arithmetic. Pass Int or Decimal to `calc`. Structured HTTP JSON sends Decimal as a string. Keep quoted IDs as strings and check response types. |
+| Secrets | Explicit sensitivity flags | Keep the flags. Sensitive names, inputs and guards can also make derived outputs sensitive. |
+| Built-ins | Could be overridden | Rename bindings that shadow `$timestamp`, `$timestamp_ms`, `$uuid`, `$guid` or `$randomInt`. |
+| `on_error: continue` | Skipped the rest of the failed item. | Later steps in the same iteration can recover. Guard side effects with `iteration_failures`. A completed batch with failures reports `completed_with_errors`. |
+
+Run `postman-g check` on the edited file and fix diagnostics before running it. In
+[CLI JSON reports](../crates/postman-cli/README.md#flow-return-values),
+`SuiteReport.schema_version` is **1** for the report format. The Flow document stays at **2**.
 
 ## Build from source
 

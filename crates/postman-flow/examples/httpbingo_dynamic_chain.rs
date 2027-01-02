@@ -1,39 +1,38 @@
 //! HTTPBingo-only dynamic chain: every identifier comes from a separate /uuid response.
 //! /anything verifies data propagation, not order creation, payment, or settlement business rules.
 
+#[path = "support/run.rs"]
+mod runner;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let plan = runner::compile_http(include_str!("flows/httpbingo_dynamic_chain.http.yml"))?;
+    runner::run_live(plan, Default::default()).await
+}
+
+// Retain the original programmatic v1 definition for compatibility tests.
+#[cfg(test)]
 mod support;
 
+#[cfg(test)]
 use postman_flow::{
     FlowDefinition, FlowInputSpec, FlowInputs, HttpStepDefinition, JsonTemplate, ResponseExport,
     TemplatePart, TextTemplate,
 };
+#[cfg(test)]
 use postman_http::request::HttpMethod;
+#[cfg(test)]
 use serde_json::json;
 
+#[cfg(test)]
 use support::{equals, json_request, request};
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("postman_flow=debug,info")),
-        )
-        .init();
-
-    tracing::info!(
-        "HTTPBingo: server-generated IDs -> order -> payment -> receipt -> combined payload."
-    );
-    tracing::info!(
-        "This is data-flow verification; HTTPBingo does not execute real business operations."
-    );
-    support::run_live(dynamic_chain_definition(), FlowInputs::new()).await
-}
-
+#[cfg(test)]
 fn uuid(id: &str) -> HttpStepDefinition {
     request(id, HttpMethod::GET, "/uuid").export(ResponseExport::json("id", "$.uuid"))
 }
 
+#[cfg(test)]
 fn authorized(id: &str, path: &str, body: JsonTemplate) -> HttpStepDefinition {
     let mut step = json_request(id, HttpMethod::POST, path, body);
     step.request
@@ -50,6 +49,7 @@ fn authorized(id: &str, path: &str, body: JsonTemplate) -> HttpStepDefinition {
     step
 }
 
+#[cfg(test)]
 pub(crate) fn dynamic_chain_definition() -> FlowDefinition {
     FlowDefinition {
         name: "httpbingo-dynamic-chain".into(),
@@ -360,10 +360,11 @@ mod tests {
 }
 
 #[test]
-fn native_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
-    let document =
-        postman_flow::parse_flow_yaml(include_str!("flows/httpbingo_dynamic_chain.http.yml"))
-            .unwrap();
+fn legacy_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
+    let document = postman_flow::parse_flow_yaml(include_str!(
+        "../tests/fixtures/v1/httpbingo_dynamic_chain.yml"
+    ))
+    .unwrap();
     let environment = postman_flow::CompileEnvironment::default();
     let native = postman_flow::compile_flow(&document.flow, &document.apis, &environment).unwrap();
     let constructed = postman_flow::compile_flow(

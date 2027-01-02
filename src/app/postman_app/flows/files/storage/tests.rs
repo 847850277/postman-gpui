@@ -28,13 +28,11 @@ fn native_round_trips_preserve_catalog_loops_and_json_values() {
     let dir = tempfile::tempdir().unwrap();
     for (ix, text) in [
         include_str!(
-            "../../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+            "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
         ),
+        include_str!("../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"),
         include_str!(
-            "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
-        ),
-        include_str!(
-            "../../../../../../crates/postman-flow/examples/flows/httpbingo_json_values.http.yml"
+            "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_json_values.yml"
         ),
     ]
     .iter()
@@ -108,7 +106,7 @@ fn bounded_open_and_recent_index_fail_without_rewriting_sources() {
     fs::write(&path, vec![b'x'; MAX_DOCUMENT as usize + 1]).unwrap();
     assert!(open(&path).is_err());
     let mut too_large = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
     ))
     .unwrap();
     too_large.flow.name = "x".repeat(MAX_DOCUMENT as usize);
@@ -137,7 +135,7 @@ fn moving_yaml_preserves_file_expressions_without_reading_body_files() {
     let target = dir.path().join("another-directory");
     fs::create_dir(&target).unwrap();
     let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
     ))
     .unwrap();
     let postman_flow::HttpRequestSource::Inline(request) = &mut doc.flow.steps[0].request else {
@@ -187,7 +185,7 @@ fn source_selection_explains_yaml_and_keeps_parser_details_for_broken_documents(
 fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
     let dir = tempfile::tempdir().unwrap();
     let text = include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_multi_hop.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_multi_hop.yml"
     );
     let expected = parse_flow_yaml(text).unwrap();
     for name in [
@@ -212,7 +210,7 @@ fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
 fn suffixes_do_not_select_the_schema_or_convert_legacy_documents() {
     let dir = tempfile::tempdir().unwrap();
     let legacy = Snapshot::parse(include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
     ))
     .unwrap();
     let native = Snapshot::HttpV2(postman_flow::FlowDefinition::new("Empty"));

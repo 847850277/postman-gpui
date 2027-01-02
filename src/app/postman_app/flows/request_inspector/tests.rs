@@ -443,7 +443,7 @@ fn loops_remain_readonly_and_selection_keeps_their_nested_documents(cx: &mut Tes
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     let document = postman_flow::parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     let loop_id = document

@@ -179,7 +179,7 @@ fn yaml_is_readonly_roundtrips_full_documents_and_isolates_flow_editor_state(
     let flows = app.read_with(cx, |a, _| a.flows.clone());
     click(cx, "nav-flows");
     let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     doc.flow.inputs.push(FlowInputSpec::with_default(
@@ -188,7 +188,7 @@ fn yaml_is_readonly_roundtrips_full_documents_and_isolates_flow_editor_state(
     ));
     doc.flow.inputs.last_mut().unwrap().sensitive = true;
     let catalog = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
     ))
     .unwrap();
     doc.apis = catalog.apis;
@@ -342,7 +342,7 @@ fn catalog_diagnostics_reveal_the_readonly_owner_with_keyboard_navigation(cx: &m
         )
     });
     let mut nested = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     let owner = nested

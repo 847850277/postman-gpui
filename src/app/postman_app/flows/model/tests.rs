@@ -38,10 +38,8 @@ fn failed_source_edits_remain_blocking_until_the_same_field_is_restored() {
 #[test]
 fn structural_edits_preserve_ids_references_and_opaque_definitions() {
     for source in [
-        include_str!(
-            "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
-        ),
-        include_str!("../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"),
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"),
+        include_str!("../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"),
     ] {
         let document = parse_flow_yaml(source).unwrap();
         let mut library = FlowLibrary::default();
@@ -132,7 +130,7 @@ fn removal_selection_tombstones_and_flow_isolation() {
 #[test]
 fn imported_nested_ids_are_reserved_after_removal() {
     let mut document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     let loop_step = document
@@ -257,7 +255,7 @@ fn documents_keep_identity_selection_and_unfinished_edits() {
 #[test]
 fn basic_edits_preserve_catalog_expressions_conditions_options_and_layout() {
     let mut document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
     ))
     .unwrap();
     document.flow.steps[1].when = Some(ConditionExpr::eq(
@@ -313,7 +311,7 @@ fn edit(library: &mut FlowLibrary, edit: StepEdit) {
 #[test]
 fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
     let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
     ))
     .unwrap();
     doc.flow.steps[1].when = Some(ConditionExpr::eq(
@@ -377,7 +375,7 @@ fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
 fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
     use postman_flow::{ResponseCheck, ResponseExport};
     let mut expected = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
     ))
     .unwrap();
     if let HttpRequestSource::Inline(r) = &mut expected.flow.steps[1].request {
@@ -435,7 +433,7 @@ fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
 #[test]
 fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
     let document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
     ))
     .unwrap();
     let mut library = FlowLibrary::default();

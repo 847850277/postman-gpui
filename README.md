@@ -16,11 +16,11 @@ with a **Git-native, AI-friendly Flow toolchain for HTTP + SQL end-to-end (E2E) 
 
 - **Native GPUI desktop** — Get fast, interactive HTTP debugging without Electron overhead.
   Build and run Flows in the visual editor, then inspect each step’s timing and response.
-- **Git-native HTTP + SQL E2E** — Combine HTTP calls and SQL assertions with the [Flow DSL](crates/postman-flow/README.md).
+- **Git-native HTTP + SQL E2E** — Combine HTTP calls and SQL assertions with the [Flow DSL v2](crates/postman-flow/README.md).
   Review plain-text `.http` requests and `.flow.yaml` workflows in pull requests.
   Run regression suites in CI with the headless `postman-g` CLI.
 - **AI-friendly by design** — `postman-g mcp` exposes `schema`, `check` and `run` for E2E flows.
-  Agents can look up the [shared JSON Schema](crates/postman-flow/flow-v1.schema.json), validate drafts and execute flows.
+  Call `schema {}` to discover v2 for enabled domains, then validate drafts with `check` before using `run`.
   HTTP runs by default. Supply SQL connections with `--datasources`, restrict targets with
   `--policy`, or use `--disable-run` for authoring only.
 
@@ -57,6 +57,19 @@ You can also [install with Cargo](docs/installation.md#install-with-cargo) or
 [download a prebuilt archive](docs/installation.md#download-prebuilt-binary).
 In GitHub Actions, use [setup-postman-g](docs/installation.md#github-actions).
 Run `postman-g --help` to check the installation.
+
+## Check an HTTP workflow offline
+
+Use `schema_version: 2` for HTTP-only flows. The [minimal example](crates/postman-flow/examples/flows/httpbingo_minimal.http.yml)
+puts `kind: http` directly on each step, extracts a UUID and reuses it in a POST.
+From the repository root, check all eight examples without sending requests or configuring SQL.
+
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
+
+The [editor schema](crates/postman-flow/flow-v1.schema.json) selects v2 by document version.
+See the [manual v1 upgrade guide](docs/guide.md#upgrade-http-flows-from-v1-to-v2) for existing flows.
 
 ## HTTP → SQL → HTTP in 24 lines
 

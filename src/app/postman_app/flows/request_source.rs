@@ -97,7 +97,7 @@ mod tests {
     #[test]
     fn loop_hints_expose_collection_exports_but_not_nested_step_outputs() {
         let document = postman_flow::parse_flow_yaml(include_str!(
-            "../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+            "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
         ))
         .unwrap();
         assert_eq!(
@@ -108,7 +108,7 @@ mod tests {
     #[test]
     fn hints_only_expose_declared_names_and_preceding_export_ids() {
         let document = postman_flow::parse_flow_yaml(include_str!(
-            "../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+            "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
         ))
         .unwrap();
         assert_eq!(

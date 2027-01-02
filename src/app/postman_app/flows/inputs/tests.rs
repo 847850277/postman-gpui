@@ -30,7 +30,7 @@ fn revision(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> u64 {
 }
 fn install(flows: &Entity<FlowsView>, values: Vec<FlowInputSpec>, cx: &mut VisualTestContext) {
     let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     doc.flow.inputs = values;

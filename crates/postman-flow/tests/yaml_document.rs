@@ -4,7 +4,7 @@ use postman_http::request::{HttpMethod, RequestBody};
 use serde_json::{json, Value};
 use support::{response, run, FakeTransport};
 
-const CATALOG: &str = include_str!("../examples/flows/httpbingo_catalog.http.yml");
+const CATALOG: &str = include_str!("fixtures/v1/httpbingo_catalog.yml");
 
 fn document() -> FlowDocument {
     parse_flow_yaml(CATALOG).unwrap()

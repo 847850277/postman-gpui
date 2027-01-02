@@ -1,15 +1,30 @@
 //! Live HTTPBingo example: inputs -> JSON values -> response exports -> another JSON request.
 //! Strings are escaped by serialization; numeric-looking strings stay strings.
-//! The Rust definition and matching .http.yml fixture compile to the same execution plan.
 
+#[path = "support/run.rs"]
+mod runner;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let plan = runner::compile_http(include_str!("flows/httpbingo_json_values.http.yml"))?;
+    runner::run_live(plan, Default::default()).await
+}
+
+// Retain the original programmatic v1 definition for compatibility tests.
+#[cfg(test)]
 mod support;
 
+#[cfg(test)]
 use postman_flow::{FlowDefinition, FlowInputSpec, FlowInputs, JsonTemplate, ResponseExport};
+#[cfg(test)]
 use postman_http::request::HttpMethod;
+#[cfg(test)]
 use serde_json::{json, Value};
 
+#[cfg(test)]
 use support::{equals, json_request};
 
+#[cfg(test)]
 const FIELDS: [&str; 10] = [
     "text",
     "integer",
@@ -23,19 +38,7 @@ const FIELDS: [&str; 10] = [
     "null_string",
 ];
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("postman_flow=debug,info")),
-        )
-        .init();
-
-    tracing::info!("HTTPBingo: JSON escaping and type preservation across two requests.");
-    support::run_live(json_values_definition(), FlowInputs::new()).await
-}
-
+#[cfg(test)]
 fn sample_values() -> [(&'static str, Value); 10] {
     [
         ("text", json!("张\"三\"\n二楼\\东侧\t收件 😀")),
@@ -57,6 +60,7 @@ fn sample_values() -> [(&'static str, Value); 10] {
     ]
 }
 
+#[cfg(test)]
 pub(crate) fn json_values_definition() -> FlowDefinition {
     let mut inputs = vec![FlowInputSpec::with_default("host", "https://httpbingo.org")];
     inputs.extend(
@@ -354,10 +358,11 @@ mod tests {
 }
 
 #[test]
-fn native_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
-    let document =
-        postman_flow::parse_flow_yaml(include_str!("flows/httpbingo_json_values.http.yml"))
-            .unwrap();
+fn legacy_yaml_compiles_to_the_same_plan_as_the_rust_definition() {
+    let document = postman_flow::parse_flow_yaml(include_str!(
+        "../tests/fixtures/v1/httpbingo_json_values.yml"
+    ))
+    .unwrap();
     let environment = postman_flow::CompileEnvironment::default();
     let native = postman_flow::compile_flow(&document.flow, &document.apis, &environment).unwrap();
     let constructed = postman_flow::compile_flow(

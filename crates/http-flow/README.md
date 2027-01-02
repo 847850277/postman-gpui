@@ -1,11 +1,28 @@
 # http-flow
 
-HTTP domain adapter for F2 (#269), over the protocol-agnostic `common-flow`
-microkernel. Product callers use the compatible `postman-flow` facade; this crate
-can compile and execute HTTP workflows with only `postman-http::HttpTransport`.
-It does not depend on a concrete HTTP client, OpenSSL, SQL, or a network service.
+For HTTP workflows, start with [Flow DSL v2](../postman-flow/README.md#http-workflows-in-v2).
+Use `schema_version: 2` and put `kind: http` on the step alongside `method` and
+`url` or `api` and `bindings`. Check the [HTTPBingo examples](../postman-flow/examples/flows/)
+from the repository root without configuring SQL.
 
-## Compilation and execution
+```sh
+postman-g check crates/postman-flow/examples/flows/
+```
+
+In Rust, use `postman_flow::multi` with `DomainSet::HTTP`. This crate supplies
+HTTP protocol support and the legacy HTTP API on top of [common-flow](../common-flow/README.md).
+It depends on the `postman_http::HttpTransport` interface and requires no concrete
+client, OpenSSL, SQL or network service.
+
+## Schema discovery
+
+The [editor schema](../postman-flow/flow-v1.schema.json) selects the v2 branch
+by document version. MCP `schema {}` returns v2 for the enabled domains.
+Use `schema {"domains":["http"]}` for HTTP alone, `check` for offline compiler
+diagnostics and `run` to execute. See the [manual v1 upgrade](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+before the planned v0.1.9 cutover.
+
+## Legacy HTTP compilation and execution
 
 The YAML v1 codecs and source model retain their public shape. The source
 compiler preserves v1 diagnostics, field paths, catalog validation and immutable
@@ -35,7 +52,7 @@ No background task, scheduler or retry is introduced.
 `common-flow::compile_legacy_flow` selects v1 behavior on the shared engine:
 legacy f64 `calc` and single-argument `round`, original JSON number projection,
 explicit sensitivity flags, shadowable built-ins, and v1 loop/error semantics.
-Typed Decimal arithmetic stays opt-in in the kernel. HTTP projects structured
+V2 uses Decimal arithmetic by default. HTTP projects structured
 kernel events into the exact v1 event fields and ordering, including source-order
 exports, polling waits, cancellation, and failures.
 
@@ -48,20 +65,10 @@ an HTTP copy of the loop engine.
 HTTP execution intentionally keeps the `postman_flow::runtime` tracing target, so
 existing CLI logging filters continue to work.
 
-[`flow-v1.schema.json`](flow-v1.schema.json) and `http_flow::FLOW_DOCUMENT_SCHEMA_JSON`
-remain pure HTTP v1 schemas. The facade's existing
-[`postman-flow/flow-v1.schema.json`](../postman-flow/flow-v1.schema.json) URL now serves
-a Draft 2020-12 v1/v2 union for editors; its v1 branch is checked against this file
-after restoring the standalone definition names. The facade still reexports the
-pure v1 constant under the original name,
-and exposes the editor union as `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
-The MCP server defaults to a dynamic v2 schema with the selected domains, while
-`schema` with `{"schema_version":1}` returns this pure v1 schema only if the server
-enables HTTP and the request selects HTTP alone (`domains: ["http"]`, also the v1
-default when omitted). Otherwise the request is rejected, including on a
-`--domains sql` server. V2-only expressions
-and SQL steps remain invalid in v1. See [`postman-flow/README.md`](../postman-flow/README.md)
-for both protocols and examples.
+This crate's [flow-v1.schema.json](flow-v1.schema.json) and
+`http_flow::FLOW_DOCUMENT_SCHEMA_JSON` describe legacy HTTP v1 alone.
+The facade reexports this constant and exposes the versioned editor schema
+as `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON`.
 
 ## Offline regression tests
 
