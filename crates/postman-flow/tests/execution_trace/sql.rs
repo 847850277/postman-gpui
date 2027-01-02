@@ -99,6 +99,9 @@ fn start_observed(
                         "encoded_password" => {
                             "mysql://reader@host.invalid/db?pass%57ord=%35%30%33&unsupported=1"
                         }
+                        "encoded_token" => {
+                            "mysql://reader@host.invalid/db?access_to%4Ben=503&unsupported=1"
+                        }
                         _ => "mysql://userSYNTH:opaqueSYNTH@host.invalid/dbSYNTH",
                     }),
                     Default::default(),
@@ -526,6 +529,7 @@ async fn unsupported_mysql_options_cannot_disable_numeric_password_masking() {
         "query_password",
         "mixed_password",
         "encoded_password",
+        "encoded_token",
     ] {
         let masked = trace(json!([counted_query()]), profile, Default::default()).await;
         assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
@@ -893,16 +897,81 @@ async fn replayed_step_failure_before_begin_does_not_taint_cleanup() {
                 .contains(&A::SqlTransactionPriorFailure(false))));
 }
 
+fn failing_query(failed_index: usize) -> Value {
+    let mut step = counted_query();
+    step["sql"] = json!("SELECT 1 AS n");
+    let check = json!({"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}});
+    step["assertions"] = json!(vec![check; failed_index + 1]);
+    step["assertions"][failed_index]["expected"] = json!({"literal":2});
+    step
+}
+
+#[tokio::test]
+async fn failed_assertion_has_reserved_space_after_64_queries_without_assertions() {
+    let mut steps: Vec<_> = (0..64)
+        .map(|i| {
+            json!({
+                "id": format!("read{i}"), "kind":"sql", "datasource":"sourceSYNTH",
+                "dialect":"sqlite", "sql":"SELECT 1 AS n"
+            })
+        })
+        .collect();
+    steps.push(failing_query(0));
+    let (_dir, plan, run) = start(Value::Array(steps), "");
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    let items = run.collect::<Vec<_>>().await;
+    for item in &items {
+        builder.observe(item, None);
+    }
+    let trace = builder.finish();
+    let failed = &trace.spans[65];
+    assert_eq!(
+        trace.summary.first_failure.unwrap().span_id,
+        Some(failed.span_id)
+    );
+    let checks = assertions(failed);
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].attributes.contains(&A::AssertionIndex(0)));
+    assert!(checks[0]
+        .attributes
+        .contains(&A::AssertionOutcome("failed")));
+    // Only statement, begin, result and rollback lack ordinary slots.
+    assert_eq!(trace.summary.omitted.observations, 4);
+}
+
+#[tokio::test]
+async fn truncated_assertion_attributes_do_not_change_eviction_priority() {
+    let limits = TraceLimits {
+        max_attributes: 3,
+        ..Default::default()
+    };
+    let trace = trace(json!([failing_query(63)]), "", limits).await;
+    let span = &trace.spans[1];
+    assert_eq!(span.events.len(), 64);
+    let checks = assertions(span);
+    assert!(checks.iter().all(|event| event.attributes.len() == 3));
+    assert!(!checks[0]
+        .attributes
+        .contains(&A::AssertionOutcome("passed")));
+    assert!(checks
+        .last()
+        .unwrap()
+        .attributes
+        .contains(&A::AssertionIndex(63)));
+    let failure = span.events.last().unwrap();
+    assert_eq!(failure.name, "flow.failure");
+    assert!(failure
+        .attributes
+        .contains(&A::ErrorCategory("sql_assertion")));
+    assert_eq!(trace.summary.omitted.failures, 0);
+    assert_eq!(trace.summary.omitted.events, 3);
+}
+
 #[tokio::test]
 async fn failed_assertions_survive_full_span_and_staging_limits() {
     for failed_index in [63, 300] {
-        let mut step = counted_query();
-        step["sql"] = json!("SELECT 1 AS n");
-        let check =
-            json!({"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}});
-        step["assertions"] = json!(vec![check; failed_index + 1]);
-        step["assertions"][failed_index]["expected"] = json!({"literal":2});
-        let (_dir, plan, run) = start(json!([step]), "");
+        let (_dir, plan, run) = start(json!([failing_query(failed_index)]), "");
         let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
         assert!(builder.attach(&run));
         // Buffer the whole invocation before replaying any lifecycle events.
@@ -926,10 +995,11 @@ async fn failed_assertions_survive_full_span_and_staging_limits() {
             assert!(event.attributes.contains(&A::AssertionOutcome("passed")));
         }
         assert_eq!(trace.summary.omitted.failures, 0);
-        // Staging covers statement, begin, result, assertions and rollback.
+        // The failed assertion has its own slot. Ordinary staging covers
+        // statement, begin, result, passing assertions and rollback.
         // Only the transaction events and assertions become span events,
         // alongside the terminal failure.
-        let staged_out = (failed_index + 5).saturating_sub(256);
+        let staged_out = (failed_index + 4).saturating_sub(256);
         assert_eq!(trace.summary.omitted.observations, staged_out);
         assert_eq!(
             trace.summary.omitted.events,

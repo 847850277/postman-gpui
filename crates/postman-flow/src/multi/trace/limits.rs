@@ -92,9 +92,20 @@ impl Projection {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum EventPriority {
+    Detail,
+    PassedAssertion,
+    Other,
+    Failure,
+}
+
 pub(super) struct Recorder {
     pub trace: ExecutionTrace,
     pub limits: TraceLimits,
+    // Parallel to spans and their events. Classify before attribute limits
+    // can remove the outcome and keep this bookkeeping out of the trace.
+    event_priorities: Vec<Vec<EventPriority>>,
 }
 
 impl Recorder {
@@ -108,6 +119,7 @@ impl Recorder {
                 update_bytes: 0,
             },
             limits,
+            event_priorities: Vec::new(),
         }
     }
 
@@ -149,6 +161,7 @@ impl Recorder {
             events: Vec::new(),
             links: Vec::new(),
         });
+        self.event_priorities.push(Vec::new());
         Some(span_id)
     }
 
@@ -207,29 +220,35 @@ impl Recorder {
         attrs: &[Attribute],
         offset_ms: Option<u64>,
     ) -> bool {
-        // Keep failure evidence ahead of binding detail and passing checks.
+        let priority = match name {
+            "flow.read" | "flow.decision" => EventPriority::Detail,
+            "flow.failure" => EventPriority::Failure,
+            "flow.sql.assertion" if attrs.contains(&Attribute::AssertionOutcome("failed")) => {
+                EventPriority::Failure
+            }
+            "flow.sql.assertion" if attrs.contains(&Attribute::AssertionOutcome("passed")) => {
+                EventPriority::PassedAssertion
+            }
+            _ => EventPriority::Other,
+        };
         // Evict the latest event in the lowest priority class first.
         if let Some(id) = id {
             let span = &mut self.trace.spans[id.index()];
             if span.events.len() == self.limits.max_events_per_span
                 && span.name == "flow.step.sql"
-                && (name == "flow.failure"
-                    || (name == "flow.sql.assertion"
-                        && attrs.contains(&Attribute::AssertionOutcome("failed"))))
+                && priority == EventPriority::Failure
             {
-                if let Some(index) = span
-                    .events
+                let priorities = &mut self.event_priorities[id.index()];
+                if let Some(index) = priorities
                     .iter()
-                    .rposition(|event| matches!(event.name, "flow.read" | "flow.decision"))
+                    .rposition(|p| *p == EventPriority::Detail)
                     .or_else(|| {
-                        span.events.iter().rposition(|event| {
-                            event.name == "flow.sql.assertion"
-                                && event
-                                    .attributes
-                                    .contains(&Attribute::AssertionOutcome("passed"))
-                        })
+                        priorities
+                            .iter()
+                            .rposition(|p| *p == EventPriority::PassedAssertion)
                     })
                 {
+                    priorities.remove(index);
                     let removed = span.events.remove(index);
                     let charge = EVENT + ATTRIBUTE * removed.attributes.len();
                     span.bytes -= charge;
@@ -259,6 +278,7 @@ impl Recorder {
             attributes,
             offset_ms,
         });
+        self.event_priorities[id.index()].push(priority);
         complete
     }
 

@@ -30,6 +30,8 @@ struct Batch {
     #[cfg(feature = "sql")]
     sql_count: usize,
     #[cfg(feature = "sql")]
+    failed_assertion_count: usize,
+    #[cfg(feature = "sql")]
     discard_count: usize,
     #[cfg(feature = "sql")]
     cleanup_count: usize,
@@ -47,7 +49,12 @@ impl Batch {
     // SQL records can consume the separate run-finish cleanup reserve.
     #[cfg(feature = "sql")]
     fn sql_budget(&mut self, record: sql_flow::SqlObservation) -> (&mut usize, usize) {
-        use sql_flow::{SqlObservation::Transaction, TransactionOutcome, TransactionScope};
+        use sql_flow::{
+            SqlObservation::{Assertion, Transaction},
+            TransactionOutcome, TransactionScope,
+        };
+        const ORDINARY: usize = 256;
+        const FAILURE_RESERVE: usize = 16;
         match record {
             Transaction {
                 scope: TransactionScope::Cleanup,
@@ -57,7 +64,18 @@ impl Batch {
                 outcome: TransactionOutcome::Discarded,
                 ..
             } => (&mut self.discard_count, 16),
-            _ => (&mut self.sql_count, 256),
+            // Failures have dedicated slots and can use spare ordinary
+            // capacity. Only failures beyond the reserve compete with detail.
+            Assertion {
+                failure: Some(_), ..
+            } => (
+                &mut self.failed_assertion_count,
+                FAILURE_RESERVE + ORDINARY - self.sql_count,
+            ),
+            _ => (
+                &mut self.sql_count,
+                ORDINARY - self.failed_assertion_count.saturating_sub(FAILURE_RESERVE),
+            ),
         }
     }
 }
@@ -106,7 +124,6 @@ impl RunObserver for Buffer {
 #[cfg(feature = "sql")]
 impl sql_flow::SqlObserver for Buffer {
     fn observe(&self, record: sql_flow::SqlObservation) {
-        use sql_flow::SqlObservation::Assertion;
         let mut batch = self.batch.lock().expect("observation buffer");
         let owned = batch.in_step
             || matches!(
@@ -116,33 +133,12 @@ impl sql_flow::SqlObserver for Buffer {
                     ..
                 }
             );
-        if !owned {
+        let (used, limit) = batch.sql_budget(record);
+        if !owned || *used >= limit {
             batch.lost += 1;
             return;
         }
-        let (used, limit) = batch.sql_budget(record);
-        if *used < limit {
-            *used += 1;
-        } else {
-            batch.lost += 1;
-            // A failure can reuse a passing assertion's ordinary slot.
-            // Append at the current lifecycle position to preserve ownership.
-            if !matches!(
-                record,
-                Assertion {
-                    failure: Some(_),
-                    ..
-                }
-            ) {
-                return;
-            }
-            let Some(index) = batch.records.iter().rposition(|(_, staged)| {
-                matches!(staged, Record::Sql(Assertion { failure: None, .. }))
-            }) else {
-                return;
-            };
-            batch.records.remove(index);
-        }
+        *used += 1;
         batch.push(Record::Sql(record));
     }
 }

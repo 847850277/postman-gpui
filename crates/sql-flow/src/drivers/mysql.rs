@@ -24,6 +24,12 @@ impl MySqlPool {
         // Driver option validation and credential discovery are independent.
         // A profile unusable for checkout may still contain a real password.
         let mut secrets = std::collections::BTreeSet::new();
+        if let Some((_, rest)) = url.expose().split_once("://") {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            if let Some((userinfo, _)) = authority.rsplit_once('@') {
+                secrets.extend(userinfo.splitn(2, ':').map(str::to_owned));
+            }
+        }
         if let Ok(uri) = url::Url::parse(url.expose()) {
             // Retain the original, URL-normalized and decoded spellings.
             let original = url
@@ -39,9 +45,11 @@ impl MySqlPool {
                     .query_pairs()
                     .zip(query.split('&').filter(|s| !s.is_empty()))
                 {
+                    let lower = key.to_ascii_lowercase();
                     if common_flow::sensitive_name(&key)
+                        || common_flow::sensitive_name(&lower)
                         || matches!(
-                            key.to_ascii_lowercase().as_str(),
+                            lower.as_str(),
                             "user" | "username" | "uid" | "pass" | "password" | "pwd" | "passwd"
                         )
                     {
@@ -590,6 +598,10 @@ mod tests {
             "username",
             "uid",
             "access_token",
+            "access_toKen",
+            "access_to%4Ben",
+            "api_KeY",
+            "accessToken",
         ] {
             let pool = MySqlPool::new(SensitiveString::new(format!(
                 "mysql://reader@host.invalid/db?{key}=%35%30%33&unsupported=1"
@@ -807,5 +819,19 @@ mod tests {
                 assert!(!text.contains(secret));
             }
         }
+    }
+
+    #[test]
+    fn mysql_secrets_retain_original_normalized_and_decoded_userinfo_spellings() {
+        let pool = MySqlPool::new(SensitiveString::new(
+            "mysql://reader:pw%40one:two@host.invalid/db?unsupported=1",
+        ));
+        for spelling in ["reader", "pw%40one:two", "pw%40one%3Atwo", "pw@one:two"] {
+            assert!(
+                pool.contains_secret(&FlowValue::from(spelling)),
+                "expected secret spelling to match: {spelling}"
+            );
+        }
+        assert!(!pool.contains_secret(&FlowValue::from("host.invalid")));
     }
 }
