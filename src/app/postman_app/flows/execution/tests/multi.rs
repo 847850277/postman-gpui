@@ -135,6 +135,40 @@ async fn sql_failures_in_continue_loops_keep_scoped_structured_evidence() {
 }
 
 #[tokio::test]
+async fn stalled_cancellation_drain_drops_resources_and_finishes_cancelled() {
+    let doc = document("https://example.test");
+    let plan = plan(&doc);
+    // Model a non-cooperative finish hook with a transport that stays pending
+    // throughout the drain, even though Studio has already requested a stop.
+    let transport = controlled(Ok(HttpResponse::new(200, vec![], String::new())), true);
+    let dropped = transport.dropped.clone();
+    let stream = m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
+    let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(trace.attach(&stream));
+    let (finished, _) = tokio::time::timeout(
+        Duration::from_secs(1),
+        super::super::multi::finish_run(
+            stream,
+            trace,
+            &Default::default(),
+            Some(Duration::from_millis(10)),
+        ),
+    )
+    .await
+    .expect("a stalled drain must not block Studio shutdown");
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        finished.summary.outcome,
+        Some(postman_flow::kernel::RunOutcome::Cancelled)
+    );
+    let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+    run.apply(Message::Finished(Box::new(finished)));
+    assert_eq!(run.status, Status::Cancelled);
+    assert_eq!(run.steps[0].status, Status::Cancelled);
+    assert_eq!(run.steps[1].status, Status::NotExecuted);
+}
+
+#[tokio::test]
 async fn cancelling_mixed_run_rolls_back_sql_before_acknowledging_completion() {
     let (dir, profile, runtime) = database();
     let doc = source(json!([

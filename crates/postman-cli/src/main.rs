@@ -285,7 +285,9 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         .as_deref()
         .map(TraceFile::create)
         .transpose()?;
-    let trace_error = |e| format!("cannot write trace: {e}");
+    // A failed trace is never published. Keep its first error while the
+    // remaining suite files and the normal report run to completion.
+    let mut trace_result: std::io::Result<()> = Ok(());
     let mut reports = Vec::new();
     for (path, plan) in prepared {
         let mut progress_started = false;
@@ -325,14 +327,13 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
         if let Some(file) = &mut traces {
-            let writer = file.writer();
-            if suite {
-                writer
-                    .write_all(if reports.is_empty() { b"[" } else { b"," })
-                    .map_err(trace_error)?;
-            }
-            serde_json::to_writer(writer, &trace)
-                .map_err(|e| format!("cannot write trace: {e}"))?;
+            trace_result = trace_result.and_then(|()| {
+                let writer = file.writer();
+                if suite {
+                    writer.write_all(if reports.is_empty() { b"[" } else { b"," })?;
+                }
+                serde_json::to_writer(writer, &trace).map_err(Into::into)
+            });
         }
         if arguments.verbose {
             for request in &report.requests {
@@ -347,10 +348,12 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         });
     }
     if let Some(mut file) = traces {
-        if suite {
-            file.writer().write_all(b"]").map_err(trace_error)?;
-        }
-        file.finish().map_err(trace_error)?;
+        trace_result = trace_result.and_then(|()| {
+            if suite {
+                file.writer().write_all(b"]")?;
+            }
+            file.finish()
+        });
     }
     let report = SuiteReport {
         schema_version: 1,
@@ -364,6 +367,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         print_human_report(&report);
     }
 
+    trace_result.map_err(|e| format!("cannot write trace: {e}"))?;
     Ok(report.success)
 }
 

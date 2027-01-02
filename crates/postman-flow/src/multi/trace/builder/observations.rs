@@ -217,8 +217,16 @@ impl ExecutionTraceBuilder<'_> {
             batch.kernel_count -= 1;
             match record {
                 Observation::Started {
-                    site, offset_ms, ..
+                    site,
+                    operation,
+                    offset_ms,
+                    ..
                 } => {
+                    if matches!(operation, Operation::Iteration(_)) {
+                        if let Some(frame) = self.frames.get_mut(self.depth) {
+                            frame.iteration_invocation = Some(site.invocation);
+                        }
+                    }
                     if let Some(id) = span {
                         engine.spans.insert(site.invocation, id);
                         self.recorder.trace.spans[id.index()].start_offset_ms = Some(offset_ms);
@@ -228,6 +236,16 @@ impl ExecutionTraceBuilder<'_> {
                     invocation,
                     duration_ms,
                 } => {
+                    // Buffered finishes can close a child and its enclosing
+                    // iteration together. Match by invocation on the fixed stack.
+                    if let Some(frame) = self
+                        .frames
+                        .iter_mut()
+                        .take(self.depth + 1)
+                        .find(|frame| frame.iteration_invocation == Some(invocation))
+                    {
+                        frame.iteration_duration_ms = Some(duration_ms);
+                    }
                     if let Some(id) = engine.spans.get(&invocation) {
                         let child = &mut self.recorder.trace.spans[id.index()];
                         if child.duration_ms.replace(duration_ms) != Some(duration_ms)

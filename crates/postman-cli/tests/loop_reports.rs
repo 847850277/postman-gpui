@@ -1,11 +1,14 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use postman_cli::{run_flow, run_flow_with_progress, LoopProgress};
-use postman_flow::kernel::{LoopFinishReason, RunOutcome};
+use postman_flow::kernel::{Clock, LoopFinishReason, RunOutcome};
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse, HttpTransport,
@@ -689,26 +692,57 @@ flow:
     }
 }
 
+#[derive(Default)]
+struct Virtual(Arc<AtomicU64>);
+impl Clock for Virtual {
+    fn monotonic_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+    fn unix_time_ms(&self) -> u64 {
+        0
+    }
+    fn sleep(&self, ms: u64) -> futures::future::BoxFuture<'static, ()> {
+        let time = self.0.clone();
+        Box::pin(async move {
+            time.fetch_add(ms + 4, Ordering::SeqCst);
+        })
+    }
+}
+
+#[tokio::test]
+async fn omitted_iteration_spans_keep_the_engine_duration() {
+    let source = json!({"schema_version":2,"flow":{"name":"long loop","steps":[
+        {"id":"many","kind":"for_each","items":{"literal":vec![1;1100]},"as":"i",
+         "max_iterations":1100,"steps":[{"id":"state","kind":"iteration_outcome"}]}
+    ]}});
+    let plan = postman_cli::compile_flow(&source.to_string(), &Default::default()).unwrap();
+    let clock = Arc::new(Virtual::default());
+    let (report, trace) = postman_cli::run_compiled_flow_with_trace(
+        FakeTransport::new([]),
+        plan,
+        &BTreeMap::new(),
+        postman_flow::multi::MultiSession {
+            clock: clock.clone(),
+            ..Default::default()
+        },
+        |event| {
+            if let LoopProgress::IterationStarted { iteration, .. } = event {
+                // Advance the engine clock inside the iteration, before its child starts.
+                clock.0.fetch_add(iteration as u64, Ordering::SeqCst);
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(trace.summary.omitted.spans > 0);
+    let iterations = &report.loops[0].iterations;
+    assert_eq!(iterations.len(), 1100);
+    assert_eq!(iterations[0].elapsed_ms, 1);
+    assert_eq!(iterations[1099].elapsed_ms, 1100);
+}
+
 #[tokio::test]
 async fn exhausted_live_updates_still_report_the_exact_engine_wait() {
-    use postman_flow::kernel::Clock;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    #[derive(Default)]
-    struct Virtual(Arc<AtomicU64>);
-    impl Clock for Virtual {
-        fn monotonic_ms(&self) -> u64 {
-            self.0.load(Ordering::SeqCst)
-        }
-        fn unix_time_ms(&self) -> u64 {
-            0
-        }
-        fn sleep(&self, ms: u64) -> futures::future::BoxFuture<'static, ()> {
-            let time = self.0.clone();
-            Box::pin(async move {
-                time.fetch_add(ms + 4, Ordering::SeqCst);
-            })
-        }
-    }
     let source = json!({"schema_version":2,"flow":{"name":"wait","steps":[
         {"id":"many","kind":"for_each","items":{"literal":vec![1;900]},"as":"i",
          "max_iterations":900,"steps":[{"id":"state","kind":"iteration_outcome"}]},

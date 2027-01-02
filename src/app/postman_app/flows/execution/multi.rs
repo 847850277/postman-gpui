@@ -9,6 +9,8 @@ use postman_flow::{kernel as k, multi as m, protocol::HttpInspector};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
     plan: m::CompiledFlow,
     transport: T,
@@ -94,23 +96,51 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
             };
             if cancelled {
                 stream.cancellation_token().cancel();
-                // Drain cancellation without waiting on the UI mailbox. The
-                // kernel closes active timers and performs transaction cleanup.
-                while let Some(item) = stream.next().await {
-                    trace.observe_updates(&item, Some(&stream)).for_each(drop);
-                }
             }
-            let mut finished = trace.finish();
-            finished.reclassify(&stream);
+            let (finished, filter) = finish_run(
+                stream,
+                trace,
+                &inspector,
+                cancelled.then_some(CANCEL_DRAIN_TIMEOUT),
+            )
+            .await;
             // Final outputs and their names may have arrived after the last
             // revision change. Invalidate them before publishing completion.
-            let filter = credential_filter(&stream, &inspector);
-            drop(stream);
             let _ = sender.send(Message::Reclassify(filter)).await;
             finished
         }
     };
     let _ = sender.send(Message::Finished(Box::new(finished))).await;
+}
+
+// Own the stream so its resource guards drop before any terminal mailbox send.
+pub(super) async fn finish_run(
+    mut stream: m::MultiRun<'_>,
+    mut trace: m::ExecutionTraceBuilder<'_>,
+    inspector: &HttpInspector,
+    drain_timeout: Option<Duration>,
+) -> (m::ExecutionTrace, CredentialFilter) {
+    let mut timed_out = false;
+    if let Some(timeout) = drain_timeout {
+        // Give the kernel one deadline for all remaining timers and transaction
+        // cleanup. A stalled rollback must not prevent closing Studio.
+        timed_out = tokio::time::timeout(timeout, async {
+            while let Some(item) = stream.next().await {
+                trace.observe_updates(&item, Some(&stream)).for_each(drop);
+            }
+        })
+        .await
+        .is_err();
+    }
+    let mut finished = trace.finish();
+    if timed_out {
+        finished
+            .summary
+            .outcome
+            .get_or_insert(k::RunOutcome::Cancelled);
+    }
+    finished.reclassify(&stream);
+    (finished, credential_filter(&stream, inspector))
 }
 
 fn http(event: HttpEvent, stream: &m::MultiRun<'_>) -> RunEvent {

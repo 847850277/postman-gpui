@@ -636,6 +636,8 @@ impl<'a> ReportBuilder<'a> {
                 iteration.error = error;
                 if let Some(span) = span {
                     iteration.apply_span(span);
+                } else if let Some(ms) = trace.last_completed_iteration_ms() {
+                    iteration.elapsed_ms = ms.into();
                 }
             }
             E::LoopWaiting {
