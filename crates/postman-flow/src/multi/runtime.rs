@@ -104,7 +104,7 @@ impl core::RunHooks for Hooks {
             .chain(outputs.values())
             .filter(|v| v.is_sensitive())
         {
-            inspector.observe(&super::http::wire_value(value), true);
+            super::http::observe_flow_value(&mut inspector, value, false);
         }
     }
     fn on_run_start<'a>(

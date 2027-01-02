@@ -58,6 +58,7 @@ fn transformations(secret: &FlowValue, data: &[u8]) {
     private(&derived);
     assert!(derived.to_json().to_string().contains(CANARY));
     let restored = FlowValue::from_typed_json(derived.to_typed_json()).unwrap();
+    assert_eq!(derived.is_whole_sensitive(), restored.is_whole_sensitive());
     assert_eq!(derived, restored);
     private(&restored);
 
@@ -132,7 +133,8 @@ fn output_events(secret: &FlowValue, fail: bool, declared: bool) {
     let mut outputs = vec![
         json!({"name":"first","value":{"concat":[{"literal":"prefix-"},{"input":"item"}]}}),
         json!({"name":"label","value":{"literal":PUBLIC}}),
-        json!({"name":"fallback","value":{"get":{"value":{"object":{"row":{"input":"item"}}},"path":["missing"],"default":{"literal":PUBLIC}}}}),
+        json!({"name":"fallback","value":{"get":{"value":{"object":{"row":{"input":"item"}}},"path":["missing"],"default":{"literal":"fallback-alias"}}}}),
+        json!({"name":"alias","value":"fallback-alias"}),
     ];
     if fail {
         outputs.push(
@@ -182,6 +184,7 @@ fn output_events(secret: &FlowValue, fail: bool, declared: bool) {
                     .to_string()
                     .contains(CANARY));
                 private(&report.outputs["fallback"]);
+                private(&report.outputs["alias"]);
                 public(&report.outputs["label"]);
                 sanitized(&serde_json::to_string(&report).unwrap());
             }

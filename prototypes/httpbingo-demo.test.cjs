@@ -35,11 +35,11 @@ test('both shipped flows execute with HTTPBingo response paths and typed outputs
         assert.equal(M.condition(step.until,inputs,exports),true);
         return;
       }
-      const url = M.resolve(step.request.url,inputs,exports);
+      const url = M.resolve(step.url,inputs,exports);
       assert.equal(new URL(url).origin,demo.baseUrl);
-      const response = demo.response({url,method:step.request.method,
-        bodyFormat:step.request.body?.kind || 'none',
-        body:step.request.body && M.resolve(step.request.body.value,inputs,exports)});
+      const response = demo.response({url,method:step.method,
+        bodyFormat:step.body?.kind || 'none',
+        body:step.body && M.resolve(step.body.value,inputs,exports)});
       for (const check of step.checks) assert.equal(response.code,check.equals);
       exports[step.id] = Object.fromEntries(step.exports.map(item => [item.name,M.extract(response.data,item.path)]));
     }

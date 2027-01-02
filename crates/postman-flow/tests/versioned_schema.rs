@@ -287,6 +287,15 @@ fn json_version_location_ignores_nested_fields_and_handles_surrogate_pairs() {
 }
 
 #[test]
+fn version_location_requires_the_entire_scalar_key() {
+    let source = r#"{"schema_version": 1, "schema_version\u0000other": 3}"#;
+    let problem = postman_flow::multi::parse_document(source).err().unwrap();
+    let diagnostic = &problem.diagnostics()[0];
+    assert_eq!(diagnostic.code, "UnsupportedVersion");
+    assert_eq!(diagnostic.location.column, Some(2));
+}
+
+#[test]
 fn postgres_is_v2_only_and_uses_named_params() {
     let schema = schema();
     let validator = jsonschema::validator_for(&schema).unwrap();

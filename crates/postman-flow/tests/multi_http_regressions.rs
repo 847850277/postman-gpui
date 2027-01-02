@@ -345,8 +345,119 @@ async fn json_body_redaction_preserves_public_siblings_while_protecting_sensitiv
         FlowValue::from_json(json!({"page": 1, "note": "pw-SYNTH"})),
     );
     let (req, resp) = inspect_request(container, container_session).await;
-    assert_eq!(req["body"]["value"]["page"], "[REDACTED]");
-    assert_eq!(req["body"]["value"]["note"], "[REDACTED]");
-    assert_eq!(resp["body"]["value"]["page"], "[REDACTED]");
-    assert_eq!(resp["body"]["value"]["echo_pw"], "[REDACTED]");
+    // The private keys themselves must disappear, including echoed keys.
+    assert_eq!(req["body"]["value"], "[REDACTED]");
+    assert_eq!(resp["body"]["value"], "[REDACTED]");
+}
+
+async fn previews(doc: Value, response: Value) -> (Value, Value) {
+    let mut run =
+        multi::execute_document(compile(&doc).unwrap(), Reply(response), Default::default())
+            .unwrap();
+    let mut request = None;
+    let mut response = None;
+    while let Some(event) = run.next().await {
+        let event = event.unwrap();
+        assert!(!format!("{event:?}").contains("CANARY"));
+        let (slot, inspection) = match event {
+            MultiEvent::Http(HttpEvent::RequestPrepared { inspection, .. }) => {
+                (&mut request, inspection)
+            }
+            MultiEvent::Http(HttpEvent::ResponseReceived { inspection, .. }) => {
+                (&mut response, inspection)
+            }
+            _ => continue,
+        };
+        assert!(!inspection.json().unwrap().contains("CANARY"));
+        assert!(!inspection
+            .redacted_paths()
+            .iter()
+            .any(|p| p.contains("CANARY")));
+        *slot = inspection.value().cloned();
+    }
+    (request.unwrap(), response.unwrap())
+}
+
+#[tokio::test]
+async fn typed_inputs_retain_whole_or_mixed_privacy_after_yaml_round_trip() {
+    let mixed = FlowValue::from_json(json!([{"page":1, "password":"pw-CANARY"}]));
+    for input in [mixed.clone(), mixed.sensitive()] {
+        let mut doc = flow(request(json!({"kind":"json","value":{"input":"payload"}})));
+        doc["flow"]["inputs"] =
+            json!([{"name":"payload","default":{"typed":input.to_typed_json()}}]);
+        let parsed = multi::parse_document(&doc.to_string()).unwrap();
+        let yaml = multi::write_document_yaml(&parsed).unwrap();
+        let doc: Value = yaml_serde::from_str(&yaml).unwrap();
+        let (request, response) = previews(doc, json!({"public":1,"echo":"pw-CANARY"})).await;
+        let entry = &request["body"]["value"][0];
+        if input.is_whole_sensitive() {
+            assert_eq!(entry, "[REDACTED]");
+            assert_eq!(response["body"]["value"]["public"], "[REDACTED]");
+        } else {
+            assert_eq!(entry, &json!({"page":1,"password":"[REDACTED]"}));
+            assert_eq!(response["body"]["value"]["public"], 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_keys_and_their_aliases_are_absent_from_http_events_and_exports() {
+    let mut doc = flow(request(json!({"kind":"json","value":{"input":"payload"}})));
+    doc["flow"]["inputs"] = json!([{
+        "name":"payload","sensitive":true,"default":[{"key/~CANARY":{"inner-CANARY":"v-CANARY"}}]
+    }]);
+    doc["flow"]["steps"][0]["exports"] = json!([{"name":"alias","path":"$.alias"}]);
+    let (req, resp) = previews(
+        doc,
+        json!({"alias":"key/~CANARY","copy":[{"inner-CANARY":"public"}]}),
+    )
+    .await;
+    assert_eq!(req["body"]["value"][0], "[REDACTED]");
+    assert_eq!(
+        resp["body"]["value"],
+        json!({"alias":"[REDACTED]","copy":["[REDACTED]"]})
+    );
+}
+
+#[tokio::test]
+async fn decomposed_sensitive_text_and_structured_credentials_protect_neutral_echoes() {
+    for (kind, text) in [
+        ("raw", r#"{"note":"CANARY"}"#),
+        ("json_template", r#"{"note":"CANARY"}"#),
+        ("url_encoded", "field=%43ANARY"),
+        ("raw", "field=%43ANARY"),
+        ("url", "https://example.test/CANARY?field=%43ANARY"),
+    ] {
+        let mut step = request(json!({"kind":"none"}));
+        if kind == "url" {
+            step["url"] = json!({"input":"private"});
+        } else {
+            step["body"] = json!({"kind":kind, "value":{"input":"private"}});
+            if kind == "raw" && text.starts_with("field") {
+                step["headers"] =
+                    json!([{"name":"Content-Type","value":"application/x-www-form-urlencoded"}]);
+            }
+        }
+        let mut doc = flow(step);
+        doc["flow"]["inputs"] = json!([{"name":"private","default":text,"sensitive":true}]);
+        let (_, resp) = previews(doc, json!({"echo":"CANARY","public":"visible"})).await;
+        assert_eq!(
+            resp["body"]["value"],
+            json!({"echo":"[REDACTED]","public":"visible"}),
+            "{kind}"
+        );
+    }
+    let mut step = request(json!({"kind":"none"}));
+    step["headers"] = json!([{"name":"X-Custom","value":{"object":{
+        "authorization":"Bearer auth-CANARY","cookie":"id=cookie-CANARY","page":{"literal":1}
+    }}}]);
+    let (_, resp) = previews(
+        flow(step),
+        json!({"a":"auth-CANARY","b":"cookie-CANARY","page":1}),
+    )
+    .await;
+    assert_eq!(
+        resp["body"]["value"],
+        json!({"a":"[REDACTED]","b":"[REDACTED]","page":1})
+    );
 }

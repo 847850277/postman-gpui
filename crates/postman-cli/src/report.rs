@@ -2,8 +2,8 @@ use std::{collections::BTreeMap, fmt, time::Instant};
 
 use postman_flow::{
     files::FileKind,
-    kernel::{self, FlowValue, FlowValueKind, LoopFinishReason, LoopKind},
-    multi::{CompiledFlow, StepInfo, StepKind},
+    kernel::{self, LoopFinishReason, LoopKind},
+    multi::{CompiledFlow, MultiRun, StepInfo, StepKind},
     HttpEvent,
 };
 use serde::{Serialize, Serializer};
@@ -240,32 +240,6 @@ fn serialize_loop_reason<S: Serializer>(
     reason.map(loop_reason_name).serialize(serializer)
 }
 
-// .http captures come from JSON responses. Preserve JSON numbers in their
-// report, even inside objects, without decoding user-supplied "$flow" keys.
-fn capture_json(value: &FlowValue) -> Value {
-    if value.is_sensitive() {
-        return value.inspection();
-    }
-    match value.value() {
-        FlowValueKind::Int(n) => serde_json::Number::from_i128(*n)
-            .map(Value::Number)
-            .unwrap_or_else(|| value.to_json()),
-        FlowValueKind::Decimal(n) => n
-            .to_string()
-            .parse()
-            .map(Value::Number)
-            .unwrap_or_else(|_| value.to_json()),
-        FlowValueKind::Array(items) => Value::Array(items.iter().map(capture_json).collect()),
-        FlowValueKind::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, v)| (key.clone(), capture_json(v)))
-                .collect(),
-        ),
-        _ => value.to_json(),
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ReportBuilder {
     sql: Option<postman_flow::sql::SqlRuntime>,
@@ -324,10 +298,14 @@ impl ReportBuilder {
 
     // Rename before recording sensitive outputs so the map and redacted_outputs
     // agree. Never overwrite a public key or a previously masked output.
-    fn display_outputs<T>(&self, mut outputs: BTreeMap<String, T>) -> BTreeMap<String, T> {
+    fn display_outputs<T>(
+        &self,
+        mut outputs: BTreeMap<String, T>,
+        run: &MultiRun<'_>,
+    ) -> BTreeMap<String, T> {
         let private: Vec<_> = outputs
             .keys()
-            .filter(|key| self.protected(key))
+            .filter(|key| self.protected(key) || private_label(run, key))
             .cloned()
             .collect();
         let mut aliases = std::iter::once_with(|| "[REDACTED]".to_owned())
@@ -354,6 +332,7 @@ impl ReportBuilder {
         &mut self,
         event: kernel::FlowEvent,
         kind: FileKind,
+        run: &MultiRun<'_>,
         progress: &mut impl FnMut(LoopProgress<'_>),
     ) {
         use kernel::FlowEvent as E;
@@ -422,6 +401,11 @@ impl ReportBuilder {
                     }
                     progress(LoopProgress::Finished(report));
                 } else if let Some(mut request) = self.requests.remove(&step_id) {
+                    if success {
+                        // The kernel verifies the complete export contract, then
+                        // emits values in map order. Keep the author's order here.
+                        request.captures = self.steps[&step_id].http_exports.clone();
+                    }
                     request.success = success;
                     request.error = error;
                     self.report.requests.push(request);
@@ -522,21 +506,21 @@ impl ReportBuilder {
                 } else if !self.report.success {
                     return;
                 }
-                for (name, mut value) in self.display_outputs(report.outputs) {
-                    if self
-                        .sql
-                        .as_ref()
-                        .is_some_and(|runtime| runtime.contains_secret(&value))
-                    {
-                        value = value.sensitive();
-                    }
-                    if value.is_sensitive() {
-                        self.report.redacted_outputs.push(name.clone());
-                    }
-                    let output = match kind {
-                        FileKind::Flow => value.inspection(),
-                        FileKind::Http => capture_json(&value),
+                for (name, value) in self.display_outputs(report.outputs, run) {
+                    let mut output = match kind {
+                        FileKind::Http if !value.is_sensitive() => value.to_plain_json(),
+                        _ => value.inspection(),
                     };
+                    if value.is_sensitive()
+                        || run.is_sensitive_output(&name, &output)
+                        || self
+                            .sql
+                            .as_ref()
+                            .is_some_and(|runtime| runtime.contains_secret(&value))
+                    {
+                        self.report.redacted_outputs.push(name.clone());
+                        output = Value::from("[REDACTED]");
+                    }
                     self.report.outputs.insert(name, output);
                 }
             }
@@ -565,8 +549,6 @@ impl ReportBuilder {
             self.report.loops[self.active_loops[active_index].report_index]
                 .captures
                 .push(name);
-        } else if let Some(request) = self.requests.get_mut(step_id) {
-            request.captures.push(name);
         }
     }
 
@@ -668,7 +650,56 @@ impl ReportBuilder {
             }
         }
     }
-    pub(crate) fn finish(self) -> RunReport {
+    pub(crate) fn finish(mut self, run: &MultiRun<'_>) -> RunReport {
+        // A later request can identify a credential that was public at the
+        // time an earlier step, capture or assertion was recorded.
+        let mask = |text: &mut String| {
+            if private_label(run, text) {
+                *text = "[REDACTED]".into();
+            }
+        };
+        let mask_path = |path: &mut Vec<LoopIteration>| {
+            for frame in path {
+                mask(&mut frame.step_id);
+            }
+        };
+        for step in &mut self.report.steps {
+            mask(&mut step.step_id);
+            mask_path(&mut step.loop_path);
+        }
+        for request in &mut self.report.requests {
+            mask(&mut request.name);
+            mask_path(&mut request.loop_path);
+            request.captures.iter_mut().for_each(mask);
+            request.error.iter_mut().for_each(mask);
+            for assertion in &mut request.assertions {
+                mask(&mut assertion.expression);
+                assertion.message.iter_mut().for_each(mask);
+            }
+        }
+        for report in &mut self.report.loops {
+            mask(&mut report.step_id);
+            mask(&mut report.name);
+            mask_path(&mut report.loop_path);
+            report.captures.iter_mut().for_each(mask);
+            report.error.iter_mut().for_each(mask);
+            for iteration in &mut report.iterations {
+                iteration.error.iter_mut().for_each(mask);
+            }
+        }
+        for failure in &mut self.report.failures {
+            mask(&mut failure.failed_step);
+            mask(&mut failure.message);
+            for frame in &mut failure.iteration {
+                mask(&mut frame.step_id);
+            }
+        }
         self.report
     }
+}
+
+fn private_label(run: &MultiRun<'_>, label: &str) -> bool {
+    // A credential-like field name ("token") is useful metadata. Hide it
+    // only if the label itself contains a known credential.
+    run.is_sensitive_output("", &Value::from(label))
 }

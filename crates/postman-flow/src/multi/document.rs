@@ -463,3 +463,68 @@ impl MultiDocument {
         })
     }
 }
+
+#[cfg(feature = "http")]
+impl MultiDocument {
+    /// Assemble a v2 plan source from parsed plain HTTP requests. Only inline
+    /// fields go through their codecs. The external YAML/JSON byte limit does
+    /// not apply to escaped strings or generated metadata here.
+    pub fn from_http_file(
+        inputs: BTreeMap<String, Option<String>>,
+        requests: Vec<HttpFileStep>,
+    ) -> Result<Self, FlowProblem> {
+        let mut steps = Vec::with_capacity(requests.len());
+        let mut captures = BTreeMap::new();
+        for HttpFileStep {
+            line,
+            request,
+            sensitive_parts,
+        } in requests
+        {
+            let mut at = Location::at(&format!("flow.steps[{}]", steps.len()));
+            at.line = Some(line);
+            at.step_id = safe_id(&request.id);
+            let fields = http_flow::encode_http_step(&request)
+                .map_err(|_| diagnostic("Serialization", &at))?;
+            let mut step = parse_step(fields, &at)?;
+            let Action::Http(http) = &mut step.action else {
+                return Err(diagnostic("InvalidRequest", &at).into());
+            };
+            http.file_secrets = Some(sensitive_parts);
+            for export in request.exports {
+                captures.insert(export.name, request.id.clone());
+            }
+            steps.push(step);
+        }
+        let inputs = inputs
+            .into_iter()
+            .map(|(name, default)| Input {
+                sensitive: core::sensitive_name(&name),
+                name,
+                default: default.map(FlowValue::from),
+            })
+            .collect();
+        let outputs = captures
+            .into_iter()
+            .map(|(name, step)| Output {
+                value: Expr::output(step, name.clone()),
+                name,
+            })
+            .collect();
+        Ok(Self {
+            editor: Layout::default(),
+            source: Source {
+                schema_version: 2,
+                apis: None,
+                #[cfg(feature = "sql")]
+                datasources: None,
+                flow: Flow {
+                    name: "http_file".into(),
+                    inputs,
+                    steps,
+                    outputs,
+                },
+            },
+        })
+    }
+}

@@ -41,10 +41,13 @@ pub(super) fn scan(source: &str) -> Result<Option<(usize, usize)>, String> {
                 }
                 sys::YAML_MAPPING_END_EVENT | sys::YAML_SEQUENCE_END_EVENT => depth -= 1,
                 sys::YAML_SCALAR_EVENT | sys::YAML_ALIAS_EVENT if depth == 1 => {
+                    // Scalar values are length-delimited and may contain NUL.
                     if key
                         && event.type_ == sys::YAML_SCALAR_EVENT
-                        && CStr::from_ptr(event.data.scalar.value.cast()).to_bytes()
-                            == b"schema_version"
+                        && std::slice::from_raw_parts(
+                            event.data.scalar.value,
+                            event.data.scalar.length as usize,
+                        ) == b"schema_version"
                     {
                         let mark = event.start_mark;
                         version = Some((mark.line as usize + 1, mark.column as usize + 1));

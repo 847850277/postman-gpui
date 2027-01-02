@@ -18,6 +18,8 @@ pub use document::{
     input_value, parse_document, parse_versioned_document, write_document_yaml, Document, Layout,
     MultiDocument, Position,
 };
+#[cfg(feature = "http")]
+pub use http::{HttpFileField, HttpFileStep};
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
@@ -96,6 +98,8 @@ pub struct StepInfo {
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
+    /// HTTP export names in declaration order, independent of kernel map order.
+    pub http_exports: Vec<String>,
 }
 
 #[derive(Clone)]

@@ -164,6 +164,11 @@ impl Compiler {
     }
     fn step(&mut self, step: Step, at: &Location) -> Result<StepDefinition, FlowProblem> {
         let id = step.id;
+        let http_exports = match &step.action {
+            #[cfg(feature = "http")]
+            Action::Http(h) => h.inspection().2,
+            _ => Vec::new(),
+        };
         let (kind, limit, action) = match step.action {
             #[cfg(feature = "http")]
             Action::Http(h) => {
@@ -288,6 +293,7 @@ impl Compiler {
                 name: name.clone(),
                 kind,
                 limit,
+                http_exports,
             },
         );
         Ok(StepDefinition {

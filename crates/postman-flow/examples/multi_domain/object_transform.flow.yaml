@@ -14,7 +14,8 @@ flow:
     - name: private_rules
       sensitive: true
       default:
-        sel-202:
+        # Private keys are protected even when echoed as ordinary values.
+        private-selector-366:
           - {id: SYNTHETIC_SECRET_366}
   steps:
     - id: state

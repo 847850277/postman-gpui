@@ -141,15 +141,24 @@ impl Redactor {
             }
             RequestBody::Json(text) | RequestBody::Raw(text) => {
                 if let Ok(value) = serde_json::from_str::<Value>(text) {
+                    if self.secrets.contains(text) {
+                        self.remember(&value);
+                    }
                     self.discover(&value);
+                } else if self.secrets.contains(text) && text.contains('=') {
+                    self.form_secrets(text);
                 }
             }
             _ => {}
         }
     }
     fn form_secrets(&mut self, text: &str) {
+        let whole = self.secrets.contains(text);
         for (name, value) in url::form_urlencoded::parse(text.as_bytes()) {
-            if sensitive_name(&name) {
+            if whole {
+                self.remember_text(&name);
+            }
+            if whole || sensitive_name(&name) {
                 self.remember_text(&value);
             }
         }
@@ -157,7 +166,8 @@ impl Redactor {
     pub(crate) fn remember(&mut self, value: &Value) {
         match value {
             Value::Object(v) => {
-                for value in v.values() {
+                for (key, value) in v {
+                    self.remember_text(key);
                     self.remember(value);
                 }
             }
@@ -179,9 +189,8 @@ impl Redactor {
                         if let Value::String(text) = value {
                             self.headers(&[(key.clone(), text.clone())]);
                         }
-                    } else {
-                        self.discover(value);
                     }
+                    self.discover(value);
                 }
             }
             Value::Array(v) => {
@@ -235,6 +244,17 @@ impl Redactor {
     }
     pub(crate) fn url(&mut self, source: &str) {
         if let Ok(url) = url::Url::parse(source) {
+            // Decomposition changes both spelling and scope. A private URL
+            // also protects the base, path segments and decoded query pairs.
+            let private = self.secrets.contains(source);
+            if private {
+                if let Some(host) = url.host_str() {
+                    self.remember_text(host);
+                }
+                for part in url.path().split('/') {
+                    self.remember_url_component(part);
+                }
+            }
             self.remember_url_component(url.username());
             if let Some(p) = url.password() {
                 self.remember_url_component(p);
@@ -242,7 +262,10 @@ impl Redactor {
             // Keep both the original wire spelling and form-decoded value.
             for pair in url.query().unwrap_or_default().split('&') {
                 if let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
-                    if sensitive_name(&name) {
+                    if private {
+                        self.remember_text(&name);
+                    }
+                    if private || sensitive_name(&name) {
                         self.remember_text(&value);
                         if let Some((_, raw)) = pair.split_once('=') {
                             self.remember_text(raw);
@@ -303,10 +326,12 @@ impl Redactor {
         match value {
             Value::Object(fields) => {
                 let mut result = serde_json::Map::new();
+                let previous_paths = paths.len();
                 for (key, value) in fields {
                     budget.consume(key.len())?;
-                    // A secret used as a key must not reach display, paths or copied JSON.
+                    // Discard child pointers when replacing the entire subtree.
                     if self.contains_secret(key) {
+                        paths.truncate(previous_paths);
                         return Some(redact(paths));
                     }
                     let child = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));

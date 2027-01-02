@@ -73,7 +73,7 @@ impl RawDocument {
             if spec.default.is_none() {
                 return Err(UNSAFE.into());
             }
-            if !spec.sensitive {
+            if !input_sensitive(spec) {
                 continue;
             }
             // A shared value may be defined or referenced elsewhere in the file.

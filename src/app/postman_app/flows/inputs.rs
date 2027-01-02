@@ -52,13 +52,18 @@ struct Row {
     _subscriptions: Vec<Subscription>,
 }
 impl Row {
-    fn declaration_sensitive(&self) -> bool {
-        self.sensitive || self.applied.as_ref().is_some_and(|spec| spec.sensitive)
+    fn declaration_sensitive(&self, cx: &App) -> bool {
+        self.sensitive
+            || postman_flow::kernel::sensitive_name(&self.name.read(cx).value())
+            || self
+                .applied
+                .as_ref()
+                .is_some_and(super::document::input_sensitive)
     }
 
     fn sync_runtime_sensitivity(&self, cx: &mut App) {
         self.runtime.update(cx, |editor, cx| {
-            let sensitive = self.declaration_sensitive()
+            let sensitive = self.declaration_sensitive(cx)
                 || editor
                     .parsed
                     .as_ref()
@@ -143,7 +148,9 @@ impl InputsInspector {
                 cx,
             )
         });
-        let sensitive = applied.as_ref().is_some_and(|v| v.sensitive);
+        let sensitive = applied
+            .as_ref()
+            .is_some_and(super::document::input_sensitive);
         for editor in [&default, &runtime] {
             editor.update(cx, |v, cx| v.sensitive(sensitive, cx));
         }
@@ -208,7 +215,7 @@ impl InputsInspector {
             }
             row.default.update(cx, |v, cx| {
                 // A blank or duplicate name can prevent this draft from being applied.
-                let sensitive = row.declaration_sensitive()
+                let sensitive = row.declaration_sensitive(cx)
                     || v.parsed
                         .as_ref()
                         .is_ok_and(super::document::value_sensitive);

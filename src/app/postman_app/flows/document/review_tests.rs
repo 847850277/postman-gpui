@@ -402,3 +402,34 @@ flow:
     assert!(doc.preview_yaml(Some("hidden")).is_err());
     assert_eq!(doc.yaml().unwrap(), shared);
 }
+
+#[test]
+fn unsupported_json_version_survives_range_parser_failure() {
+    let source = r#"{"flow":{"name":"\uD834\uDD1E"},
+    "schema_version":1}"#;
+    let error = Snapshot::parse(source).unwrap_err();
+    assert!(
+        error.contains("UnsupportedVersion at schema_version (2:5)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn malformed_typed_defaults_are_private_even_in_uncompiled_source() {
+    let yaml = r#"schema_version: 2
+flow:
+  name: Invalid input
+  inputs:
+    - name: payload
+      default: {typed: {sensitive: true, value: {type: unknown, value: draft-CANARY}}}
+  steps:
+    - {id: state, kind: iteration_outcome}
+"#;
+    let doc = Snapshot::parse(yaml).unwrap();
+    assert!(doc.compile(&Default::default()).is_err());
+    assert!(doc.has_sensitive_defaults());
+    assert_eq!(doc.yaml().unwrap(), yaml);
+    let text = doc.preview_yaml(None).unwrap();
+    assert!(text.contains("[REDACTED]"));
+    assert!(!text.contains("CANARY"));
+}

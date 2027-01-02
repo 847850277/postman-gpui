@@ -26,7 +26,7 @@ pub enum FlowValueKind {
 
 /// A typed value with monotonic sensitivity. Debug/Serialize use redacted JSON projection.
 /// Raw access and lossless persistence are explicitly named operations.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FlowValue {
     value: FlowValueKind,
     sensitive: bool,
@@ -34,14 +34,6 @@ pub struct FlowValue {
     /// was explicitly marked sensitive (e.g. `sensitive: true` input or `.sensitive()`).
     whole_sensitive: bool,
 }
-
-impl PartialEq for FlowValue {
-    fn eq(&self, other: &Self) -> bool {
-        self.sensitive == other.sensitive && self.value == other.value
-    }
-}
-
-impl Eq for FlowValue {}
 
 impl FlowValue {
     pub fn new(value: FlowValueKind) -> Self {
@@ -119,6 +111,34 @@ impl FlowValue {
             }
         }
     }
+    /// Unredacted projection for values originating in ordinary JSON. Retains
+    /// the source integer/float distinction and does not interpret user keys.
+    /// For lossless storage of arbitrary kernel types use to_typed_json.
+    pub fn to_plain_json(&self) -> Value {
+        match &self.value {
+            FlowValueKind::Int(n) => serde_json::Number::from_i128(*n)
+                .map(Value::Number)
+                .unwrap_or_else(|| self.to_json()),
+            FlowValueKind::Decimal(n) => n
+                .to_string()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or_else(|| self.to_json()),
+            FlowValueKind::Array(items) => {
+                Value::Array(items.iter().map(Self::to_plain_json).collect())
+            }
+            FlowValueKind::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_plain_json()))
+                    .collect(),
+            ),
+            _ => self.to_json(),
+        }
+    }
+
     /// Explicitly unredacted, tagged, lossless serialization (including sensitivity).
     /// Unlike JSON projection, tagged-looking user objects cannot collide with types.
     pub fn to_typed_json(&self) -> Value {
@@ -253,7 +273,9 @@ enum WireKind {
 impl From<&FlowValue> for WireValue {
     fn from(v: &FlowValue) -> Self {
         Self {
-            sensitive: v.sensitive,
+            // Descendant sensitivity is reconstructed by FlowValue::new.
+            // This bit records only an explicit mark on this node.
+            sensitive: v.whole_sensitive,
             value: match &v.value {
                 FlowValueKind::Null => WireKind::Null,
                 FlowValueKind::Bool(v) => WireKind::Bool(*v),

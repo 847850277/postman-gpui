@@ -800,3 +800,45 @@ fn pasted_typed_override_masks_only_the_run_editor_and_never_changes_the_declara
     source(cx, "runtime", 0, "123");
     cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0-reveal").is_none()));
 }
+
+#[gpui_kit::test]
+fn duplicate_credential_draft_masks_its_unapplied_default(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    install(&flows, vec![InputDraft::required("token")], cx);
+    named_click(cx, "flow-input-add");
+    row_click(cx, "flow-input-has-default", 1);
+    source(cx, "default", 1, "private-draft");
+    name(cx, 1, "token");
+    editor(&flows, cx).read_with(cx, |v, _| {
+        assert!(v.rows[1].applied.is_none());
+        assert!(v.rows[1].error.is_some());
+    });
+    cx.update(|w, _| assert!(w.try_find("flow-input-default-1").is_none()));
+}
+
+#[gpui_kit::test]
+fn malformed_typed_default_stays_masked_in_editor_preview_and_clipboard(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Invalid typed draft");
+    click(cx, "flow-inputs");
+    named_click(cx, "flow-input-add");
+    name(cx, 0, "value");
+    row_click(cx, "flow-input-has-default", 0);
+    named_click(cx, "flow-input-default-0-json");
+    source(cx, "default", 0, &TYPED_SECRET.replace("string", "unknown"));
+    cx.update(|w, _| assert!(w.try_find("flow-input-default-0").is_none()));
+    click(cx, "flow-yaml-tab");
+    settle(cx);
+    let shown = flows.read_with(cx, |v, cx| {
+        let preview = v.previews[&v.library.active().unwrap().id()].read(cx);
+        preview.editor.read(cx).value().to_string()
+    });
+    assert!(shown.contains("[REDACTED]"));
+    assert!(!shown.contains("secret-404"));
+    click(cx, "flow-yaml-copy");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), shown);
+}

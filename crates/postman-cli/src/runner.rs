@@ -62,7 +62,13 @@ pub fn prepare_http_file(
     merged.extend(overrides.clone());
     let mut inputs = FlowInputs::new();
     for (name, value) in merged {
-        inputs.insert(crate::http_file::input_name(&name), FlowValue::from(value));
+        let value = FlowValue::from(value);
+        let value = if postman_flow::kernel::sensitive_name(&name) {
+            value.sensitive()
+        } else {
+            value
+        };
+        inputs.insert(crate::http_file::input_name(&name), value);
     }
     Ok((plan, inputs))
 }
@@ -607,5 +613,312 @@ Authorization: Bearer {{secret}}
             .expect("header assertion should compile");
 
         assert!(report.success, "{report:#?}");
+    }
+
+    #[tokio::test]
+    async fn login_capture_becomes_private_when_used_as_a_later_bearer_token() {
+        let file = parse_http_file(
+            r#"
+# @capture ticket = jsonpath "$.id"
+GET https://example.test/login
+
+###
+GET https://example.test/profile
+Authorization: Bearer {{ticket}}
+"#,
+        )
+        .unwrap();
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                r#"{"id":"CRED-CANARY"}"#.into(),
+            )),
+            Ok(HttpResponse::new(200, vec![], "{}".into())),
+        ]);
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(transport.requests()[1].headers[0].1, "Bearer CRED-CANARY");
+        assert!(report.success);
+        assert_eq!(report.outputs["ticket"], "[REDACTED]");
+        assert_eq!(report.redacted_outputs, ["ticket"]);
+        assert!(!format!("{report:?}").contains("CANARY"));
+        assert!(!serde_json::to_string(&report).unwrap().contains("CANARY"));
+    }
+
+    #[tokio::test]
+    async fn late_credential_discovery_masks_earlier_labels_without_reordering_captures() {
+        let file = parse_http_file(
+            r#"
+# @name fetch_CANARY
+# @capture z = jsonpath "$.id"
+# @capture field_CANARY = jsonpath "$.field_CANARY"
+# @capture a = jsonpath "$.value"
+# @assert jsonpath "$.field_CANARY" == 9
+GET https://example.test/login
+
+###
+GET https://example.test/profile
+Authorization: Bearer {{z}}
+"#,
+        )
+        .unwrap();
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                r#"{"id":"CANARY","field_CANARY":9,"value":7}"#.into(),
+            )),
+            Ok(HttpResponse::new(200, vec![], "{}".into())),
+        ]);
+        let report = HeadlessRunner::new(transport)
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.requests[0].captures, ["z", "[REDACTED]", "a"]);
+        assert_eq!(report.outputs["[REDACTED]"], 9);
+        assert_eq!(report.outputs["a"], 7);
+        assert!(!serde_json::to_string(&report).unwrap().contains("CANARY"));
+    }
+
+    #[tokio::test]
+    async fn expanded_credential_aliases_protect_neutral_headers_overrides_and_recaptures() {
+        let file = parse_http_file(
+            r#"
+@part = CANARY
+@token = prefix-{{part}}
+@alias = {{token}}
+
+# @capture echoed = jsonpath "$.echo"
+GET https://example.test/
+X-Trace: label-{{alias}}
+
+###
+# @capture echoed = jsonpath "$.echo"
+GET https://example.test/again
+X-Other: {{echoed}}
+"#,
+        )
+        .unwrap();
+        for (overrides, expected) in [
+            (BTreeMap::new(), "prefix-CANARY"),
+            (
+                BTreeMap::from([("part".into(), "OTHER".into())]),
+                "prefix-OTHER",
+            ),
+            (
+                BTreeMap::from([("token".into(), "REPLACED".into())]),
+                "REPLACED",
+            ),
+        ] {
+            let response = HttpResponse::new(
+                200,
+                vec![],
+                serde_json::json!({"echo":expected}).to_string(),
+            );
+            let transport = FakeTransport::new([Ok(response.clone()), Ok(response)]);
+            let report = HeadlessRunner::new(transport.clone())
+                .run(&file, &overrides)
+                .await
+                .unwrap();
+            assert!(report.success);
+            assert_eq!(
+                transport.requests()[0].headers[0].1,
+                format!("label-{expected}")
+            );
+            assert_eq!(transport.requests()[1].headers[0].1, expected);
+            assert_eq!(report.outputs["echoed"], "[REDACTED]");
+            assert!(!serde_json::to_string(&report).unwrap().contains(expected));
+        }
+    }
+
+    #[tokio::test]
+    async fn computed_credential_is_observed_from_the_exact_generated_parts() {
+        #[derive(Clone)]
+        struct Echo;
+        impl HttpTransport for Echo {
+            async fn execute(
+                &self,
+                request: Request,
+                _: RequestOptions,
+            ) -> Result<HttpResponse, HttpError> {
+                let ticket = request.headers[0].1.strip_prefix("label-").unwrap();
+                assert!(ticket.starts_with("prefix-"));
+                Ok(HttpResponse::new(
+                    200,
+                    vec![],
+                    serde_json::json!({"echo":ticket}).to_string(),
+                ))
+            }
+        }
+        let file = parse_http_file(
+            r#"
+@token = prefix-{{$uuid}}
+@alias = label-{{token}}
+
+# @capture echoed = jsonpath "$.echo"
+GET https://example.test/
+X-Trace: {{alias}}
+"#,
+        )
+        .unwrap();
+        let report = HeadlessRunner::new(Echo)
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.outputs["echoed"], "[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn complete_and_embedded_json_captures_retain_numbers_in_bodies_headers_and_checks() {
+        let file = parse_http_file(
+            r#"
+# @capture data = jsonpath "$.data"
+GET https://example.test/data
+
+###
+# @assert body contains {{data}}
+# @assert header "X-Row" contains row={{data}}
+POST https://example.test/send
+Content-Type: application/json
+X-Row: {{data}}
+
+{{data}}
+
+###
+# @assert body contains row={{data}}
+# @assert header "X-Row" contains {{data}}
+POST https://example.test/send
+Content-Type: application/json
+X-Row: row={{data}}
+
+{"row":{{data}}}
+"#,
+        )
+        .unwrap();
+        let mut data = serde_json::json!({"price":1.25,"id":9007199254740993_u64,"nested":[1.0,{"$flow":"int","value":"9"}]});
+        // The kernel emits sorted object keys, including in preserve_order builds.
+        data.sort_all_objects();
+        let response = HttpResponse::new(
+            200,
+            vec![("X-Row".into(), format!("row={data}"))],
+            format!("row={data}"),
+        );
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                serde_json::json!({"data":data}).to_string(),
+            )),
+            Ok(response.clone()),
+            Ok(response),
+        ]);
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.outputs["data"], data);
+        let requests = transport.requests();
+        assert_eq!(requests[1].body, RequestBody::Json(data.to_string()));
+        assert_eq!(
+            requests[2].body,
+            RequestBody::Json(serde_json::json!({"row":data}).to_string())
+        );
+        assert_eq!(requests[1].headers[1].1, data.to_string());
+        assert_eq!(requests[2].headers[1].1, format!("row={data}"));
+    }
+
+    #[tokio::test]
+    async fn plain_jsonpath_equality_distinguishes_integer_and_float_at_any_depth() {
+        for (expected, actual, pass) in [
+            ("1", "1.0", false),
+            ("1.0", "1", false),
+            ("1.0", "1.0", true),
+            (r#"[{"n":1}]"#, r#"[{"n":1.0}]"#, false),
+        ] {
+            let file = parse_http_file(&format!(
+                "# @assert jsonpath \"$.n\" == {expected}\nGET https://example.test/\n"
+            ))
+            .unwrap();
+            let transport = FakeTransport::new([Ok(HttpResponse::new(
+                200,
+                vec![],
+                format!(r#"{{"n":{actual}}}"#),
+            ))]);
+            let report = HeadlessRunner::new(transport)
+                .run(&file, &BTreeMap::new())
+                .await
+                .unwrap();
+            assert_eq!(report.success, pass, "{expected} vs {actual}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unexpected_transport_failures_have_distinct_sanitized_categories() {
+        let file = parse_http_file("GET https://example.test/").unwrap();
+        for (error, label) in [
+            (HttpError::EmptyUrl, "HTTP URL is empty"),
+            (
+                HttpError::InvalidRequest("CANARY".into()),
+                "HTTP invalid request",
+            ),
+            (
+                HttpError::InvalidResponse("CANARY".into()),
+                "HTTP invalid response",
+            ),
+            (HttpError::Network("CANARY".into()), "HTTP network error"),
+            (HttpError::Timeout { timeout_ms: 1 }, "HTTP timeout"),
+            (
+                HttpError::ResponseTooLarge {
+                    limit_bytes: 1,
+                    size_bytes: 2,
+                },
+                "HTTP response too large",
+            ),
+            (HttpError::Cancelled, "HTTP request cancelled"),
+            (
+                HttpError::RedirectLimitExceeded {
+                    max_hops: 1,
+                    chain: vec![],
+                },
+                "HTTP redirect limit exceeded",
+            ),
+        ] {
+            let report = HeadlessRunner::new(FakeTransport::new([Err(error)]))
+                .run(&file, &BTreeMap::new())
+                .await
+                .unwrap();
+            assert!(!report.success);
+            assert_eq!(report.requests[0].error.as_deref(), Some(label));
+            assert!(!format!("{report:?}").contains("CANARY"));
+        }
+    }
+
+    #[tokio::test]
+    async fn generated_json_escaping_does_not_limit_plain_http_bodies() {
+        let body = "\\".repeat(1_100_000);
+        let file = parse_http_file(&format!("POST https://example.test/\n\n{body}")).unwrap();
+        let transport = FakeTransport::new([Ok(HttpResponse::new(200, vec![], String::new()))]);
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(transport.requests()[0].body, RequestBody::Raw(body));
+
+        let source = format!(
+            "@piece = {}{{{{fragment}}}}\n\nPOST https://example.test/\n\n{}",
+            "p".repeat(200_000),
+            "{{piece}}".repeat(90)
+        );
+        let file = parse_http_file(&source).unwrap();
+        let error = file.to_document().err().unwrap();
+        assert_eq!(error.line, 3);
+        assert!(error.message.contains("16 MiB"));
     }
 }

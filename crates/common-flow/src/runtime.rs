@@ -411,41 +411,48 @@ struct Redactor {
 }
 impl Redactor {
     fn remember(&mut self, value: &FlowValue) {
-        if !value.is_sensitive() {
+        self.remember_subtree(value, false);
+    }
+    fn remember_subtree(&mut self, value: &FlowValue, private: bool) {
+        if self.exhausted || !(private || value.is_sensitive()) {
             return;
         }
-        self.remember_kind(value.value());
-    }
-    fn remember_kind(&mut self, value: &FlowValueKind) {
-        match value {
+        let whole = private || value.is_whole_sensitive();
+        match value.value() {
             FlowValueKind::Array(items) => {
                 for item in items {
-                    self.remember_kind(item.value());
+                    self.remember_subtree(item, whole);
                 }
             }
             FlowValueKind::Object(fields) => {
-                for value in fields.values() {
-                    self.remember_kind(value.value());
+                for (key, field) in fields {
+                    if whole {
+                        self.remember_text(key);
+                    }
+                    self.remember_subtree(field, whole || sensitive_name(key));
                 }
             }
-            _ => {
-                let text = FlowValue::new(value.clone()).as_text();
-                if text.is_empty() {
-                    return;
-                }
-                let json = serde_json::to_string(&text).expect("string");
-                for text in [text, json] {
-                    if self.secrets.contains(&text) {
-                        continue;
-                    }
-                    self.bytes = self.bytes.saturating_add(text.len());
-                    if self.bytes > 256 * 1024 || self.secrets.len() >= 2048 {
-                        self.exhausted = true;
-                        return;
-                    }
-                    self.secrets.push(text);
-                }
+            // Null marks an absent value. It remains masked when explicitly
+            // private, but is not a credential shared by every nullable field.
+            FlowValueKind::Null => {}
+            _ => self.remember_text(&value.as_text()),
+        }
+    }
+    fn remember_text(&mut self, text: &str) {
+        if text.is_empty() || self.exhausted {
+            return;
+        }
+        let json = serde_json::to_string(text).expect("string");
+        for pattern in [text, &json] {
+            if self.secrets.iter().any(|s| s == pattern) {
+                continue;
             }
+            self.bytes = self.bytes.saturating_add(pattern.len());
+            if self.bytes > 256 * 1024 || self.secrets.len() >= 2048 {
+                self.exhausted = true;
+                return;
+            }
+            self.secrets.push(pattern.to_owned());
         }
     }
     fn contains(&self, text: &str) -> bool {
@@ -462,7 +469,7 @@ impl Redactor {
         }
     }
     fn protect(&self, value: FlowValue) -> FlowValue {
-        if self.exhausted || self.secrets.is_empty() {
+        if self.exhausted || self.secrets.is_empty() || value.is_sensitive() {
             return value.taint(self.exhausted);
         }
         // Keep whole-value matches. JSON escaping can split a secret embedded
@@ -609,9 +616,11 @@ async fn drive(
                 &output.value,
             ) {
                 Ok(value) => {
+                    let whole =
+                        sensitive_name(&output.name) || (*sensitive && !value.is_sensitive());
                     outputs.insert(
                         output.name.clone(),
-                        runner.redactor.protect(value.taint(*sensitive)),
+                        runner.redactor.protect(value.taint(whole)),
                     );
                 }
                 Err(message) => {
@@ -645,7 +654,7 @@ async fn drive(
     drop(std::mem::take(&mut runner.resources));
     let report = RunReport {
         outcome,
-        outputs,
+        outputs: protect_output_aliases(outputs),
         failures: runner.failures.clone(),
         elapsed_ms: if environment.normalize_durations {
             0

@@ -95,10 +95,10 @@ async fn run_with_inputs<T: HttpTransport>(
     while let Some(event) = events.next().await {
         match event? {
             MultiEvent::Http(e) => report.record_http(e),
-            MultiEvent::Kernel(e) => report.record_kernel(e, kind, &mut progress),
+            MultiEvent::Kernel(e) => report.record_kernel(e, kind, &events, &mut progress),
         }
     }
-    Ok(report.finish())
+    Ok(report.finish(&events))
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(

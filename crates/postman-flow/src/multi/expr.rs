@@ -159,6 +159,22 @@ impl<'de> Deserialize<'de> for Expr {
 }
 
 impl Expr {
+    // Keep concatenation parts separate until the HTTP domain can interpolate
+    // them as ordinary JSON and identify the exact expanded credentials.
+    #[cfg(feature = "http")]
+    pub(super) fn file_reference(self) -> ValueReference {
+        match self.0 {
+            Tagged::Concat(parts) => ValueReference::array(parts.into_iter().map(Self::into_ref)),
+            Tagged::String(inner) => inner.file_reference(),
+            _ => self.into_ref(),
+        }
+    }
+
+    #[cfg(feature = "http")]
+    pub(super) fn output(step: String, name: String) -> Self {
+        Self(Tagged::Output(StepRef { step, name }))
+    }
+
     pub(super) fn into_ref(self) -> ValueReference {
         match self.0 {
             Tagged::Literal(v) => ValueReference::literal(FlowValue::from_json(v)),

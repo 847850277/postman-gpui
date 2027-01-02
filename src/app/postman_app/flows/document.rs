@@ -114,7 +114,18 @@ impl Snapshot {
     }
     pub fn parse(source: &str) -> Result<Self, String> {
         let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-        let root = syntax::parse(source)?;
+        let root = syntax::parse(source).map_err(|syntax_error| {
+            // libyaml cannot read escaped JSON surrogate pairs. Preserve the
+            // shared version diagnostic before reporting a range-parser error.
+            if text.trim_start().starts_with('{') {
+                if let Err(multi::FlowProblem::Document(d)) = multi::parse_document(text) {
+                    if d.code == "UnsupportedVersion" {
+                        return d.to_string();
+                    }
+                }
+            }
+            syntax_error
+        })?;
         let version = root
             .get("schema_version")
             .and_then(|n| yaml_serde::from_str::<u64>(&excerpt(source, n.resolved())).ok());
@@ -432,7 +443,9 @@ pub(super) fn input_sensitive(spec: &InputDraft) -> bool {
 }
 
 pub(super) fn value_sensitive(value: &Value) -> bool {
-    multi::input_value(value.clone()).is_ok_and(|value| value.is_sensitive())
+    // Until a typed wrapper can be decoded we cannot establish that its
+    // contents are public. This also covers invalid nested typed values.
+    multi::input_value(value.clone()).map_or(true, |value| value.is_sensitive())
 }
 
 fn excerpt(source: &str, node: &syntax::Node) -> String {
