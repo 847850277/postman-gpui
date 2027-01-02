@@ -28,13 +28,23 @@ winget install 847850277.PostmanGPUI
 
 To upgrade, run `winget upgrade 847850277.PostmanGPUI`.
 
-For a manual installation, download the NSIS installer ending in `-setup.exe` from
+For a manual installation, download the NSIS installer ending in `x64-setup.exe` from
 [GitHub Releases](https://github.com/847850277/postman-gpui/releases).
 Run it as the current user, then open Postman GPUI from the Start menu. The default
 installation needs no administrator access. Unsigned installers can trigger SmartScreen.
 Check the publisher and the release's signing status.
 
-To install the `postman-g` CLI separately, use the [PowerShell installer](#windows-powershell).
+Starting with v0.1.9, both WinGet and the NSIS installer include the `postman-g` CLI
+and its built-in MCP server. The installer adds the installation directory to your
+user `PATH` if it is missing. Open a **new terminal** and run
+
+```powershell
+postman-g --help
+postman-g mcp --help
+```
+
+Uninstalling removes both executables and only the `PATH` entry the installer added.
+For the CLI alone, use the [PowerShell installer](#windows-powershell).
 
 ## Linux
 

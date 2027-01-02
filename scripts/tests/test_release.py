@@ -224,7 +224,23 @@ class ReleaseConfigurationTests(unittest.TestCase):
                             for resource in config["resources"]
                         )
                     )
-                    self.assertEqual(config["binaries"], [{"path": "postman-gpui", "main": True}])
+                    if platform_name == "windows":
+                        self.assertEqual(config["binaries"], [
+                            {"path": "postman-gpui", "main": True},
+                            {"path": "postman-g", "main": False},
+                        ])
+                        self.assertEqual(sum(binary["main"] for binary in config["binaries"]), 1)
+                        self.assertTrue(config["windows"]["tsp"])
+                        nsis = config["nsis"]
+                        self.assertEqual(nsis["installMode"], "currentUser")
+                        self.assertEqual(Path(nsis["installerIcon"]), release.ROOT / "assets/icons/icon.ico")
+                        template = Path(nsis["template"])
+                        self.assertEqual(template, release.ROOT / "scripts/nsis/installer.nsi")
+                        self.assertTrue(template.is_file())
+                    else:
+                        self.assertNotIn("nsis", config)
+                        self.assertNotIn("windows", config)
+                        self.assertEqual(config["binaries"], [{"path": "postman-gpui", "main": True}])
                     if platform_name == "linux":
                         self.assertEqual(config["deb"]["files"], {
                             str((root / "bin/postman-g").resolve()): "usr/bin/postman-g",
@@ -232,8 +248,71 @@ class ReleaseConfigurationTests(unittest.TestCase):
                         self.assertNotIn("files", config["appimage"])
                     else:
                         self.assertNotIn("deb", config)
-                    if platform_name == "windows":
-                        self.assertTrue(config["windows"]["tsp"])
+
+    def test_windows_builds_both_executables_before_packaging(self) -> None:
+        target = "x86_64-pc-windows-msvc"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binaries = root / "target" / target / "release"
+            binaries.mkdir(parents=True)
+            (binaries / "postman-gpui.exe").touch()
+            (binaries / "postman-g.exe").touch()
+            args = release.create_parser().parse_args([
+                "package", "--platform", "windows", "--target", target,
+                "--formats", "nsis", "--out-dir", str(root / "dist"),
+            ])
+            with (
+                mock.patch.object(release, "ROOT", root),
+                mock.patch.object(release.shutil, "which", return_value="cargo-packager.exe"),
+                mock.patch.object(release, "run") as run,
+            ):
+                release.package_release(args)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands[:-1], [
+                ["cargo", "build", "--locked", "--release", "--target", target],
+                ["cargo", "build", "--locked", "--release", "-p", "postman-cli",
+                 "--bin", "postman-g", "--target", target],
+            ])
+            self.assertEqual(commands[-1][:3], ["cargo", "packager", "--config"])
+            self.assertEqual(commands[-1][-2:], ["--formats", "nsis"])
+
+    def test_windows_skip_build_requires_both_executables(self) -> None:
+        target = "x86_64-pc-windows-msvc"
+        for missing in ("postman-gpui.exe", "postman-g.exe"):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                binaries = root / "target" / target / "release"
+                binaries.mkdir(parents=True)
+                for name in ("postman-gpui.exe", "postman-g.exe"):
+                    if name != missing:
+                        (binaries / name).touch()
+                args = release.create_parser().parse_args([
+                    "package", "--platform", "windows", "--target", target,
+                    "--skip-build", "--out-dir", str(root / "dist"),
+                ])
+                with (
+                    mock.patch.object(release, "ROOT", root),
+                    mock.patch.object(release, "run") as run,
+                    self.assertRaisesRegex(release.ReleaseError, re.escape(str(binaries / missing))),
+                ):
+                    release.package_release(args)
+                run.assert_not_called()
+                self.assertFalse((root / "dist").exists())
+
+    def test_nsis_template_keeps_secondary_binaries_and_updater(self) -> None:
+        template = release.NSIS_TEMPLATE.read_text(encoding="utf-8")
+        install = template.split("Section Install\n", 1)[1].split("SectionEnd", 1)[0]
+        uninstall = template.split("Section Uninstall\n", 1)[1].split("SectionEnd", 1)[0]
+        self.assertIn('{{#each binaries}}', install)
+        self.assertIn('{{#each binaries}}', uninstall)
+        self.assertIn('Call UpdateUserPath', install)
+        self.assertLess(uninstall.index('Call un.UpdateUserPath'), uninstall.index('DeleteRegKey'))
+        self.assertIn('RequestExecutionLevel user', template)
+        self.assertIn('${GetOptions} $CMDLINE "/R"', template)
+        self.assertIn('advapi32::RegQueryValueExW', template)
+        self.assertIn('advapi32::RegSetValueExW', template)
+        self.assertIn('${WM_SETTINGCHANGE} 0 "STR:Environment"', template)
+        self.assertNotRegex(template, r'(?im)^\s*(ReadRegStr|WriteReg\w+)\s+.*"Environment"\s+"Path"')
 
     def test_linux_builds_cli_only_for_deb(self) -> None:
         target = "x86_64-unknown-linux-gnu"

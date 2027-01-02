@@ -26,6 +26,7 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = ROOT / "Cargo.toml"
+NSIS_TEMPLATE = ROOT / "scripts/nsis/installer.nsi"
 APP_BINARY = "postman-gpui"
 CLI_BINARY = "postman-g"
 PRODUCT_NAME = "Postman GPUI"
@@ -267,6 +268,7 @@ def packager_config(
             macos["signingIdentity"] = signing_identity
         config["macos"] = macos
     elif platform_name == "windows":
+        config["binaries"].append({"path": CLI_BINARY, "main": False})
         windows: dict[str, Any] = {
             "digestAlgorithm": "sha256",
             "timestampUrl": "http://timestamp.digicert.com",
@@ -277,6 +279,7 @@ def packager_config(
             windows["certificateThumbprint"] = certificate_thumbprint
         config["windows"] = windows
         config["nsis"] = {
+            "template": str(NSIS_TEMPLATE.resolve()),
             "installerIcon": str((ROOT / "assets/icons/icon.ico").resolve()),
             "installMode": "currentUser",
         }
@@ -484,14 +487,12 @@ def build_release(platform_name: str, target: str, universal_macos: bool, *, bui
         )
         return output_directory
 
-    run(
-        ["cargo", "build", "--locked", "--release", "--target", target],
-        environment=environment,
-    )
+    cargo_build = ["cargo", "build", "--locked", "--release"]
+    target_args = ["--target", target]
+    run([*cargo_build, *target_args], environment=environment)
     if build_cli:
         run(
-            ["cargo", "build", "--locked", "--release", "-p", "postman-cli",
-             "--bin", CLI_BINARY, "--target", target],
+            [*cargo_build, "-p", "postman-cli", "--bin", CLI_BINARY, *target_args],
             environment=environment,
         )
     return release_binary_directory(target)
@@ -531,7 +532,7 @@ def package_release(args: argparse.Namespace) -> None:
     )
     formats = parse_formats(platform_name, args.formats)
     out_dir = Path(args.out_dir).resolve()
-    includes_deb = "deb" in formats
+    includes_cli = platform_name == "windows" or "deb" in formats
     includes_appimage = platform_name == "linux" and "appimage" in formats
     if includes_appimage and normalize_platform(None) != "linux":
         raise ReleaseError("AppImage packages must be created on a Linux host")
@@ -539,16 +540,16 @@ def package_release(args: argparse.Namespace) -> None:
     if args.skip_build:
         binaries_dir = release_binary_directory(target)
     else:
-        binaries_dir = build_release(platform_name, target, universal_macos, build_cli=includes_deb)
+        binaries_dir = build_release(platform_name, target, universal_macos, build_cli=includes_cli)
 
-    executable = binaries_dir / (
-        f"{APP_BINARY}.exe" if platform_name == "windows" else APP_BINARY
-    )
+    suffix = ".exe" if platform_name == "windows" else ""
+    executable = binaries_dir / f"{APP_BINARY}{suffix}"
     if not executable.is_file():
         raise ReleaseError(f"release binary does not exist: {executable}")
 
-    if includes_deb and not (binaries_dir / CLI_BINARY).is_file():
-        raise ReleaseError(f"Debian CLI binary does not exist: {binaries_dir / CLI_BINARY}")
+    cli = binaries_dir / f"{CLI_BINARY}{suffix}"
+    if includes_cli and not cli.is_file():
+        raise ReleaseError(f"CLI release binary does not exist: {cli}")
 
     if shutil.which("cargo-packager") is None:
         raise ReleaseError(
@@ -682,6 +683,7 @@ def verify_release(tag: str) -> dict[str, str]:
     verify_release_platform_features()
 
     required_files = [
+        NSIS_TEMPLATE,
         *ICON_PATHS,
         *FONT_ASSETS,
         *FONT_LICENSES,

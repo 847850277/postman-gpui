@@ -166,8 +166,19 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
 
 ### Windows
 
-- [ ] Install and uninstall NSIS as a standard user. Check Start menu and executable icons.
-  For signed installers verify `Get-AuthenticodeSignature` reports `Valid`.
+- [ ] As a standard user, record the raw user `Path` value and its type under
+  `HKCU\Environment` before installing. Run the NSIS installer with `/S`. Check the Start
+  menu and executable icons. For signed installers verify `Get-AuthenticodeSignature` reports `Valid`.
+- [ ] Check for both `postman-gpui.exe` and `postman-g.exe` in `%LOCALAPPDATA%\Postman GPUI`.
+  In a new PowerShell window, verify `(Get-Command postman-g).Source` points to that CLI.
+  Run `postman-g --help` and `postman-g mcp --help`. Both must exit with code zero.
+- [ ] Run the installer again with `/S`. After each install, check the directory occurs
+  exactly once in the user `PATH`. Verify the machine `PATH` is unchanged.
+- [ ] Run `uninstall.exe /S`. Verify the installation directory is gone and the original
+  user `Path` value and type are restored, including any unexpanded `%VAR%` references.
+- [ ] Repeat with the directory already in the user `PATH`, varying its case and adding a
+  trailing backslash. Verify reinstall and uninstall preserve that entry. Restore the test
+  account's original `PATH`.
 
 ### Linux
 
