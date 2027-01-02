@@ -106,12 +106,18 @@ impl Node {
                     (v.range.start..end, encoded)
                 } else if *flow {
                     if let Some((next, _)) = fields.get(ix + 1) {
-                        (k.range.start..next.range.start, String::new())
+                        (
+                            k.range.start..next.range.start,
+                            without_separator(&source[v.range.end..next.range.start]),
+                        )
                     } else {
                         let start = ix
                             .checked_sub(1)
                             .map_or(k.range.start, |previous| fields[previous].1.range.end);
-                        (start..v.range.end, String::new())
+                        (
+                            start..v.range.end,
+                            without_separator(&source[start..k.range.start]),
+                        )
                     }
                 } else {
                     let start = entry_start(source, k.range.start);
@@ -156,6 +162,24 @@ impl Node {
     }
 }
 
+// Gaps between flow-style entries contain only separators, whitespace and
+// comments. Keep those comments when their adjacent input is removed.
+pub(super) fn without_separator(gap: &str) -> String {
+    if !gap.contains('#') {
+        return String::new();
+    }
+    let mut comment = false;
+    for (at, ch) in gap.char_indices() {
+        match ch {
+            '\n' | '\r' => comment = false,
+            '#' => comment = true,
+            ',' if !comment => return format!("{}{}", &gap[..at], &gap[at + 1..]),
+            _ => {}
+        }
+    }
+    gap.to_owned()
+}
+
 pub(super) fn line_start(source: &str, at: usize) -> usize {
     source[..at].rfind('\n').map_or(0, |i| i + 1)
 }
@@ -183,12 +207,15 @@ fn block_sequence_entry(source: &str, start: usize, end: usize) -> Result<usize,
     let mut entry = None;
     // Between values the parser has consumed only whitespace, comments and a
     // block-entry token. Ignore dashes in comments when locating that token.
-    for (offset, ch) in source[start..end].char_indices() {
+    let gap = source
+        .get(start..end)
+        .ok_or("Invalid YAML sequence range.")?;
+    for (offset, ch) in gap.char_indices() {
         match ch {
             '\n' | '\r' => comment = false,
             '#' => comment = true,
             '-' if !comment
-                && source[start + offset + 1..end]
+                && gap[offset + 1..]
                     .chars()
                     .next()
                     .is_none_or(char::is_whitespace) =>
@@ -318,6 +345,8 @@ fn events(source: &str) -> Result<Vec<Event>, String> {
             unsafe { sys::yaml_parser_delete(self.0) }
         }
     }
+    // libyaml consumes the leading BOM before it starts counting UTF-8 bytes.
+    let offset = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let mut storage = MaybeUninit::<sys::yaml_parser_t>::uninit();
     // SAFETY: parser storage and input outlive Parser; only the active event union
     // member is read, and every successfully initialized event is deleted once.
@@ -334,8 +363,11 @@ fn events(source: &str) -> Result<Vec<Event>, String> {
                 return Err("Invalid YAML syntax. Correct the file and open it again.".into());
             }
             let e = slot.assume_init_mut();
-            // libyaml-rs marks use UTF-8 byte offsets (including non-ASCII scalars).
-            let range = e.start_mark.index as usize..e.end_mark.index as usize;
+            let range = offset + e.start_mark.index as usize..offset + e.end_mark.index as usize;
+            if source.get(range.clone()).is_none() {
+                sys::yaml_event_delete(e);
+                return Err("Invalid YAML source range.".into());
+            }
             let done = e.type_ == sys::YAML_STREAM_END_EVENT;
             let anchor = match e.type_ {
                 sys::YAML_SCALAR_EVENT => e.data.scalar.anchor,

@@ -101,7 +101,7 @@ impl InputsInspector {
     fn run_row(&self, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let id = row.id;
         let (inherited, source) = self.inherited(row, cx);
-        let sensitive = row.sensitive || row.applied.as_ref().is_some_and(|v| v.sensitive);
+        let sensitive = row.declaration_sensitive();
         let label = row
             .applied
             .as_ref()

@@ -1,8 +1,9 @@
 //! Patch input fields and sequence splices without reserializing neighboring inputs.
 use super::{syntax, FlowInputSpec, Value};
 use serde_json::json;
+use syntax::without_separator;
 
-fn encode(input: &FlowInputSpec) -> Value {
+pub(super) fn encode(input: &FlowInputSpec) -> Value {
     let mut value = json!({"name": input.name, "sensitive": input.sensitive});
     if let Some(default) = &input.default {
         value["default"] = default.clone();
@@ -21,24 +22,6 @@ fn owner(root: &syntax::Node) -> Result<&syntax::Node, String> {
         );
     }
     Ok(flow)
-}
-
-// Gaps between flow-style entries contain only separators, whitespace and
-// comments. Keep those comments when their adjacent input is removed.
-fn without_separator(gap: &str) -> String {
-    if !gap.contains('#') {
-        return String::new();
-    }
-    let mut comment = false;
-    for (at, ch) in gap.char_indices() {
-        match ch {
-            '\n' => comment = false,
-            '#' => comment = true,
-            ',' if !comment => return format!("{}{}", &gap[..at], &gap[at + 1..]),
-            _ => {}
-        }
-    }
-    gap.to_owned()
 }
 
 pub(super) fn patch(

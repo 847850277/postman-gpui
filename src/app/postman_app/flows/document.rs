@@ -2,6 +2,7 @@
 //! persistence always consume the complete source, never the editable subset.
 mod http;
 mod inputs;
+mod preview;
 #[cfg(test)]
 mod review_tests;
 mod syntax;
@@ -14,12 +15,18 @@ use postman_flow::{multi, FlowDefinition, FlowDocument, FlowInputSpec};
 use serde_json::{json, Value};
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Snapshot {
-    pub http: FlowDocument,
-    raw: Option<RawDocument>,
+pub(super) enum Snapshot {
+    Legacy(FlowDocument),
+    /// Every field in this definition is authored by the inline HTTP editor.
+    HttpV2(FlowDefinition),
+    /// The projection can omit entire steps. Only source patches may change it.
+    Source {
+        http: FlowDefinition,
+        raw: Box<RawDocument>,
+    },
 }
 #[derive(Clone, Debug, PartialEq)]
-struct RawDocument {
+pub(super) struct RawDocument {
     source: String,
     root: syntax::Node,
     version: u64,
@@ -39,12 +46,33 @@ pub(super) struct StepRow {
 }
 impl From<FlowDocument> for Snapshot {
     fn from(http: FlowDocument) -> Self {
-        Self { http, raw: None }
+        Self::Legacy(http)
     }
 }
 impl Snapshot {
+    pub fn flow(&self) -> &FlowDefinition {
+        match self {
+            Self::Legacy(doc) => &doc.flow,
+            Self::HttpV2(flow) | Self::Source { http: flow, .. } => flow,
+        }
+    }
+    pub fn editable_flow(&mut self) -> Option<&mut FlowDefinition> {
+        match self {
+            Self::Legacy(doc) => Some(&mut doc.flow),
+            Self::HttpV2(flow) => Some(flow),
+            Self::Source { .. } => None,
+        }
+    }
+    fn raw(&self) -> Option<&RawDocument> {
+        match self {
+            Self::Source { raw, .. } => Some(raw),
+            _ => None,
+        }
+    }
     pub fn parse(source: &str) -> Result<Self, String> {
-        let legacy_error = match postman_flow::parse_flow_yaml(source) {
+        // Valid legacy documents do not depend on source-range support.
+        let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let legacy_error = match postman_flow::parse_flow_yaml(text) {
             Ok(document) => return Ok(document.into()),
             Err(error) => error,
         };
@@ -57,20 +85,19 @@ impl Snapshot {
             return Err("Flow YAML needs schema_version 1 or 2.".into());
         }
         let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
-        let includes =
-            root.get("includes").is_some() || flow.get("steps").is_some_and(has_includes);
         let steps = flow.get("steps");
+        let includes = root.get("includes").is_some() || steps.is_some_and(has_includes);
+        if version == 1 && !includes && !steps.is_some_and(unknown_legacy_step) {
+            return Err(legacy_error.to_string());
+        }
         if steps.is_none() && !includes {
             return Err("Flow YAML needs flow.steps.".into());
         }
         if steps.is_some_and(|s| !s.is_sequence()) {
             return Err("flow.steps must be a sequence.".into());
         }
-        if version == 1 && !includes && !steps.is_some_and(unknown_legacy_step) {
-            return Err(legacy_error.to_string());
-        }
-        let decoded: Option<Value> = yaml_serde::from_str(source).ok();
-        let mut http = FlowDocument::new(FlowDefinition::new(flow.field("name")));
+        let decoded: Option<Value> = yaml_serde::from_str(text).ok();
+        let mut http = FlowDefinition::new(flow.field("name"));
         if let Some(inputs) = flow.get("inputs") {
             for (index, input) in inputs.items().iter().enumerate() {
                 let value = decoded
@@ -91,20 +118,15 @@ impl Snapshot {
                         })
                     })
                     .unwrap_or(false);
-                // Match v2's effective sensitivity even for files whose unknown
-                // steps prevent obtaining a complete compiler summary.
-                let sensitive = declared_sensitive
-                    || (version == 2
-                        && (postman_flow::kernel::sensitive_name(&name)
-                            || default
-                                .as_ref()
-                                .and_then(|v| multi::input_value(v.clone()).ok())
-                                .is_some_and(|v| v.is_sensitive())));
-                http.flow.inputs.push(FlowInputSpec {
+                let mut spec = FlowInputSpec {
                     name,
                     default,
-                    sensitive,
-                });
+                    sensitive: declared_sensitive,
+                };
+                if version == 2 {
+                    spec.sensitive = v2_sensitive(&spec);
+                }
+                http.inputs.push(spec);
             }
         }
         // Reserve source IDs before allocating row identities for incomplete or
@@ -187,12 +209,22 @@ impl Snapshot {
                     }),
             });
             if let Some(step) = projected {
-                http.flow.steps.push(step);
+                http.steps.push(step);
             }
         }
-        Ok(Self {
+        // Reopen our own drafts with structural editing only when the entire
+        // document is reproducible, including formatting and all top-level keys.
+        if version == 2
+            && !includes
+            && http.steps.len() == items.len()
+            && !root.has_anchor()
+            && http::yaml(&http).is_ok_and(|yaml| yaml == source)
+        {
+            return Ok(Self::HttpV2(http));
+        }
+        Ok(Self::Source {
             http,
-            raw: Some(RawDocument {
+            raw: Box::new(RawDocument {
                 source: source.into(),
                 root,
                 version,
@@ -202,42 +234,64 @@ impl Snapshot {
         })
     }
     pub fn is_raw(&self) -> bool {
-        self.raw.is_some()
+        matches!(self, Self::Source { .. })
     }
     pub fn version(&self) -> u64 {
-        self.raw.as_ref().map_or(1, |r| r.version)
+        match self {
+            Self::Legacy(_) => 1,
+            Self::HttpV2(_) => 2,
+            Self::Source { raw, .. } => raw.version,
+        }
     }
     pub fn yaml(&self) -> Result<String, String> {
-        self.raw.as_ref().map_or_else(
-            || postman_flow::write_flow_yaml(&self.http).map_err(|e| format!("{:?} · {e}", e.code)),
-            |r| Ok(r.source.clone()),
-        )
+        match self {
+            Self::Legacy(doc) => {
+                postman_flow::write_flow_yaml(doc).map_err(|e| format!("{:?} · {e}", e.code))
+            }
+            Self::HttpV2(flow) => {
+                let source = http::yaml(flow)?;
+                // Enforce the same byte and nesting limits as Open, independently of Check.
+                syntax::parse(&source)?;
+                Ok(source)
+            }
+            Self::Source { raw, .. } => Ok(raw.source.clone()),
+        }
+    }
+    fn document(&self) -> Result<multi::Document, multi::FlowProblem> {
+        match self {
+            Self::Legacy(doc) => Ok(multi::Document::V1(doc.clone())),
+            Self::HttpV2(flow) => {
+                let source = http::yaml(flow).map_err(|message| multi::FlowDiagnostic {
+                    code: "Serialization".into(),
+                    location: multi::FlowDiagnosticLocation {
+                        field: "flow".into(),
+                        ..Default::default()
+                    },
+                    message,
+                    hint: "Check the HTTP fields.".into(),
+                })?;
+                multi::parse_document(&source)
+            }
+            Self::Source { raw, .. } => {
+                check_includes(raw.includes)?;
+                multi::parse_document(raw.source.strip_prefix('\u{feff}').unwrap_or(&raw.source))
+            }
+        }
     }
     pub fn compile(
         &self,
         options: &multi::CompileOptions,
     ) -> Result<multi::CompiledFlow, multi::FlowProblem> {
-        if let Some(raw) = &self.raw {
-            check_includes(raw.includes)?;
-            multi::parse_document(&raw.source)?.compile(options)
-        } else {
-            multi::Document::V1(self.http.clone()).compile(options)
-        }
+        self.document()?.compile(options)
     }
     pub fn summary(&self) -> Result<multi::FlowSummary, multi::FlowProblem> {
-        if let Some(raw) = &self.raw {
-            check_includes(raw.includes)?;
-            Ok(multi::parse_document(&raw.source)?.summary())
-        } else {
-            Ok(multi::Document::V1(self.http.clone()).summary())
-        }
+        Ok(self.document()?.summary())
     }
     pub fn rows(&self) -> Vec<StepRow> {
-        if let Some(raw) = &self.raw {
+        if let Some(raw) = self.raw() {
             return raw.rows.clone();
         }
-        self.http
-            .flow
+        self.flow()
             .steps
             .iter()
             .map(|step| {
@@ -256,7 +310,7 @@ impl Snapshot {
             .collect()
     }
     pub fn output_count(&self) -> usize {
-        self.raw.as_ref().map_or(self.http.flow.outputs.len(), |r| {
+        self.raw().map_or(self.flow().outputs.len(), |r| {
             r.root
                 .get("flow")
                 .and_then(|n| n.get("outputs"))
@@ -265,11 +319,10 @@ impl Snapshot {
     }
     pub fn variables(&self, step_id: &str) -> Vec<String> {
         if !self.is_raw() {
-            return super::request_source::variables(&self.http.flow, step_id);
+            return super::request_source::variables(self.flow(), step_id);
         }
         let mut names: Vec<_> = self
-            .http
-            .flow
+            .flow()
             .inputs
             .iter()
             .map(|i| format!("inputs.{}", i.name))
@@ -283,21 +336,22 @@ impl Snapshot {
         }
         names
     }
-    pub fn step_yaml(&self, id: &str) -> Option<String> {
-        let raw = self.raw.as_ref()?;
+    fn step_yaml(&self, id: &str) -> Option<String> {
+        let raw = self.raw()?;
         let ix = raw.rows.iter().position(|r| r.id == id)?;
         let node = raw.root.get("flow")?.get("steps")?.items().get(ix)?;
         // Keep indentation meaningful in the readonly excerpt.
         Some(excerpt(&raw.source, node.resolved()))
     }
     pub fn rename(&mut self, name: String) -> Result<(), String> {
-        if self.http.flow.name == name {
+        if self.flow().name == name {
             return Ok(());
         }
-        let Some(raw) = &self.raw else {
-            self.http.flow.name = name;
+        if let Some(flow) = self.editable_flow() {
+            flow.name = name;
             return Ok(());
-        };
+        }
+        let raw = self.raw().unwrap();
         let source =
             raw.root
                 .get("flow")
@@ -307,20 +361,27 @@ impl Snapshot {
         Ok(())
     }
     pub fn set_inputs(&mut self, inputs: &[FlowInputSpec]) -> Result<(), String> {
-        if self.http.flow.inputs == inputs {
+        if self.flow().inputs == inputs {
             return Ok(());
         }
-        let Some(raw) = &self.raw else {
-            self.http.flow.inputs = inputs.to_vec();
-            return Ok(());
-        };
-        let source = inputs::patch(&raw.source, &self.http.flow.inputs, inputs)?;
-        *self = Self::parse(&source)?;
+        match self {
+            Self::Legacy(doc) => doc.flow.inputs = inputs.to_vec(),
+            Self::HttpV2(flow) => {
+                flow.inputs = inputs.to_vec();
+                for input in &mut flow.inputs {
+                    input.sensitive = v2_sensitive(input);
+                }
+            }
+            Self::Source { http, raw } => {
+                let source = inputs::patch(&raw.source, &http.inputs, inputs)?;
+                *self = Self::parse(&source)?;
+            }
+        }
         Ok(())
     }
     pub fn edit_raw(&mut self, id: &str, edit: &StepEdit) -> Result<(), String> {
-        let raw = self.raw.as_ref().ok_or("Not a source document.")?;
-        if !self.http.flow.steps.iter().any(|step| step.id == id) {
+        let raw = self.raw().ok_or("Not a source document.")?;
+        if !self.flow().steps.iter().any(|step| step.id == id) {
             return Err("Edit this readonly step in the source YAML file.".into());
         }
         let ix = raw
@@ -341,6 +402,17 @@ impl Snapshot {
         *self = Self::parse(&source)?;
         Ok(())
     }
+}
+
+/// Match the kernel even while other unfinished fields prevent compilation.
+pub(super) fn v2_sensitive(spec: &FlowInputSpec) -> bool {
+    spec.sensitive
+        || postman_flow::kernel::sensitive_name(&spec.name)
+        || spec.default.as_ref().is_some_and(v2_value_sensitive)
+}
+
+pub(super) fn v2_value_sensitive(value: &Value) -> bool {
+    multi::input_value(value.clone()).is_ok_and(|value| value.is_sensitive())
 }
 
 fn excerpt(source: &str, node: &syntax::Node) -> String {

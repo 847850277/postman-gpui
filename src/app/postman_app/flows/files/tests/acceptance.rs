@@ -119,17 +119,14 @@ fn design_examples_open_check_save_run_inspect_and_reopen_without_session_values
         click(win, "flow-yaml-tab");
         settle(win);
         click(win, "flow-yaml-copy");
-        assert_eq!(
-            postman_flow::parse_flow_yaml(&clipboard(win)).unwrap(),
-            original
-        );
+        assert_eq!(Snapshot::parse(&clipboard(win)).unwrap(), original);
         replace(win, "flow-title", &format!("{name} accepted"));
         save_as(win);
         choose_save(win, &saved);
         click(win, "flow-export");
         choose_save(win, &exported);
         let mut expected = original.clone();
-        expected.flow.name = format!("{name} accepted");
+        expected.rename(format!("{name} accepted")).unwrap();
         assert_eq!(document(&saved), expected);
         assert_eq!(document(&exported), expected);
         assert_eq!(document(&input), original);
@@ -209,7 +206,7 @@ fn design_examples_open_check_save_run_inspect_and_reopen_without_session_values
         recent(win, &saved);
         assert!(!dirty(&restored, win));
         restored.read_with(win, |v, _| {
-            assert_eq!(v.library.active().unwrap().document(), &expected);
+            assert_eq!(v.library.active().unwrap().snapshot(), &expected);
             assert!(v.execution.runs.is_empty());
         });
         click(win, "flow-inputs");
@@ -250,8 +247,8 @@ fn readonly_catalog_and_nested_loop_fields_survive_native_edit_export_and_reopen
         let exported = dir.path().join(format!("{index}.export"));
         choose_open(cx, &source);
         let mut expected = document(&source);
-        expected.flow.name = format!("Acceptance {index}");
-        replace(cx, "flow-title", &expected.flow.name);
+        expected.rename(format!("Acceptance {index}")).unwrap();
+        replace(cx, "flow-title", &expected.flow().name);
         save_as(cx);
         choose_save(cx, &saved);
         click(cx, "flow-export");
@@ -264,7 +261,7 @@ fn readonly_catalog_and_nested_loop_fields_survive_native_edit_export_and_reopen
         choose_open(cx, &exported);
         assert!(!dirty(&flows, cx));
         flows.read_with(cx, |v, _| {
-            assert_eq!(v.library.active().unwrap().document(), &expected)
+            assert_eq!(v.library.active().unwrap().snapshot(), &expected)
         });
         click(cx, "flow-check");
         settle(cx);
@@ -319,7 +316,7 @@ fn rejected_rust_source_preserves_pending_edits_and_recents_then_yaml_recovers(
     choose_open(cx, &yaml);
     assert!(cx.debug_bounds("flow-file-error").is_none());
     flows.read_with(cx, |v, cx| {
-        assert_eq!(v.library.active().unwrap().document(), &document(&yaml));
+        assert_eq!(v.library.active().unwrap().snapshot(), &document(&yaml));
         assert_eq!(v.draft_issues(id, cx).len(), pending.len());
         assert!(v.is_dirty(id, cx));
     });
@@ -424,4 +421,68 @@ fn compact_flow_actions_share_one_row_and_environment_settings_remain_accessible
     assert!(cx.did_prompt_for_paths());
     cx.simulate_path_prompt_response(|_| None);
     settle(cx);
+}
+
+#[gpui_kit::test]
+fn native_v2_saves_unfinished_steps_and_runs_a_reopened_condition(cx: &mut TestAppContext) {
+    use crate::app::postman_app::flows::model::StepEdit;
+    use postman_flow::{ConditionExpr, JsonTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(suggested_name("Saved draft"));
+    assert_eq!(path.file_name().unwrap(), "Saved-draft.flow.yml");
+    let (app, win) = setup(cx);
+    let flows = app.read_with(win, |a, _| a.flows.clone());
+    click(win, "nav-flows");
+    create(win, "Saved draft");
+    add(win);
+    save_key(win);
+    choose_save(win, &path);
+    let unfinished = document(&path);
+    assert_eq!(unfinished.version(), 2);
+    assert!(unfinished.compile(&Default::default()).is_err());
+    assert!(!dirty(&flows, win));
+    press(win, "secondary-w");
+    settle(win);
+    choose_open(win, &path);
+    replace(win, "flow-step-name", "Conditional request");
+    replace(win, "flow-step-url", "https://example.test");
+    flows.update(win, |v, _| {
+        let id = v.library.active().unwrap().id();
+        v.library.edit_step(
+            id,
+            "request-1",
+            &StepEdit::Condition(Some(ConditionExpr::eq(
+                JsonTemplate::literal(0),
+                JsonTemplate::literal(1),
+            ))),
+        );
+    });
+    add(win);
+    click(win, "flow-move-step-up");
+    click(win, "flow-remove-step");
+    click(win, "flow-remove-confirm");
+    settle(win);
+    save_key(win);
+    settle(win);
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(document(&path).flow().steps[0].name, "Conditional request");
+    press(win, "secondary-w");
+    settle(win);
+    choose_open(win, &path);
+    click(win, "flow-run");
+    settle(win);
+    flows.read_with(win, |v, _| {
+        let draft = v.library.active().unwrap();
+        let run = &v.execution.runs[&draft.id()];
+        assert_eq!(run.status, Status::Succeeded);
+        assert_eq!(run.steps[0].status, Status::Skipped);
+        assert_eq!(run.results.nodes[0].name, "Conditional request");
+        assert_eq!(draft.snapshot().yaml().unwrap(), saved);
+    });
+    assert!(!dirty(&flows, win));
+    click(win, "flow-yaml-tab");
+    settle(win);
+    click(win, "flow-yaml-copy");
+    assert_eq!(clipboard(win), saved);
 }

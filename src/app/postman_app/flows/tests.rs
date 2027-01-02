@@ -58,10 +58,8 @@ pub(super) fn add(cx: &mut VisualTestContext) {
     click(cx, "flow-add-http");
     settle(cx);
 }
-fn current(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> postman_flow::FlowDocument {
-    flows.read_with(cx, |view, _| {
-        view.library.active().unwrap().document().clone()
-    })
+fn current(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> postman_flow::FlowDefinition {
+    flows.read_with(cx, |view, _| view.library.active().unwrap().flow().clone())
 }
 
 #[gpui_kit::test]
@@ -82,14 +80,14 @@ fn title_undo_survives_step_changes_but_not_equal_named_flow_changes(cx: &mut Te
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("Shared name".into()));
     press(cx, "secondary-v");
     press(cx, "secondary-z");
-    assert_eq!(current(&flows, cx).flow.name, "Original flow");
+    assert_eq!(current(&flows, cx).name, "Original flow");
     press(cx, redo);
-    assert_eq!(current(&flows, cx).flow.name, "Shared name");
+    assert_eq!(current(&flows, cx).name, "Shared name");
 
     click(cx, "flow-node-1-request-1");
     click(cx, "flow-title");
     press(cx, "secondary-z");
-    assert_eq!(current(&flows, cx).flow.name, "Original flow");
+    assert_eq!(current(&flows, cx).name, "Original flow");
     press(cx, redo);
     create(cx, "Shared name");
     for row in ["flow-row-1", "flow-row-2"] {
@@ -97,7 +95,7 @@ fn title_undo_survives_step_changes_but_not_equal_named_flow_changes(cx: &mut Te
         click(cx, "flow-title");
         press(cx, "secondary-z");
         assert_eq!(
-            current(&flows, cx).flow.name,
+            current(&flows, cx).name,
             "Shared name",
             "undo cannot cross Flow identity"
         );
@@ -116,16 +114,16 @@ fn kit_fields_sync_before_blur_and_documents_survive_navigation(cx: &mut TestApp
     add(cx);
     replace(cx, "flow-step-name", "请求一");
     replace(cx, "flow-step-url", "https://");
-    assert_eq!(current(&flows, cx).flow.steps[0].name, "请求一");
+    assert_eq!(current(&flows, cx).steps[0].name, "请求一");
     assert_eq!(
-        model::request_summary(&current(&flows, cx).flow.steps[0]).1,
+        model::request_summary(&current(&flows, cx).steps[0]).1,
         "https://"
     );
     click(cx, "flow-step-method");
     press(cx, "down");
     press(cx, "enter");
     assert_eq!(
-        model::request_summary(&current(&flows, cx).flow.steps[0]).0,
+        model::request_summary(&current(&flows, cx).steps[0]).0,
         Some(crate::models::HttpMethod::POST)
     );
     add(cx);
@@ -205,7 +203,7 @@ fn create_cancel_validation_focus_and_filter_keep_the_active_document(cx: &mut T
     cx.simulate_input("Flow A");
     press(cx, "enter");
     settle(cx);
-    assert_eq!(current(&flows, cx).flow.name, "Flow A");
+    assert_eq!(current(&flows, cx).name, "Flow A");
     create(cx, "Flow B");
     replace(cx, "flow-filter", "missing");
     flows.read_with(cx, |v, cx| {
@@ -240,7 +238,7 @@ fn ime_commit_and_undo_do_not_cross_selected_steps(cx: &mut TestAppContext) {
         handler.replace_and_mark_text_in_range(None, "你好", Some(2..2), w, cx);
         handler.replace_text_in_range(None, "你好", w, cx);
     });
-    assert_eq!(current(&flows, cx).flow.steps[0].name, "A🦀你好");
+    assert_eq!(current(&flows, cx).steps[0].name, "A🦀你好");
     add(cx);
     click(cx, "flow-step-name");
     press(cx, "secondary-z");
@@ -284,10 +282,10 @@ fn api_sources_are_readonly_and_inline_expressions_are_editable(cx: &mut TestApp
     assert!(cx.debug_bounds("flow-url-source").is_some());
     replace(cx, "flow-step-name", "Preserved echo");
     let doc = current(&flows, cx);
-    assert!(model::request_summary(&doc.flow.steps[1])
+    assert!(model::request_summary(&doc.steps[1])
         .1
         .contains("expression"));
-    assert_eq!(doc.flow.steps[1].checks.len(), 4);
+    assert_eq!(doc.steps[1].checks.len(), 4);
 }
 
 #[gpui_kit::test]

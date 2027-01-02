@@ -28,7 +28,7 @@ impl FlowsView {
                     .debug_selector(|| "flow-open".into())
                     .small()
                     .label("Open…")
-                    .tooltip("Open a Flow YAML document (.http.yml, .yml or .yaml)")
+                    .tooltip("Open a Flow YAML document (.flow.yml, .http.yml, .yml or .yaml)")
                     .accessibility_label("Open Flow YAML document")
                     .disabled(busy)
                     .on_click(cx.listener(|this, _, w, cx| this.open_flow(w, cx))),

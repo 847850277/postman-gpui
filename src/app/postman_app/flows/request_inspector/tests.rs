@@ -474,6 +474,38 @@ fn loops_remain_readonly_and_selection_keeps_their_nested_documents(cx: &mut Tes
     assert!(cx.debug_bounds("flow-body-source").is_none());
     assert!(cx.debug_bounds("flow-step-url").is_none());
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &document)
+        assert_eq!(v.library.active().unwrap().snapshot(), &document.into())
     });
+}
+
+#[gpui_kit::test]
+fn v2_body_edits_retain_explicit_conversions_or_stay_pending(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |app, _| app.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Conversions");
+    add(cx);
+    let original = r#"{"kind":"json","value":{"literal":{"concat":[{"input":"payload"}]}}}"#;
+    edit_source(cx, "flow-body-source", original);
+    // Literal JSON is data even if its keys resemble an expression.
+    assert_eq!(
+        request(&flows, cx).body,
+        parse_body_expression(original).unwrap()
+    );
+    let singleton = r#"{"kind":"raw","value":{"concat":[{"input":"payload"}]}}"#;
+    edit_source(cx, "flow-body-source", singleton);
+    assert_eq!(
+        request(&flows, cx).body,
+        parse_body_expression(original).unwrap()
+    );
+    inspector(&flows, cx).read_with(cx, |v, cx| {
+        assert!(v.body_error.is_some());
+        assert_eq!(v.body.read(cx).value(), singleton);
+    });
+    edit_source(
+        cx,
+        "flow-body-source",
+        r#"{"kind":"raw","value":{"input":"payload"}}"#,
+    );
+    assert!(inspector(&flows, cx).read_with(cx, |v, _| v.body_error.is_none()));
 }

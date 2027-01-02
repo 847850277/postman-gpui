@@ -45,7 +45,7 @@ fn native_round_trips_preserve_catalog_loops_and_json_values() {
         let bytes = encode(&document).unwrap();
         write(&path, &bytes, None).unwrap();
         let loaded = open(&path).unwrap();
-        assert_eq!(loaded.document.http, document);
+        assert_eq!(loaded.document, Snapshot::Legacy(document.clone()));
         assert_eq!(loaded.bytes, bytes);
         assert!(compile_flow(
             &document.flow,
@@ -152,7 +152,7 @@ fn moving_yaml_preserves_file_expressions_without_reading_body_files() {
         target.join("moved.http.yml"),
     ] {
         write(&path, &bytes, None).unwrap();
-        assert_eq!(open(&path).unwrap().document.http, doc);
+        assert_eq!(open(&path).unwrap().document, Snapshot::Legacy(doc.clone()));
     }
     assert!(!dir.path().join("body-that-does-not-exist.bin").exists());
 }
@@ -200,7 +200,87 @@ fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
     ] {
         let path = dir.path().join(name);
         fs::write(&path, text).unwrap();
-        assert_eq!(open(&path).unwrap().document.http, expected);
+        assert_eq!(
+            open(&path).unwrap().document,
+            Snapshot::Legacy(expected.clone())
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[test]
+fn suffixes_do_not_select_the_schema_or_convert_legacy_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = Snapshot::parse(include_str!(
+        "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
+    ))
+    .unwrap();
+    let native = Snapshot::HttpV2(postman_flow::FlowDefinition::new("Empty"));
+    for (version, document) in [(1, legacy), (2, native)] {
+        let bytes = encode(&document).unwrap();
+        for suffix in [
+            ".flow.yml",
+            ".flow.yaml",
+            ".http.yml",
+            ".http.yaml",
+            ".yml",
+            ".yaml",
+            "",
+        ] {
+            let path = dir.path().join(format!("draft-{version}{suffix}"));
+            write(&path, &bytes, None).unwrap();
+            let loaded = open(&path).unwrap();
+            assert_eq!(loaded.document.version(), version);
+            assert_eq!(loaded.document, document);
+            assert_eq!(loaded.bytes, bytes);
+            assert_eq!(encode(&loaded.document).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn oversized_native_drafts_cannot_overwrite_a_reopenable_file() {
+    let doc = Snapshot::HttpV2(postman_flow::FlowDefinition::new(
+        "x".repeat(MAX_DOCUMENT as usize),
+    ));
+    assert!(encode(&doc).is_err());
+}
+
+#[test]
+fn bom_prefixed_legacy_and_v2_files_preserve_unicode_source_ranges() {
+    use crate::{app::postman_app::flows::model::StepEdit, models::HttpMethod};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unicode.flow.yml");
+    let legacy =
+        "{id: fetch, request: {kind: http, method: GET, url: {literal: 'https://example.test'}}}";
+    let native = "{id: fetch, kind: http, method: GET, url: 'https://example.test'}";
+    for (version, step) in [(1, legacy), (2, native)] {
+        let other = step.replace("fetch", "other");
+        for steps in [
+            format!("[{step}]"),
+            format!("\n    # 🦀\n    - {step}\n    # 🦀\n    - {other}"),
+        ] {
+            let text =
+                format!("schema_version: {version}\nflow:\n  name: 流程\n  steps: {steps}\n");
+            let yaml = format!("\u{feff}{text}");
+            fs::write(&path, &yaml).unwrap();
+            let loaded = open(&path).unwrap();
+            assert_eq!(loaded.bytes, yaml.as_bytes());
+            let mut doc = loaded.document;
+            assert_eq!(doc.flow().name, "流程");
+            assert_eq!(doc.flow().steps[0].id, "fetch");
+            if version == 1 {
+                assert_eq!(doc, Snapshot::Legacy(parse_flow_yaml(&text).unwrap()));
+            } else {
+                doc.edit_raw("fetch", &StepEdit::Method(HttpMethod::POST))
+                    .unwrap();
+                assert_eq!(
+                    doc.yaml().unwrap(),
+                    yaml.replacen("method: GET", "method: \"POST\"", 1)
+                );
+                doc.compile(&Default::default()).unwrap();
+            }
+        }
     }
 }

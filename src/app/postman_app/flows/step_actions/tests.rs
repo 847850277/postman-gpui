@@ -29,7 +29,7 @@ fn kit_step_actions_keep_editors_and_confirm_removal(cx: &mut TestAppContext) {
     settle(cx);
     flows.read_with(cx, |v, _| {
         let draft = v.library.active().unwrap();
-        assert_eq!(draft.document().flow.steps[0].id, "request-2");
+        assert_eq!(draft.flow().steps[0].id, "request-2");
         assert_eq!(draft.selected().unwrap().id, "request-2");
         assert_eq!(v.inspector().unwrap(), &second);
         assert_eq!(v.inspectors[&(draft.id(), "request-1".into())], first);
@@ -121,11 +121,11 @@ fn stale_confirmation_and_canvas_navigation_do_not_mutate_another_flow(cx: &mut 
     add(cx);
     add(cx);
     click(cx, "flow-node-1-request-1");
-    let before = flows.read_with(cx, |v, _| v.library.active().unwrap().document().clone());
+    let before = flows.read_with(cx, |v, _| v.library.active().unwrap().snapshot().clone());
     press(cx, "end");
     press(cx, "up");
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &before)
+        assert_eq!(v.library.active().unwrap().snapshot(), &before)
     });
     create(cx, "Second");
     add(cx);
@@ -137,7 +137,7 @@ fn stale_confirmation_and_canvas_navigation_do_not_mutate_another_flow(cx: &mut 
     click(cx, "flow-remove-confirm");
     settle(cx);
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document().flow.steps.len(), 1);
-        assert_eq!(v.library.drafts()[0].document(), &before);
+        assert_eq!(v.library.active().unwrap().flow().steps.len(), 1);
+        assert_eq!(v.library.drafts()[0].snapshot(), &before);
     });
 }

@@ -102,10 +102,12 @@ impl RequestInspector {
                     self.tab_scroll[0]
                         .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
                 } else {
+                    // v1 nests request fields, v2 puts them directly on the step.
+                    let field = field.strip_prefix("request.").unwrap_or(&field);
                     let (index, focus) = if field.starts_with("when") {
                         self.condition_open = true;
                         (3, self.condition.focus_handle(cx))
-                    } else if field.starts_with("request.headers") {
+                    } else if field.starts_with("headers") {
                         self.headers_open = true;
                         (
                             1,
@@ -115,9 +117,9 @@ impl RequestInspector {
                                 self.headers.focus_handle(cx)
                             },
                         )
-                    } else if field.starts_with("request.body") {
+                    } else if field.starts_with("body") {
                         (2, self.body.focus_handle(cx))
-                    } else if field.starts_with("request.url") {
+                    } else if field.starts_with("url") {
                         (
                             0,
                             if self.expression_url {

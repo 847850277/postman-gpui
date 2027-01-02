@@ -280,3 +280,134 @@ flow:
         assert!(!run.results.outputs_json().unwrap().contains("SYNTH"));
     }
 }
+
+#[tokio::test]
+async fn native_http_edits_round_trip_and_execute_without_persisting_session_data() {
+    use crate::app::postman_app::flows::model::{FlowLibrary, StepEdit};
+    use postman_flow::{
+        kernel::FlowValue, BodyTemplate, ConditionExpr, FlowInputSpec, FlowInputs, JsonTemplate,
+        ResponseCheck, ResponseExport, TemplatePart, TextTemplate,
+    };
+    use postman_http::request::{HttpMethod, RequestBody};
+
+    struct Echo;
+    impl HttpTransport for Echo {
+        async fn execute(
+            &self,
+            request: Request,
+            _: RequestOptions,
+        ) -> Result<HttpResponse, HttpError> {
+            assert_eq!(request.method, HttpMethod::POST);
+            assert_eq!(request.url, "https://example.test/create");
+            assert_eq!(
+                request.headers,
+                [
+                    ("X-Value".into(), "runtime-only".into()),
+                    ("X-Value".into(), "second".into()),
+                ]
+            );
+            assert_eq!(request.body, RequestBody::Json(r#"{"count":42}"#.into()));
+            Ok(HttpResponse::new(
+                201,
+                vec![],
+                r#"{"id":"result-only","echo":"runtime-only"}"#.into(),
+            ))
+        }
+    }
+
+    let mut library = FlowLibrary::default();
+    let id = library.create("Create item").unwrap();
+    let typed = json!({"typed": FlowValue::from_json(json!(42)).to_typed_json()});
+    let secret =
+        json!({"typed": FlowValue::from_json(json!("saved-default")).sensitive().to_typed_json()});
+    library.edit_inputs(
+        id,
+        &[
+            FlowInputSpec::with_default("count", typed),
+            FlowInputSpec::with_default("value", secret),
+        ],
+        false,
+    );
+    library.append_step();
+    for edit in [
+        StepEdit::Name("Create".into()),
+        StepEdit::Method(HttpMethod::POST),
+        StepEdit::Url(TextTemplate::literal("https://example.test/create")),
+        StepEdit::Headers(vec![
+            (
+                TextTemplate::literal("X-Value"),
+                TextTemplate::parts([TemplatePart::input("value")]),
+            ),
+            (
+                TextTemplate::literal("X-Value"),
+                TextTemplate::literal("second"),
+            ),
+        ]),
+        StepEdit::Body(BodyTemplate::JsonValue(JsonTemplate::object([(
+            "count",
+            JsonTemplate::input("count"),
+        )]))),
+        StepEdit::Condition(Some(ConditionExpr::eq(
+            JsonTemplate::input("count"),
+            JsonTemplate::literal(42),
+        ))),
+        StepEdit::Checks(vec![ResponseCheck::StatusEquals(201)]),
+        StepEdit::Exports(vec![ResponseExport::json("item", "$.id")]),
+    ] {
+        library.edit_step(id, "request-1", &edit);
+    }
+    let saved = library.active().unwrap().snapshot();
+    let yaml = saved.yaml().unwrap();
+    let reopened = Snapshot::parse(&yaml).unwrap();
+    assert_eq!(&reopened, saved);
+    let summary = reopened.summary().unwrap();
+    assert_eq!(summary.schema_version, 2);
+    assert!(summary.inputs[1].sensitive);
+    let mut run = Run::from_summary(1, 0, &summary);
+    let plan = reopened.compile(&Default::default()).unwrap();
+    assert_eq!(plan.schema_version(), 2);
+    let values = FlowInputs::new()
+        .with("count", reopened.flow().inputs[0].default.clone().unwrap())
+        .with("value", "runtime-only");
+    let inputs = bind_inputs(&reopened, &values).unwrap();
+    assert_eq!(inputs["count"].to_json(), json!(42));
+    assert!(inputs["value"].is_sensitive());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        Echo,
+        MultiSession {
+            inputs,
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    let logs = finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    assert_eq!(run.status, Status::Succeeded, "{logs:?}");
+    let node = &run.results.nodes[0];
+    assert_eq!(node.name, "Create");
+    assert_eq!(node.check_count, 1);
+    assert!(node.checks[0].success);
+    assert_eq!(node.values[0].name, "item");
+    // The sensitive request also taints the exported value.
+    assert_eq!(node.values[0].value.value(), Some(&json!("[REDACTED]")));
+    assert!(node.http[1]
+        .as_ref()
+        .unwrap()
+        .value
+        .original_json()
+        .unwrap()
+        .contains("result-only"));
+    for part in &node.http {
+        let value = &part.as_ref().unwrap().value;
+        assert!(value.original_json().unwrap().contains("runtime-only"));
+        assert!(!value.json().unwrap().contains("runtime-only"));
+    }
+    assert!(!logs.join("\n").contains("runtime-only"));
+    assert_eq!(reopened.yaml().unwrap(), yaml);
+    assert!(!yaml.contains("runtime-only") && !yaml.contains("result-only"));
+}

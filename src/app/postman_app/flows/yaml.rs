@@ -1,5 +1,5 @@
 //! Retained per-Flow readonly source view. No runtime values enter this projection.
-use super::document::Snapshot;
+use super::{document::StepRow, model::FlowDraft};
 use crate::ui::theme::{metrics as m, ACCENT, CODE_STRING, FONT_MONO, LINE, MUTED, PANEL, WARNING};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -14,7 +14,7 @@ use gpui_kit::{App, FocusHandle, Focusable};
 
 pub(super) struct YamlPreview {
     pub(super) editor: Entity<EditorState>,
-    revision: Option<u64>,
+    last_refresh: Option<(u64, bool)>,
     keys: Vec<std::ops::Range<usize>>,
     decorations: TextDecorationCollection,
     _theme: Subscription,
@@ -45,7 +45,7 @@ impl YamlPreview {
             decorations,
             _theme: theme,
             editor,
-            revision: None,
+            last_refresh: None,
             source: None,
             status: String::new(),
             current: false,
@@ -53,49 +53,56 @@ impl YamlPreview {
     }
     pub(super) fn refresh(
         &mut self,
-        document: &Snapshot,
-        revision: u64,
+        draft: &FlowDraft,
         pending: bool,
+        step: Option<&StepRow>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.refresh_text(document.yaml(), revision, pending, window, cx);
-    }
-    pub(super) fn refresh_text(
-        &mut self,
-        source: Result<String, String>,
-        revision: u64,
-        pending: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.revision == Some(revision) {
+        let revision = draft.revision();
+        if self.last_refresh == Some((revision, pending)) {
             return;
         }
-        self.revision = Some(revision);
+        self.last_refresh = Some((revision, pending));
         self.current = false;
-        if pending {
-            self.status = if self.source.is_some() {
-                "Last applied document · Stale — fix unapplied edits and check their locations in Logs. Copy is disabled."
-            } else { "YAML unavailable — fix unapplied document edits. Use Check to locate them." }.into();
-        } else {
-            match source {
-                Ok(source) => {
-                    // Preserve selection, undo state and scroll when serialization is unchanged.
-                    if self.source.as_ref() != Some(&source) {
-                        self.editor.update(cx, |editor, cx| {
-                            editor.set_value(source.clone(), window, cx)
-                        });
-                        self.keys = yaml_keys(&source);
-                        self.source = Some(source);
-                        self.refresh_syntax(cx);
-                    }
-                    self.current = true;
-                    self.status = "Readonly YAML · Current document".into();
+        let document = draft.snapshot();
+        match document.preview_yaml(step.map(|row| row.id.as_str())) {
+            Ok(source) => {
+                // Keep the last applied preview during incomplete edits, unless
+                // a declaration now requires masking previously visible text.
+                let redacted = document.has_sensitive_defaults();
+                if (!pending || step.is_some() || redacted) && self.source.as_ref() != Some(&source)
+                {
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_value(source.clone(), window, cx)
+                    });
+                    self.keys = yaml_keys(&source);
+                    self.source = Some(source);
+                    self.refresh_syntax(cx);
                 }
-                Err(error) => {
-                    self.status = format!("YAML unavailable · {error}. Copy is disabled.");
+                self.current = !pending;
+                self.status = if pending {
+                    if self.source.is_some() {
+                        "Last applied document · Stale — fix unapplied edits and check their locations in Logs. Copy is disabled."
+                    } else {
+                        "YAML unavailable — fix unapplied document edits. Use Check to locate them."
+                    }.into()
+                } else if let Some(row) = step {
+                    row.description.clone()
+                } else if redacted {
+                    "Readonly YAML · Sensitive defaults redacted in preview and copy".into()
+                } else {
+                    "Readonly YAML · Current document".into()
+                };
+            }
+            Err(error) => {
+                if self.source.take().is_some() {
+                    self.editor
+                        .update(cx, |editor, cx| editor.set_value("", window, cx));
+                    self.keys.clear();
+                    self.refresh_syntax(cx);
                 }
+                self.status = format!("YAML unavailable · {error}. Copy is disabled.");
             }
         }
         cx.notify();

@@ -2,8 +2,8 @@
 use super::document::{Snapshot, StepRow};
 use crate::models::HttpMethod;
 use postman_flow::{
-    FlowDefinition, FlowDocument, HttpRequestSource, HttpRequestTemplate, HttpStepDefinition,
-    TemplatePart, TextTemplate,
+    FlowDefinition, HttpRequestSource, HttpRequestTemplate, HttpStepDefinition, TemplatePart,
+    TextTemplate,
 };
 use std::{
     collections::{BTreeMap, HashSet},
@@ -43,8 +43,8 @@ impl FlowDraft {
     pub(super) fn id(&self) -> FlowId {
         self.id
     }
-    pub(super) fn document(&self) -> &FlowDocument {
-        &self.snapshot.http
+    pub(super) fn flow(&self) -> &FlowDefinition {
+        self.snapshot.flow()
     }
     pub(super) fn snapshot(&self) -> &Snapshot {
         &self.snapshot
@@ -76,16 +76,14 @@ impl FlowDraft {
         self.revision
     }
     pub(super) fn title(&self) -> &str {
-        if self.snapshot.http.flow.name.trim().is_empty() {
+        if self.flow().name.trim().is_empty() {
             "Untitled flow"
         } else {
-            &self.snapshot.http.flow.name
+            &self.flow().name
         }
     }
     pub(super) fn selected(&self) -> Option<&HttpStepDefinition> {
-        self.snapshot
-            .http
-            .flow
+        self.flow()
             .steps
             .iter()
             .find(|s| Some(s.id.as_str()) == self.selected.as_deref())
@@ -144,18 +142,18 @@ impl FlowLibrary {
     }
     pub(super) fn create(&mut self, name: &str) -> Result<FlowId, &'static str> {
         validate_name(name)?;
-        Ok(self.insert(FlowDocument::new(FlowDefinition::new(name.trim()))))
+        Ok(self.insert(Snapshot::HttpV2(FlowDefinition::new(name.trim()))))
     }
     pub(super) fn insert(&mut self, document: impl Into<Snapshot>) -> FlowId {
         let snapshot = document.into();
-        let document = &snapshot.http;
+        let rows = snapshot.rows();
         self.next_id += 1;
         let id = FlowId(self.next_id);
-        let selected = snapshot.rows().first().map(|s| s.id.clone());
-        let used_step_ids = step_ids(&document.flow.steps);
+        let selected = rows.first().map(|s| s.id.clone());
+        let used_step_ids = step_ids(&snapshot.flow().steps);
         self.drafts.push(FlowDraft {
             id,
-            rows: snapshot.rows(),
+            rows,
             snapshot,
             selected,
             revision: 0,
@@ -183,9 +181,7 @@ impl FlowLibrary {
     }
     pub(super) fn rename(&mut self, name: String) {
         if let Some(draft) = self.active_mut() {
-            if draft.snapshot.http.flow.name != name
-                || draft.source_errors.contains_key("flow.name")
-            {
+            if draft.flow().name != name || draft.source_errors.contains_key("flow.name") {
                 let result = draft.snapshot.rename(name);
                 draft.record_source_result("flow.name".into(), result);
                 draft.changed();
@@ -250,13 +246,18 @@ impl FlowLibrary {
             .iter_mut()
             .find(|d| d.id == id)
             .expect("validated destination");
-        let mut number = draft.snapshot.http.flow.steps.len() + 1;
+        let steps = &mut draft
+            .snapshot
+            .editable_flow()
+            .expect("validated destination")
+            .steps;
+        let mut number = steps.len() + 1;
         while draft.used_step_ids.contains(&format!("request-{number}")) {
             number += 1;
         }
         let step_id = format!("request-{number}");
         draft.used_step_ids.insert(step_id.clone());
-        draft.snapshot.http.flow.steps.push(HttpStepDefinition::new(
+        steps.push(HttpStepDefinition::new(
             &step_id,
             name.unwrap_or_else(|| format!("Request {number}")),
             request,
@@ -273,10 +274,7 @@ impl FlowLibrary {
         direction: StepDirection,
     ) -> Option<std::ops::Range<usize>> {
         let draft = self.drafts.iter_mut().find(|d| d.id == flow)?;
-        if draft.snapshot.is_raw() {
-            return None;
-        }
-        let steps = &mut draft.snapshot.http.flow.steps;
+        let steps = &mut draft.snapshot.editable_flow()?.steps;
         let index = steps.iter().position(|s| s.id == id)?;
         let next = match direction {
             StepDirection::Up => index.checked_sub(1)?,
@@ -290,10 +288,7 @@ impl FlowLibrary {
 
     pub(super) fn remove_step(&mut self, flow: FlowId, id: &str) -> Option<RemovedStep> {
         let draft = self.drafts.iter_mut().find(|d| d.id == flow)?;
-        if draft.snapshot.is_raw() {
-            return None;
-        }
-        let steps = &mut draft.snapshot.http.flow.steps;
+        let steps = &mut draft.snapshot.editable_flow()?.steps;
         let index = steps.iter().position(|s| s.id == id)?;
         let removed = steps.remove(index);
         let ids = step_ids(std::slice::from_ref(&removed));
@@ -303,13 +298,12 @@ impl FlowLibrary {
                 .map(|s| s.id.clone());
         }
         // Nested IDs are scoped by the DSL. A surviving node with the same ID still owns layout.
-        let surviving = step_ids(steps);
-        draft
-            .snapshot
-            .http
-            .editor
-            .nodes
-            .retain(|id, _| !ids.contains(id) || surviving.contains(id));
+        if let Snapshot::Legacy(doc) = &mut draft.snapshot {
+            let surviving = step_ids(&doc.flow.steps);
+            doc.editor
+                .nodes
+                .retain(|id, _| !ids.contains(id) || surviving.contains(id));
+        }
         draft.changed();
         Some(RemovedStep { index, ids })
     }
@@ -318,8 +312,8 @@ impl FlowLibrary {
         let Some(draft) = self.drafts.iter_mut().find(|d| d.id == flow) else {
             return;
         };
-        if draft.snapshot.is_raw() {
-            if draft.snapshot.http.flow.steps.iter().any(|s| s.id == id) {
+        let Some(flow) = draft.snapshot.editable_flow() else {
+            if draft.flow().steps.iter().any(|s| s.id == id) {
                 if !matches!(edit, StepEdit::Invalid) {
                     let field = match edit {
                         StepEdit::Name(_) => "name",
@@ -338,15 +332,8 @@ impl FlowLibrary {
                 draft.changed();
             }
             return;
-        }
-        let Some(step) = draft
-            .snapshot
-            .http
-            .flow
-            .steps
-            .iter_mut()
-            .find(|s| s.id == id)
-        else {
+        };
+        let Some(step) = flow.steps.iter_mut().find(|s| s.id == id) else {
             return;
         };
         let changed = match edit {

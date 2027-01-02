@@ -1,8 +1,6 @@
 use super::*;
-use postman_flow::{
-    compile_flow, parse_flow_yaml, write_flow_yaml, CompileEnvironment, FlowDocument,
-    ResponseCheck, ResponseExport,
-};
+use crate::app::postman_app::flows::document::Snapshot;
+use postman_flow::{parse_flow_yaml, write_flow_yaml, FlowDocument, ResponseCheck, ResponseExport};
 
 fn install(flows: &Entity<FlowsView>, document: FlowDocument, cx: &mut VisualTestContext) {
     cx.update(|w, cx| {
@@ -15,8 +13,8 @@ fn install(flows: &Entity<FlowsView>, document: FlowDocument, cx: &mut VisualTes
     });
     settle(cx);
 }
-fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> FlowDocument {
-    flows.read_with(cx, |v, _| v.library.active().unwrap().document().clone())
+fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Snapshot {
+    flows.read_with(cx, |v, _| v.library.active().unwrap().snapshot().clone())
 }
 fn fixture() -> FlowDocument {
     let mut doc = parse_flow_yaml(include_str!(
@@ -109,14 +107,14 @@ fn checks_keep_mixed_order_and_blank_invalid_and_independent_rows(cx: &mut TestA
     for invalid in ["99", "600", "200.5", "2e2", "-100", "abc"] {
         row_replace(cx, "flow-check-status", 0, invalid);
         assert_eq!(
-            document(&flows, cx).flow.steps[0].checks,
+            document(&flows, cx).flow().steps[0].checks,
             original.flow.steps[0].checks
         );
     }
     assert!(revision(&flows, cx) > before);
     row_replace(cx, "flow-check-status", 0, "100");
     assert_eq!(
-        document(&flows, cx).flow.steps[0].checks[0],
+        document(&flows, cx).flow().steps[0].checks[0],
         ResponseCheck::StatusEquals(100)
     );
     row_replace(cx, "flow-check-status", 0, "599");
@@ -134,7 +132,7 @@ fn checks_keep_mixed_order_and_blank_invalid_and_independent_rows(cx: &mut TestA
     expected.flow.steps[0]
         .checks
         .retain(|c| !matches!(c, ResponseCheck::StatusEquals(_)));
-    assert_eq!(document(&flows, cx), expected);
+    assert_eq!(document(&flows, cx), Snapshot::Legacy(expected.clone()));
     assert_eq!(
         parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
         expected
@@ -160,10 +158,10 @@ fn exports_retain_invalid_rows_sensitivity_and_refresh_cached_hints(cx: &mut Tes
     click(cx, "flow-add-export");
     let a = first.read_with(cx, |v, _| v.exports[0].id);
     row_replace(cx, "flow-export-name", a, "id");
-    assert!(document(&flows, cx).flow.steps[0].exports.is_empty());
+    assert!(document(&flows, cx).flow().steps[0].exports.is_empty());
     row_replace(cx, "flow-export-path", a, "$.items[0].id");
     row_click(cx, "flow-export-sensitive", a);
-    assert!(document(&flows, cx).flow.steps[0].exports[0].sensitive);
+    assert!(document(&flows, cx).flow().steps[0].exports[0].sensitive);
     assert!(later.read_with(cx, |v, _| v
         .variables
         .contains(&"steps.request-1.id".into())));
@@ -173,10 +171,10 @@ fn exports_retain_invalid_rows_sensitivity_and_refresh_cached_hints(cx: &mut Tes
     row_replace(cx, "flow-export-name", b, "second");
     row_replace(cx, "flow-export-path", b, "$");
     row_replace(cx, "flow-export-name", a, "second");
-    assert_eq!(document(&flows, cx).flow.steps[0].exports[0].name, "id");
+    assert_eq!(document(&flows, cx).flow().steps[0].exports[0].name, "id");
     row_replace(cx, "flow-export-path", b, "$.changed");
     assert_eq!(
-        document(&flows, cx).flow.steps[0].exports[1].json_path,
+        document(&flows, cx).flow().steps[0].exports[1].json_path,
         "$.changed",
         "an invalid rename must not block a valid row"
     );
@@ -187,7 +185,10 @@ fn exports_retain_invalid_rows_sensitivity_and_refresh_cached_hints(cx: &mut Tes
         .contains(&"steps.request-1.renamed".into())
         && !v.variables.contains(&"steps.request-1.id".into())));
     row_replace(cx, "flow-export-path", b, "$.items[*]");
-    assert_eq!(document(&flows, cx).flow.steps[0].exports[1].json_path, "$");
+    assert_eq!(
+        document(&flows, cx).flow().steps[0].exports[1].json_path,
+        "$"
+    );
     row_replace(cx, "flow-export-name", b, "draft");
     row_click(cx, "flow-remove-export", a);
     assert_eq!(row_value(cx, "flow-export-name", b), "draft");
@@ -206,14 +207,14 @@ fn exports_retain_invalid_rows_sensitivity_and_refresh_cached_hints(cx: &mut Tes
     row_replace(cx, "flow-export-path", b, "$");
     let doc = document(&flows, cx);
     assert_eq!(
-        doc.flow.steps[0].exports,
+        doc.flow().steps[0].exports,
         vec![ResponseExport::json("draft", "$")]
     );
-    assert!(compile_flow(&doc.flow, &doc.apis, &CompileEnvironment::default()).is_ok());
     assert_eq!(
-        parse_flow_yaml(&write_flow_yaml(&doc).unwrap()).unwrap(),
-        doc
+        doc.compile(&Default::default()).unwrap().schema_version(),
+        2
     );
+    assert_eq!(Snapshot::parse(&doc.yaml().unwrap()).unwrap(), doc);
     assert_eq!(
         later.read_with(cx, |v, cx| v.body.read(cx).value()),
         "{later-draft"
@@ -246,16 +247,11 @@ fn condition_drafts_tabs_flows_keyboard_and_ime_are_isolated(cx: &mut TestAppCon
     let valid = r#"{"eq":[{"output":{"step":"query-status","name":"status"}},{"literal":2}]}"#;
     edit_source(cx, "flow-condition-source", valid);
     assert_eq!(
-        document(&flows, cx).flow.steps[0].when,
+        document(&flows, cx).flow().steps[0].when,
         parse_condition_expression(valid).unwrap()
     );
     assert!(
-        compile_flow(
-            &document(&flows, cx).flow,
-            &postman_flow::ApiCatalog::default(),
-            &CompileEnvironment::default()
-        )
-        .is_err(),
+        document(&flows, cx).compile(&Default::default()).is_err(),
         "local syntax checks do not claim reference resolution"
     );
     let before = revision(&flows, cx);
@@ -276,7 +272,7 @@ fn condition_drafts_tabs_flows_keyboard_and_ime_are_isolated(cx: &mut TestAppCon
         "{"
     );
     edit_source(cx, "flow-condition-source", "");
-    assert_eq!(document(&flows, cx).flow.steps[0].when, None);
+    assert_eq!(document(&flows, cx).flow().steps[0].when, None);
     let input = owner.read_with(cx, |v, cx| v.condition.read(cx).input_state());
     cx.update(|w, cx| {
         input.update(cx, |s, cx| {
@@ -311,7 +307,7 @@ fn condition_drafts_tabs_flows_keyboard_and_ime_are_isolated(cx: &mut TestAppCon
     app.read_with(cx, |a, cx| {
         assert_eq!(a.view_model.read(cx).in_flight_count(), 0)
     });
-    assert_eq!(document(&flows, cx).flow.steps[0].when, None);
+    assert_eq!(document(&flows, cx).flow().steps[0].when, None);
 }
 
 #[gpui_kit::test]
@@ -334,7 +330,7 @@ fn readonly_api_and_loops_keep_checks_exports_and_conditions(cx: &mut TestAppCon
     row_click(cx, "flow-export-sensitive", id);
     cx.update(|w, _| assert!(w.try_find("flow-add-export").is_none()));
     assert_eq!(revision(&flows, cx), before);
-    assert_eq!(document(&flows, cx), api);
+    assert_eq!(document(&flows, cx), Snapshot::Legacy(api.clone()));
     let loop_doc = parse_flow_yaml(include_str!(
         "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
     ))
@@ -344,7 +340,7 @@ fn readonly_api_and_loops_keep_checks_exports_and_conditions(cx: &mut TestAppCon
     click(cx, "flow-exports-tab");
     click(cx, "flow-request-tab");
     assert!(cx.debug_bounds("flow-condition-source").is_none());
-    assert_eq!(document(&flows, cx), loop_doc);
+    assert_eq!(document(&flows, cx), Snapshot::Legacy(loop_doc.clone()));
 }
 
 #[gpui_kit::test]

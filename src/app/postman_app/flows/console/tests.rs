@@ -144,7 +144,7 @@ fn flow_console_isolation_filter_copy_clear_and_documents(cx: &mut TestAppContex
     add(cx);
     let before = flows.read_with(cx, |v, _| {
         (
-            v.library.active().unwrap().document().clone(),
+            v.library.active().unwrap().snapshot().clone(),
             v.library.active().unwrap().revision(),
         )
     });
@@ -196,7 +196,7 @@ fn flow_console_isolation_filter_copy_clear_and_documents(cx: &mut TestAppContex
     });
     flows.read_with(cx, |v, _| {
         assert_eq!(v.library.active().unwrap().revision(), before.1);
-        assert_eq!(v.library.active().unwrap().document(), &before.0);
+        assert_eq!(v.library.active().unwrap().snapshot(), &before.0);
     });
     click(cx, "flow-row-2");
     settle(cx);

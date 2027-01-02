@@ -1,5 +1,6 @@
 use super::*;
-use postman_flow::{FlowDocument, ResponseExport};
+use crate::app::postman_app::flows::document::Snapshot;
+use postman_flow::ResponseExport;
 
 #[gpui_kit::test]
 fn reorder_refreshes_cached_hints_and_preserves_invalid_sources_tabs_and_ime(
@@ -23,7 +24,8 @@ fn reorder_refreshes_cached_hints_and_preserves_invalid_sources_tabs_and_ime(
     }
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
-            v.library.insert(FlowDocument::new(flow));
+            let yaml = Snapshot::HttpV2(flow).yaml().unwrap();
+            v.library.insert(Snapshot::parse(&yaml).unwrap());
             v.sync_fields(w, cx);
             v.sync_picker(w, cx);
         })
@@ -82,6 +84,14 @@ fn reorder_refreshes_cached_hints_and_preserves_invalid_sources_tabs_and_ime(
         assert_eq!(v.body.read(cx).value(), "{");
         assert!(v.variables.is_empty());
     });
+    click(cx, "flow-yaml-tab");
+    settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    click(cx, "flow-yaml-copy");
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        "unchanged"
+    );
     // Keep the removed entity alive deliberately: its owner subscription must be gone.
     let before = revision(&flows, cx);
     producer.update(cx, |_, cx| cx.emit(StepEdit::Invalid));

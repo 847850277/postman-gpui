@@ -60,7 +60,7 @@ impl FlowsView {
         }
         // Use document order for deterministic diagnostics; retained, hidden inspectors count too.
         if let Some(draft) = self.library.drafts().iter().find(|d| d.id() == flow) {
-            for step in &draft.document().flow.steps {
+            for step in &draft.flow().steps {
                 if let Some(editor) = self.inspectors.get(&(flow, step.id.clone())) {
                     issues.extend(editor.read(cx).draft_issues());
                 }
@@ -86,7 +86,7 @@ impl FlowsView {
     ) -> Result<multi::CompiledFlow, Vec<Issue>> {
         let draft = self.library.get(flow).expect("open Flow");
         let mut issues = self.draft_issues(flow, cx);
-        let document = draft.document();
+        let definition = draft.flow();
         let compiled = draft.snapshot().compile(&multi::CompileOptions {
             catalog: self
                 .execution
@@ -108,8 +108,7 @@ impl FlowsView {
                     })
                     .or_else(|| {
                         let id = error.location.step_id.as_deref()?;
-                        let mut owners = document
-                            .flow
+                        let mut owners = definition
                             .steps
                             .iter()
                             .filter(|step| contains_step(step, id));
@@ -163,9 +162,7 @@ impl FlowsView {
                 console.document_changed(draft.id(), draft.revision(), cx)
             });
         }
-        if self.yaml_open {
-            self.refresh_yaml(window, cx);
-        }
+        self.refresh_yaml(window, cx);
     }
     pub(super) fn show_yaml(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.conceal_inputs(cx);
@@ -180,14 +177,27 @@ impl FlowsView {
             return;
         };
         let flow = draft.id();
+        let readonly = draft
+            .selected_id()
+            .filter(|_| draft.snapshot().is_raw() && draft.selected().is_none());
+        if !self.yaml_open && readonly.is_none() {
+            return;
+        }
         let pending = !self.draft_issues(flow, cx).is_empty();
-        let preview = self
-            .previews
-            .entry(flow)
-            .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
-        preview.update(cx, |preview, cx| {
-            preview.refresh(draft.snapshot(), draft.revision(), pending, window, cx)
-        });
+        if self.yaml_open {
+            let preview = self
+                .previews
+                .entry(flow)
+                .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
+            preview.update(cx, |v, cx| v.refresh(draft, pending, None, window, cx));
+        }
+        if let Some(row) = readonly.and_then(|id| draft.rows().iter().find(|row| row.id == id)) {
+            let preview = self
+                .generic_previews
+                .entry((flow, row.id.clone()))
+                .or_insert_with(|| cx.new(|cx| super::yaml::YamlPreview::new(window, cx)));
+            preview.update(cx, |v, cx| v.refresh(draft, pending, Some(row), window, cx));
+        }
     }
     pub(super) fn locate_diagnostic(
         &mut self,

@@ -1,3 +1,4 @@
+use super::super::document::Snapshot;
 use super::super::tests::{add, click, create, press, replace, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
@@ -17,7 +18,7 @@ fn logs(cx: &mut VisualTestContext) -> String {
     click(cx, "console-copy");
     cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
 }
-fn install(flows: &Entity<FlowsView>, doc: FlowDocument, cx: &mut VisualTestContext) {
+fn install(flows: &Entity<FlowsView>, doc: impl Into<Snapshot>, cx: &mut VisualTestContext) {
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             v.library.insert(doc);
@@ -216,7 +217,16 @@ fn yaml_is_readonly_roundtrips_full_documents_and_isolates_flow_editor_state(
     let yaml = preview(&flows, cx);
     click(cx, "flow-yaml-copy");
     let copied = cx.read_from_clipboard().unwrap().text().unwrap();
-    assert_eq!(parse_flow_yaml(&copied).unwrap(), doc);
+    let mut redacted = doc.clone();
+    redacted
+        .flow
+        .inputs
+        .iter_mut()
+        .find(|spec| spec.name == "explicit_secret")
+        .unwrap()
+        .default = Some(serde_json::json!("[REDACTED]"));
+    assert!(!copied.contains("document-value"));
+    assert_eq!(parse_flow_yaml(&copied).unwrap(), redacted);
     let editor = yaml.read_with(cx, |v, _| v.editor.clone());
     cx.update(|w, cx| editor.focus_handle(cx).focus(w, cx));
     press(cx, "secondary-a");
@@ -241,7 +251,7 @@ fn yaml_is_readonly_roundtrips_full_documents_and_isolates_flow_editor_state(
     assert_eq!(preview(&flows, cx), yaml);
     assert_eq!(editor.read_with(cx, |v, _| v.selected_range()), selection);
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &doc);
+        assert_eq!(v.library.active().unwrap().snapshot(), &doc.into());
         assert_eq!(v.library.active().unwrap().revision(), rev);
     });
     add(cx);
@@ -408,4 +418,72 @@ fn yaml_reports_native_codec_depth_limits_even_for_compiler_valid_documents(
         assert!(v.source.is_none());
         assert!(v.status.contains("LimitExceeded"));
     });
+}
+
+#[gpui_kit::test]
+fn v2_url_diagnostic_focuses_the_blank_request(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Draft");
+    add(cx);
+    click(cx, "flow-check");
+    assert!(logs(cx).contains("flow.steps[0].url"));
+    locate_first(&flows, cx);
+    cx.update(|w, cx| {
+        let inspector = flows.read(cx).inspector().unwrap().read(cx);
+        assert!(inspector.url().focus_handle(cx).is_focused(w));
+    });
+}
+
+#[gpui_kit::test]
+fn readonly_step_copy_tracks_unapplied_edits_in_other_editors(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    let yaml = "schema_version: 2\nflow:\n  name: Mixed\n  steps:\n    - {id: fetch, kind: http, method: GET, url: https://example.test}\n    - {id: read, kind: sql, sql: SELECT 1}\n";
+    install(&flows, Snapshot::parse(yaml).unwrap(), cx);
+    click(cx, "flow-node-1-read");
+    settle(cx);
+    click(cx, "flow-yaml-copy");
+    assert!(cx
+        .read_from_clipboard()
+        .unwrap()
+        .text()
+        .unwrap()
+        .contains("SELECT 1"));
+
+    click(cx, "flow-node-1-fetch");
+    settle(cx);
+    source(cx, "flow-body-source", "{invalid");
+    click(cx, "flow-node-1-read");
+    settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+    click(cx, "flow-yaml-copy");
+    assert_eq!(
+        cx.read_from_clipboard().unwrap().text().unwrap(),
+        "unchanged"
+    );
+
+    click(cx, "flow-node-1-fetch");
+    settle(cx);
+    source(cx, "flow-body-source", "");
+    click(cx, "flow-node-1-read");
+    settle(cx);
+    click(cx, "flow-yaml-copy");
+    assert!(cx
+        .read_from_clipboard()
+        .unwrap()
+        .text()
+        .unwrap()
+        .contains("SELECT 1"));
+
+    // An input draft changes the pending state without changing the selected step.
+    click(cx, "flow-inputs");
+    click(cx, "flow-input-add");
+    click(cx, "flow-inputs-back");
+    settle(cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("blocked".into()));
+    click(cx, "flow-yaml-copy");
+    assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "blocked");
 }
