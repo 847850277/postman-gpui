@@ -430,3 +430,21 @@ fn forms_keep_duplicate_fields_and_file_previews_hide_local_paths() {
         );
     }
 }
+
+#[test]
+fn deeply_nested_secrets_are_registered_and_fail_closed_past_preview_depth() {
+    let wrap = |depth: usize, leaf: Value| -> Value {
+        (0..depth).fold(leaf, |acc, _| Value::Array(vec![acc]))
+    };
+
+    // Depth 12 (within preview depth 32): registers descendant secret without exhausting.
+    let mut inspector = HttpInspector::default();
+    inspector.observe(&wrap(12, json!("DEEP-CANARY")), true);
+    assert!(inspector.is_sensitive("echo", &json!("DEEP-CANARY")));
+    assert!(!inspector.is_sensitive("public", &json!("visible")));
+
+    // Depth 40 (beyond preview depth 32): fails closed rather than dropping the secret.
+    let mut deep = HttpInspector::default();
+    deep.observe(&wrap(40, json!("TOO-DEEP-CANARY")), true);
+    assert!(deep.is_sensitive("echo", &json!("anything")));
+}

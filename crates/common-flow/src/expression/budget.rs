@@ -169,6 +169,46 @@ impl Budget {
         Ok(())
     }
 
+    pub(super) fn array_element_bytes(
+        &self,
+        total: &mut usize,
+        value: &FlowValue,
+    ) -> Result<(), String> {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            let bytes = match value.value() {
+                FlowValueKind::Null => 0,
+                FlowValueKind::Bool(_) => 1,
+                FlowValueKind::Int(_) => 16,
+                FlowValueKind::Decimal(v) => usize::try_from(v.digits())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(16),
+                FlowValueKind::String(v) => v.len(),
+                FlowValueKind::Bytes(v) => v.len(),
+                FlowValueKind::Timestamp { timezone, .. } => {
+                    32 + timezone.as_ref().map_or(0, String::len)
+                }
+                FlowValueKind::Array(items) => {
+                    pending.extend(items);
+                    0
+                }
+                FlowValueKind::Object(fields) => {
+                    pending.extend(fields.values());
+                    fields
+                        .keys()
+                        .fold(0usize, |size, key| size.saturating_add(key.len()))
+                }
+            };
+            *total = total.saturating_add(bytes);
+            if *total > MAX_RESULT_BYTES {
+                self.error
+                    .set(Some("expression result byte budget exceeded"));
+                return Err("expression result byte budget exceeded".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn result(&self, value: &FlowValue) -> Result<(), String> {
         if !self.evaluation.get() {
             return self.operations(0);

@@ -952,6 +952,7 @@ X-Row: row={{data}}
 
     #[tokio::test]
     async fn repeated_captures_share_the_runtime_request_budget() {
+        // Single field exceeding 16 MiB fails before materializing all repeated clones.
         let source = format!(
             "# @capture piece = jsonpath \"$.piece\"\nGET https://example.test/\n###\nPOST https://example.test/\n\n{}",
             "{{piece}}".repeat(90)
@@ -960,6 +961,23 @@ X-Row: row={{data}}
         let transport = FakeTransport::new([Ok(HttpResponse::success(body.to_string()))]);
         let report = HeadlessRunner::new(transport.clone())
             .run(&parse_http_file(&source).unwrap(), &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(transport.requests().len(), 1);
+        assert_eq!(
+            report.requests[1].error.as_deref(),
+            Some("reads.body: expression result byte budget exceeded")
+        );
+
+        // Separate fields each under 16 MiB still fail the shared 16 MiB request budget.
+        let split_source = format!(
+            "# @capture piece = jsonpath \"$.piece\"\nGET https://example.test/\n###\nPOST https://example.test/\nX-Pad: {}\n\n{}",
+            "{{piece}}".repeat(45),
+            "{{piece}}".repeat(45)
+        );
+        let transport = FakeTransport::new([Ok(HttpResponse::success(body.to_string()))]);
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&parse_http_file(&split_source).unwrap(), &BTreeMap::new())
             .await
             .unwrap();
         assert_eq!(transport.requests().len(), 1);

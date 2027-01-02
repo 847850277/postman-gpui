@@ -605,16 +605,18 @@ impl ValueReference {
             )?,
             Self::String(text) => text.evaluate(context)?,
             Self::Calc(expr) => evaluate_calc(expr, context)?,
-            Self::Array(items) => FlowValue::new(FlowValueKind::Array(
-                items
-                    .iter()
-                    .enumerate()
-                    .map(|(ix, v)| {
-                        v.evaluate(context)
-                            .map_err(|e| at_expression(&format!("array[{ix}]"), e))
-                    })
-                    .collect::<Result<_, _>>()?,
-            )),
+            Self::Array(items) => {
+                let mut total_bytes = 0usize;
+                let mut values = Vec::with_capacity(items.len());
+                for (ix, v) in items.iter().enumerate() {
+                    let evaluated = v
+                        .evaluate(context)
+                        .map_err(|e| at_expression(&format!("array[{ix}]"), e))?;
+                    budget.array_element_bytes(&mut total_bytes, &evaluated)?;
+                    values.push(evaluated);
+                }
+                FlowValue::new(FlowValueKind::Array(values))
+            }
             Self::Object(fields) => FlowValue::new(FlowValueKind::Object(
                 fields
                     .iter()

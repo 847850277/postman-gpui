@@ -119,11 +119,11 @@ impl Redactor {
         }
     }
     fn remember_text(&mut self, text: &str) {
-        self.remember_text_depth(text, 0);
+        self.remember_text_depth(text, 0, 0);
     }
-    fn remember_text_depth(&mut self, text: &str, depth: usize) {
+    fn remember_text_depth(&mut self, text: &str, value_depth: usize, decode_depth: usize) {
         self.insert_secret_variants(text);
-        if self.exhausted || depth >= 4 {
+        if self.exhausted || decode_depth >= 4 {
             return;
         }
         if text.contains('%') {
@@ -145,7 +145,7 @@ impl Redactor {
             && (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
         {
             if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                self.remember_depth(&parsed, depth + 1);
+                self.remember_depth(&parsed, value_depth, decode_depth + 1);
             }
         }
     }
@@ -201,27 +201,32 @@ impl Redactor {
         }
     }
     pub(crate) fn remember(&mut self, value: &Value) {
-        self.remember_depth(value, 0);
+        self.remember_depth(value, 0, 0);
     }
-    fn remember_depth(&mut self, value: &Value, depth: usize) {
-        if self.exhausted || depth >= 8 {
+    fn remember_depth(&mut self, value: &Value, value_depth: usize, decode_depth: usize) {
+        if self.exhausted {
+            return;
+        }
+        if value_depth > 32 {
+            // Fail closed beyond the maximum preview traversal depth.
+            self.exhausted = true;
             return;
         }
         match value {
             Value::Object(v) => {
                 for (key, value) in v {
-                    self.remember_text_depth(key, depth);
-                    self.remember_depth(value, depth + 1);
+                    self.remember_text_depth(key, value_depth, decode_depth);
+                    self.remember_depth(value, value_depth + 1, decode_depth);
                 }
             }
             Value::Array(v) => {
                 for value in v {
-                    self.remember_depth(value, depth + 1);
+                    self.remember_depth(value, value_depth + 1, decode_depth);
                 }
             }
             // Null stays masked at its private slot but is not a text alias.
             Value::Null => {}
-            Value::String(v) => self.remember_text_depth(v, depth),
+            Value::String(v) => self.remember_text_depth(v, value_depth, decode_depth),
             v => self.insert_secret_variants(&v.to_string()),
         }
     }
