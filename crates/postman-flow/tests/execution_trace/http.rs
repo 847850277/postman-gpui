@@ -383,6 +383,87 @@ async fn top_level_legacy_transport_cancellation_preserves_the_kernel_outcome() 
 }
 
 #[tokio::test]
+async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
+    for recovered in [false, true] {
+        let mut steps = Vec::new();
+        if recovered {
+            let mut attempt = each("attempt", "continue", fetch());
+            attempt["items"]["literal"] = json!([1]);
+            steps.push(attempt);
+        }
+        steps.push(json!({
+            "id":"skipped", "request":fetch()["request"],
+            "when":{"eq":[{"literal":false},{"literal":true}]},
+            "exports":[{"name":"value","path":"$.value"}]
+        }));
+        let doc = json!({"schema_version":1,"flow":{
+            "name":"missing-flow-output","steps":steps,
+            "outputs":[{"name":"missingSYNTH","value":{"output":{"step":"skipped","name":"value"}}}]
+        }});
+        let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+        let transport =
+            FakeTransport::new(recovered.then(|| Err(HttpError::invalid_request("SYNTH"))));
+        let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        loop {
+            let item = run.next().await.unwrap();
+            let update = builder.observe(&item, Some(&run)).unwrap();
+            assert_safe(&update);
+            if item.is_err() {
+                assert_eq!(update.summary.outcome, Some(RunOutcome::Failed));
+                assert!(!update.summary.stream_error);
+                assert_eq!(update.summary.failure_count, 1 + usize::from(recovered));
+                break;
+            }
+        }
+        assert!(run.next().await.is_none());
+        let trace = builder.finish();
+        assert_safe(&trace);
+        assert!(trace.spans.last().unwrap().skipped);
+        let root = &trace.spans[0];
+        assert_eq!(root.status, SpanStatus::Error);
+        assert!(root.attributes.contains(&Attribute::OutputCount(0)));
+        assert_eq!(root.events.len(), 1);
+        assert_eq!(root.events[0].name, "flow.failure");
+        assert_eq!(
+            root.events[0].attributes,
+            [
+                Attribute::ErrorOrigin(FailureOrigin::FlowOutput),
+                Attribute::ErrorCategory("unavailable_output"),
+            ]
+        );
+        let first = trace.summary.first_failure.unwrap();
+        if recovered {
+            assert_eq!(first.origin, FailureOrigin::Step);
+            assert_eq!(first.iteration, [Some(0), None, None]);
+        } else {
+            assert_eq!(first.origin, FailureOrigin::FlowOutput);
+            assert_eq!(first.category, "unavailable_output");
+            assert_eq!(first.span_id, Some(root.span_id));
+            assert_eq!(first.step_id, None);
+            assert_eq!(first.iteration, [None; 3]);
+        }
+    }
+}
+
+#[test]
+fn errors_without_a_legacy_outcome_remain_stream_errors() {
+    let plan = http_plan(1, json!([]), json!([]));
+    let run =
+        multi::execute_document(plan.clone(), FakeTransport::new([]), Default::default()).unwrap();
+    for observer in [None, Some(&run)] {
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        let update = builder.observe(&Err("SYNTH".into()), observer).unwrap();
+        assert_safe(&update);
+        assert!(update.summary.stream_error);
+        assert_eq!(update.summary.outcome, None);
+        assert_eq!(update.summary.failure_count, 0);
+        assert!(update.summary.first_failure.is_none());
+        assert_eq!(update.span.unwrap().status, SpanStatus::Error);
+    }
+}
+
+#[tokio::test]
 async fn legacy_loop_limit_is_independent_of_a_recovered_child_failure() {
     for max_spans in [0, 10] {
         let trace = legacy(

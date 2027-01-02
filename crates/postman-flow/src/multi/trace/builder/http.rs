@@ -125,7 +125,7 @@ impl ExecutionTraceBuilder<'_> {
             H::StepFinished { outcome, .. } => {
                 let success = matches!(outcome, StepOutcome::Succeeded);
                 if !success && !frame.http.propagates_child() {
-                    self.failure(id, None, frame.http.category());
+                    self.failure(id, FailureOrigin::Step, frame.http.category(), None);
                 }
                 let span = self.pop(success);
                 if let Some(parent) = self.frames.get_mut(self.depth) {

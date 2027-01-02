@@ -86,6 +86,18 @@ impl<'a> ExecutionTraceBuilder<'a> {
             Ok(MultiEvent::Kernel(event)) => self.kernel(event, run),
             #[cfg(feature = "http")]
             Ok(MultiEvent::Http(event)) => self.http(event, run),
+            #[cfg(feature = "http")]
+            Err(_) if run.and_then(MultiRun::legacy_outcome) == Some(RunOutcome::Failed) => {
+                // The v1 adapter replaces FlowFinished with Err only for the
+                // first unavailable flow output. It exposes no output values.
+                self.failure(
+                    self.frames[0].span,
+                    FailureOrigin::FlowOutput,
+                    category("UnavailableOutput"),
+                    None,
+                );
+                Projection::for_span(self.complete(RunOutcome::Failed, None, 0))
+            }
             Err(_) => {
                 self.recorder.trace.summary.stream_error = true;
                 let root = self.frames[0].span;
@@ -218,15 +230,17 @@ impl<'a> ExecutionTraceBuilder<'a> {
         id
     }
 
+    fn kernel_failure(&mut self, id: Option<SpanId>, failure: &IterationFailure) {
+        self.failure(id, failure.origin, category(&failure.code), Some(failure));
+    }
+
     fn failure(
         &mut self,
         id: Option<SpanId>,
-        source: Option<&IterationFailure>,
+        origin: FailureOrigin,
         category: &'static str,
+        source: Option<&IterationFailure>,
     ) {
-        // Legacy StepOutcome carries no IterationFailure. Its enclosing
-        // invocation and indices still give us the same safe location.
-        let origin = source.map_or(FailureOrigin::Step, |f| f.origin);
         self.recorder.trace.summary.failure_count += 1;
         if self.recorder.trace.summary.first_failure.is_none() {
             let mut iteration = [None; 3];
@@ -235,7 +249,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
                     *slot = Some(at.index);
                 }
                 (origin == FailureOrigin::Step).then_some(failure.failed_step.as_str())
-            } else {
+            } else if origin == FailureOrigin::Step {
+                // Legacy StepOutcome carries no IterationFailure.
                 let path = self
                     .frames
                     .iter()
@@ -245,6 +260,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
                     *slot = Some(index);
                 }
                 self.active().step
+            } else {
+                None
             };
             self.recorder.trace.summary.first_failure = Some(TraceFailure {
                 span_id: id,
@@ -290,7 +307,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             frame.reported = true;
         }
         self.status(frame.span, false);
-        self.failure(frame.span, Some(failure), category(&failure.code));
+        self.kernel_failure(frame.span, failure);
         Projection::for_span(frame.span)
     }
 
@@ -301,7 +318,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
         // Count even omitted failures, without an unbounded set of raw keys.
         let observed = self.recorder.trace.summary.failure_count - frame.failures_at_start;
         for failure in failures.iter().skip(observed) {
-            self.failure(frame.span, Some(failure), category(&failure.code));
+            self.kernel_failure(frame.span, failure);
         }
     }
 
