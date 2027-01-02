@@ -652,8 +652,12 @@ Function ${PREFIX}PrepareUserPath
       StrCpy $ActiveInstall 0
       Goto path_done
     ${EndIf}
-    ; Missing or unrelated ownership never authorizes editing the user's PATH.
-    StrCmp $8 $PathTarget 0 path_done
+    ; Leave another installation's ownership alone. An incomplete key for
+    ; this installation can be deleted without reading or changing PATH.
+    ${If} $8 != ""
+    ${AndIf} $8 != $PathTarget
+      Goto path_done
+    ${EndIf}
   !endif
 
   System::Call 'ktmw32::CreateTransaction(p 0, p 0, i 0, i 0, i 0, i 0, p 0) p.R1'
@@ -661,6 +665,7 @@ Function ${PREFIX}PrepareUserPath
   StrCmp $R1 0 path_error
   StrCpy $PathTransaction $R1
   !if "${PREFIX}" == "un."
+    StrCmp $8 "" path_metadata
     StrCmp $PathAdded 1 0 path_metadata
   !endif
 
@@ -792,6 +797,7 @@ Function ${PREFIX}PrepareUserPath
   !else
     path_metadata:
     System::Call 'advapi32::RegDeleteKeyTransactedW(p 0x80000001, w "${PATHKEY}", i 0x100, i 0, p R1, p 0) i.r0'
+    StrCmp $0 2 path_done ; ERROR_FILE_NOT_FOUND if the entire key is gone
   !endif
   StrCmp $0 0 0 path_error
   Goto path_done
@@ -863,8 +869,26 @@ Var RestoreFailed
   !endif
 !macroend
 
+; Check the complete list before moving anything. Recheck each target just
+; before its rename in case another process changed it during preflight.
+!macro CheckPayloadFile TARGETFILE
+  StrCpy $0 "$INSTDIR\${TARGETFILE}"
+  System::Call 'kernel32::GetFileAttributesW(w r0) i.r1 ?e'
+  Pop $2
+  ${If} $1 = -1
+    ${If} $2 != 2 ; ERROR_FILE_NOT_FOUND
+    ${AndIf} $2 != 3 ; ERROR_PATH_NOT_FOUND
+      Goto invalid_payload
+    ${EndIf}
+  ${Else}
+    IntOp $2 $1 & 0x10 ; FILE_ATTRIBUTE_DIRECTORY
+    StrCmp $2 0 0 invalid_payload
+  ${EndIf}
+!macroend
+
 !macro StageFile ITEM
-  ${If} ${FileExists} "$INSTDIR\${ITEM}"
+  !insertmacro CheckPayloadFile "${ITEM}"
+  ${If} $1 <> -1
     ClearErrors
     Rename "$INSTDIR\${ITEM}" "$BackupDir\${ITEM}"
     IfErrors stage_failed
@@ -888,10 +912,24 @@ Var RestoreFailed
 !macroend
 
 !macro DiscardFile ITEM
-  Delete "$BackupDir\${ITEM}"
+  StrCpy $0 "$BackupDir\${ITEM}"
+  ${If} ${FileExists} "$0"
+    ClearErrors
+    Delete "$0"
+    IfErrors discard_failed
+    IfFileExists "$0" discard_failed
+  ${EndIf}
 !macroend
 
 !macro PayloadFunctions PREFIX
+Function ${PREFIX}CheckPayload
+  !insertmacro PayloadFiles CheckPayloadFile "${PREFIX}"
+  Return
+  invalid_payload:
+    SetErrorLevel 1
+    Abort "Expected a file at $0. Check for a directory with that name or insufficient permissions."
+FunctionEnd
+
 Function ${PREFIX}StagePayload
   StrCpy $BackupDir ""
   StrCpy $Extracting 0
@@ -911,6 +949,8 @@ Function ${PREFIX}StagePayload
   !insertmacro PayloadFiles StageFile "${PREFIX}"
   ClearErrors
   Return
+  invalid_payload:
+    DetailPrint "Cannot stage $0. Check for a directory with that name or insufficient permissions."
   stage_failed:
     SetErrors
 FunctionEnd
@@ -918,40 +958,61 @@ FunctionEnd
 Function ${PREFIX}RemoveBackupDir
   !if "${PREFIX}" == ""
     {{#each resources_dirs}}
-      RMDir "$BackupDir\\{{this}}"
+      StrCpy $0 "$BackupDir\\{{this}}"
+      ${If} ${FileExists} "$0\*.*"
+        ClearErrors
+        RMDir "$0"
+        IfErrors remove_failed
+      ${EndIf}
     {{/each}}
   !endif
-  RMDir "$BackupDir"
+  StrCpy $0 $BackupDir
+  ClearErrors
+  RMDir "$0"
+  IfErrors remove_failed
+  IfFileExists "$0\*.*" remove_failed
   StrCpy $BackupDir ""
+  Return
+  remove_failed:
+    DetailPrint "Cannot remove backup directory $0."
+    SetErrors
 FunctionEnd
 
 Function ${PREFIX}RestorePayload
   StrCmp $BackupDir "" restore_done
   StrCpy $RestoreFailed 0
   !insertmacro PayloadFiles RestoreFile "${PREFIX}"
+  StrCpy $Extracting 0
   ${If} $RestoreFailed == 1
     DetailPrint "Could not restore every file. Remaining originals are in $BackupDir."
     MessageBox MB_OK|MB_ICONSTOP "Some files could not be restored. Check $BackupDir." /SD IDOK
-    StrCpy $BackupDir ""
   ${Else}
     Call ${PREFIX}RemoveBackupDir
+    IfErrors 0 restore_done
+    MessageBox MB_OK|MB_ICONSTOP "Files restored, but the backup directory could not be removed. Check $BackupDir." /SD IDOK
   ${EndIf}
   restore_done:
 FunctionEnd
 
 Function ${PREFIX}DiscardPayload
+  discard_retry:
   !insertmacro PayloadFiles DiscardFile "${PREFIX}"
   Call ${PREFIX}RemoveBackupDir
-  ClearErrors
+  IfErrors discard_failed
+  Return
+  discard_failed:
+    DetailPrint "Cannot delete $0. Check remaining files in $BackupDir."
+    MessageBox MB_RETRYCANCEL|MB_ICONSTOP "Cannot delete $0. Close any application using it and retry. Remaining backups are in $BackupDir." /SD IDCANCEL IDRETRY discard_retry
+    SetErrors
 FunctionEnd
 !macroend
 !insertmacro PayloadFunctions ""
 !insertmacro PayloadFunctions "un."
 
 ; Decompression and disk write errors can stop File before IfErrors executes.
-; Normal failures have already restored the backup and cleared BackupDir.
+; Never undo a committed installation if deleting backups fails.
 Function .onInstFailed
-  StrCmp $BackupDir "" done
+  StrCmp $Extracting 1 0 done
   !if "${INSTALLMODE}" == "currentUser"
     Call RollbackUserPath
   !endif
@@ -960,16 +1021,28 @@ Function .onInstFailed
 FunctionEnd
 
 Section Install
+  Call CheckPayload
   !insertmacro CheckBundledCli
   !if "${INSTALLMODE}" == "currentUser"
     Call PrepareUserPath
   !endif
 
-  ; MSI owns its files at fixed locations. Run its removal after preflight
-  ; while retaining the validated PATH transaction for this installation.
-  ${If} $PreviousKind == "wix"
+  ; The previous uninstaller needs its real files and may transact on the
+  ; same registry keys. Release the preflight transaction, then read the
+  ; resulting PATH afresh only after the requested removal has succeeded.
+  ${If} $PreviousKind != ""
+    !if "${INSTALLMODE}" == "currentUser"
+      Call RollbackUserPath
+    !endif
     Call RemovePreviousInstallation
-    IfErrors install_failed
+    IfErrors 0 previous_removed
+      SetErrorLevel 1
+      Abort "$(unableToUninstall)"
+    previous_removed:
+    Call CheckPayload
+    !if "${INSTALLMODE}" == "currentUser"
+      Call PrepareUserPath
+    !endif
   ${EndIf}
 
   !insertmacro CheckIfAppIsRunning
@@ -978,12 +1051,6 @@ Section Install
   IfErrors install_failed
   Call StagePayload
   IfErrors install_failed
-  ; Resolve the old uninstaller before writing the new one, including when
-  ; the user chose an alias of the existing directory.
-  ${If} $PreviousKind == "nsis"
-    IfFileExists "$PreviousDirectory\uninstall.exe" +2
-      StrCpy $PreviousDirectory $BackupDir
-  ${EndIf}
   StrCpy $Extracting 1
 
   ; "try" reports a skipped overwrite through the error flag, even with /S.
@@ -1026,16 +1093,7 @@ Section Install
     IfErrors install_failed
   !endif
 
-  ; NSIS can uninstall from a relocated directory via _?=. Keep the old
-  ; payload intact through commit, then run its cleanup before registering
-  ; the new app. An in-place upgrade must only uninstall the staged copy.
-  ${If} $PreviousKind == "nsis"
-    Call RemovePreviousInstallation
-    ${If} ${Errors}
-      MessageBox MB_ICONEXCLAMATION|MB_OK "$(unableToUninstall)" /SD IDOK
-    ${EndIf}
-  ${EndIf}
-  Call DiscardPayload
+  StrCpy $Extracting 0
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -1090,6 +1148,13 @@ Section Install
       Call CreateStartMenuShortcut
   shortcuts_done:
 
+  ; Keep the committed version registered even if its backups are locked.
+  Call DiscardPayload
+  IfErrors 0 backups_removed
+    SetErrorLevel 1
+    Abort "The application was installed, but old files remain in $BackupDir."
+  backups_removed:
+
   ; Auto close this page for passive mode
   ${IfThen} $PassiveMode == 1 ${|} SetAutoClose true ${|}
   Goto install_done
@@ -1127,6 +1192,7 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  Call un.CheckPayload
   !insertmacro CheckBundledCli
   !if "${INSTALLMODE}" == "currentUser"
     Call un.PrepareUserPath
@@ -1140,6 +1206,12 @@ Section Uninstall
     IfErrors uninstall_failed
   !endif
   Call un.DiscardPayload
+  IfErrors 0 backups_removed
+    ; PATH is already committed. Keep the uninstaller and registration
+    ; available and report the exact location of the remaining files.
+    SetErrorLevel 1
+    Abort "Uninstall incomplete. Remove remaining files in $BackupDir and retry."
+  backups_removed:
 
   ; Delete resources
   {{#each resources}}

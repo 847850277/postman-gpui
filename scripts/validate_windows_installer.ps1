@@ -108,10 +108,24 @@ function Get-PayloadHashes {
     }
 }
 
-function Test-CommitRollback {
-    # Build a throwaway, unsigned installer with distinct payload bytes. Abort
-    # its actual KTM transaction just before CommitTransaction. No test hook
-    # or test binaries are included in the release artifact.
+function Assert-RestoredInstallation($Before, $PriorOrigin) {
+    Assert-Installation $dir $installed $originalKind
+    if ($Before -ne ((Get-PayloadHashes) -join ',') -or
+        (Get-ItemPropertyValue -LiteralPath $owner -Name PathOrigin) -ne $PriorOrigin) {
+        throw 'Rollback changed the original payload or PATH ownership'
+    }
+}
+
+function Add-FixtureCode([string]$Source, [string]$After, [string]$Code) {
+    if (-not $Source.Contains($After) -or $Source.IndexOf($After) -ne $Source.LastIndexOf($After)) {
+        throw "Expected exactly one fixture insertion point for $After"
+    }
+    $Source.Replace($After, $After + [Environment]::NewLine + $Code)
+}
+
+function Test-InstallerRollback {
+    # All fault injection is confined to one throwaway, unsigned package.
+    # Its distinct payload bytes let us detect a failed restore by hash.
     $work = [IO.Directory]::CreateTempSubdirectory('postman-nsis-rollback-').FullName
     try {
         New-Item -ItemType Directory -Path "$work\dist" | Out-Null
@@ -125,16 +139,68 @@ function Test-CommitRollback {
             $config.windows.PSObject.Properties.Remove('certificateThumbprint')
         }
         $source = Get-Content -LiteralPath $config.nsis.template -Raw
-        $commit = 'System::Call ''ktmw32::CommitTransaction(p $PathTransaction) i.r0'''
-        $inject = @'
-FileOpen $9 "$EXEDIR\commit-attempted" w
-  FileClose $9
+        # Save the fixture's uninstaller before rollback replaces it. Force
+        # the real CommitTransaction call to fail in both worker processes.
+        $source = Add-FixtureCode $source 'StrCmp $PathTransaction 0 path_committed' @'
+  !if "${PREFIX}" == ""
+    StrCpy $8 "$INSTDIR\uninstall.exe"
+    StrCpy $9 "$EXEDIR\rollback-uninstall.exe"
+    System::Call 'kernel32::CopyFileW(w r8, w r9, i 1) i.r0'
+    FileOpen $9 "$EXEDIR\commit-attempted" w
+    FileClose $9
+  !else
+    ${If} ${FileExists} "$BackupDir\postman-g.exe"
+    ${AndIf} ${FileExists} "$BackupDir\postman-gpui.exe"
+      FileOpen $9 "$EXEDIR\uninstall-commit-attempted" w
+      FileClose $9
+    ${EndIf}
+  !endif
   System::Call 'ktmw32::RollbackTransaction(p $PathTransaction)'
 '@
-        if (-not $source.Contains($commit)) { throw 'Could not locate the registry commit' }
+        # Abort between extraction of the GUI and CLI, bypassing install_failed.
+        $source = Add-FixtureCode $source 'IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 install_failed' @'
+  ${If} ${FileExists} "$EXEDIR\interrupt-extraction"
+    SetErrorLevel 1
+    Abort "Interrupted extraction"
+  ${EndIf}
+'@
+        $source = Add-FixtureCode $source 'StrCmp $Extracting 1 0 done' @'
+  FileOpen $9 "$EXEDIR\failure-callback" w
+  FileClose $9
+'@
+        # Hold a staged executable until the worker exits, or keep a
+        # directory nonempty after all staged executables are deleted.
+        $source = Add-FixtureCode $source 'Function ${PREFIX}DiscardPayload' @'
+  ${If} ${FileExists} "$EXEDIR\lock-staged"
+    StrCpy $8 "$BackupDir\postman-g.exe"
+    System::Call 'kernel32::CreateFileW(w r8, i 0x80000000, i 0, p 0, i 3, i 128, p 0) p.r9'
+  ${ElseIf} ${FileExists} "$EXEDIR\block-rmdir"
+    FileOpen $9 "$BackupDir\keep.txt" w
+    FileClose $9
+  ${EndIf}
+'@
+        # Simulate selecting "uninstall before installing" in a silent run.
+        # Only the child executable is substituted. ExecWait still receives
+        # the actual previous directory and the child's cancellation code.
+        $source = Add-FixtureCode $source 'Section Install' @'
+  ${If} ${FileExists} "$EXEDIR\cancel-upgrade"
+    StrCpy $PreviousKind "nsis"
+    ReadRegStr $PreviousDirectory HKCU "${MANUPRODUCTKEY}" ""
+  ${EndIf}
+'@
+        $previous = '"$PreviousDirectory\uninstall.exe" /P _?=$PreviousDirectory'
+        if (-not $source.Contains($previous)) { throw 'Could not locate the previous uninstaller command' }
+        $source = $source.Replace($previous, '"$EXEDIR\rollback-uninstall.exe" /S _?=$PreviousDirectory')
+        $source = Add-FixtureCode $source 'Function un.onInit' @'
+  ${If} ${FileExists} "$EXEDIR\cancel-upgrade"
+    FileOpen $9 "$EXEDIR\cancelled" w
+    FileClose $9
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+'@
         $config.nsis.template = "$work\rollback.nsi"
-        $source.Replace($commit, $inject + [Environment]::NewLine + $commit) |
-            Set-Content -LiteralPath $config.nsis.template -Encoding utf8
+        $source | Set-Content -LiteralPath $config.nsis.template -Encoding utf8
         $config | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$work\packager.json" -Encoding utf8
         cargo packager --config "$work\packager.json" --formats nsis
         if ($LASTEXITCODE -ne 0) { throw 'Could not build the rollback fixture' }
@@ -145,15 +211,70 @@ FileOpen $9 "$EXEDIR\commit-attempted" w
         $priorOrigin = Get-ItemPropertyValue -LiteralPath $owner -Name PathOrigin
         $edited = if ($priorOrigin -eq 1) { 'C:\BeforeRollback' } else { 'C:\BeforeRollback;' }
         $environmentKey.SetValue('Path', $edited, $stringKind)
-        $before = Get-PayloadHashes
-        Invoke-Setup $fixture[0].FullName '/S' -ExpectFailure
+        $before = (Get-PayloadHashes) -join ','
+        $setup = $fixture[0].FullName
+        Invoke-Setup $setup '/S' -ExpectFailure
         if (-not (Test-Path -LiteralPath "$work\dist\commit-attempted")) {
             throw 'Upgrade failed before reaching the registry commit'
         }
         Assert-UserPath $edited $stringKind
-        if (($before -join ',') -ne ((Get-PayloadHashes) -join ',') -or
-            (Get-ItemPropertyValue -LiteralPath $owner -Name PathOrigin) -ne $priorOrigin) {
-            throw 'Failed upgrade did not restore the old payload and PATH ownership'
+        Remove-Item -LiteralPath "$work\dist\commit-attempted"
+        $environmentKey.SetValue('Path', $installed, $originalKind)
+        Assert-RestoredInstallation $before $priorOrigin
+
+        Write-Host 'Late uninstall commit failure restores both staged executables'
+        Invoke-Setup "$work\dist\rollback-uninstall.exe" "/S _?=$dir" -ExpectFailure
+        if (-not (Test-Path -LiteralPath "$work\dist\uninstall-commit-attempted")) {
+            throw 'Uninstall did not reach commit with both executables staged'
+        }
+        Assert-RestoredInstallation $before $priorOrigin
+
+        Write-Host 'Interrupted extraction restores the previous version through .onInstFailed'
+        $environmentKey.SetValue('Path', $edited, $stringKind)
+        New-Item -ItemType File -Path "$work\dist\interrupt-extraction" | Out-Null
+        Invoke-Setup $setup '/S' -ExpectFailure
+        if (-not (Test-Path -LiteralPath "$work\dist\failure-callback") -or
+            (Test-Path -LiteralPath "$work\dist\commit-attempted")) {
+            throw 'Interrupted extraction did not take the expected failure callback'
+        }
+        Remove-Item -LiteralPath "$work\dist\interrupt-extraction"
+        Assert-UserPath $edited $stringKind
+        $environmentKey.SetValue('Path', $installed, $originalKind)
+        Assert-RestoredInstallation $before $priorOrigin
+
+        # A stale copy skips the active installation's PATH transaction,
+        # letting the same fixture reach the post-commit cleanup code.
+        foreach ($fault in 'lock-staged', 'block-rmdir') {
+            Write-Host "Uninstall reports backup cleanup failure ($fault)"
+            $stale = "$work\$fault"
+            New-Item -ItemType Directory -Path $stale | Out-Null
+            foreach ($name in 'postman-g.exe', 'postman-gpui.exe', 'uninstall.exe') {
+                Copy-Item -LiteralPath "$dir\uninstall.exe" -Destination "$stale\$name"
+            }
+            New-Item -ItemType File -Path "$work\dist\$fault" | Out-Null
+            Invoke-Setup "$work\dist\rollback-uninstall.exe" "/S _?=$stale" -ExpectFailure
+            Remove-Item -LiteralPath "$work\dist\$fault"
+            $backup = @(Get-ChildItem -LiteralPath $stale -Directory -Force -Filter '.postman-gpui-backup-*')
+            $remaining = if ($fault -eq 'lock-staged') { 'postman-g.exe' } else { 'keep.txt' }
+            if ($backup.Count -ne 1 -or
+                -not (Test-Path -LiteralPath "$($backup[0].FullName)\$remaining") -or
+                -not (Test-Path -LiteralPath "$stale\uninstall.exe")) {
+                throw "Cleanup failure was not reported at the expected stage ($fault)"
+            }
+            Assert-RestoredInstallation $before $priorOrigin
+        }
+
+        Write-Host 'Cancelled previous removal aborts both in-place and relocated upgrades'
+        New-Item -ItemType File -Path "$work\dist\cancel-upgrade" | Out-Null
+        foreach ($options in '/S', "/S /D=$custom") {
+            Invoke-Setup $setup $options -ExpectFailure
+            if (-not (Test-Path -LiteralPath "$work\dist\cancelled") -or
+                (Test-Path -LiteralPath "$work\dist\commit-attempted") -or
+                (Test-Path -LiteralPath $custom)) {
+                throw "Cancelled upgrade continued or did not run the previous uninstaller ($options)"
+            }
+            Remove-Item -LiteralPath "$work\dist\cancelled"
+            Assert-RestoredInstallation $before $priorOrigin
         }
     } finally {
         $environmentKey.SetValue('Path', $installed, $originalKind)
@@ -180,6 +301,23 @@ function Assert-Uninstalled($Expected, $Kind) {
 $originalPath = Get-UserPath
 $originalKind = if ($null -ne $originalPath) { $environmentKey.GetValueKind('Path') } else { $expand }
 try {
+    Write-Host 'Directory collisions block installation without moving existing content'
+    foreach ($exe in 'postman-g.exe', 'postman-gpui.exe') {
+        $collision = Join-Path $custom $exe
+        New-Item -ItemType Directory -Path $collision -Force | Out-Null
+        try {
+            Set-Content -LiteralPath "$collision\keep.txt" -Value 'untouched'
+            Invoke-Setup $installer "/S /D=$custom" -ExpectFailure
+            Assert-Uninstalled $originalPath $originalKind
+            if (@(Get-ChildItem -LiteralPath $custom -Force).Count -ne 1 -or
+                (Get-Content -LiteralPath "$collision\keep.txt") -cne 'untouched') {
+                throw "Installer changed the directory named $exe or staged other files"
+            }
+        } finally {
+            Remove-Item -LiteralPath $custom -Force -Recurse
+        }
+    }
+
     Write-Host 'Fresh install, reinstall and CLI discovery'
     $installed = if (-not $originalPath -or $originalPath.EndsWith(';')) {
         "$originalPath$dir"
@@ -222,7 +360,7 @@ try {
     Assert-Installation $dir $installed $originalKind
 
     Write-Host 'A failed registry commit restores the previous installation'
-    Test-CommitRollback
+    Test-InstallerRollback
 
     Write-Host 'An in-use CLI or GUI blocks upgrade and uninstall without losing ownership'
     # _?= runs the uninstaller in place so we observe the worker's exit code,
@@ -319,19 +457,26 @@ try {
     Uninstall-Application $dir
     Assert-Uninstalled '' $stringKind
 
-    Write-Host 'Missing ownership leaves PATH alone but removes registration and shortcuts'
-    Invoke-Setup $installer '/S'
-    Assert-Installation $dir $dir $stringKind
-    $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Postman GPUI.lnk'
-    $startMenu = @(Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -File -Filter 'Postman GPUI.lnk')
-    if (-not (Test-Path -LiteralPath $desktop) -or $startMenu.Count -eq 0) {
-        throw 'Expected desktop and Start menu shortcuts before uninstall'
-    }
-    Remove-Item -LiteralPath $owner
-    Uninstall-Application $dir
-    Assert-Uninstalled $dir $stringKind
-    foreach ($shortcut in (@($desktop) + @($startMenu.FullName))) {
-        if (Test-Path -LiteralPath $shortcut) { throw "Uninstall left $shortcut behind" }
+    foreach ($missing in 'PathEntry', 'UserPath') {
+        Write-Host "Missing $missing leaves PATH alone but removes metadata, registration and shortcuts"
+        $environmentKey.SetValue('Path', '', $stringKind)
+        Invoke-Setup $installer '/S'
+        Assert-Installation $dir $dir $stringKind
+        $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Postman GPUI.lnk'
+        $startMenu = @(Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -File -Filter 'Postman GPUI.lnk')
+        if (-not (Test-Path -LiteralPath $desktop) -or $startMenu.Count -eq 0) {
+            throw 'Expected desktop and Start menu shortcuts before uninstall'
+        }
+        if ($missing -eq 'PathEntry') {
+            Remove-ItemProperty -LiteralPath $owner -Name PathEntry
+        } else {
+            Remove-Item -LiteralPath $owner
+        }
+        Uninstall-Application $dir
+        Assert-Uninstalled $dir $stringKind
+        foreach ($shortcut in (@($desktop) + @($startMenu.FullName))) {
+            if (Test-Path -LiteralPath $shortcut) { throw "Uninstall left $shortcut behind" }
+        }
     }
 } finally {
     $env:Path = $processPath

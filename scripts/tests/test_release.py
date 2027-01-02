@@ -355,8 +355,34 @@ class ReleaseConfigurationTests(unittest.TestCase):
         self.assertNotIn("ExecWait", maintenance)
         removal = "Call RemovePreviousInstallation"
         self.assertLess(maintenance.index("StrCmp $R5 2 0 reinst_done"), maintenance.index(removal))
-        self.assertLess(install.index("Call PrepareUserPath"), install.index(removal))
-        self.assertLess(install.index("Call CommitUserPath"), install.rindex(removal))
+        self.assertEqual(install.count(removal), 1)
+        before, after = install.split(removal)
+        self.assertLess(before.index("Call PrepareUserPath"), before.index("Call RollbackUserPath"))
+        self.assertRegex(after, r'^\s*IfErrors 0 previous_removed\s+SetErrorLevel 1\s+Abort ')
+        self.assertLess(after.index("previous_removed:"), after.index("Call PrepareUserPath"))
+        self.assertLess(after.index("Call PrepareUserPath"), after.index("Call StagePayload"))
+        self.assertLess(after.index("Call StagePayload"), after.index("Call CommitUserPath"))
+
+    def test_nsis_checks_payload_targets_and_surfaces_cleanup_failures(self) -> None:
+        template = release.NSIS_TEMPLATE.read_text(encoding="utf-8")
+        check = template.split("!macro CheckPayloadFile ", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("GetFileAttributesW", check)
+        self.assertIn("& 0x10", check)
+        self.assertIn("invalid_payload", check)
+        discard = template.split("!macro DiscardFile ", 1)[1].split("!macroend", 1)[0]
+        self.assertIn("IfErrors discard_failed", discard)
+        self.assertIn('IfFileExists "$0" discard_failed', discard)
+        remove = template.split("Function ${PREFIX}RemoveBackupDir\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertLess(remove.rindex("IfErrors remove_failed"), remove.index('StrCpy $BackupDir ""'))
+        for name, prefix in [("Install", ""), ("Uninstall", "un.")]:
+            section = template.split(f"Section {name}\n", 1)[1].split("SectionEnd", 1)[0]
+            self.assertLess(section.index(f"Call {prefix}CheckPayload"), section.index(f"Call {prefix}PrepareUserPath"))
+            cleanup = section.split(f"Call {prefix}DiscardPayload", 1)[1].split("backups_removed:", 1)[0]
+            self.assertIn("IfErrors 0 backups_removed", cleanup)
+            self.assertIn("SetErrorLevel 1", cleanup)
+            self.assertIn("Abort ", cleanup)
+            if prefix:
+                self.assertLess(section.index("Call un.DiscardPayload"), section.index("DeleteRegKey"))
 
     def test_nsis_template_keeps_secondary_binaries_and_updater(self) -> None:
         template = release.NSIS_TEMPLATE.read_text(encoding="utf-8")
