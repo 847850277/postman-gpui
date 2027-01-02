@@ -284,9 +284,11 @@ request before sending it. Other transport failures can produce the same code.
   "steps": [{"id":"fetch","outcome":"failed"}],
   "outputs": {}, "redacted_outputs": [],
   "diagnostics": [{
-    "code": "HttpTransport", "location": {"field":"flow.steps","step_id":"fetch"},
-    "message": "Flow execution failed",
-    "hint": "Check step inputs, assertions and host permissions."
+    "code": "HttpTransport",
+    "location": {"file":"minimal_http.flow.yml","field":"flow.steps[0]","step_id":"fetch"},
+    "message": "Host policy denied the HTTP request.",
+    "hint": "Check the target, redirects, headers and body against host policy.",
+    "execution": {"category":"host_policy","origin":"step","step_index":0}
   }]
 }
 ```
@@ -297,6 +299,55 @@ The entire MCP `result` is a tool error with no `structuredContent`.
 ```json
 {"isError":true,"content":[{"type":"text","text":"execution disabled by the host (--disable-run)"}]}
 ```
+
+### E. Find a failed check in an included file
+
+Suppose the second request in the composed example returns the same account
+with HTTP 503. The first check in the shared fragment expects 200.
+
+```json
+{"name":"run","arguments":{"path":"composed_includes.flow.yml"}}
+```
+
+```json
+{
+  "outcome": "failed", "schema_version": 2, "flow_name": "Verify account twice",
+  "steps": [{"id":"verify","outcome":"succeeded"},{"id":"again_verify","outcome":"failed"}],
+  "outputs": {}, "redacted_outputs": [],
+  "diagnostics": [{
+    "code": "HttpCheck",
+    "location": {"file":"common/verify_step.yml","field":"flow.steps[0].checks[0]","step_id":"again_verify"},
+    "message": "HTTP response check failed.",
+    "hint": "Compare the response with the indicated check.",
+    "execution": {
+      "category":"http_check","origin":"step","step_index":1,"check_index":0,
+      "context":{"expected_status":200,"actual_status":503}
+    }
+  }]
+}
+```
+
+Use `location.file` and `location.field` to edit the original source. Here
+`step_index` is 1 because this is the second step in the expanded list.
+The fragment defines it at position 0. All indices are zero-based.
+
+- Each failed HTTP check gets a diagnostic. A failed SQL assertion can include
+  `assertion_index`, projection, predicate and value types when the execution
+  trace supplies that evidence. Missing or sensitive details are omitted.
+- `execution.iteration` lists enclosing loops from outermost to innermost,
+  for example `[{"step_id":"batches","index":0},{"step_id":"accounts","index":2}]`.
+  Check diagnostics even on `completed_with_errors` for failures handled by
+  `on_error: continue`.
+- `origin` distinguishes `step`, `run_start`, `run_finish`, `flow_output` and
+  run-wide interruptions (`run`). `HttpTransport` can indicate a policy denial
+  (`host_policy`), a request timeout (`http_timeout`), cancellation (`cancelled`)
+  or a transport error (`http_transport` with a categorical `transport_error`).
+  A host deadline returns `timed_out` and `RunTimeout` with the active step
+  when known.
+- The `diagnostics` array holds at most 32 entries and 16 KiB of compact JSON.
+  When either limit excludes entries, `omitted_diagnostics` gives the number
+  left out. Diagnostic labels longer than 1,024 bytes or containing control
+  characters are masked. Successful runs keep the compact shape shown in B and C.
 
 ## Host configuration
 

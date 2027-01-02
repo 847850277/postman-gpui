@@ -9,19 +9,55 @@ use postman_http::{
     response::RedirectHop,
     HttpError, HttpResponse, HttpTransport,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use url::Url;
+
+/// One exchange at a time per MultiRun. Never retain error strings or URLs.
+#[derive(Clone, Copy)]
+pub(crate) enum HttpFailure {
+    HostPolicy,
+    Timeout,
+    Cancelled,
+    Transport(&'static str),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HttpEvidence(Arc<Mutex<Option<HttpFailure>>>);
+
+impl HttpEvidence {
+    pub(crate) fn take(&self) -> Option<HttpFailure> {
+        self.0.lock().expect("HTTP evidence").take()
+    }
+}
+
+enum ExchangeError {
+    Denied(&'static str),
+    Transport(HttpError),
+}
+impl From<HttpError> for ExchangeError {
+    fn from(error: HttpError) -> Self {
+        Self::Transport(error)
+    }
+}
 
 /// Validate the rendered URL before every exchange, including redirects.
 pub struct PolicyHttpTransport<T> {
     inner: T,
     policy: Arc<HostSecurityPolicy>,
+    pub(crate) evidence: HttpEvidence,
 }
 impl<T: HttpTransport> PolicyHttpTransport<T> {
     pub fn new(inner: T, policy: Arc<HostSecurityPolicy>) -> Self {
-        Self { inner, policy }
+        Self {
+            inner,
+            policy,
+            evidence: HttpEvidence::default(),
+        }
     }
-    fn allowed(&self, url: &Url) -> Result<bool, HttpError> {
+    fn allowed(&self, url: &Url) -> Result<bool, ExchangeError> {
         if !self.policy.domains.http
             || !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
@@ -41,10 +77,10 @@ impl<T: HttpTransport> PolicyHttpTransport<T> {
             .ok_or_else(denied)
     }
 }
-fn denied() -> HttpError {
-    HttpError::invalid_request("HTTP target denied by host policy")
+fn denied() -> ExchangeError {
+    ExchangeError::Denied("HTTP target denied by host policy")
 }
-fn validate_spelling(raw: &str) -> Result<(), HttpError> {
+fn validate_spelling(raw: &str) -> Result<(), ExchangeError> {
     // URL normalization can discard empty userinfo and reinterpret backslashes.
     let scheme_end = raw.find([':', '/', '?', '#']);
     let authority = match scheme_end {
@@ -64,9 +100,41 @@ fn validate_spelling(raw: &str) -> Result<(), HttpError> {
 impl<T: HttpTransport> HttpTransport for PolicyHttpTransport<T> {
     async fn execute(
         &self,
+        request: Request,
+        options: RequestOptions,
+    ) -> Result<HttpResponse, HttpError> {
+        let result = self.exchange(request, options).await;
+        *self.evidence.0.lock().expect("HTTP evidence") =
+            result.as_ref().err().map(|error| match error {
+                ExchangeError::Denied(_) => HttpFailure::HostPolicy,
+                ExchangeError::Transport(error) => match error {
+                    HttpError::Network(_) => HttpFailure::Transport("network"),
+                    HttpError::EmptyUrl => HttpFailure::Transport("empty_url"),
+                    HttpError::InvalidRequest(_) => HttpFailure::Transport("invalid_request"),
+                    HttpError::InvalidResponse(_) => HttpFailure::Transport("invalid_response"),
+                    HttpError::ResponseTooLarge { .. } => {
+                        HttpFailure::Transport("response_too_large")
+                    }
+                    HttpError::RedirectLimitExceeded { .. } => {
+                        HttpFailure::Transport("redirect_limit_exceeded")
+                    }
+                    HttpError::Timeout { .. } => HttpFailure::Timeout,
+                    HttpError::Cancelled => HttpFailure::Cancelled,
+                },
+            });
+        result.map_err(|error| match error {
+            ExchangeError::Denied(reason) => HttpError::invalid_request(reason),
+            ExchangeError::Transport(error) => error,
+        })
+    }
+}
+
+impl<T: HttpTransport> PolicyHttpTransport<T> {
+    async fn exchange(
+        &self,
         mut request: Request,
         mut options: RequestOptions,
-    ) -> Result<HttpResponse, HttpError> {
+    ) -> Result<HttpResponse, ExchangeError> {
         let reads_file = match &request.body {
             RequestBody::File(_) => true,
             RequestBody::Multipart(parts) => parts
@@ -75,7 +143,7 @@ impl<T: HttpTransport> HttpTransport for PolicyHttpTransport<T> {
             _ => false,
         };
         if reads_file {
-            return Err(HttpError::invalid_request(
+            return Err(ExchangeError::Denied(
                 "file request bodies are denied by host policy",
             ));
         }
@@ -128,7 +196,8 @@ impl<T: HttpTransport> HttpTransport for PolicyHttpTransport<T> {
                     return Err(HttpError::RedirectLimitExceeded {
                         max_hops: hops,
                         chain: vec![],
-                    });
+                    }
+                    .into());
                 }
                 validate_spelling(location)?;
                 let next = url.join(location).map_err(|_| denied())?;
@@ -167,7 +236,8 @@ impl<T: HttpTransport> HttpTransport for PolicyHttpTransport<T> {
         {
             Either::Left(_) => Err(HttpError::Timeout {
                 timeout_ms: timeout,
-            }),
+            }
+            .into()),
             Either::Right((result, _)) => result,
         }
     }

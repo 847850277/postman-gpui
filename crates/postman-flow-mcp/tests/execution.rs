@@ -628,8 +628,16 @@ async fn merge_checks_and_execution_preserve_types_and_taint() {
         .await
         .unwrap();
     assert_eq!(failed.outcome, "failed");
-    // The MCP report intentionally exposes categorical failures; detailed operand
-    // locations are covered by the kernel/CLI tests without widening its projection.
+    assert_eq!(
+        failed.diagnostics[0].execution.origin,
+        FailureOrigin::FlowOutput
+    );
+    assert_eq!(
+        failed.diagnostics[0].execution.category,
+        FailureCategory::UnavailableOutput
+    );
+    assert_eq!(failed.diagnostics[0].location.field, "flow.outputs");
+    assert_eq!(failed.diagnostics[0].execution.step_index, None);
     assert_eq!(failed.diagnostics[0].code, "UnavailableOutput");
     assert_eq!(
         failed.diagnostics[0].location.step_id.as_deref(),
@@ -915,7 +923,13 @@ async fn wall_deadline_cancels_transport_and_rolls_back_the_open_sqlite_transact
         .await
         .unwrap();
     assert_eq!(output.outcome, "timed_out");
-    assert_eq!(output.diagnostics[0].code, "RunTimeout");
+    let d = &output.diagnostics[0];
+    assert_eq!(d.code, "RunTimeout");
+    assert_eq!(d.execution.category, FailureCategory::RunTimeout);
+    assert_eq!(d.execution.origin, FailureOrigin::Step);
+    assert_eq!(d.execution.step_index, Some(2));
+    assert_eq!(d.location.step_id.as_deref(), Some("fetch"));
+    assert_eq!(d.location.field, "flow.steps[2]");
     assert!(output
         .steps
         .iter()
@@ -1109,5 +1123,450 @@ async fn postgres_connections_obey_the_mcp_deadline_and_hide_driver_errors() {
     let response = serde_json::to_string(&result).unwrap();
     for private in ["private-canary", "postgres://", "127.0.0.1", "refused"] {
         assert!(!response.contains(private));
+    }
+}
+
+#[tokio::test]
+async fn recovered_checks_keep_each_invocation_and_the_original_included_field() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut fetch = http("https://service.test/");
+    fetch["checks"] = json!([
+        {"kind":"header_exists","name":"Server"},
+        {"kind":"status","equals":201},
+        {"kind":"body_contains","equals":"expected-canary"}
+    ]);
+    fs::write(
+        temp.path().join("checks.yml"),
+        json!({"flow":{"steps":[fetch]}}).to_string(),
+    )
+    .unwrap();
+    let doc = draft(json!([
+        {"kind":"for_each","id":"outer","items":{"literal":[1,2]},"as":"batch","max_iterations":2,
+         "steps":[{"kind":"for_each","id":"inner","items":{"literal":[1,2]},"as":"item",
+          "max_iterations":2,"on_error":"continue","steps":[
+            {"kind":"iteration_outcome","id":"z_last_in_map"},
+            {"include":"checks.yml","prefix":"part"}
+          ]}]}
+    ]));
+    let response = |status, body: &str| {
+        HttpResponse::new(status, vec![("Server".into(), "test".into())], body.into())
+    };
+    let script = Script::returning(vec![
+        response(201, "expected-canary"),
+        response(409, "response-canary"),
+        response(201, "expected-canary"),
+        response(503, "expected-canary"),
+    ]);
+    let result = FlowMcpServer::new(temp.path(), None)
+        .unwrap()
+        .run_with_transport(args(json!({"document":doc})), script)
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "completed_with_errors");
+    assert_eq!(result.diagnostics.len(), 3);
+    let wire = serde_json::to_value(result).unwrap();
+    assert!(wire.get("omitted_diagnostics").is_none());
+    assert!(!wire.to_string().contains("canary"));
+    for (i, (outer, check)) in [(0, 1), (0, 2), (1, 1)].into_iter().enumerate() {
+        let d = &wire["diagnostics"][i];
+        assert_eq!(d["code"], "HttpCheck");
+        assert_eq!(
+            d["location"],
+            json!({"file":"checks.yml","field":format!("flow.steps[0].checks[{check}]"),"step_id":"part_fetch"})
+        );
+        let execution = &d["execution"];
+        assert_eq!(execution["category"], "http_check");
+        assert_eq!(execution["origin"], "step");
+        assert_eq!(execution["step_index"], 1);
+        assert_eq!(execution["check_index"], check);
+        assert_eq!(
+            execution["iteration"],
+            json!([{"step_id":"outer","index":outer},{"step_id":"inner","index":1}])
+        );
+        if check == 1 {
+            assert_eq!(
+                execution["context"],
+                json!({"expected_status":201,"actual_status":if outer==0 {409} else {503}})
+            );
+        } else {
+            assert!(execution.get("context").is_none());
+        }
+    }
+}
+
+struct Fails(HttpError);
+impl HttpTransport for Fails {
+    async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+        Err(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn typed_policy_evidence_is_scoped_to_one_exchange_and_distinct_from_transport() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(
+        temp.path(),
+        &json!({"http_allowlist":[{"host":"ok.test","schemes":["https"],"allow_redirects":true}]}),
+    );
+    let mut first = http("https://denied.test");
+    first["id"] = json!("denied");
+    let doc = draft(
+        json!([{"kind":"for_each","id":"group","items":{"literal":[1]},"as":"entry",
+        "max_iterations":1,"on_error":"continue","steps":[first,http("https://ok.test")]}]),
+    );
+    for (error, category, kind) in [
+        (
+            HttpError::invalid_request("HTTP target denied by host policy"),
+            FailureCategory::HttpTransport,
+            Some("invalid_request"),
+        ),
+        (
+            HttpError::network("network-canary"),
+            FailureCategory::HttpTransport,
+            Some("network"),
+        ),
+        (
+            HttpError::invalid_response("response-canary"),
+            FailureCategory::HttpTransport,
+            Some("invalid_response"),
+        ),
+        (
+            HttpError::ResponseTooLarge {
+                limit_bytes: 10,
+                size_bytes: 20,
+            },
+            FailureCategory::HttpTransport,
+            Some("response_too_large"),
+        ),
+        (
+            HttpError::RedirectLimitExceeded {
+                max_hops: 2,
+                chain: vec![],
+            },
+            FailureCategory::HttpTransport,
+            Some("redirect_limit_exceeded"),
+        ),
+        (
+            HttpError::Timeout { timeout_ms: 5 },
+            FailureCategory::HttpTimeout,
+            None,
+        ),
+        (HttpError::Cancelled, FailureCategory::Cancelled, None),
+    ] {
+        let run = server
+            .run_with_transport(args(json!({"document":doc})), Fails(error))
+            .await
+            .unwrap();
+        assert_eq!(run.diagnostics.len(), 2);
+        assert_eq!(
+            run.diagnostics[0].execution.category,
+            FailureCategory::HostPolicy
+        );
+        let d = &run.diagnostics[1];
+        assert_eq!(d.code, "HttpTransport");
+        assert_eq!(d.execution.category, category);
+        assert_eq!(
+            d.execution
+                .context
+                .get("transport_error")
+                .and_then(Value::as_str),
+            kind
+        );
+        assert_eq!(d.location.field, "flow.steps[0].steps[1]");
+        assert!(!serde_json::to_string(&run).unwrap().contains("canary"));
+    }
+    let doc = draft(json!([http("https://ok.test")]));
+    let script = Script::returning(vec![redirect("https://blocked.test/redirect-canary")]);
+    let result = server
+        .run_with_transport(args(json!({"document":doc})), script)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.diagnostics[0].execution.category,
+        FailureCategory::HostPolicy
+    );
+    assert!(!serde_json::to_string(&result).unwrap().contains("canary"));
+}
+
+#[tokio::test]
+async fn diagnostics_recheck_labels_paths_and_numeric_context_against_late_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(
+        temp.path(),
+        &json!({
+            "http_allowlist":[{"host":"ok.test","schemes":["https"]}],
+            "datasources":{"db":{"dialect":"postgres","url":"postgres://user-canary:418@host.invalid/example"}}
+        }),
+    );
+    let mut step = http("https://ok.test");
+    step["id"] = json!("user-canary");
+    step["body"] = json!({"kind":"raw","value":"request-canary"});
+    step["checks"] = json!([{"kind":"status","equals":418}]);
+    let mut later = http("https://ok.test");
+    later["headers"] = json!([
+        {"name":"Authorization","value":"Bearer loop-canary"},
+        {"name":"X-Api-Key","value":"503"}
+    ]);
+    let mut doc = draft(json!([
+        {"kind":"for_each","id":"loop-canary","as":"row","items":{"literal":[1]},"max_iterations":1,
+         "on_error":"continue","steps":[step, later]}
+    ]));
+    doc["flow"]["inputs"] = json!([{"name":"credential","sensitive":true}]);
+    let path = "file-canary.flow.yml";
+    fs::write(temp.path().join(path), doc.to_string()).unwrap();
+    let script = Script::returning(vec![
+        HttpResponse::new(503, vec![], "response-canary".into()),
+        HttpResponse::new(
+            200,
+            vec![("Set-Cookie".into(), "sid=checks[0]".into())],
+            "{}".into(),
+        ),
+    ]);
+    let result = server
+        .run_with_transport(
+            args(json!({"path":path,"inputs":{"credential":"file-canary"}})),
+            script,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "completed_with_errors");
+    let wire = serde_json::to_value(result).unwrap();
+    let d = &wire["diagnostics"][0];
+    assert_eq!(
+        d["location"],
+        json!({"file":"[REDACTED]","field":"[REDACTED]","step_id":"[REDACTED]"})
+    );
+    assert_eq!(
+        d["execution"]["iteration"],
+        json!([{"step_id":"[REDACTED]","index":0}])
+    );
+    assert!(d["execution"].get("context").is_none(), "{wire}");
+    for secret in ["canary", "503", "418", "checks[0]"] {
+        assert!(!wire.to_string().contains(secret), "{wire}");
+    }
+}
+
+#[tokio::test]
+async fn count_and_wire_budgets_report_all_omissions_even_when_trace_detail_runs_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(temp.path(), None).unwrap();
+    for (passed, id) in [
+        (0, "fetch".to_string()),
+        (90, "fetch".to_string()),
+        (90, "é\"".repeat(300)),
+    ] {
+        let mut fetch = http("https://ok.test");
+        fetch["id"] = json!(id);
+        let checks = |n, status| vec![json!({"kind":"status","equals":status}); n];
+        let mut list = checks(passed, 200);
+        list.extend(checks(70, 404));
+        fetch["checks"] = json!(list);
+        let doc = draft(json!([fetch]));
+        let result = server
+            .run_with_transport(
+                args(json!({"document":doc})),
+                Script::returning(vec![HttpResponse::success("{}".into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.diagnostics[0].execution.check_index, Some(passed));
+        let kept = result.diagnostics.len();
+        assert_eq!(kept + result.omitted_diagnostics, 70);
+        assert!(serde_json::to_vec(&result.diagnostics).unwrap().len() <= 16 * 1024);
+        if id == "fetch" {
+            assert_eq!(kept, 32);
+        } else {
+            assert!(kept < 32);
+        }
+    }
+    let doc = draft(
+        json!([{"kind":"for_each","id":"group","items":{"literal":vec![0;100]},"max_iterations":100,
+        "on_error":"continue","as":"row","steps":[http("https://denied.test")]}]),
+    );
+    let result = configured(temp.path(), &json!({}))
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "completed_with_errors");
+    assert_eq!(result.diagnostics.len(), 32);
+    assert_eq!(result.omitted_diagnostics, 68);
+}
+
+#[tokio::test]
+async fn sqlite_failures_keep_codes_and_origins_without_statement_or_driver_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(
+        dir.path(),
+        &json!({"datasources":{"db":{"dialect":"sqlite","path":"private-canary.sqlite"}}}),
+    );
+    let base = json!({"id":"read","kind":"sql","dialect":"sqlite","datasource":"db",
+        "sql":"SELECT :label AS label", "params":{"label":{"literal":"bound-canary"}}});
+    for (edits, code, category) in [
+        (
+            json!({"assertions":[
+                {"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}},
+                {"actual":{"kind":"cell","row":0,"column":"label"},"predicate":"eq","expected":{"literal":"expected-canary"}}
+            ]}),
+            "SqlAssertion",
+            FailureCategory::SqlAssertion,
+        ),
+        (
+            json!({"exports":{"v":{"projection":{"kind":"cell","row":0,"column":"missing-canary"}}}}),
+            "SqlProjection",
+            FailureCategory::SqlProjection,
+        ),
+        (
+            json!({"sql":"SELECT :label FROM table_canary"}),
+            "SqlDriver",
+            FailureCategory::SqlDriver,
+        ),
+    ] {
+        let mut query = base.clone();
+        query
+            .as_object_mut()
+            .unwrap()
+            .extend(edits.as_object().unwrap().clone());
+        let mut doc = draft(json!([query]));
+        doc["datasources"] = json!({"db":{"dialect":"sqlite"}});
+        let run = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        assert_eq!(run.outcome, "failed");
+        let d = &run.diagnostics[0];
+        assert_eq!(d.code, code);
+        assert_eq!(d.execution.origin, FailureOrigin::Step);
+        assert_eq!(d.execution.category, category);
+        // #380 supplies assertion events. Older traces retain step-level evidence.
+        if let Some(index) = d.execution.assertion_index {
+            assert_eq!(index, 1);
+            assert_eq!(d.location.field, "flow.steps[0].assertions[1]");
+            assert_eq!(d.execution.context["projection"], "cell");
+            assert_eq!(d.execution.context["predicate"], "eq");
+        } else {
+            assert_eq!(d.location.field, "flow.steps[0]");
+        }
+        let wire = serde_json::to_string(&run).unwrap();
+        for private in ["canary", "SELECT", ":label", "no such table"] {
+            assert!(!wire.contains(private), "{wire}");
+        }
+    }
+
+    let mut doc = draft(
+        json!([{"id":"begin","kind":"sql_transaction","action":"begin","transaction":"tx","dialect":"sqlite","datasource":"db"}]),
+    );
+    doc["datasources"] = json!({"db":{"dialect":"sqlite"}});
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    let d = &run.diagnostics[0];
+    assert_eq!(d.code, "SqlUnclosedTransaction");
+    assert_eq!(d.execution.category, FailureCategory::SqlTransaction);
+    assert_eq!(d.execution.origin, FailureOrigin::RunFinish);
+    assert_eq!(d.execution.step_index, None);
+    assert_eq!(d.location.field, "flow");
+}
+
+#[tokio::test]
+async fn guards_bindings_and_loop_termination_are_distinct() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let fail = json!({"id":"guard","kind":"iteration_outcome","when":{"eq":[{"merge":[{"literal":null}]},{"literal":{}}]}});
+    let skip = json!({"id":"skipped","kind":"iteration_outcome","when":{"eq":[{"literal":0},{"literal":1}]}});
+    let mut fetch = http("https://ok.test");
+    fetch["url"] = json!({"step":"skipped","output":"failure_count"});
+    let doc = draft(
+        json!([{"kind":"for_each","id":"outer","as":"row","items":{"literal":[1,2]},
+        "max_iterations":1,"on_error":"continue","steps":[fail,skip,fetch]}]),
+    );
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(run.outcome, "failed");
+    assert_eq!(run.diagnostics.len(), 3);
+    for (d, (code, category, index)) in run.diagnostics.iter().zip([
+        ("ConditionFailed", FailureCategory::Expression, 0),
+        ("UnavailableInput", FailureCategory::UnavailableInput, 2),
+        ("MaxIterations", FailureCategory::MaxIterations, 0),
+    ]) {
+        assert_eq!(d.code, code);
+        assert_eq!(d.execution.category, category);
+        assert_eq!(d.execution.step_index, Some(index));
+    }
+}
+
+#[tokio::test]
+async fn wall_deadline_preserves_the_active_nested_invocation_after_recovered_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(
+        dir.path(),
+        &json!({"http_allowlist":[{"host":"ok.test","schemes":["https"]}],
+        "budgets":{"run_timeout_ms":200,"max_request_timeout_ms":1000}}),
+    );
+    let mut denied = http("https://blocked.test");
+    denied["id"] = json!("blocked");
+    let doc = draft(
+        json!([{"kind":"for_each","id":"outer","as":"batch","items":{"literal":[1]},
+        "max_iterations":1,"steps":[{"kind":"for_each","id":"inner","as":"row","items":{"literal":[1]},
+        "max_iterations":1,"on_error":"continue","steps":[denied,http("https://ok.test")]}]}]),
+    );
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Stall::default())
+        .await
+        .unwrap();
+    assert_eq!(run.outcome, "timed_out");
+    let wire = serde_json::to_value(&run).unwrap();
+    let d = &wire["diagnostics"][0];
+    assert_eq!(d["code"], "RunTimeout");
+    assert_eq!(
+        d["location"],
+        json!({"step_id":"fetch","field":"flow.steps[0].steps[0].steps[1]"})
+    );
+    assert_eq!(
+        d["execution"],
+        json!({"category":"run_timeout","origin":"step","step_index":1,
+        "iteration":[{"step_id":"outer","index":0},{"step_id":"inner","index":0}]})
+    );
+    assert_eq!(
+        run.diagnostics[1].execution.category,
+        FailureCategory::HostPolicy
+    );
+}
+
+#[tokio::test]
+async fn repeat_termination_keeps_the_iteration_that_just_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    for (fail, code, field, index) in [
+        (true, "FailureCondition", "fail_when", 0),
+        (false, "MaxIterations", "max_iterations", 1),
+    ] {
+        let doc = draft(json!([{
+            "kind":"for_each","id":"outer","items":{"literal":[1]},"as":"row","max_iterations":1,
+            "steps":[{
+                "kind":"repeat_until","id":"poll","interval_ms":1,"timeout_ms":1000,"max_iterations":2,
+                "fail_when":{"eq":[{"literal":true},{"literal":fail}]},
+                "until":{"eq":[{"literal":0},{"literal":1}]},
+                "steps":[{"kind":"iteration_outcome","id":"body"}]
+            }]
+        }]));
+        let run = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        // The kernel reports the failure on the enclosing loop as well.
+        assert_eq!(run.diagnostics.len(), 2, "{:?}", run.diagnostics);
+        assert_eq!(run.diagnostics[1].location.field, "flow.steps[0]");
+        let d = &run.diagnostics[0];
+        assert_eq!(d.code, code);
+        assert_eq!(d.location.field, format!("flow.steps[0].steps[0].{field}"));
+        assert_eq!(
+            serde_json::to_value(&d.execution.iteration).unwrap(),
+            json!([
+                {"step_id":"outer","index":0},{"step_id":"poll","index":index}
+            ])
+        );
     }
 }

@@ -98,6 +98,12 @@ pub struct StepInfo {
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
+    /// Zero-based position in the enclosing list after include expansion.
+    pub step_index: usize,
+    /// Path in the merged document, suitable for `MergedDocument::field_origin`.
+    pub field: String,
+    /// Expected status for each HTTP check, or None for a non-status check.
+    pub http_status_checks: Vec<Option<u16>>,
     /// HTTP export names in declaration order, independent of kernel map order.
     pub http_exports: Vec<String>,
 }

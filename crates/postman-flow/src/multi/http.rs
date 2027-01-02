@@ -377,6 +377,15 @@ impl Http {
     pub(super) fn is_call(&self) -> bool {
         matches!(self.source, Source::Api(_))
     }
+    pub(super) fn status_checks(&self) -> Vec<Option<u16>> {
+        self.checks
+            .iter()
+            .map(|check| match check {
+                Check::Status { equals } => Some(*equals),
+                _ => None,
+            })
+            .collect()
+    }
     pub(super) fn inspection(&self) -> (&'static str, usize, Vec<String>) {
         (
             match self.source {

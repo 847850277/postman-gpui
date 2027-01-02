@@ -158,16 +158,21 @@ impl Compiler {
             .map(|(i, s)| {
                 let mut loc = at.child(&format!("[{i}]"));
                 loc.step_id = safe_id(&s.id);
-                self.step(s, &loc)
+                self.step(s, i, &loc)
             })
             .collect()
     }
-    fn step(&mut self, step: Step, at: &Location) -> Result<StepDefinition, FlowProblem> {
+    fn step(
+        &mut self,
+        step: Step,
+        step_index: usize,
+        at: &Location,
+    ) -> Result<StepDefinition, FlowProblem> {
         let id = step.id;
-        let http_exports = match &step.action {
+        let (http_exports, http_status_checks) = match &step.action {
             #[cfg(feature = "http")]
-            Action::Http(h) => h.inspection().2,
-            _ => Vec::new(),
+            Action::Http(h) => (h.inspection().2, h.status_checks()),
+            _ => Default::default(),
         };
         let (kind, limit, action) = match step.action {
             #[cfg(feature = "http")]
@@ -293,6 +298,9 @@ impl Compiler {
                 name: name.clone(),
                 kind,
                 limit,
+                step_index,
+                field: at.field.clone(),
+                http_status_checks,
                 http_exports,
             },
         );

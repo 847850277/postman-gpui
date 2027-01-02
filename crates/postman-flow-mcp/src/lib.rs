@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use cli::{init_cli_tracing, run_cli};
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::{
-    files::{classify_file, FileKind, FileLoader},
+    files::{classify_file, FileKind, FileLoader, MergedDocument},
     multi::{self, CompileOptions, CompiledFlow, FlowDiagnostic, FlowProblem},
 };
 pub use run::{RunFlowOutput, RunStep};
@@ -37,7 +37,7 @@ const WORKFLOW: &str = r#"Use schema {} for the active v2 JSON Schema. Edit file
 Use check {"path":"account.flow.yml"} after edits. This compiles without executing or writing files. If valid=false, fix diagnostics at location.file and location.field using code and hint, then check again.
 A minimal v2 draft to check is {"document":{"schema_version":2,"flow":{"name":"demo","steps":[{"id":"state","kind":"iteration_outcome"}]}}}.
 
-Use run only when requested and enabled. For example, run {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Pass only declared inputs. Keep credentials in sensitive runtime inputs. Inspect outcome, steps, outputs and diagnostics before reporting success or retrying.
+Use run only when requested and enabled. For example, run {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Pass only declared inputs. Keep credentials in sensitive runtime inputs. Inspect outcome, steps, outputs and diagnostics before reporting success or retrying. For failures, use location.file and location.field with the zero-based indices and loop path in execution. Check omitted_diagnostics for additional failures.
 
 Both check and run take exactly one source. Use path relative to --root (.http.yml, .http.yaml, .flow.yml or .flow.yaml), yaml for full YAML text, or document for a complete JSON object."#;
 
@@ -161,12 +161,14 @@ impl FlowMcpServer {
         source: &str,
         name: &str,
         options: &CompileOptions,
-    ) -> Result<CompiledFlow, Vec<FlowDiagnostic>> {
+    ) -> Result<(CompiledFlow, MergedDocument), Vec<FlowDiagnostic>> {
         let merged = self
             .loader
             .merge(source, name)
             .map_err(|p| p.diagnostics())?;
-        multi::compile_flow(&merged.yaml, options).map_err(|p| merged.diagnostics(&p))
+        let plan =
+            multi::compile_flow(&merged.yaml, options).map_err(|p| merged.diagnostics(&p))?;
+        Ok((plan, merged))
     }
 }
 
@@ -234,7 +236,7 @@ impl FlowMcpServer {
     ) -> Result<Json<CheckOutput>, String> {
         let (source, name) = self.source(args)?;
         let result = match self.compile(&source, &name, &self.options) {
-            Ok(plan) => CheckOutput {
+            Ok((plan, _)) => CheckOutput {
                 valid: true,
                 summary: Some(CheckSummary {
                     schema_version: plan.schema_version(),
