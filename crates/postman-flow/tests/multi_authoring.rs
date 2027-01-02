@@ -35,15 +35,8 @@ fn assert_round_trip(source: &str, domains: DomainSet) {
     let b = parsed.compile(&options).unwrap();
     assert_eq!((a.name(), a.step_count()), (b.name(), b.step_count()));
     let wire: Value = yaml_serde::from_str(&canonical).unwrap();
-    if summary.schema_version == 2 {
-        let v = validator(domains);
-        assert!(v.is_valid(&wire), "{:?}", v.iter_errors(&wire).next());
-    }
-    #[cfg(feature = "http")]
-    if summary.schema_version == 1 {
-        let schema = serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
-        assert!(jsonschema::validator_for(&schema).unwrap().is_valid(&wire));
-    }
+    let v = validator(domains);
+    assert!(v.is_valid(&wire), "{:?}", v.iter_errors(&wire).next());
 }
 
 fn refs<'a>(v: &'a Value, defs: &'a Value, seen: &mut BTreeSet<&'a str>) {
@@ -192,9 +185,9 @@ fn kernel_schema_rejects_bad_steps_conditions_and_typed_payloads() {
 
 #[cfg(feature = "http")]
 #[test]
-fn v1_and_v2_http_catalog_hmac_and_bounded_loops_round_trip() {
+fn http_catalog_hmac_and_bounded_loops_round_trip() {
     assert_round_trip(
-        include_str!("fixtures/v1/httpbingo_loops.yml"),
+        include_str!("../examples/flows/httpbingo_loops.http.yml"),
         DomainSet::HTTP,
     );
     let source = r#"
@@ -226,7 +219,10 @@ flow:
     let summary = multi::parse_document(source).unwrap().summary();
     assert_eq!(summary.steps[0].request_kind, "api");
     assert_eq!(summary.steps[1].steps[0].request_kind, "http");
-    for text in [include_str!("fixtures/v1/httpbingo_minimal.yml"), source] {
+    for text in [
+        include_str!("../examples/flows/httpbingo_minimal.http.yml"),
+        source,
+    ] {
         let d = multi::parse_document(text)
             .unwrap()
             .compile(&CompileOptions {
@@ -442,7 +438,7 @@ fn parse_and_compile_errors_identify_the_failing_location_without_source_values(
 
 #[cfg(feature = "http")]
 #[test]
-fn legacy_and_catalog_diagnostics_preserve_identity_and_withhold_literals() {
+fn catalog_diagnostics_preserve_identity_and_withhold_literals() {
     let mut doc = draft(http());
     doc["apis"] = json!({"template":{"parameters":["local"],"request":{"method":"GET","url":{"input":"private-canary"}}}});
     let d = diagnostic(&doc.to_string(), DomainSet::ALL);
@@ -488,15 +484,6 @@ fn legacy_and_catalog_diagnostics_preserve_identity_and_withhold_literals() {
         diagnostic(&draft(s).to_string(), DomainSet::ALL).code,
         "DuplicateName"
     );
-
-    let mut v1 = json!({"schema_version":1,"flow":{"name":"v1","steps":[{"id":"load","request":{"kind":"http","method":"GET","url":{"input":"private-canary"}}}]}});
-    let d = diagnostic(&v1.to_string(), DomainSet::ALL);
-    assert_eq!(d.code, "UnknownInput");
-    assert_eq!(d.location.step_id.as_deref(), Some("load"));
-    v1["flow"]["steps"][0]["request"]["method"] = json!("mysql://private-canary@host");
-    let e = multi::parse_document(&v1.to_string()).err().unwrap();
-    assert!(matches!(e, multi::FlowProblem::LegacyDocument(_)));
-    assert!(!format!("{e:?} {e}").contains("private-canary"));
 }
 
 #[cfg(feature = "sql")]

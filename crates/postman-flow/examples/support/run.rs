@@ -3,7 +3,6 @@ use futures::StreamExt;
 use postman_flow::{
     kernel::{self, RunOutcome},
     multi::{self, CompileOptions, CompiledFlow, DomainSet, FlowProblem, MultiEvent, MultiSession},
-    FlowEvent,
 };
 use postman_http::request::RequestOptions;
 use postman_request::RequestClient;
@@ -45,17 +44,8 @@ pub async fn run_with_transport(
     while let Some(event) = events.next().await {
         let event = event?;
         println!("{event:?}");
-        match event {
-            MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) => {
-                success = report.outcome == RunOutcome::Succeeded;
-            }
-            // The versioned runner also accepts legacy HTTP documents.
-            MultiEvent::Http(FlowEvent::FlowFinished {
-                success: finished, ..
-            }) => {
-                success = finished;
-            }
-            _ => {}
+        if let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) = event {
+            success = report.outcome == RunOutcome::Succeeded;
         }
     }
     if !success {

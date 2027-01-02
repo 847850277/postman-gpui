@@ -89,28 +89,10 @@ fn typed_value() -> Value {
         payload("array", array(typed.clone())),
         payload("object", map(typed)),
     ];
-    let mut schema = record(
+    record(
         &["sensitive", "value"],
-        json!({
-            "value":{"oneOf":kinds},"sensitive":{"type":"boolean"},
-            "legacy_sensitive":{"type":["boolean","null"]},"legacy_number":{"type":["number","null"]},
-            "legacy_key_order":{"type":["array","null"],"items":{"type":"string"},"uniqueItems":true}
-        }),
-    );
-    let constraints = [
-        ("legacy_number", "number", json!(["int", "decimal"])),
-        ("legacy_key_order", "array", json!(["object"])),
-    ]
-    .into_iter()
-    .map(|(key, ty, kinds)| {
-        json!({
-            "if":{"required":[key],"properties":{key:{"type":ty}}},
-            "then":{"properties":{"value":{"properties":{"type":{"enum":kinds}}}}}
-        })
-    })
-    .collect();
-    schema["allOf"] = Value::Array(constraints);
-    schema
+        json!({"value":{"oneOf":kinds},"sensitive":{"type":"boolean"}}),
+    )
 }
 
 #[cfg(any(feature = "http", feature = "sql"))]

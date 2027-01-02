@@ -51,55 +51,47 @@ fn condition(value: &Value) -> Option<Value> {
         _ => json!({kind:v.as_array()?.iter().map(expr).collect::<Option<Vec<_>>>()?}),
     })
 }
-pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> {
+pub(super) fn project(source: &str) -> Option<HttpStepDefinition> {
     // YAML mappings reject duplicate keys before conversion to a JSON object.
     let tree: yaml_serde::Value = yaml_serde::from_str(source).ok()?;
     let mut step: Value = yaml_serde::from_value(tree).ok()?;
-    if version == 2 {
-        if step["kind"] != "http" || step.get("api").is_some() {
-            return None;
+    if step["kind"] != "http" || step.get("api").is_some() {
+        return None;
+    }
+    let request = step.as_object_mut()?;
+    let method = request
+        .get("method")?
+        .as_str()?
+        .parse::<HttpMethod>()
+        .ok()?;
+    request.insert("method".into(), json!(method.to_string()));
+    request.insert("url".into(), expr(request.get("url")?)?);
+    if let Some(headers) = request.get_mut("headers") {
+        for h in headers.as_array_mut()? {
+            h["name"] = expr(&h["name"])?;
+            h["value"] = expr(&h["value"])?;
         }
-        let mut request = std::mem::take(step.as_object_mut()?);
-        let method = request
-            .get("method")?
-            .as_str()?
-            .parse::<HttpMethod>()
-            .ok()?;
-        request.insert("method".into(), json!(method.to_string()));
-        for key in ["id", "name", "when", "checks", "exports"] {
-            if let Some(field) = request.remove(key) {
-                step[key] = field;
-            }
+    }
+    if let Some(body) = request.get_mut("body") {
+        if let Some(v) = body.get_mut("value") {
+            *v = expr(v)?;
         }
-        request.insert("url".into(), expr(request.get("url")?)?);
-        if let Some(headers) = request.get_mut("headers") {
-            for h in headers.as_array_mut()? {
-                h["name"] = expr(&h["name"])?;
-                h["value"] = expr(&h["value"])?;
-            }
+    }
+    if let Some(auth) = request.get_mut("auth") {
+        if let Some(secret) = auth.get_mut("secret") {
+            *secret = expr(secret)?;
         }
-        if let Some(body) = request.get_mut("body") {
-            if let Some(v) = body.get_mut("value") {
-                *v = expr(v)?;
-            }
-        }
-        if let Some(auth) = request.get_mut("auth") {
-            if let Some(secret) = auth.get_mut("secret") {
-                *secret = expr(secret)?;
-            }
-        }
-        step["request"] = Value::Object(request);
-        if let Some(when) = step.get_mut("when") {
-            *when = condition(when)?;
-        }
-        if let Some(checks) = step.get_mut("checks") {
-            for c in checks.as_array_mut()? {
-                if matches!(
-                    c["kind"].as_str(),
-                    Some("jsonpath" | "body_contains" | "header_contains")
-                ) {
-                    c["equals"] = expr(&c["equals"])?;
-                }
+    }
+    if let Some(when) = step.get_mut("when") {
+        *when = condition(when)?;
+    }
+    if let Some(checks) = step.get_mut("checks") {
+        for c in checks.as_array_mut()? {
+            if matches!(
+                c["kind"].as_str(),
+                Some("jsonpath" | "body_contains" | "header_contains")
+            ) {
+                c["equals"] = expr(&c["equals"])?;
             }
         }
     }
@@ -107,7 +99,7 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
 }
 /// Serialize the complete native subset. Keep empty steps and unfinished
 /// fields in the draft. Only Check and Run require a compilable document.
-pub(super) fn yaml(flow: &FlowDefinition) -> Result<String, String> {
+pub(super) fn yaml(flow: &HttpDraft) -> Result<String, String> {
     #[derive(serde::Serialize)]
     struct Document<'a> {
         schema_version: u8,
@@ -120,23 +112,12 @@ pub(super) fn yaml(flow: &FlowDefinition) -> Result<String, String> {
         inputs: Vec<Value>,
         steps: Vec<Value>,
     }
-    if !flow.outputs.is_empty() {
-        return Err("Flow outputs require source YAML.".into());
-    }
-    let mut steps = Vec::with_capacity(flow.steps.len());
-    for step in &flow.steps {
-        let Value::Object(mut fields) =
-            postman_flow::encode_http_step(step).map_err(|e| e.to_string())?
-        else {
-            return Err("Expected an HTTP step mapping.".into());
-        };
-        // v2 places the request fields alongside id, name, when, checks and exports.
-        let Some(Value::Object(request)) = fields.remove("request") else {
-            return Err("Expected an inline HTTP request.".into());
-        };
-        fields.extend(request);
-        steps.push(Value::Object(fields));
-    }
+    let steps = flow
+        .steps
+        .iter()
+        .map(postman_flow::encode_http_step)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
     yaml_serde::to_string(&Document {
         schema_version: 2,
         flow: Fields {

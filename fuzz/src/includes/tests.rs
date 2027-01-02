@@ -160,14 +160,14 @@ fn loop_bindings_shadow_local_step_outputs_only_inside_their_scope() {
 }
 
 #[test]
-fn api_parameters_are_local_to_the_v1_template() {
-    let doc = valid(graph!("api_v1"));
+fn api_parameters_are_local_to_the_template() {
+    let doc = valid(graph!("api"));
     assert_eq!(
         doc["apis"]["status"]["request"]["url"]["concat"][1]["calc"],
         "fetch.n"
     );
     assert_eq!(
-        doc["flow"]["steps"][1]["request"]["bindings"]["fetch.n"]["calc"],
+        doc["flow"]["steps"][1]["bindings"]["fetch.n"]["calc"],
         "1e2-p_fetch.n"
     );
 }
@@ -212,9 +212,9 @@ fn rejects_a_merged_step_index_in_the_original_fragment() {
 
 #[test]
 #[should_panic(expected = "wrong diagnostic field")]
-fn rejects_a_wrong_v1_binding_subfield() {
-    check_tampered_diagnostic(graph!("binding_error_v1"), |d| {
-        d.location.field = "flow.steps[0].request.bindings.url.parts[1]".into();
+fn rejects_a_wrong_binding_subfield() {
+    check_tampered_diagnostic(graph!("binding_error"), |d| {
+        d.location.field = "flow.steps[0].bindings.other".into();
     });
 }
 
@@ -239,10 +239,10 @@ fn diagnostics_follow_prefixed_steps_back_to_the_original_field() {
     assert_eq!(step.location.step_id.as_deref(), Some("p_child"));
     assert_eq!((step.location.line, step.location.column), (None, None));
     let binding = check_error(
-        graph!("binding_error_v1"),
+        graph!("binding_error"),
         "UnknownInput",
         "steps.yml",
-        "flow.steps[0].request.bindings.url.parts[0]",
+        "flow.steps[0].bindings",
     );
     assert_eq!(binding.location.step_id.as_deref(), Some("test_fetch"));
     for (graph, owner) in [
@@ -301,7 +301,7 @@ fn invalid_graphs_report_the_offending_fragment_and_include_chain() {
     );
     check_error(
         graph!("version_mismatch"),
-        "IncludeVersion",
+        "UnsupportedVersion",
         "part.yml",
         "schema_version",
     );

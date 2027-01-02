@@ -2,30 +2,12 @@ use postman_flow::*;
 use postman_http::request::HttpMethod;
 use serde_json::json;
 
-#[test]
-fn legacy_json_body_keeps_its_per_calc_limit_without_a_new_aggregate_limit() {
-    let calc = std::iter::repeat_n("1", 2000)
-        .collect::<Vec<_>>()
-        .join(" + ");
-    let fields: serde_json::Map<String, serde_json::Value> = (0..26)
-        .map(|i| (format!("field{i}"), json!({"calc":calc})))
-        .collect();
-    let document = json!({"schema_version":1,"flow":{"name":"large legacy body","steps":[{
-        "id":"send","request":{"kind":"http","method":"POST","url":{"literal":"https://example.test/"},
-        "body":{"kind":"json","value":{"object":fields}}}
-    }]}});
-    let parsed = parse_flow_yaml(&document.to_string()).unwrap();
-    compile_flow(&parsed.flow, &parsed.apis, &CompileEnvironment::default()).unwrap();
-
-    let mut oversized = document;
-    oversized["flow"]["steps"][0]["request"]["body"]["value"]["object"]["field0"]["calc"] =
-        json!(std::iter::repeat_n("1", 2050)
-            .collect::<Vec<_>>()
-            .join(" + "));
-    let parsed = parse_flow_yaml(&oversized.to_string()).unwrap();
-    assert!(compile_flow(&parsed.flow, &parsed.apis, &CompileEnvironment::default()).is_err());
+fn round_trip(step: HttpStepDefinition) {
+    assert_eq!(
+        decode_http_step(encode_http_step(&step).unwrap()).unwrap(),
+        step
+    );
 }
-
 #[test]
 fn field_codec_matches_document_codec_without_resolving_or_stringifying() {
     let texts = [
@@ -65,17 +47,11 @@ fn field_codec_matches_document_codec_without_resolving_or_stringifying() {
             let mut request = HttpRequestTemplate::new(HttpMethod::POST, url.clone());
             request.headers = headers.clone();
             request.body = body;
-            let mut flow = FlowDefinition::new("Field equivalence");
-            flow.steps.push(HttpStepDefinition::new(
+            round_trip(HttpStepDefinition::new(
                 "stable-id",
                 "Display name",
                 request,
             ));
-            let document = FlowDocument::new(flow);
-            assert_eq!(
-                parse_flow_yaml(&write_flow_yaml(&document).unwrap()).unwrap(),
-                document
-            );
         }
     }
     assert_eq!(parse_body_expression(" \n ").unwrap(), BodyTemplate::None);
@@ -168,8 +144,7 @@ fn condition_fields_preserve_all_operators_and_typed_operands() {
                     .unwrap(),
                 Some(condition.clone())
             );
-            let mut flow = FlowDefinition::new("Condition codec");
-            flow.steps.push(
+            round_trip(
                 HttpStepDefinition::new(
                     "request",
                     "Request",
@@ -179,11 +154,6 @@ fn condition_fields_preserve_all_operators_and_typed_operands() {
                     ),
                 )
                 .when(condition),
-            );
-            let doc = FlowDocument::new(flow);
-            assert_eq!(
-                parse_flow_yaml(&write_flow_yaml(&doc).unwrap()).unwrap(),
-                doc
             );
         }
     }
@@ -253,16 +223,6 @@ fn input_values_share_document_limits_and_preserve_literal_types() {
     ] {
         let parsed = parse_input_value(&value.to_string()).unwrap();
         assert_eq!(parsed, value);
-        let mut flow = FlowDefinition::new("Input values");
-        flow.inputs = vec![
-            FlowInputSpec::required("required"),
-            FlowInputSpec::with_default("value", parsed).sensitive(),
-        ];
-        let document = FlowDocument::new(flow);
-        assert_eq!(
-            parse_flow_yaml(&write_flow_yaml(&document).unwrap()).unwrap(),
-            document
-        );
     }
     for source in ["", "null false", "{", &"[".repeat(200)] {
         assert!(parse_input_value(source).is_err());
@@ -273,4 +233,25 @@ fn input_values_share_document_limits_and_preserve_literal_types() {
             .code,
         DocumentErrorCode::LimitExceeded
     );
+}
+
+#[test]
+fn standalone_http_step_is_a_complete_v2_step_and_rejects_loop_fields() {
+    let step = json!({
+        "id": "fetch", "kind": "http", "method": "GET",
+        "url": {"literal": "https://example.test"},
+        "checks": [{"kind":"status", "equals":200}]
+    });
+    let encoded = encode_http_step(&decode_http_step(step).unwrap()).unwrap();
+    let doc = json!({"schema_version":2, "flow":{"name":"inline", "steps":[encoded]}});
+    multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+    for (key, value) in [
+        ("steps", json!([])),
+        ("max_iterations", json!(1)),
+        ("until", json!(null)),
+    ] {
+        let mut invalid = encoded.clone();
+        invalid[key] = value;
+        assert!(decode_http_step(invalid).is_err(), "{key}");
+    }
 }

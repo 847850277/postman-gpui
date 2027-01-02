@@ -4,12 +4,14 @@ use std::{
 };
 
 use postman_flow::{
-    BodyTemplate, FlowDefinition, FlowInputSpec, FlowOutputSpec, HttpRequestTemplate,
-    HttpStepDefinition, JsonTemplate, ResponseCheck, ResponseExport, TemplatePart, TextTemplate,
-    ValueReference,
+    multi::{Document, HttpFileField as Field, HttpFileStep, MAX_HTTP_FILE_BYTES},
+    BodyTemplate, HttpRequestTemplate, HttpStepDefinition, JsonTemplate, ResponseCheck,
+    ResponseExport, TemplatePart, TextTemplate,
 };
 pub use postman_flow::{ExpectedError, RequestOptionOverrides};
 use postman_http::request::{HttpMethod, RedirectPolicy, RequestBody, MAX_REDIRECT_HOPS};
+#[cfg(test)]
+use serde_json::json;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpFile {
@@ -18,15 +20,26 @@ pub struct HttpFile {
 }
 
 impl HttpFile {
-    pub fn to_flow_definition(&self) -> Result<FlowDefinition, ParseError> {
+    pub fn to_document(&self) -> Result<Document, ParseError> {
+        self.document_with_overrides(&BTreeMap::new())
+    }
+
+    pub(crate) fn document_with_overrides(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<Document, ParseError> {
         let mut captured = BTreeMap::new();
-        let mut referenced_inputs = BTreeSet::new();
+        let mut inputs: BTreeMap<_, _> = self
+            .variables
+            .iter()
+            .map(|(k, v)| (input_name(k), Some(v.clone())))
+            .collect();
         let mut steps = Vec::with_capacity(self.requests.len());
-        let mut outputs = BTreeMap::new();
 
         let mut seen_ids = BTreeSet::new();
         for (i, request) in self.requests.iter().enumerate() {
             let line = request.source_line;
+            let mut expansion = Expansion::new(&captured, &self.variables, overrides, line);
             let mut step_id = if request.name.is_empty() || seen_ids.contains(&request.name) {
                 format!("step_{}", i + 1)
             } else {
@@ -40,62 +53,22 @@ impl HttpFile {
             seen_ids.insert(step_id.clone());
             let step_name = step_id.clone();
 
-            let url = parse_text_template(
-                &request.url,
-                &captured,
-                &self.variables,
-                &mut referenced_inputs,
-                &mut Vec::new(),
-                line,
-            )?;
+            let url = expansion.text(Field::Url, &request.url)?;
             let mut template = HttpRequestTemplate::new(request.method, url);
-            for (h_name, h_val) in &request.headers {
+            for (index, (name, value)) in request.headers.iter().enumerate() {
                 template = template.header(
-                    parse_text_template(
-                        h_name,
-                        &captured,
-                        &self.variables,
-                        &mut referenced_inputs,
-                        &mut Vec::new(),
-                        line,
-                    )?,
-                    parse_text_template(
-                        h_val,
-                        &captured,
-                        &self.variables,
-                        &mut referenced_inputs,
-                        &mut Vec::new(),
-                        line,
-                    )?,
+                    expansion.text(Field::HeaderName(index), name)?,
+                    expansion.text(Field::HeaderValue(index), value)?,
                 );
             }
 
             template.body = match &request.body {
                 RequestBody::None => BodyTemplate::None,
-                RequestBody::Json(raw) => BodyTemplate::Json(parse_text_template(
-                    raw,
-                    &captured,
-                    &self.variables,
-                    &mut referenced_inputs,
-                    &mut Vec::new(),
-                    line,
-                )?),
-                RequestBody::Raw(raw) => BodyTemplate::Raw(parse_text_template(
-                    raw,
-                    &captured,
-                    &self.variables,
-                    &mut referenced_inputs,
-                    &mut Vec::new(),
-                    line,
-                )?),
-                RequestBody::UrlEncoded(raw) => BodyTemplate::UrlEncoded(parse_text_template(
-                    raw,
-                    &captured,
-                    &self.variables,
-                    &mut referenced_inputs,
-                    &mut Vec::new(),
-                    line,
-                )?),
+                RequestBody::Json(raw) => BodyTemplate::Json(expansion.text(Field::Body, raw)?),
+                RequestBody::Raw(raw) => BodyTemplate::Raw(expansion.text(Field::Body, raw)?),
+                RequestBody::UrlEncoded(raw) => {
+                    BodyTemplate::UrlEncoded(expansion.text(Field::Body, raw)?)
+                }
                 RequestBody::File(path) => {
                     BodyTemplate::File(TextTemplate::literal(path.display().to_string()))
                 }
@@ -111,7 +84,7 @@ impl HttpFile {
 
             let mut step = HttpStepDefinition::new(&step_id, step_name, template);
 
-            for assertion in &request.assertions {
+            for (index, assertion) in request.assertions.iter().enumerate() {
                 let check = match assertion {
                     Assertion::StatusEquals(status) => ResponseCheck::StatusEquals(*status),
                     Assertion::RedirectsEquals(count) => ResponseCheck::RedirectsEquals(*count),
@@ -123,91 +96,62 @@ impl HttpFile {
                         let expected_str = unescape_expected_string(expected);
                         ResponseCheck::HeaderContains {
                             name: name.clone(),
-                            expected: parse_text_template(
-                                &expected_str,
-                                &captured,
-                                &self.variables,
-                                &mut referenced_inputs,
-                                &mut Vec::new(),
-                                line,
-                            )?,
+                            expected: expansion.text(Field::Check(index), &expected_str)?,
                         }
                     }
                     Assertion::BodyContains { expected } => {
                         let expected_str = unescape_expected_string(expected);
                         ResponseCheck::BodyContains {
-                            expected: parse_text_template(
-                                &expected_str,
-                                &captured,
-                                &self.variables,
-                                &mut referenced_inputs,
-                                &mut Vec::new(),
-                                line,
-                            )?,
+                            expected: expansion.text(Field::Check(index), &expected_str)?,
                         }
                     }
                     Assertion::JsonPathEquals { path, expected } => {
                         ResponseCheck::JsonValueEquals {
                             path: path.clone(),
-                            expected: parse_jsonpath_expected(
-                                expected,
-                                &captured,
-                                &self.variables,
-                                &mut referenced_inputs,
-                                line,
-                            )?,
+                            expected: expansion.jsonpath_expected(index, expected)?,
                         }
                     }
                 };
                 step = step.check(check);
             }
 
+            let Expansion {
+                inputs: referenced,
+                sensitive_parts,
+                ..
+            } = expansion;
             for capture in &request.captures {
                 step = step.export(ResponseExport::json(&capture.name, &capture.path));
                 captured.insert(
                     capture.name.clone(),
                     (step_id.clone(), capture.name.clone()),
                 );
-                outputs.insert(
-                    capture.name.clone(),
-                    FlowOutputSpec {
-                        name: capture.name.clone(),
-                        value: ValueReference::StepOutput {
-                            step_id: step_id.clone(),
-                            name: capture.name.clone(),
-                        },
-                    },
-                );
             }
-
-            steps.push(step);
-        }
-
-        let mut inputs = Vec::new();
-        for (k, v) in &self.variables {
-            inputs.push(FlowInputSpec::with_default(
-                k.clone(),
-                serde_json::Value::String(v.clone()),
-            ));
-        }
-        for ref_input in referenced_inputs {
-            if !self.variables.contains_key(&ref_input)
-                && !postman_flow::is_builtin_variable(&ref_input)
-            {
-                inputs.push(FlowInputSpec::required(ref_input));
+            for name in referenced {
+                if !postman_flow::kernel::is_builtin_variable(&name) {
+                    inputs.entry(input_name(&name)).or_insert(None);
+                }
             }
+            steps.push(HttpFileStep {
+                line,
+                request: step,
+                sensitive_parts,
+            });
         }
-
-        Ok(FlowDefinition {
-            name: "http_file".to_owned(),
-            inputs,
-            steps,
-            outputs: outputs.into_values().collect(),
+        Document::from_http_file(inputs, steps).map_err(|problem| {
+            let line = problem.diagnostics()[0].location.line.unwrap_or(1);
+            ParseError::new(line, problem.to_string())
         })
     }
+}
 
-    pub fn into_flow_definition(self) -> Result<FlowDefinition, ParseError> {
-        self.to_flow_definition()
+// A file can explicitly declare a built-in name. Escape all dollar-prefixed
+// declarations injectively so they don't collide with kernel-generated values.
+pub(crate) fn input_name(name: &str) -> String {
+    if name.starts_with('$') {
+        format!("${name}")
+    } else {
+        name.to_owned()
     }
 }
 
@@ -232,120 +176,155 @@ fn strip_surrounding_quotes(s: &str) -> &str {
 
 const MAX_VARIABLE_EXPANSION_DEPTH: usize = 16;
 
-fn parse_text_template(
-    template: &str,
-    captured: &BTreeMap<String, (String, String)>,
-    file_variables: &BTreeMap<String, String>,
-    referenced_inputs: &mut BTreeSet<String>,
-    expanding: &mut Vec<String>,
+struct Expansion<'a> {
+    captured: &'a BTreeMap<String, (String, String)>,
+    variables: &'a BTreeMap<String, String>,
+    overrides: &'a BTreeMap<String, String>,
     line: usize,
-) -> Result<TextTemplate, ParseError> {
-    if expanding.len() > MAX_VARIABLE_EXPANSION_DEPTH {
-        return Err(ParseError::new(
-            line,
-            "variable interpolation exceeded 16 expansions (possible cycle)",
-        ));
-    }
-
-    let mut parts = Vec::new();
-    let mut remaining = template;
-
-    while let Some(open) = remaining.find("{{") {
-        if open > 0 {
-            parts.push(TemplatePart::Literal(remaining[..open].to_owned()));
-        }
-        let after_open = &remaining[open + 2..];
-        let Some(close) = after_open.find("}}") else {
-            return Err(ParseError::new(line, "unclosed variable expression"));
-        };
-        let name = after_open[..close].trim();
-        if name.is_empty() {
-            return Err(ParseError::new(line, "empty variable expression"));
-        }
-
-        if let Some((step_id, export_name)) = captured.get(name) {
-            parts.push(TemplatePart::StepOutput {
-                step_id: step_id.clone(),
-                name: export_name.clone(),
-            });
-        } else if expanding.iter().any(|current| current == name) {
-            let mut cycle = expanding.clone();
-            cycle.push(name.to_owned());
-            return Err(ParseError::new(
-                line,
-                format!(
-                    "variable interpolation contains a cycle: {}",
-                    cycle.join(" -> ")
-                ),
-            ));
-        } else if let Some(value) = file_variables.get(name) {
-            if value.contains("{{") {
-                expanding.push(name.to_owned());
-                let nested = parse_text_template(
-                    value,
-                    captured,
-                    file_variables,
-                    referenced_inputs,
-                    expanding,
-                    line,
-                )?;
-                expanding.pop();
-                parts.extend(nested.parts);
-            } else {
-                referenced_inputs.insert(name.to_owned());
-                parts.push(TemplatePart::Input(name.to_owned()));
-            }
-        } else {
-            referenced_inputs.insert(name.to_owned());
-            parts.push(TemplatePart::Input(name.to_owned()));
-        }
-
-        remaining = &after_open[close + 2..];
-    }
-    if !remaining.is_empty() {
-        parts.push(TemplatePart::Literal(remaining.to_owned()));
-    }
-    if parts.is_empty() {
-        parts.push(TemplatePart::Literal(String::new()));
-    }
-    Ok(TextTemplate::parts(parts))
+    inputs: BTreeSet<String>,
+    sensitive_parts: BTreeMap<Field, Vec<std::ops::Range<usize>>>,
+    bytes: usize,
+    substitutions: usize,
 }
 
-fn parse_jsonpath_expected(
-    expected: &str,
-    captured: &BTreeMap<String, (String, String)>,
-    file_variables: &BTreeMap<String, String>,
-    referenced_inputs: &mut BTreeSet<String>,
-    line: usize,
-) -> Result<JsonTemplate, ParseError> {
-    if let Ok(serde_json::Value::String(inner)) =
-        serde_json::from_str::<serde_json::Value>(expected)
-    {
-        if inner.contains("{{") {
-            let template = parse_text_template(
-                &inner,
-                captured,
-                file_variables,
-                referenced_inputs,
-                &mut Vec::new(),
-                line,
-            )?;
-            return Ok(text_template_to_json_expected(template));
+impl<'a> Expansion<'a> {
+    fn new(
+        captured: &'a BTreeMap<String, (String, String)>,
+        variables: &'a BTreeMap<String, String>,
+        overrides: &'a BTreeMap<String, String>,
+        line: usize,
+    ) -> Self {
+        Self {
+            captured,
+            variables,
+            overrides,
+            line,
+            inputs: Default::default(),
+            sensitive_parts: Default::default(),
+            bytes: 0,
+            substitutions: 0,
         }
-        return Ok(JsonTemplate::literal(inner));
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(expected) {
-        return Ok(JsonTemplate::literal(value));
+
+    // Charge literal bytes at each use, before allocating flattened parts.
+    // Intermediate template syntax is separately bounded by the substitution count.
+    fn charge(&mut self, bytes: usize) -> Result<(), ParseError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_HTTP_FILE_BYTES || self.substitutions > 100_000 {
+            return Err(ParseError::new(self.line, "expanded request exceeds 16 MiB or 100000 substitutions. Reduce variable expansion."));
+        }
+        Ok(())
     }
-    let template = parse_text_template(
-        expected,
-        captured,
-        file_variables,
-        referenced_inputs,
-        &mut Vec::new(),
-        line,
-    )?;
-    Ok(text_template_to_json_expected(template))
+
+    fn text(&mut self, field: Field, source: &str) -> Result<TextTemplate, ParseError> {
+        let mut parts = Vec::new();
+        self.expand(field, source, &mut parts, &mut Vec::new())?;
+        if parts.is_empty() {
+            parts.push(TemplatePart::Literal(String::new()));
+        }
+        Ok(TextTemplate::parts(parts))
+    }
+
+    fn expand(
+        &mut self,
+        field: Field,
+        template: &str,
+        parts: &mut Vec<TemplatePart>,
+        expanding: &mut Vec<String>,
+    ) -> Result<(), ParseError> {
+        let line = self.line;
+        if expanding.len() > MAX_VARIABLE_EXPANSION_DEPTH {
+            return Err(ParseError::new(
+                line,
+                "variable interpolation exceeded 16 expansions (possible cycle)",
+            ));
+        }
+
+        let mut remaining = template;
+
+        while let Some(open) = remaining.find("{{") {
+            self.substitutions += 1;
+            self.charge(open)?;
+            if open > 0 {
+                parts.push(TemplatePart::Literal(remaining[..open].to_owned()));
+            }
+            let after_open = &remaining[open + 2..];
+            let Some(close) = after_open.find("}}") else {
+                return Err(ParseError::new(line, "unclosed variable expression"));
+            };
+            let name = after_open[..close].trim();
+            if name.is_empty() {
+                return Err(ParseError::new(line, "empty variable expression"));
+            }
+
+            if let Some((step_id, export_name)) = self.captured.get(name) {
+                parts.push(TemplatePart::StepOutput {
+                    step_id: step_id.clone(),
+                    name: export_name.clone(),
+                });
+            } else if expanding.iter().any(|current| current == name) {
+                let mut cycle = expanding.clone();
+                cycle.push(name.to_owned());
+                return Err(ParseError::new(
+                    line,
+                    format!(
+                        "variable interpolation contains a cycle: {}",
+                        cycle.join(" -> ")
+                    ),
+                ));
+            } else if let Some(value) = self.variables.get(name) {
+                if value.contains("{{") && !self.overrides.contains_key(name) {
+                    expanding.push(name.to_owned());
+                    let start = parts.len();
+                    self.expand(field, value, parts, expanding)?;
+                    expanding.pop();
+                    if postman_flow::kernel::sensitive_name(name) {
+                        self.sensitive_parts
+                            .entry(field)
+                            .or_default()
+                            .push(start..parts.len());
+                    }
+                } else {
+                    // Overrides are literal, even when they contain template syntax.
+                    self.charge(self.overrides.get(name).unwrap_or(value).len())?;
+                    self.inputs.insert(name.to_owned());
+                    parts.push(TemplatePart::Input(input_name(name)));
+                }
+            } else {
+                self.charge(self.overrides.get(name).map_or(0, String::len))?;
+                self.inputs.insert(name.to_owned());
+                parts.push(TemplatePart::Input(
+                    if postman_flow::kernel::is_builtin_variable(name) {
+                        name.to_owned()
+                    } else {
+                        input_name(name)
+                    },
+                ));
+            }
+
+            remaining = &after_open[close + 2..];
+        }
+        if !remaining.is_empty() {
+            self.charge(remaining.len())?;
+            parts.push(TemplatePart::Literal(remaining.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn jsonpath_expected(
+        &mut self,
+        index: usize,
+        expected: &str,
+    ) -> Result<JsonTemplate, ParseError> {
+        let template = match serde_json::from_str::<serde_json::Value>(expected) {
+            Ok(serde_json::Value::String(inner)) if inner.contains("{{") => {
+                self.text(Field::Check(index), &inner)?
+            }
+            Ok(value) => return Ok(JsonTemplate::literal(value)),
+            Err(_) => self.text(Field::Check(index), expected)?,
+        };
+        Ok(text_template_to_json_expected(template))
+    }
 }
 
 fn text_template_to_json_expected(template: TextTemplate) -> JsonTemplate {
@@ -900,7 +879,7 @@ fn take_quoted<'source>(
 }
 
 fn validate_variable_name(name: &str, line_number: usize) -> Result<(), ParseError> {
-    if postman_flow::is_builtin_variable(name) {
+    if postman_flow::kernel::is_builtin_variable(name) {
         return Ok(());
     }
     if name.is_empty()
@@ -1156,19 +1135,12 @@ Accept: application/json
         )
         .expect("nested file variables should parse");
         let flow = file
-            .to_flow_definition()
+            .to_document()
             .expect("nested file variables should compile to a flow");
-        let url = match &flow.steps[0].request {
-            postman_flow::HttpRequestSource::Inline(request) => &request.url,
-            _ => panic!("expected an inline request"),
-        };
+        let flow = serde_json::to_value(flow).unwrap();
         assert_eq!(
-            url.parts,
-            [
-                TemplatePart::input("base"),
-                TemplatePart::literal("/api"),
-                TemplatePart::literal("/items"),
-            ]
+            flow["flow"]["steps"][0]["url"],
+            json!({"concat":[{"input":"base"},"/api","/items"]})
         );
     }
 
@@ -1177,7 +1149,7 @@ Accept: application/json
         let template = "{{value}}".repeat(32);
         let file = parse_http_file(&format!("@value = x\nGET https://example.com/{template}\n"))
             .expect("repeated interpolation should parse");
-        file.to_flow_definition()
+        file.to_document()
             .expect("occurrence count is not expansion depth");
     }
 
@@ -1186,8 +1158,9 @@ Accept: application/json
         let file = parse_http_file("@cycle = {{cycle}}\nGET {{cycle}}\n")
             .expect("cyclic variables should parse as source");
         let error = file
-            .to_flow_definition()
-            .expect_err("a self-referential variable must not loop forever");
+            .to_document()
+            .err()
+            .expect("a self-referential variable must not loop forever");
         assert!(error.message.contains("cycle"), "{error}");
     }
 
@@ -1196,15 +1169,17 @@ Accept: application/json
         let unclosed = parse_http_file("GET https://example.com/{{host\n")
             .expect("unclosed expressions should parse as source");
         let error = unclosed
-            .to_flow_definition()
-            .expect_err("unclosed interpolation must fail conversion");
+            .to_document()
+            .err()
+            .expect("unclosed interpolation must fail conversion");
         assert!(error.message.contains("unclosed"), "{error}");
 
         let empty = parse_http_file("GET https://example.com/{{}}\n")
             .expect("empty expressions should parse as source");
         let error = empty
-            .to_flow_definition()
-            .expect_err("empty interpolation must fail conversion");
+            .to_document()
+            .err()
+            .expect("empty interpolation must fail conversion");
         assert!(error.message.contains("empty"), "{error}");
     }
 
@@ -1228,49 +1203,28 @@ GET https://example.com/echo
         )
         .expect("jsonpath fixture should parse");
         let flow = file
-            .to_flow_definition()
+            .to_document()
             .expect("jsonpath assertions should lower to typed JSON");
+        let flow = serde_json::to_value(flow).unwrap();
+        let steps = &flow["flow"]["steps"];
+        for (i, value) in [json!(2), json!(true), json!(null), json!("GET"), json!({})]
+            .into_iter()
+            .enumerate()
+        {
+            let check = &steps[0]["checks"][i];
+            assert_eq!(check["kind"], "jsonpath");
+            assert_eq!(
+                check["equals"],
+                if value.is_string() {
+                    value
+                } else {
+                    json!({"literal":value})
+                }
+            );
+        }
         assert_eq!(
-            flow.steps[0].checks[0],
-            ResponseCheck::JsonValueEquals {
-                path: "$.count".into(),
-                expected: JsonTemplate::literal(2_i64),
-            }
-        );
-        assert_eq!(
-            flow.steps[0].checks[1],
-            ResponseCheck::JsonValueEquals {
-                path: "$.ok".into(),
-                expected: JsonTemplate::literal(true),
-            }
-        );
-        assert_eq!(
-            flow.steps[0].checks[2],
-            ResponseCheck::JsonValueEquals {
-                path: "$.missing".into(),
-                expected: JsonTemplate::literal(serde_json::Value::Null),
-            }
-        );
-        assert_eq!(
-            flow.steps[0].checks[3],
-            ResponseCheck::JsonValueEquals {
-                path: "$.name".into(),
-                expected: JsonTemplate::literal("GET"),
-            }
-        );
-        assert_eq!(
-            flow.steps[0].checks[4],
-            ResponseCheck::JsonValueEquals {
-                path: "$.empty".into(),
-                expected: JsonTemplate::literal(serde_json::json!({})),
-            }
-        );
-        assert_eq!(
-            flow.steps[1].checks[0],
-            ResponseCheck::JsonValueEquals {
-                path: "$.json.id".into(),
-                expected: JsonTemplate::step_output("seed", "id"),
-            }
+            steps[1]["checks"][0]["equals"],
+            json!({"output":{"step":"seed","name":"id"}})
         );
     }
 
@@ -1292,20 +1246,17 @@ GET https://example.com/three/{{id}}
         )
         .expect("recapture fixture should parse");
         let flow = file
-            .to_flow_definition()
+            .to_document()
             .expect("recapture should not produce duplicate flow outputs");
-        assert_eq!(flow.outputs.len(), 1);
-        assert_eq!(flow.outputs[0].name, "id");
-        let url = match &flow.steps[2].request {
-            postman_flow::HttpRequestSource::Inline(request) => &request.url,
-            _ => panic!("expected an inline request"),
-        };
+        let flow = serde_json::to_value(flow).unwrap();
+        let output = json!({"output":{"step":"second","name":"id"}});
         assert_eq!(
-            url.parts,
-            [
-                TemplatePart::literal("https://example.com/three/"),
-                TemplatePart::step_output("second", "id"),
-            ]
+            flow["flow"]["outputs"],
+            json!([{"name":"id","value":output}])
+        );
+        assert_eq!(
+            flow["flow"]["steps"][2]["url"],
+            json!({"concat":["https://example.com/three/",output]})
         );
     }
 
@@ -1322,9 +1273,10 @@ GET https://example.com/two
         )
         .expect("collision fixture should parse");
         let flow = file
-            .to_flow_definition()
+            .to_document()
             .expect("fallback step ID must not collide with explicit step_2");
-        assert_eq!(flow.steps[0].id, "step_2");
-        assert_eq!(flow.steps[1].id, "step_3");
+        let steps = flow.summary().steps;
+        assert_eq!(steps[0].id, "step_2");
+        assert_eq!(steps[1].id, "step_3");
     }
 }

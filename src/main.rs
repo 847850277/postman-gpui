@@ -153,7 +153,7 @@ mod tests {
         let (handle, view) = cx.foreground_executor().block_test(opening).unwrap();
         cx.update(|cx| register_quit_handler(handle, view.downgrade(), cx));
         let mut win = VisualTestContext::from_window(handle, cx);
-        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flows");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/flows/v2");
         win.run_until_parked();
         win.update(|w, cx| {
             w.activate_window();

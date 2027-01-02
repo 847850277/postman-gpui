@@ -49,7 +49,7 @@ impl RequestInspector {
         cx: &mut Context<Self>,
     ) {
         let target = match target {
-            InspectorTarget::Field(field) if self.readonly.is_none() => {
+            InspectorTarget::Field(field) => {
                 if let Some((index, _)) = indexed(field, "checks") {
                     self.checks
                         .iter()
@@ -97,47 +97,39 @@ impl RequestInspector {
             }
             InspectorTarget::Field(field) => {
                 self.tab = 0;
-                if self.readonly.is_some() {
-                    self.tab_focus[0].focus(window, cx);
+                let (index, focus) = if field.starts_with("when") {
+                    self.condition_open = true;
+                    (3, self.condition.focus_handle(cx))
+                } else if field.starts_with("headers") {
+                    self.headers_open = true;
+                    (
+                        1,
+                        if self.expression_headers {
+                            self.header_expression.focus_handle(cx)
+                        } else {
+                            self.headers.focus_handle(cx)
+                        },
+                    )
+                } else if field.starts_with("body") {
+                    (2, self.body.focus_handle(cx))
+                } else if field.starts_with("url") {
+                    (
+                        0,
+                        if self.expression_url {
+                            self.url_expression.focus_handle(cx)
+                        } else {
+                            self.url.focus_handle(cx)
+                        },
+                    )
+                } else {
+                    (4, self.name.focus_handle(cx))
+                };
+                focus.focus(window, cx);
+                if let Some(anchor) = self.request_anchors.get(index) {
+                    anchor.scroll_to(window, cx);
+                } else {
                     self.tab_scroll[0]
                         .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
-                } else {
-                    // v1 nests request fields, v2 puts them directly on the step.
-                    let field = field.strip_prefix("request.").unwrap_or(&field);
-                    let (index, focus) = if field.starts_with("when") {
-                        self.condition_open = true;
-                        (3, self.condition.focus_handle(cx))
-                    } else if field.starts_with("headers") {
-                        self.headers_open = true;
-                        (
-                            1,
-                            if self.expression_headers {
-                                self.header_expression.focus_handle(cx)
-                            } else {
-                                self.headers.focus_handle(cx)
-                            },
-                        )
-                    } else if field.starts_with("body") {
-                        (2, self.body.focus_handle(cx))
-                    } else if field.starts_with("url") {
-                        (
-                            0,
-                            if self.expression_url {
-                                self.url_expression.focus_handle(cx)
-                            } else {
-                                self.url.focus_handle(cx)
-                            },
-                        )
-                    } else {
-                        (4, self.name.focus_handle(cx))
-                    };
-                    focus.focus(window, cx);
-                    if let Some(anchor) = self.request_anchors.get(index) {
-                        anchor.scroll_to(window, cx);
-                    } else {
-                        self.tab_scroll[0]
-                            .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
-                    }
                 }
             }
         }

@@ -18,11 +18,7 @@ fn count(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> usize {
 }
 fn copied_url(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> String {
     flows.read_with(cx, |v, _| {
-        let postman_flow::HttpRequestSource::Inline(request) =
-            &v.library.active().unwrap().selected().unwrap().request
-        else {
-            panic!("expected inline request")
-        };
+        let request = &v.library.active().unwrap().selected().unwrap().request;
         literal_url(&request.url).unwrap().to_owned()
     })
 }
@@ -181,7 +177,6 @@ fn add_step_chooses_an_inactive_http_tab_without_switching_it(cx: &mut TestAppCo
         );
         let draft = v.library.active().unwrap();
         assert_eq!(draft.revision(), 2);
-        assert_eq!(draft.snapshot().version(), 2);
         assert_eq!(draft.flow().steps[0].id, "request-1");
     });
 }

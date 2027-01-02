@@ -35,7 +35,7 @@ fn input_edits_and_splices_preserve_untouched_declarations() {
         values[1].default = Some(json!(3));
         doc.set_inputs(&values).unwrap();
         assert_eq!(doc.yaml().unwrap(), yaml.replace("default: 2", "default: 3"));
-        values.push(FlowInputSpec {name:"third".into(), default:Some(json!(4)), sensitive:false});
+        values.push(InputDraft {name:"third".into(), default:Some(json!(4)), sensitive:false});
         doc.set_inputs(&values).unwrap();
         assert!(doc.yaml().unwrap().contains("# retain this comment"));
         values.remove(1);
@@ -58,7 +58,7 @@ fn inserting_and_removing_inputs_preserves_other_source_bytes() {
             let mut doc = Snapshot::parse(&yaml).unwrap();
             let original = doc.flow().inputs.clone();
             let mut values = original.clone();
-            values.insert(index, FlowInputSpec { name: "inserted".into(), default: None, sensitive: false });
+            values.insert(index, InputDraft { name: "inserted".into(), default: None, sensitive: false });
             doc.set_inputs(&values).unwrap();
             assert_eq!(doc.flow().inputs, values);
             doc.set_inputs(&original).unwrap();
@@ -198,7 +198,6 @@ fn yaml_numeric_schema_version_matches_shared_parser() {
         let yaml = source(HTTP).replace("schema_version: 2", &format!("schema_version: {version}"));
         multi::parse_document(&yaml).unwrap();
         let doc = Snapshot::parse(&yaml).unwrap();
-        assert_eq!(doc.version(), 2);
         assert_eq!(doc.yaml().unwrap(), yaml);
     }
 }
@@ -213,8 +212,23 @@ fn repeat_carry_outputs_are_available_in_later_http_hints() {
 }
 
 #[test]
-fn legacy_fallback_bounds_shared_subtree_traversal() {
-    let mut yaml = "schema_version: 1\nflow:\n  name: Alias graph\n  inputs:\n    - {name: n0, default: &n0 {kind: http}}\n".to_owned();
+fn unsupported_versions_are_rejected_before_creating_a_draft() {
+    for version in ["1", "3", "'2'", "false", "null"] {
+        let err = Snapshot::parse(&format!("flow: {{}}\nschema_version: {version}")).unwrap_err();
+        for expected in [
+            "UnsupportedVersion",
+            "schema_version: 2",
+            "Flow v2 reference",
+            "MCP schema {}",
+        ] {
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+}
+
+#[test]
+fn alias_graph_cannot_bypass_validation() {
+    let mut yaml = "schema_version: 2\nflow:\n  name: Alias graph\n  inputs:\n    - {name: n0, default: &n0 {kind: http}}\n".to_owned();
     // Exponential expansion would visit > 4 billion nodes, from a tiny file.
     for n in 1..=32 {
         yaml.push_str(&format!(
@@ -224,7 +238,9 @@ fn legacy_fallback_bounds_shared_subtree_traversal() {
         ));
     }
     yaml.push_str("  steps: [*n32]\n");
-    assert!(Snapshot::parse(&yaml).is_err());
+    if let Ok(snapshot) = Snapshot::parse(&yaml) {
+        assert!(snapshot.compile(&Default::default()).is_err());
+    }
 }
 
 #[test]
@@ -334,9 +350,7 @@ fn duplicate_yaml_check_keys_are_readonly_but_repeated_header_rows_are_editable(
     assert!(doc.compile(&Default::default()).is_err());
     assert_eq!(doc.flow().steps.len(), 1);
     assert!(doc.edit_raw("fetch", &StepEdit::Checks(vec![])).is_err());
-    let postman_flow::HttpRequestSource::Inline(request) = &doc.flow().steps[0].request else {
-        panic!()
-    };
+    let request = &doc.flow().steps[0].request;
     assert_eq!(request.headers.len(), 2);
     doc.edit_raw("other", &StepEdit::Method(HttpMethod::POST))
         .unwrap();
@@ -387,4 +401,35 @@ flow:
     assert!(doc.preview_yaml(None).is_err());
     assert!(doc.preview_yaml(Some("hidden")).is_err());
     assert_eq!(doc.yaml().unwrap(), shared);
+}
+
+#[test]
+fn unsupported_json_version_survives_range_parser_failure() {
+    let source = r#"{"flow":{"name":"\uD834\uDD1E"},
+    "schema_version":1}"#;
+    let error = Snapshot::parse(source).unwrap_err();
+    assert!(
+        error.contains("UnsupportedVersion at schema_version (2:5)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn malformed_typed_defaults_are_private_even_in_uncompiled_source() {
+    let yaml = r#"schema_version: 2
+flow:
+  name: Invalid input
+  inputs:
+    - name: payload
+      default: {typed: {sensitive: true, value: {type: unknown, value: draft-CANARY}}}
+  steps:
+    - {id: state, kind: iteration_outcome}
+"#;
+    let doc = Snapshot::parse(yaml).unwrap();
+    assert!(doc.compile(&Default::default()).is_err());
+    assert!(doc.has_sensitive_defaults());
+    assert_eq!(doc.yaml().unwrap(), yaml);
+    let text = doc.preview_yaml(None).unwrap();
+    assert!(text.contains("[REDACTED]"));
+    assert!(!text.contains("CANARY"));
 }

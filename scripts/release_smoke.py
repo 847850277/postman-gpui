@@ -274,11 +274,17 @@ def run_cli(binary: Path, fixture: Path, server: FixtureServer, check: bool = Fa
         report = json.loads(result.stdout)
     except ValueError as error:
         raise SmokeError(f"CLI did not return JSON for {fixture.name}") from error
+    validate_envelope(fixture, report)
+    return report
+
+
+def validate_envelope(fixture: Path, report: dict) -> None:
     if not isinstance(report, dict):
         raise SmokeError(f"CLI report must be a JSON object for {fixture.name}")
+    if type(report.get("schema_version")) is not int or report["schema_version"] != 1:
+        raise SmokeError(f"Unexpected CLI report schema version for {fixture.name}")
     if report.get("success") is not True:
         raise SmokeError(f"CLI reported failure for {fixture.name}")
-    return report
 
 
 def body_matrix(directory: Path) -> tuple[Path, list[tuple[str, str, bytes]]]:
@@ -318,18 +324,30 @@ def observed(records: list[dict]) -> list[tuple[str, str, bytes]]:
     return [(r["method"], r["path"], base64.b64decode(r["body_base64"])) for r in records]
 
 
+def file_report(fixture: Path, report: dict) -> dict:
+    """A single-file CLI invocation must report exactly that file."""
+    validate_envelope(fixture, report)
+    files = report.get("files")
+    if (not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
+            or files[0].get("path") != str(fixture) or not isinstance(files[0].get("report"), dict)
+            or files[0]["report"].get("success") is not True):
+        raise SmokeError(f"Missing, mismatched or failed file check for {fixture.name}")
+    return files[0]["report"]
+
+
 def verify_flow_report(fixture: Path, report: dict, count: int) -> None:
     """Each captured request must also have a successful status check in the CLI report."""
     try:
-        (file,) = report["files"]
-        run = file["report"]
+        run = file_report(fixture, report)
         requests = run["requests"]
-        if run["success"] is not True or not isinstance(requests, list) or len(requests) != count:
+        if not isinstance(requests, list) or len(requests) != count:
             raise SmokeError(f"Expected {count} successful requests for {fixture.name}")
         for request in requests:
             checks = request["assertions"]
             if (request["success"] is not True or request["status"] != 200
-                    or not checks or not all(check["success"] is True for check in checks)):
+                    or not isinstance(checks, list)
+                    or not all(isinstance(check, dict) and check.get("success") is True for check in checks)
+                    or not any(check.get("expression") == "status == 200" for check in checks)):
                 raise SmokeError(f"Missing or failed HTTP assertion for {fixture.name}")
     except (KeyError, TypeError, ValueError) as error:
         raise SmokeError(f"Malformed flow report for {fixture.name}") from error
@@ -402,9 +420,10 @@ def check_cli(binary: Path, directory: Path) -> dict:
         reports = []
         for fixture, count in fixtures:
             before = len(server.records)
-            run_cli(binary, fixture, server, check=True)
+            checked = run_cli(binary, fixture, server, check=True)
             if len(server.records) != before:
                 raise SmokeError(f"Check sent network traffic: {fixture.name}")
+            file_report(fixture, checked)
             result = run_cli(binary, fixture, server)
             if len(server.records) - before != count:
                 raise SmokeError(f"Expected {count} requests at the fixture server for {fixture.name}")

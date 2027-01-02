@@ -8,7 +8,7 @@
  let pendingRemoval=null;
  let consoleMode='normal', logLevel='all', followLogs=true, eventSequence=0, commandComposing=false;
  const flows=M.samples().map(item=>({...item,selected:item.document.flow.steps[0]?.id,dirty:false,run:null}));
- const emptyFlow={id:null,document:{schema_version:1,flow:{name:'',inputs:[],steps:[],outputs:[]}},dirty:false};
+ const emptyFlow={id:null,document:{schema_version:2,flow:{name:'',inputs:[],steps:[],outputs:[]}},dirty:false};
  const files=new FlowFilePreview.Files();
  const current=()=>flows.find(flow=>flow.id===activeFlow)||emptyFlow;
  const selected=()=>current().document.flow.steps.find(step=>step.id===current().selected);
@@ -94,7 +94,7 @@
   $('flow-canvas').innerHTML='<div class="flow-chain"><div class="chain-cap">'+icon('play')+'Flow inputs <span class="count">'+flow.document.flow.inputs.length+'</span></div>'+connector+steps.map((step,index)=>{
    const loop=step.kind==='repeat_until',result=flow.run?.stale?null:flow.run?.steps[step.id],status=result?.status;
    return '<button class="flow-node '+(status||'')+'" data-select-step="'+esc(step.id)+'" aria-pressed="'+(step.id===flow.selected)+'"><div class="node-heading"><span class="node-number">'+String(index+1).padStart(2,'0')+'</span><span class="node-name">'+esc(step.name)+'</span><span class="node-status '+(status||'')+'">'+(status?statuses[status]:loop?'Loop':'HTTP')+'</span></div>'+
-    (loop?'<div class="node-url">'+icon('repeat')+'<span>Repeat until condition passes · up to '+step.max_iterations+' attempts</span></div><div class="loop-inner"><span class="method">'+esc(step.steps[0].request.method)+'</span>'+esc(step.steps[0].name)+'</div>':'<div class="node-url"><span class="method '+esc(step.request.method.toLowerCase())+'">'+esc(step.request.method)+'</span><span>'+esc(M.expressionLabel(step.request.url))+'</span></div><div class="node-tags">'+(step.checks.length?'<span class="node-tag">'+icon('check')+step.checks.length+' check'+(step.checks.length===1?'':'s')+'</span>':'')+step.exports.map(item=>'<span class="node-tag variable">↗ '+esc(item.name)+'</span>').join('')+'</div>')+
+    (loop?'<div class="node-url">'+icon('repeat')+'<span>Repeat until condition passes · up to '+step.max_iterations+' attempts</span></div><div class="loop-inner"><span class="method">'+esc(step.steps[0].method)+'</span>'+esc(step.steps[0].name)+'</div>':'<div class="node-url"><span class="method '+esc(step.method.toLowerCase())+'">'+esc(step.method)+'</span><span>'+esc(M.expressionLabel(step.url))+'</span></div><div class="node-tags">'+(step.checks.length?'<span class="node-tag">'+icon('check')+step.checks.length+' check'+(step.checks.length===1?'':'s')+'</span>':'')+step.exports.map(item=>'<span class="node-tag variable">↗ '+esc(item.name)+'</span>').join('')+'</div>')+
     (step.when?'<div class="node-condition">When '+esc(conditionLabel(step.when))+'</div>':'')+'</button>'+connector;
   }).join('')+'<button class="chain-add" id="canvas-add-step">'+icon('plus')+'Add a step</button>'+connector+'<div class="chain-cap">'+icon('check')+'Flow outputs <span class="count">'+flow.document.flow.outputs.length+'</span></div></div>';
  }
@@ -134,12 +134,12 @@
   if(inspectorTab==='request'){
    area.innerHTML=field('Step name',input('step-name',step.name))+'<p class="studio-hint mono">'+esc(step.id)+'</p>';
    if(loop){
-    area.innerHTML+=field('Maximum attempts',input('loop-limit',step.max_iterations,'type="number" min="1" max="10000"'))+field('Interval (ms)',input('loop-interval',step.interval_ms,'type="number" min="1" max="60000"'))+field('Stop when',textarea('loop-condition',JSON.stringify(step.until,null,2)))+'<p class="inspector-section">REQUEST INSIDE LOOP</p><p class="studio-hint">'+esc(step.steps[0].name)+' · '+esc(M.expressionLabel(step.steps[0].request.url))+'</p>';
+    area.innerHTML+=field('Maximum attempts',input('loop-limit',step.max_iterations,'type="number" min="1" max="10000"'))+field('Interval (ms)',input('loop-interval',step.interval_ms,'type="number" min="1" max="60000"'))+field('Stop when',textarea('loop-condition',JSON.stringify(step.until,null,2)))+'<p class="inspector-section">REQUEST INSIDE LOOP</p><p class="studio-hint">'+esc(step.steps[0].name)+' · '+esc(M.expressionLabel(step.steps[0].url))+'</p>';
    }else{
-    area.innerHTML+='<div class="studio-grid">'+field('Method','<select id="step-method" class="studio-input">'+[...new Set(['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS',step.request.method])].map(method=>choice(method,method,step.request.method)).join('')+'</select>')+field('URL',input('step-url',M.expressionLabel(step.request.url),'spellcheck="false"'))+'</div>'+
+    area.innerHTML+='<div class="studio-grid">'+field('Method','<select id="step-method" class="studio-input">'+[...new Set(['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS',step.method])].map(method=>choice(method,method,step.method)).join('')+'</select>')+field('URL',input('step-url',M.expressionLabel(step.url),'spellcheck="false"'))+'</div>'+
     '<p class="inspector-section">AVAILABLE VARIABLES</p><div>'+availableBindings(step).map(binding=>'<span class="binding">'+esc(binding)+'</span>').join('')+'</div>'+
-    '<details><summary class="inspector-section">Headers · '+(step.request.headers||[]).length+'</summary>'+textarea('step-headers',(step.request.headers||[]).map(item=>M.expressionLabel(item.name)+': '+M.expressionLabel(item.value)).join('\n'),'aria-label="Step headers"')+'</details>'+
-    '<p class="inspector-section">BODY EXPRESSION</p>'+textarea('step-body',step.request.body?JSON.stringify(step.request.body,null,2):'','aria-label="Step body expression" placeholder="No request body"')+
+    '<details><summary class="inspector-section">Headers · '+(step.headers||[]).length+'</summary>'+textarea('step-headers',(step.headers||[]).map(item=>M.expressionLabel(item.name)+': '+M.expressionLabel(item.value)).join('\n'),'aria-label="Step headers"')+'</details>'+
+    '<p class="inspector-section">BODY EXPRESSION</p>'+textarea('step-body',step.body?JSON.stringify(step.body,null,2):'','aria-label="Step body expression" placeholder="No request body"')+
     '<p class="studio-hint">JSON expressions preserve values from inputs and previous steps.</p>';
    }
    area.innerHTML+='<details'+(step.when?' open':'')+'><summary class="inspector-section">Run condition'+(step.when?' · Enabled':' · Optional')+'</summary>'+textarea('step-when',step.when?JSON.stringify(step.when,null,2):'','aria-label="Step run condition" placeholder="Leave empty to always run"')+'</details>';
@@ -168,13 +168,13 @@
   const value=target.value,draftKey=step.id+'/'+target.id;
   try{
    if(target.id==='step-name')step.name=value;
-   else if(target.id==='step-method')step.request.method=value;
-   else if(target.id==='step-url')step.request.url=M.textExpression(value);
-   else if(target.id==='step-headers')step.request.headers=value.split('\n').filter(line=>line.trim()).map(line=>{const colon=line.indexOf(':');if(colon<1)throw new Error('Write each header as Name: value.');return {name:M.textExpression(line.slice(0,colon).trim()),value:M.textExpression(line.slice(colon+1).trim())};});
+   else if(target.id==='step-method')step.method=value;
+   else if(target.id==='step-url')step.url=M.textExpression(value);
+   else if(target.id==='step-headers')step.headers=value.split('\n').filter(line=>line.trim()).map(line=>{const colon=line.indexOf(':');if(colon<1)throw new Error('Write each header as Name: value.');return {name:M.textExpression(line.slice(0,colon).trim()),value:M.textExpression(line.slice(colon+1).trim())};});
    else if(['step-body','step-when','loop-condition'].includes(target.id)){
     const parsed=value.trim()?JSON.parse(value):null;
     if(parsed!==null&&(typeof parsed!=='object'||Array.isArray(parsed)))throw new Error('Enter a JSON expression object.');
-    if(target.id==='step-body'){if(parsed&&!['json','json_template','raw','url_encoded','none'].includes(parsed.kind))throw new Error('Choose a body kind: json, json_template, raw, url_encoded, or none.');if(parsed&&parsed.kind!=='none'&&(!parsed.value||typeof parsed.value!=='object'))throw new Error('The body needs a value expression.');if(parsed)step.request.body=parsed;else delete step.request.body;}
+    if(target.id==='step-body'){if(parsed&&!['json','json_template','raw','url_encoded','none'].includes(parsed.kind))throw new Error('Choose a body kind: json, json_template, raw, url_encoded, or none.');if(parsed&&parsed.kind!=='none'&&(!parsed.value||typeof parsed.value!=='object'))throw new Error('The body needs a value expression.');if(parsed)step.body=parsed;else delete step.body;}
     else if(target.id==='step-when'){if(parsed)step.when=parsed;else delete step.when;}
     else {if(!parsed)throw new Error('A polling loop needs a stop condition.');step.until=parsed;}
    }else if(target.id==='loop-limit')step.max_iterations=Number(value);
@@ -194,7 +194,7 @@
   }
  }
  function newFlowDialog(){ $('new-flow-name').value='';$('new-flow-dialog').showModal();$('new-flow-name').focus(); }
- function createFlow(name){const id='flow-'+(++sequence);flows.push({id,description:'Your custom HTTP sequence.',document:{schema_version:1,flow:{name,inputs:[{name:'base_url',default:HTTP.environment().baseUrl}],steps:[],outputs:[]}},selected:null,dirty:true,run:null});activeFlow=id;return current();}
+ function createFlow(name){const id='flow-'+(++sequence);flows.push({id,description:'Your custom HTTP sequence.',document:{schema_version:2,flow:{name,inputs:[{name:'base_url',default:HTTP.environment().baseUrl}],steps:[],outputs:[]}},selected:null,dirty:true,run:null});activeFlow=id;return current();}
  function addStep(step){const flow=current();if(flow.run?.status==='running'){HTTP.toast('Stop the preview before changing its steps');return;}flow.document.flow.steps.push(step);flow.selected=step.id;inspectorTab='request';canvasView='canvas';mobileInspect=true;flow.dirty=true;flow.run=null;renderFlow();updateFooter();$('add-to-flow-dialog').close();$('step-name')?.focus();}
  function openAddStep(){
   if(current().run?.status==='running'){HTTP.toast('Stop the preview before adding a step');return;}
@@ -434,15 +434,15 @@
     }
     if(!passed){node.status='failed';node.detail+=' · Iteration limit reached';throw new Error('Polling reached its attempt limit');}node.status='passed';node.detail+=' · Condition met';run.steps[step.id]={status:'passed'};logEvent(flow,'success','Polling condition passed',step,ownerId);repaintRun(flow);return;
    }
-   const start=Date.now(),address=M.resolve(step.request.url,inputs,exports);if(!/^https?:\/\//.test(address))throw new Error('Invalid request URL');
+   const start=Date.now(),address=M.resolve(step.url,inputs,exports);if(!/^https?:\/\//.test(address))throw new Error('Invalid request URL');
    await wait(550);assertActive();
-   const payload=step.request.body,headers=step.request.headers.map(h=>({key:M.resolve(h.name,inputs,exports),value:M.resolve(h.value,inputs,exports)}));
+   const payload=step.body,headers=step.headers.map(h=>({key:M.resolve(h.name,inputs,exports),value:M.resolve(h.value,inputs,exports)}));
    let body=payload?M.resolve(payload.value,inputs,exports):undefined;
    const contentType=headers.find(h=>h.key.toLowerCase()==='content-type')?.value;
    const bodyFormat=!payload?'none':payload.kind==='json'||payload.kind==='json_template'?'json':contentType==='application/x-www-form-urlencoded'?'urlencoded':'raw';
    if(payload?.kind==='json_template')body=JSON.parse(body);
-   const {code,data}=HTTPBingoDemo.response({url:address,method:step.request.method,headers,body,bodyFormat});
-   logEvent(flow,'info',step.request.method+' · HTTP '+code+' · '+(Date.now()-start)+' ms',step,ownerId);
+   const {code,data}=HTTPBingoDemo.response({url:address,method:step.method,headers,body,bodyFormat});
+   logEvent(flow,'info',step.method+' · HTTP '+code+' · '+(Date.now()-start)+' ms',step,ownerId);
    try{
     for(const check of step.checks){const success=check.kind==='status'?code===check.equals:JSON.stringify(M.extract(data,check.path))===JSON.stringify(M.resolve(check.equals,inputs,exports));node.checks.push({success,detail:check.kind==='status'?'HTTP status · Expected '+check.equals+' · Actual '+code:'JSON value equals expected value'});if(!success)throw new Error('Response check failed');}
     const values={};for(const item of step.exports)values[item.name]=M.extract(data,item.path);exports[step.id]=values;node.values=values;

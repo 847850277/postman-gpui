@@ -23,30 +23,24 @@ impl HttpTransport for Recorder {
 async fn replay(draft: &RequestDraft) {
     let original = draft.clone();
     let expected = draft.construct();
-    let mut document = FlowDocument::new(FlowDefinition::new("Copied request"));
-    document.flow.steps.push(HttpStepDefinition::new(
-        "copied",
-        "Copy",
-        convert(draft, "", "").unwrap(),
-    ));
-    let yaml = write_flow_yaml(&document).unwrap();
-    let parsed = parse_flow_yaml(&yaml).unwrap();
-    assert_eq!(document, parsed);
-    let plan = compile_flow(
-        &parsed.flow,
-        &ApiCatalog::new(),
-        &CompileEnvironment::default(),
-    )
-    .unwrap();
+    let step = HttpStepDefinition::new("copied", "Copy", convert(draft, "", "").unwrap());
+    let encoded = encode_http_step(&step).unwrap();
+    assert_eq!(decode_http_step(encoded.clone()).unwrap(), step);
+    let source =
+        serde_json::json!({"schema_version":2,"flow":{"name":"Copied request","steps":[encoded]}});
+    let plan = multi::compile_flow(&source.to_string(), &Default::default()).unwrap();
     let transport = Recorder::default();
-    let events: Vec<_> = execute_flow(
+    let events: Vec<_> = multi::execute_document(
         plan,
         transport.clone(),
-        FlowSessionEnvironment::default().with_request_options(RequestOptions {
-            timeout_ms: Some(999),
-            redirect_policy: RedirectPolicy::DoNotFollow,
-            max_redirect_hops: 1,
-        }),
+        multi::MultiSession {
+            request_options: RequestOptions {
+                timeout_ms: Some(999),
+                redirect_policy: RedirectPolicy::DoNotFollow,
+                max_redirect_hops: 1,
+            },
+            ..Default::default()
+        },
     )
     .unwrap()
     .try_collect()
@@ -54,7 +48,7 @@ async fn replay(draft: &RequestDraft) {
     .unwrap();
     assert!(matches!(
         events.last(),
-        Some(FlowEvent::FlowFinished { success: true, .. })
+        Some(multi::MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report })) if report.outcome == kernel::RunOutcome::Succeeded
     ));
     let recorded = transport.0.lock().unwrap();
     assert_eq!(recorded.len(), 1);

@@ -2,10 +2,42 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn repeated_credential_headers_protect_neutral_echoes() {
+    let mut inspector = HttpInspector::default();
+    inspector.observe(
+        &json!({
+            "Authorization": ["Bearer CANARY"],
+            "Set-Cookie": [["sid=COOKIE_VALUE; Path=/"]]
+        }),
+        false,
+    );
+    let preview =
+        inspector.inspect_value("echo", &json!(["CANARY", "COOKIE_VALUE", "visible"]), false);
+    assert_eq!(
+        preview.value().unwrap(),
+        &json!(["[REDACTED]", "[REDACTED]", "visible"])
+    );
+}
+
+#[test]
+fn private_null_only_masks_its_own_slot() {
+    let mut inspector = HttpInspector::default();
+    let preview = inspector.inspect_value(
+        "value",
+        &json!({"token":null,"public":null,"name":"nullable"}),
+        false,
+    );
+    assert_eq!(
+        preview.value().unwrap(),
+        &json!({"token":"[REDACTED]","public":null,"name":"nullable"})
+    );
+    assert!(!inspector.is_sensitive("other", &Value::Null));
+}
+
+#[test]
 fn host_credentials_cover_typed_scalars_and_escaped_json_in_text() {
-    let mut inspector = HttpInspector::with_host_secrets(|value| {
-        value.to_legacy_json().to_string().contains("314159")
-    });
+    let mut inspector =
+        HttpInspector::with_host_secrets(|value| value.to_json().to_string().contains("314159"));
     let preview = inspector.inspect_value(
         "payload",
         &json!({
@@ -43,13 +75,13 @@ fn host_event_redaction_preserves_original_policy_and_existing_markers() {
             protocol.response(&response)
         };
         let original = inspection.original_json().map(str::to_owned);
-        let event = host.redact_event(crate::FlowEvent::ResponseReceived {
+        let event = host.redact_event(crate::HttpEvent::ResponseReceived {
             step_id: "fetch".into(),
             status: 200,
             elapsed_ms: 0,
             inspection,
         });
-        let crate::FlowEvent::ResponseReceived { inspection, .. } = &event else {
+        let crate::HttpEvent::ResponseReceived { inspection, .. } = &event else {
             unreachable!()
         };
         assert!(!inspection.json().unwrap().contains("SYNTH"));
@@ -335,4 +367,84 @@ fn url_credentials_are_masked_in_raw_decoded_and_encoded_forms() {
         plus.inspect("echo", &json!("p ss"), false).value(),
         Some(&json!("p ss"))
     );
+}
+
+#[test]
+fn large_binary_and_plain_text_bodies_keep_truthful_metadata() {
+    use postman_http::HttpResponse;
+    for (response, reason) in [
+        (
+            HttpResponse::new(200, vec![], "large".repeat(2000)),
+            Some("Body size limit exceeded"),
+        ),
+        (
+            HttpResponse::from_bytes(200, vec![], vec![0, 255, 1], None),
+            Some("Binary contents"),
+        ),
+        (HttpResponse::new(200, vec![], "plain reply".into()), None),
+        (HttpResponse::new(204, vec![], String::new()), None),
+    ] {
+        let expected_bytes = response.body_bytes().len();
+        let preview = HttpInspector::default().response_for_local_inspection(&response);
+        let resp = preview.value().unwrap();
+        assert_eq!(resp["body"]["bytes"], expected_bytes);
+        if let Some(reason) = reason {
+            assert!(preview.json().unwrap().contains(reason));
+            assert!(preview.original_json().unwrap().contains(reason));
+        } else {
+            assert!(resp["body"]["value"].is_string());
+        }
+    }
+}
+
+#[test]
+fn forms_keep_duplicate_fields_and_file_previews_hide_local_paths() {
+    use postman_http::{
+        request::{HttpMethod, Request, RequestBody},
+        HttpResponse,
+    };
+    for body in [
+        RequestBody::UrlEncoded("q=one&q=two&password=form-SYNTH".into()),
+        RequestBody::File("/does/not/exist/private-SYNTH".into()),
+    ] {
+        let mut inspector = HttpInspector::default();
+        let mut request = Request::new(HttpMethod::POST, "https://example.test");
+        request.body = body;
+        let response = HttpResponse::new(
+            200,
+            vec![(
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded; charset=utf-8".into(),
+            )],
+            "q=one&q=two&token=resp-SYNTH".into(),
+        );
+        let sent = inspector.request_for_local_inspection(&request);
+        let received = inspector.response_for_local_inspection(&response);
+        for preview in [&sent, &received] {
+            assert!(!preview.json().unwrap().contains("SYNTH"));
+            assert!(!preview.original_json().unwrap().contains("/does/not/exist"));
+        }
+        assert_eq!(
+            received.value().unwrap()["body"]["value"],
+            json!([{"q":"one"},{"q":"two"},{"token":"[REDACTED]"}])
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_secrets_are_registered_and_fail_closed_past_preview_depth() {
+    let wrap = |depth: usize, leaf: Value| -> Value {
+        (0..depth).fold(leaf, |acc, _| Value::Array(vec![acc]))
+    };
+
+    // Depth 12 (within preview depth 32): registers descendant secret without exhausting.
+    let mut inspector = HttpInspector::default();
+    inspector.observe(&wrap(12, json!("DEEP-CANARY")), true);
+    assert!(inspector.is_sensitive("echo", &json!("DEEP-CANARY")));
+    assert!(!inspector.is_sensitive("public", &json!("visible")));
+
+    // Depth 40 (beyond preview depth 32): fails closed rather than dropping the secret.
+    let mut deep = HttpInspector::default();
+    deep.observe(&wrap(40, json!("TOO-DEEP-CANARY")), true);
+    assert!(deep.is_sensitive("echo", &json!("anything")));
 }

@@ -1,6 +1,6 @@
 # Flow parser fuzzing
 
-The `smoke` target parses versioned documents with HTTP and SQL enabled.
+The `smoke` target parses Flow v2 documents with HTTP and SQL enabled.
 `versioned_document` also checks canonical YAML, static compilation and
 editor schemas. `file_includes` composes a virtual workspace before parsing
 and compiling the result. The expression targets work directly on individual fields.
@@ -172,7 +172,7 @@ directory. Inputs over the listed byte cap are skipped without truncation.
 
 | Target | Bytes | Examples and checks |
 | --- | ---: | --- |
-| `calc` | 65537 | Legacy f64 and exact decimal arithmetic, UTF-8 identifier spans, escaped backticks, scale limits, division by zero and overflow |
+| `calc` | 65537 | Exact decimal arithmetic, UTF-8 identifier spans, escaped backticks, scale limits, division by zero and overflow |
 | `typed_expression` | 8192 | Map a text template over local values, evaluate it with `ValueReference::constant_value` and round-trip the typed result |
 | `http_condition` | 4096 | Optional conditions, nested Boolean operators and malformed operands |
 | `http_body` | 4096 | Absent bodies, structured JSON and raw text with references |
@@ -235,11 +235,6 @@ Unsigned literals, variables, unary `pos` and `neg`, and binary `+`, `-` and
 the tree using checked `i128` arithmetic. It checks every intermediate,
 including values later cancelled by subtraction or multiplication by zero.
 
-- Legacy f64 admits only integers from −2⁵³ through 2⁵³. The
-  `legacy_limit.txt` seed reaches the upper bound. The reference tracks
-  the sign of zero at every operation and compares the final f64 bits.
-  In `signed_zero.txt`, `x=0 x neg 0 + 1 neg *` gives `-0.0` even after
-  swapping the operands of both addition and multiplication.
 - Decimal uses precision 18 and division scale 6. The reference counts
   millionths, admits at most six fractional places and requires each scaled
   coefficient to have at most 18 digits. It rejects products that would
@@ -248,7 +243,7 @@ including values later cancelled by subtraction or multiplication by zero.
   `` x`rate `` with value 3. An optional first token sets `x` to a signed 32-bit
   integer. In `binding.txt`, `x=-5 x 0.025 *` must give `-0.125` in decimal mode.
   The `?` instruction in `unbound.txt` must yield the lookup error for
-  `missing` in both modes.
+  `missing`.
 
 | Transformation | Precondition and example |
 | --- | --- |
@@ -393,19 +388,15 @@ It compiles both forms under `ALL`, `HTTP`, `SQL` and `NONE`, comparing
 success or failure and the public plan metadata. SQL metadata comes from
 credential-free document declarations. The target never expands includes.
 
-The target checks canonical documents against the HTTP v1 schema or the
-selected v2 schemas from `multi_flow_schema_json`. It compares all-domain
-validation with the checked-in editor union, following
+The target checks canonical documents against the selected v2 schemas from `multi_flow_schema_json`. It compares all-domain
+validation with the checked-in editor schema, following
 [`versioned_schema.rs`](../crates/postman-flow/tests/versioned_schema.rs).
 Validators are cached, with file and network resolution disabled.
 
 An empty step list or numeric URL can be saved as a draft but fails
 structural validation. Missing inputs, invalid constant JSON templates
 and writes denied by SQL policy can pass structural validation and still
-fail compilation. The v1 schema checks the entire API catalog, while the
-compiler checks only referenced APIs. A v1 flow with a blank parameter
-name in an unused API can therefore compile when HTTP is enabled. For v2
-flows that compile with all domains, the restricted schemas and compiler
+fail compilation. For flows that compile with all domains, the restricted schemas and compiler
 must agree on which domain selections support them.
 
 ```sh
@@ -451,7 +442,7 @@ characters in names, duplicate keys and oversized inputs. Paths reach
 `FileLoader::from_memory` unchanged, so the production path checks run
 before any lookup.
 
-The target uses the regular loader, versioned parser and static compiler.
+The target uses the regular loader, v2 parser and static compiler.
 It checks the reported file and field against the original location of
 the parser or compiler path. For compiler-only subfields it checks the
 nearest recorded parent and preserves the remaining path. A compiled merge
@@ -462,7 +453,7 @@ inline expansion and prefix growth.
 
 The [graph corpus](corpus/file_includes/) includes `diamond.graph` from
 the [split example](../crates/postman-flow/examples/includes/), nested
-prefixes, loop bindings and v1 API templates. Error cases cover cycles,
+prefixes, loop bindings and API templates. Error cases cover cycles,
 invalid paths, schema conflicts, name collisions and diagnostics inside
 prefixed steps. The `dotted_layout.graph` regression checks that adding a
 node named `p_a.x` preserves the original file and field for the invalid
@@ -498,7 +489,7 @@ cargo +nightly fuzz run smoke fuzz/target/corpus/smoke fuzz/corpus/smoke -- \
 The second run budgets 60 seconds overall, 64 KiB per input, 5 seconds per
 input and 2 GiB of resident memory. Adjust these limits to suit the machine.
 
-The checked-in corpus includes two HTTPBingo v1 examples
+The checked-in corpus includes two HTTPBingo v2 examples
 from `crates/postman-flow/examples/flows/`, a mixed HTTP/SQL v2 document, a
 Unicode `get` expression and a deliberately truncated YAML sequence.
 

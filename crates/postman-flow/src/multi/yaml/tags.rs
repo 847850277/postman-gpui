@@ -11,7 +11,10 @@ impl Drop for Parser {
     }
 }
 
-pub(super) fn validate(source: &str) -> Result<(), String> {
+pub(super) fn scan(source: &str) -> Result<Option<(usize, usize)>, String> {
+    let mut version = None;
+    let mut depth = 0;
+    let mut key = true;
     let mut storage = MaybeUninit::<sys::yaml_parser_t>::uninit();
     // SAFETY: storage stays at this address until after Parser::drop. libyaml borrows the
     // immutable UTF-8 input for this call. Each initialized event is deleted before reuse.
@@ -28,6 +31,31 @@ pub(super) fn validate(source: &str) -> Result<(), String> {
             }
             let event = slot.assume_init_mut();
             let end = event.type_ == sys::YAML_STREAM_END_EVENT;
+            // Track root mapping keys, ignoring nested keys and scalar values.
+            match event.type_ {
+                sys::YAML_MAPPING_START_EVENT | sys::YAML_SEQUENCE_START_EVENT => {
+                    if depth == 1 {
+                        key = !key;
+                    }
+                    depth += 1;
+                }
+                sys::YAML_MAPPING_END_EVENT | sys::YAML_SEQUENCE_END_EVENT => depth -= 1,
+                sys::YAML_SCALAR_EVENT | sys::YAML_ALIAS_EVENT if depth == 1 => {
+                    // Scalar values are length-delimited and may contain NUL.
+                    if key
+                        && event.type_ == sys::YAML_SCALAR_EVENT
+                        && std::slice::from_raw_parts(
+                            event.data.scalar.value,
+                            event.data.scalar.length as usize,
+                        ) == b"schema_version"
+                    {
+                        let mark = event.start_mark;
+                        version = Some((mark.line as usize + 1, mark.column as usize + 1));
+                    }
+                    key = !key;
+                }
+                _ => {}
+            }
             // Only access the union member selected by the event discriminant.
             let tag = match event.type_ {
                 sys::YAML_SCALAR_EVENT => event.data.scalar.tag,
@@ -52,7 +80,7 @@ pub(super) fn validate(source: &str) -> Result<(), String> {
                 return Err("custom YAML tags are unsupported".into());
             }
             if end {
-                return Ok(());
+                return Ok(version);
             }
         }
     }

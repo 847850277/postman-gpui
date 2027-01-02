@@ -1,14 +1,33 @@
 use super::*;
-use postman_flow::{
-    parse_flow_yaml, write_flow_yaml, ConditionExpr, FlowDocument, JsonTemplate,
-    RequestOptionOverrides,
-};
+use postman_flow::{ConditionExpr, JsonTemplate, RequestOptionOverrides};
 
-fn legacy(draft: &FlowDraft) -> &FlowDocument {
-    let Snapshot::Legacy(doc) = draft.snapshot() else {
-        panic!("expected the original v1 document")
-    };
+fn inline_draft() -> HttpDraft {
+    let mut doc = HttpDraft::new("Requests");
+    doc.inputs.push(InputDraft::with_default("client", "test"));
+    for id in ["seed", "echo"] {
+        doc.steps.push(HttpStepDefinition::new(
+            id,
+            id,
+            HttpRequestTemplate::new(
+                HttpMethod::GET,
+                TextTemplate::literal("https://example.test/"),
+            ),
+        ));
+    }
+    doc.steps[0]
+        .exports
+        .push(postman_flow::ResponseExport::json("id", "$.id"));
+    doc.steps[1].request.url =
+        postman_flow::parse_text_expression(r#"{"output":{"step":"seed","name":"id"}}"#).unwrap();
     doc
+}
+
+fn round_trip(doc: &HttpDraft) {
+    let snapshot = Snapshot::HttpV2(doc.clone());
+    assert_eq!(
+        Snapshot::parse(&snapshot.yaml().unwrap()).unwrap(),
+        snapshot
+    );
 }
 
 #[test]
@@ -37,54 +56,38 @@ fn failed_source_edits_remain_blocking_until_the_same_field_is_restored() {
 
 #[test]
 fn structural_edits_preserve_ids_references_and_opaque_definitions() {
-    for source in [
-        include_str!("../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"),
-        include_str!("../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"),
-    ] {
-        let document = parse_flow_yaml(source).unwrap();
-        let mut library = FlowLibrary::default();
-        let flow = library.insert(document.clone());
-        let first = document.flow.steps[0].id.clone();
-        assert!(library
-            .reorder_step(flow, &first, StepDirection::Up)
-            .is_none());
-        assert_eq!(library.active().unwrap().revision(), 0);
-        if document.flow.steps.len() > 1 {
-            library
-                .reorder_step(flow, &first, StepDirection::Down)
-                .unwrap();
-            let mut expected = document.clone();
-            expected.flow.steps.swap(0, 1);
-            assert_eq!(legacy(library.active().unwrap()), &expected);
-            assert_eq!(library.active().unwrap().selected().unwrap().id, first);
-            assert_eq!(
-                parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
-                expected
-            );
-            library
-                .reorder_step(flow, &first, StepDirection::Up)
-                .unwrap();
-            assert_eq!(legacy(library.active().unwrap()), &document);
-        }
-        let before = library.active().unwrap().revision();
-        let removed = library.remove_step(flow, &first).unwrap();
+    let document = inline_draft();
+    let mut library = FlowLibrary::default();
+    let flow = library.insert(document.clone());
+    let first = document.steps[0].id.clone();
+    assert!(library
+        .reorder_step(flow, &first, StepDirection::Up)
+        .is_none());
+    assert_eq!(library.active().unwrap().revision(), 0);
+    if document.steps.len() > 1 {
+        library
+            .reorder_step(flow, &first, StepDirection::Down)
+            .unwrap();
         let mut expected = document.clone();
-        expected.flow.steps.remove(0);
-        let surviving = step_ids(&expected.flow.steps);
-        expected
-            .editor
-            .nodes
-            .retain(|id, _| !removed.ids.contains(id) || surviving.contains(id));
-        assert_eq!(legacy(library.active().unwrap()), &expected);
-        assert_eq!(library.active().unwrap().revision(), before + 1);
-        assert_eq!(
-            parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
-            expected
-        );
-        assert!(library.remove_step(flow, &first).is_none());
-        library.edit_step(flow, &first, &StepEdit::Invalid);
-        assert_eq!(library.active().unwrap().revision(), before + 1);
+        expected.steps.swap(0, 1);
+        assert_eq!(library.active().unwrap().flow(), &expected);
+        assert_eq!(library.active().unwrap().selected().unwrap().id, first);
+        round_trip(&expected);
+        library
+            .reorder_step(flow, &first, StepDirection::Up)
+            .unwrap();
+        assert_eq!(library.active().unwrap().flow(), &document);
     }
+    let before = library.active().unwrap().revision();
+    library.remove_step(flow, &first).unwrap();
+    let mut expected = document.clone();
+    expected.steps.remove(0);
+    assert_eq!(library.active().unwrap().flow(), &expected);
+    assert_eq!(library.active().unwrap().revision(), before + 1);
+    round_trip(&expected);
+    assert!(library.remove_step(flow, &first).is_none());
+    library.edit_step(flow, &first, &StepEdit::Invalid);
+    assert_eq!(library.active().unwrap().revision(), before + 1);
 }
 
 #[test]
@@ -128,38 +131,14 @@ fn removal_selection_tombstones_and_flow_isolation() {
 }
 
 #[test]
-fn imported_nested_ids_are_reserved_after_removal() {
-    let mut document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
-    ))
-    .unwrap();
-    let loop_step = document
-        .flow
-        .steps
-        .iter_mut()
-        .find(|s| {
-            matches!(
-                s.request,
-                HttpRequestSource::ForEach(_) | HttpRequestSource::RepeatUntil(_)
-            )
-        })
-        .unwrap();
-    match &mut loop_step.request {
-        HttpRequestSource::ForEach(v) => v.steps[0].id = "request-1".into(),
-        HttpRequestSource::RepeatUntil(v) => v.steps[0].id = "request-1".into(),
-        _ => unreachable!(),
-    }
-    let ids: Vec<_> = document.flow.steps.iter().map(|s| s.id.clone()).collect();
+fn imported_loops_keep_their_structure_and_nested_ids() {
+    let source =
+        include_str!("../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml");
     let mut library = FlowLibrary::default();
-    let flow = library.insert(document);
-    for id in ids {
-        library.remove_step(flow, &id).unwrap();
-    }
-    library.append_step();
-    assert_eq!(
-        library.active().unwrap().selected().unwrap().id,
-        "request-2"
-    );
+    let flow = library.insert(Snapshot::parse(source).unwrap());
+    assert!(library.remove_step(flow, "collect-items").is_none());
+    assert!(library.remove_step(flow, "fetch-item").is_none());
+    assert_eq!(library.active().unwrap().snapshot().yaml().unwrap(), source);
 }
 
 #[test]
@@ -253,16 +232,14 @@ fn documents_keep_identity_selection_and_unfinished_edits() {
 }
 
 #[test]
-fn basic_edits_preserve_catalog_expressions_conditions_options_and_layout() {
-    let mut document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
-    ))
-    .unwrap();
-    document.flow.steps[1].when = Some(ConditionExpr::eq(
+fn basic_edits_preserve_expressions_conditions_and_options() {
+    let mut document = inline_draft();
+    document.steps[1].when = Some(ConditionExpr::eq(
         JsonTemplate::input("client"),
         JsonTemplate::literal("postman-flow-yaml"),
     ));
-    if let HttpRequestSource::Inline(request) = &mut document.flow.steps[1].request {
+    {
+        let request = &mut document.steps[1].request;
         request.options = RequestOptionOverrides {
             timeout_ms: Some(3456),
             ..Default::default()
@@ -271,34 +248,22 @@ fn basic_edits_preserve_catalog_expressions_conditions_options_and_layout() {
     let original = document.clone();
     let mut library = FlowLibrary::default();
     library.insert(document);
-    edit(&mut library, StepEdit::Method(HttpMethod::DELETE)); // API reference is not an inline request.
-    edit(
-        &mut library,
-        StepEdit::Url(TextTemplate::literal("https://httpbingo.org/get")),
-    );
-    assert_eq!(legacy(library.active().unwrap()), &original);
     library.select_step("echo");
-    assert_eq!(legacy(library.active().unwrap()), &original);
+    assert_eq!(library.active().unwrap().flow(), &original);
     edit(&mut library, StepEdit::Name("Updated echo".into()));
     edit(&mut library, StepEdit::Method(HttpMethod::PATCH));
     let mut expected = original;
-    expected.flow.steps[1].name = "Updated echo".into();
-    if let HttpRequestSource::Inline(request) = &mut expected.flow.steps[1].request {
+    expected.steps[1].name = "Updated echo".into();
+    {
+        let request = &mut expected.steps[1].request;
         request.method = HttpMethod::PATCH;
     }
-    assert_eq!(legacy(library.active().unwrap()), &expected);
-    assert_eq!(
-        parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
-        expected
-    );
+    assert_eq!(library.active().unwrap().flow(), &expected);
+    round_trip(&expected);
     library.append_step();
     let draft = library.active().unwrap();
-    assert_eq!(draft.flow().steps[..2], expected.flow.steps);
-    let doc = legacy(draft);
-    assert_eq!(doc.apis, expected.apis);
-    assert_eq!(doc.editor, expected.editor);
-    assert_eq!(draft.flow().inputs, expected.flow.inputs);
-    assert_eq!(draft.flow().outputs, expected.flow.outputs);
+    assert_eq!(draft.flow().steps[..2], expected.steps);
+    assert_eq!(draft.flow().inputs, expected.inputs);
 }
 
 fn edit(library: &mut FlowLibrary, edit: StepEdit) {
@@ -310,15 +275,13 @@ fn edit(library: &mut FlowLibrary, edit: StepEdit) {
 
 #[test]
 fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
-    let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
-    ))
-    .unwrap();
-    doc.flow.steps[1].when = Some(ConditionExpr::eq(
+    let mut doc = inline_draft();
+    doc.steps[1].when = Some(ConditionExpr::eq(
         JsonTemplate::input("client"),
         JsonTemplate::literal("test"),
     ));
-    if let HttpRequestSource::Inline(r) = &mut doc.flow.steps[1].request {
+    {
+        let r = &mut doc.steps[1].request;
         r.options.timeout_ms = Some(1379);
         r.auth = Some(postman_flow::AuthTemplate::HmacSha256 {
             secret: TextTemplate::parts([postman_flow::TemplatePart::Input("token".into())]),
@@ -342,19 +305,20 @@ fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
     library.edit_step(id, "echo", &StepEdit::Url(url.clone()));
     library.edit_step(id, "echo", &StepEdit::Headers(headers.clone()));
     library.edit_step(id, "echo", &StepEdit::Body(body.clone()));
-    if let HttpRequestSource::Inline(r) = &mut expected.flow.steps[1].request {
+    {
+        let r = &mut expected.steps[1].request;
         r.url = url;
         r.headers = headers;
         r.body = body;
     }
-    assert_eq!(legacy(library.active().unwrap()), &expected);
+    assert_eq!(library.active().unwrap().flow(), &expected);
     let revision = library.active().unwrap().revision();
     library.edit_step(id, "echo", &StepEdit::Invalid);
     assert_eq!(library.active().unwrap().revision(), revision + 1);
-    assert_eq!(legacy(library.active().unwrap()), &expected);
+    assert_eq!(library.active().unwrap().flow(), &expected);
     library.edit_step(
         id,
-        "seed",
+        "missing",
         &StepEdit::Body(postman_flow::BodyTemplate::None),
     );
     assert_eq!(library.active().unwrap().revision(), revision + 1);
@@ -367,18 +331,16 @@ fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
         "Request 1"
     );
     library.select(id);
-    expected.flow.steps[1].name = "Target identity".into();
-    assert_eq!(legacy(library.active().unwrap()), &expected);
+    expected.steps[1].name = "Target identity".into();
+    assert_eq!(library.active().unwrap().flow(), &expected);
 }
 
 #[test]
-fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
+fn definition_edits_preserve_requests_references_and_other_flows() {
     use postman_flow::{ResponseCheck, ResponseExport};
-    let mut expected = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
-    ))
-    .unwrap();
-    if let HttpRequestSource::Inline(r) = &mut expected.flow.steps[1].request {
+    let mut expected = inline_draft();
+    {
+        let r = &mut expected.steps[1].request;
         r.options.timeout_ms = Some(1379);
         r.auth = Some(postman_flow::AuthTemplate::HmacSha256 {
             secret: TextTemplate::literal("fixture"),
@@ -404,9 +366,9 @@ fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
         StepEdit::Exports(exports.clone()),
         StepEdit::Condition(condition.clone()),
     ] {
-        library.edit_step(first, "seed", &edit); // API is readonly, including delayed events.
+        library.edit_step(first, "missing", &edit);
     }
-    assert_eq!(legacy(library.active().unwrap()), &expected);
+    assert_eq!(library.active().unwrap().flow(), &expected);
     let second = library.create("Other flow").unwrap();
     library.append_step();
     let other = library.active().unwrap().snapshot().clone();
@@ -420,22 +382,16 @@ fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
     assert_eq!(library.active().unwrap().id(), second);
     assert_eq!(library.active().unwrap().snapshot(), &other);
     library.select(first);
-    expected.flow.steps[1].checks = checks;
-    expected.flow.steps[1].exports = exports;
-    expected.flow.steps[1].when = condition;
-    assert_eq!(legacy(library.active().unwrap()), &expected);
-    assert_eq!(
-        parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
-        expected
-    );
+    expected.steps[1].checks = checks;
+    expected.steps[1].exports = exports;
+    expected.steps[1].when = condition;
+    assert_eq!(library.active().unwrap().flow(), &expected);
+    round_trip(&expected);
 }
 
 #[test]
 fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
-    let document = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
-    ))
-    .unwrap();
+    let document = inline_draft();
     let mut library = FlowLibrary::default();
     let target = library.insert(document.clone());
     let other = library.create("Other").unwrap();
@@ -453,7 +409,7 @@ fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
             .is_err());
         assert_eq!(library.active().unwrap().id(), other);
         assert_eq!(library.drafts().len(), 2);
-        assert_eq!(legacy(&library.drafts()[0]), &document);
+        assert_eq!(library.drafts()[0].flow(), &document);
         assert_eq!(library.drafts()[0].revision(), 0);
     }
     library
@@ -467,8 +423,8 @@ fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
     assert_eq!(draft.revision(), 1);
     let step = draft.selected().unwrap().clone();
     let mut expected = document;
-    expected.flow.steps.push(step.clone());
-    assert_eq!(legacy(draft), &expected);
+    expected.steps.push(step.clone());
+    assert_eq!(draft.flow(), &expected);
     library.remove_step(target, &step.id).unwrap();
     library
         .append_request(

@@ -66,6 +66,9 @@ impl ValueEditor {
         cx.notify();
     }
     pub(super) fn sensitive(&mut self, sensitive: bool, cx: &mut Context<Self>) {
+        // An unfinished edit cannot prove that a previously private value
+        // has become safe to display.
+        let sensitive = sensitive || (self.sensitive && self.parsed.is_err());
         if self.sensitive != sensitive {
             self.sensitive = sensitive;
             self.conceal(cx);

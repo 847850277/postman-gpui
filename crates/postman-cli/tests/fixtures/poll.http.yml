@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 flow:
   name: poll task report
   inputs:
@@ -16,9 +16,8 @@ flow:
         eq: [{ output: { step: query, name: state } }, { literal: failed }]
       steps:
         - id: query
-          request:
-            kind: http
-            method: GET
-            url: { concat: [{ input: host }, { literal: /task }] }
+          kind: http
+          method: GET
+          url: { concat: [{ input: host }, { literal: /task }] }
           checks: [{ kind: status, equals: 200 }]
           exports: [{ name: state, path: $.state }]

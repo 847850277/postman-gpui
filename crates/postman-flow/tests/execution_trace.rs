@@ -1081,7 +1081,7 @@ async fn cancellation_publishes_child_timings_before_terminal_within_budget() {
             if matches!(item, Ok(MultiEvent::Kernel(K::StepStarted {step_id})) if step_id == "body")
             {
                 clock.0.store(17, std::sync::atomic::Ordering::SeqCst);
-                run.cancellation_token().unwrap().cancel();
+                run.cancellation_token().cancel();
             }
         }
         let trace = builder.finish();

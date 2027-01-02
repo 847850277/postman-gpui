@@ -13,8 +13,8 @@ offline without datasource configuration.
 postman-g check crates/postman-flow/examples/flows/
 ```
 
-The [editor schema](../postman-flow/flow-v1.schema.json) selects v2 by document version.
-For the planned v0.1.9 retirement of v1, [upgrade manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2).
+The [editor schema](../postman-flow/flow.schema.json) requires `schema_version: 2`.
+For files created with Flow v1, [upgrade manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2).
 There is no `migrate` subcommand. Use MCP `schema {}` for the enabled v2 domains and
 `postman-g check` to locate errors in the edited file.
 
@@ -110,7 +110,7 @@ cargo run --locked -p postman-cli -- check crates/postman-cli/examples/cursor-pa
 cargo run --locked -p postman-cli -- run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --input client=hello
 ```
 
-YAML flows support [local file composition](../postman-flow/README.md#local-file-composition-v1-and-v2).
+YAML flows support [local file composition](../postman-flow/README.md#local-file-composition).
 To validate and export the [split example](../postman-flow/examples/includes/entry.flow.yml), run
 `postman-g check entry.flow.yml --root crates/postman-flow/examples/includes --print-merged`.
 The output includes authored literal values, so store it like the source files. With `--root`,

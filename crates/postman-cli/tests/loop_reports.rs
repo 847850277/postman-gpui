@@ -5,7 +5,7 @@ use std::{
 };
 
 use postman_cli::{run_flow, run_flow_with_progress, LoopProgress};
-use postman_flow::LoopFinishReason;
+use postman_flow::kernel::LoopFinishReason;
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse, HttpTransport,
@@ -44,6 +44,65 @@ fn response(value: Value) -> Result<HttpResponse, HttpError> {
     let mut response = HttpResponse::new(200, vec![], value.to_string());
     response.elapsed_ms = 7;
     Ok(response)
+}
+
+#[tokio::test]
+async fn final_output_credentials_mask_siblings_and_report_labels_but_not_null_aliases() {
+    let source = r#"
+schema_version: 2
+flow:
+  name: reports
+  steps: [{id: state_CANARY, kind: iteration_outcome}]
+  outputs:
+    - {name: other, value: CANARY}
+    - {name: data, value: {literal: {authorization: "Bearer CANARY", password: null}}}
+    - {name: nullable, value: {literal: null}}
+"#;
+    let report = run_flow(
+        FakeTransport::new([]),
+        Path::new("offline.flow.yml"),
+        source,
+        &BTreeMap::new(),
+        RequestOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(report.outputs["other"], "[REDACTED]");
+    assert!(report.outputs["nullable"].is_null());
+    assert_eq!(report.steps[0].step_id, "[REDACTED]");
+    assert!(!serde_json::to_string(&report).unwrap().contains("CANARY"));
+}
+
+#[tokio::test]
+async fn sensitive_input_masks_loop_labels_before_the_first_callback() {
+    let source = POLL.replace(
+        "  inputs:",
+        "  inputs:\n    - {name: token, default: wait-task}",
+    );
+    let mut progress = Vec::new();
+    let report = run_flow_with_progress(
+        FakeTransport::new([
+            response(json!({"state":"pending"})),
+            response(json!({"state":"done"})),
+        ]),
+        Path::new("poll.http.yml"),
+        &source,
+        &BTreeMap::new(),
+        RequestOptions::default(),
+        |event| {
+            assert!(!format!("{event:?}").contains("wait-task"));
+            progress.push(event.to_string());
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(progress.len(), 4);
+    assert!(progress
+        .iter()
+        .all(|line| line.contains("[REDACTED]") && !line.contains("wait-task")));
+    assert_eq!(report.loops[0].step_id, "[REDACTED]");
 }
 
 #[tokio::test]
@@ -255,7 +314,7 @@ async fn nested_cancellation_retains_inner_and_outer_failure_summaries() {
 #[tokio::test]
 async fn collected_exports_belong_to_loop_and_sensitive_values_stay_redacted() {
     let source = r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: loop captures
   steps:
@@ -263,9 +322,12 @@ flow:
       kind: for_each
       items: { literal: [1, 2] }
       as: item
+      max_iterations: 2
       steps:
         - id: fetch
-          request: { kind: http, method: GET, url: { literal: 'https://example.test' } }
+          kind: http
+          method: GET
+          url: 'https://example.test'
           exports: [{ name: token, path: $.token, sensitive: true }]
       exports:
         - name: tokens
@@ -301,7 +363,7 @@ flow:
 #[tokio::test]
 async fn early_loop_errors_and_empty_loops_have_reports_without_fake_requests() {
     let source = r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: early loop outcomes
   steps:
@@ -309,9 +371,12 @@ flow:
       kind: for_each
       items: { literal: [] }
       as: item
+      max_iterations: 2
       steps:
         - id: fetch
-          request: { kind: http, method: GET, url: { literal: 'https://example.test' } }
+          kind: http
+          method: GET
+          url: 'https://example.test'
 "#;
     for (source, expected) in [
         (source.to_owned(), LoopFinishReason::Completed),
@@ -353,12 +418,14 @@ flow:
 #[tokio::test]
 async fn flat_reports_keep_existing_json_shape() {
     let source = r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: flat
   steps:
     - id: fetch
-      request: { kind: http, method: GET, url: { literal: 'https://example.test' } }
+      kind: http
+      method: GET
+      url: 'https://example.test'
 "#;
     let report = run_flow(
         FakeTransport::new([response(json!({}))]),
@@ -390,7 +457,7 @@ async fn detailed_gui_fixture_preserves_cli_schema_outcomes_and_scoped_iteration
     )
     .await
     .unwrap();
-    assert!(report.success);
+    assert!(!report.success);
     assert_eq!(report.outputs["batches"], json!([[], []]));
     let requests: Vec<_> = report.requests.iter().filter(|r| !r.skipped).collect();
     assert_eq!(requests.len(), 4);

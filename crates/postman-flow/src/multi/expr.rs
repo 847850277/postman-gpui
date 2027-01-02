@@ -159,6 +159,30 @@ impl<'de> Deserialize<'de> for Expr {
 }
 
 impl Expr {
+    #[cfg(feature = "http")]
+    pub(super) fn is_interpolation(&self) -> bool {
+        match &self.0 {
+            Tagged::Concat(parts) => parts.len() > 1,
+            Tagged::String(inner) => inner.is_interpolation(),
+            _ => false,
+        }
+    }
+
+    // Keep parts separate until the HTTP domain can identify private fragments.
+    #[cfg(feature = "http")]
+    pub(super) fn http_reference(self) -> ValueReference {
+        match self.0 {
+            Tagged::Concat(parts) => ValueReference::array(parts.into_iter().map(Self::into_ref)),
+            Tagged::String(inner) => inner.http_reference(),
+            _ => self.into_ref(),
+        }
+    }
+
+    #[cfg(feature = "http")]
+    pub(super) fn output(step: String, name: String) -> Self {
+        Self(Tagged::Output(StepRef { step, name }))
+    }
+
     pub(super) fn into_ref(self) -> ValueReference {
         match self.0 {
             Tagged::Literal(v) => ValueReference::literal(FlowValue::from_json(v)),

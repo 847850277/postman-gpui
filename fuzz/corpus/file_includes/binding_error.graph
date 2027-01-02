@@ -1,6 +1,6 @@
 entry.yml
 --- file entry.yml
-schema_version: 1
+schema_version: 2
 includes: [catalog.yml, {path: steps.yml, prefix: test}]
 flow: {name: missing binding}
 --- file catalog.yml
@@ -12,4 +12,6 @@ apis:
 flow:
   steps:
     - id: fetch
-      request: {kind: api, api: status, bindings: {url: {input: absent}}}
+      kind: http
+      api: status
+      bindings: {url: {input: absent}}

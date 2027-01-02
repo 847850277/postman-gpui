@@ -66,18 +66,6 @@ impl MergedDocument {
     /// Attribute existing parser/compiler diagnostics to their original file and field.
     pub fn diagnostics(&self, problem: &FlowProblem) -> Vec<FlowDiagnostic> {
         let diagnostics = problem.diagnostics();
-        // V1 uses quoted map keys in compiler paths. Recover only identifier-shaped
-        // keys for source lookup; arbitrary keys or source values remain redacted.
-        #[cfg(feature = "http")]
-        let diagnostics = {
-            let mut diagnostics = diagnostics;
-            if let FlowProblem::LegacyCompile(legacy) = problem {
-                for (diagnostic, original) in diagnostics.iter_mut().zip(legacy) {
-                    diagnostic.location.field = compiler_field(&original.location.field);
-                }
-            }
-            diagnostics
-        };
         diagnostics
             .into_iter()
             .map(|mut d| {
@@ -120,26 +108,6 @@ fn lookup_origin<'a>(
     std::iter::once(field)
         .chain(parents)
         .find_map(|path| get(path).map(|origin| (path.len(), origin)))
-}
-
-#[cfg(feature = "http")]
-fn compiler_field(field: &str) -> String {
-    let mut rest = field;
-    let mut path = String::new();
-    while let Some((before, after)) = rest.split_once("[\"") {
-        let Some((key, after)) = after.split_once("\"]") else {
-            return "$".into();
-        };
-        if multi::diagnostic::safe_id(key).is_none() {
-            return "$".into();
-        }
-        path.push_str(before);
-        path.push('.');
-        path.push_str(key);
-        rest = after;
-    }
-    path.push_str(rest);
-    safe_path(&path)
 }
 
 #[derive(Clone)]
@@ -303,21 +271,11 @@ impl FileLoader {
     pub fn merge(&self, source: &str, name: &str) -> Result<MergedDocument, FlowProblem> {
         let at = origin(name);
         let tree = multi::yaml::read(source).map_err(|p| attach_file(p, &at))?;
+        multi::yaml::validate_version(&tree, source).map_err(|p| attach_file(p, &at))?;
         let mut root = Node::new(tree, at);
         let expanded = merge::has_includes(&root);
         if expanded {
-            let version = match root.get("schema_version").map(|v| &v.value) {
-                Some(Data::Scalar(Value::Number(n))) if matches!(n.as_u64(), Some(1 | 2)) => {
-                    n.as_u64().unwrap()
-                }
-                _ => {
-                    return Err(root
-                        .origin
-                        .child("schema_version")
-                        .error("UnsupportedVersion", "Expected schema_version 1 or 2"))
-                }
-            };
-            root = merge::expand(self, root, version)?;
+            root = merge::expand(self, root)?;
         }
         let yaml = if expanded {
             merge::serialize(&root)?

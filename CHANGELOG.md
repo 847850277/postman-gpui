@@ -5,6 +5,15 @@ All notable changes to Postman GPUI are documented in this file. The project fol
 
 ## [Unreleased]
 
+### Breaking changes for v0.1.9
+
+- Flow Studio, the CLI, MCP and Rust APIs now require `schema_version: 2`. Flow v1
+  documents stop with `UnsupportedVersion` before any HTTP or SQL step. Follow the
+  [manual upgrade guide](crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+  and point editors to [flow.schema.json](crates/postman-flow/flow.schema.json).
+  Plain `.http` files use the same v2 runtime. The CLI JSON report stays at version 1.
+  Refs #397 and #403.
+
 ## [0.1.8] - 2026-12-28
 
 ### Added

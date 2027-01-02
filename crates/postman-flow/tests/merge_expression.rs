@@ -279,15 +279,6 @@ async fn merge_body_errors_and_budget_exhaustion_prevent_http_and_api_scope_is_c
     assert!(compile(&doc).is_err());
 }
 
-#[cfg(feature = "http")]
-#[test]
-fn v1_does_not_accept_merge() {
-    let doc = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{"id":"send","request":{"kind":"http","method":"GET","url":{"literal":"http://fixture.test/"}}}],"outputs":[{"name":"result","value":{"merge":[]}}]}});
-    let schema: Value = serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
-    assert!(!jsonschema::validator_for(&schema).unwrap().is_valid(&doc));
-    assert!(multi::parse_document(&doc.to_string()).is_err());
-}
-
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn merge_sql_parameters_keep_types_and_fail_before_acquiring_connections() {

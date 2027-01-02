@@ -101,7 +101,7 @@ In Flows:
   reports an explicit error rather than silently discarding the file fields.
 - Use Inputs for per-run values and the shared environment picker for `base_url`.
   These runtime overrides are kept separate from YAML defaults.
-- Switch Canvas / YAML to inspect generated Flow v1 source, then copy it or
+- Switch Canvas / YAML to inspect generated Flow v2 source, then copy it or
   Export a `.http.yml` copy without clearing unsaved changes. YAML is readonly in this prototype; structured
   body/condition expressions can be edited in the inspector. Invalid JSON drafts
   survive navigation and must be fixed before running or exporting.
@@ -314,7 +314,7 @@ in light/dark and compact sizes; record evidence as PR text without committed ca
 
 ### P7-1 native workflow acceptance
 
-P7 native acceptance also consumes the two design samples in `tests/fixtures/flows/`.
+P7 native acceptance also consumes the two design samples in `tests/fixtures/flows/v2/`.
 `flow-model.test.cjs` guards their alignment with `FlowPreview.samples()`. Native control tests open,
 Check, save/export, run against local HTTP responses, inspect and reopen these documents. The browser
 continues to simulate execution; native `Run` and environment inheritance are intentional differences.

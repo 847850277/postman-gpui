@@ -1,130 +1,15 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-};
+use std::collections::BTreeMap;
 
 use postman_http::request::{HttpMethod, RedirectPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// A validated run receives values for these named inputs. `None` means the input is required.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlowInputSpec {
-    pub name: String,
-    pub default: Option<Value>,
-    pub sensitive: bool,
-}
-
-impl FlowInputSpec {
-    pub fn required(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            default: None,
-            sensitive: false,
-        }
-    }
-
-    pub fn with_default(name: impl Into<String>, default: impl Into<Value>) -> Self {
-        Self {
-            name: name.into(),
-            default: Some(default.into()),
-            sensitive: false,
-        }
-    }
-
-    pub fn sensitive(mut self) -> Self {
-        self.sensitive = true;
-        self
-    }
-}
-
-/// Immutable values supplied when one Flow run starts.
-#[derive(Clone, Default, PartialEq)]
-pub struct FlowInputs {
-    pub(crate) values: BTreeMap<String, Value>,
-    pub(crate) sensitive: BTreeSet<String>,
-}
-
-impl fmt::Debug for FlowInputs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FlowInputs")
-            .field("names", &self.values.keys().collect::<Vec<_>>())
-            .finish_non_exhaustive()
-    }
-}
-
-impl FlowInputs {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn insert(&mut self, name: impl Into<String>, value: impl Into<Value>) {
-        let name = name.into();
-        self.sensitive.remove(&name);
-        self.values.insert(name, value.into());
-    }
-
-    /// Supply a secret for this session, independently of the plan's input declaration.
-    pub fn insert_sensitive(&mut self, name: impl Into<String>, value: impl Into<Value>) {
-        let name = name.into();
-        self.insert(name.clone(), value);
-        self.sensitive.insert(name);
-    }
-
-    pub fn with(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.insert(name, value);
-        self
-    }
-
-    /// Read a supplied value without applying defaults or evaluating expressions.
-    pub fn get(&self, name: &str) -> Option<&Value> {
-        self.values.get(name)
-    }
-
-    /// Drop bindings the plan did not declare so a mixed suite can share CLI flags.
-    pub fn declared_only(&self, declared: impl Fn(&str) -> bool) -> Self {
-        let values: BTreeMap<_, _> = self
-            .values
-            .iter()
-            .filter(|(name, _)| declared(name.as_str()))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let sensitive = self
-            .sensitive
-            .iter()
-            .filter(|name| values.contains_key(*name))
-            .cloned()
-            .collect();
-        Self { values, sensitive }
-    }
-}
-
-/// Editable, format-independent source. Only compilation makes it executable.
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlowDefinition {
-    pub name: String,
-    pub inputs: Vec<FlowInputSpec>,
-    pub steps: Vec<HttpStepDefinition>,
-    pub outputs: Vec<FlowOutputSpec>,
-}
-
-impl FlowDefinition {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            inputs: Vec::new(),
-            steps: Vec::new(),
-            outputs: Vec::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpStepDefinition {
     pub id: String,
     pub name: String,
     pub when: Option<ConditionExpr>,
-    pub request: HttpRequestSource,
+    pub request: HttpRequestTemplate,
     pub checks: Vec<ResponseCheck>,
     pub exports: Vec<ResponseExport>,
 }
@@ -133,13 +18,13 @@ impl HttpStepDefinition {
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
-        request: impl Into<HttpRequestSource>,
+        request: HttpRequestTemplate,
     ) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
             when: None,
-            request: request.into(),
+            request,
             checks: Vec::new(),
             exports: Vec::new(),
         }
@@ -161,101 +46,7 @@ impl HttpStepDefinition {
     }
 
     pub fn options(mut self, options: RequestOptionOverrides) -> Self {
-        if let HttpRequestSource::Inline(ref mut template) = self.request {
-            template.options = options;
-        }
-        self
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum HttpRequestSource {
-    Inline(HttpRequestTemplate),
-    Api(ApiCall),
-    ForEach(ForEachDefinition),
-    RepeatUntil(RepeatUntilDefinition),
-}
-
-impl HttpRequestSource {
-    pub fn as_inline_mut(&mut self) -> Option<&mut HttpRequestTemplate> {
-        match self {
-            Self::Inline(request) => Some(request),
-            Self::Api(_) | Self::ForEach(_) | Self::RepeatUntil(_) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopErrorPolicy {
-    FailFast,
-    Continue,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoopCollection {
-    pub name: String,
-    pub step_id: String,
-    pub output: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForEachDefinition {
-    pub items: JsonTemplate,
-    pub item_name: String,
-    pub index_name: Option<String>,
-    pub max_iterations: usize,
-    pub on_error: LoopErrorPolicy,
-    pub steps: Vec<HttpStepDefinition>,
-    pub collect: Vec<LoopCollection>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RepeatUntilDefinition {
-    pub max_iterations: usize,
-    pub interval_ms: u64,
-    pub timeout_ms: u64,
-    pub until: ConditionExpr,
-    pub fail_when: Option<ConditionExpr>,
-    pub carry: Vec<LoopCarry>,
-    pub steps: Vec<HttpStepDefinition>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct LoopCarry {
-    pub name: String,
-    pub initial: JsonTemplate,
-    pub step_id: String,
-    pub output: String,
-}
-
-impl From<HttpRequestTemplate> for HttpRequestSource {
-    fn from(value: HttpRequestTemplate) -> Self {
-        Self::Inline(value)
-    }
-}
-
-impl From<ApiCall> for HttpRequestSource {
-    fn from(value: ApiCall) -> Self {
-        Self::Api(value)
-    }
-}
-
-/// Bindings are in the flow's scope; API templates use inputs as local parameter references.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApiCall {
-    pub api_id: String,
-    pub bindings: BTreeMap<String, TextTemplate>,
-}
-
-impl ApiCall {
-    pub fn new(api_id: impl Into<String>) -> Self {
-        Self {
-            api_id: api_id.into(),
-            bindings: BTreeMap::new(),
-        }
-    }
-    pub fn bind(mut self, name: impl Into<String>, value: TextTemplate) -> Self {
-        self.bindings.insert(name.into(), value);
+        self.request.options = options;
         self
     }
 }
@@ -511,110 +302,7 @@ impl TemplatePart {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StepOutcome {
-    Succeeded,
-    Failed { message: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopKind {
-    ForEach,
-    RepeatUntil,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopFinishReason {
-    Completed,
-    ConditionMet,
-    FailureCondition,
-    MaxIterations,
-    Timeout,
-    StepFailed,
-    Cancelled,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ValueReference {
-    Input(String),
-    StepOutput { step_id: String, name: String },
-    Literal(Value),
-    Coalesce(Vec<ValueReference>),
-}
-
-impl ValueReference {
-    pub fn input(name: impl Into<String>) -> Self {
-        Self::Input(name.into())
-    }
-    pub fn step_output(step_id: impl Into<String>, name: impl Into<String>) -> Self {
-        Self::StepOutput {
-            step_id: step_id.into(),
-            name: name.into(),
-        }
-    }
-    pub fn literal(value: impl Into<Value>) -> Self {
-        Self::Literal(value.into())
-    }
-    pub fn coalesce(candidates: impl IntoIterator<Item = Self>) -> Self {
-        Self::Coalesce(candidates.into_iter().collect())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct FlowOutputSpec {
-    pub name: String,
-    pub value: ValueReference,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub struct FlowValue {
-    pub(crate) inspection: crate::InspectionValue,
-    pub(crate) value: Value,
-    pub(crate) sensitive: bool,
-}
-
-impl FlowValue {
-    /// Bounded credential-redacted projection; raw execution/CLI values remain unchanged.
-    pub fn inspection(&self) -> &crate::InspectionValue {
-        &self.inspection
-    }
-
-    pub fn value(&self) -> &Value {
-        &self.value
-    }
-    pub fn is_sensitive(&self) -> bool {
-        self.sensitive
-    }
-}
-
-impl fmt::Debug for FlowValue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut output = f.debug_struct("FlowValue");
-        if self.sensitive {
-            output.field("value", &"[REDACTED]");
-        } else {
-            output.field("value", &self.inspection);
-        }
-        output.field("sensitive", &self.sensitive).finish()
-    }
-}
-
-pub type FlowOutputs = BTreeMap<String, FlowValue>;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FlowEvent {
-    FlowStarted {
-        name: String,
-        total_steps: usize,
-    },
-    StepStarted {
-        step_id: String,
-        name: String,
-    },
-    StepSkipped {
-        step_id: String,
-        name: String,
-        reason: String,
-    },
+pub enum HttpEvent {
     RequestPrepared {
         step_id: String,
         /// Bounded parameters before transport execution; not a wire capture.
@@ -636,45 +324,6 @@ pub enum FlowEvent {
         inspection: String,
         success: bool,
         message: Option<String>,
-    },
-    OutputExported {
-        step_id: String,
-        name: String,
-        /// Safe typed inspection of the actual extraction (not a reevaluated expression).
-        value: crate::InspectionValue,
-    },
-    StepFinished {
-        step_id: String,
-        outcome: StepOutcome,
-    },
-    LoopStarted {
-        step_id: String,
-        kind: LoopKind,
-        limit: usize,
-    },
-    IterationStarted {
-        step_id: String,
-        index: usize,
-    },
-    IterationFinished {
-        step_id: String,
-        index: usize,
-        outcome: StepOutcome,
-    },
-    LoopWaiting {
-        step_id: String,
-        index: usize,
-        interval_ms: u64,
-    },
-    LoopFinished {
-        step_id: String,
-        total_executed: usize,
-        reason: LoopFinishReason,
-        success: bool,
-    },
-    FlowFinished {
-        success: bool,
-        outputs: FlowOutputs,
     },
 }
 /// A boolean condition expression evaluated before executing a step.

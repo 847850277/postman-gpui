@@ -11,8 +11,8 @@ use postman_cli::{
 };
 use postman_flow::{
     files::FileLoader,
+    kernel::FlowInputs,
     multi::{CompileOptions, CompiledFlow, DatasourceConfig, MultiSession, StepKind},
-    FlowInputs, FlowPlan,
 };
 use postman_http::request::{RedirectPolicy, RequestOptions};
 use postman_request::RequestClient;
@@ -44,6 +44,7 @@ struct DiscoveredFile {
 
 #[derive(Serialize)]
 struct SuiteReport<R = RunReport> {
+    // Version of the CLI report envelope, independent of the Flow DSL.
     schema_version: u8,
     success: bool,
     files: Vec<FileReport<R>>,
@@ -229,6 +230,13 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             }
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        if arguments.verbose {
+            for request in &report.requests {
+                if let Some(status) = request.status {
+                    eprintln!("HTTP response received · status {status}");
+                }
+            }
+        }
         reports.push(FileReport {
             path: path.display().to_string(),
             report,
@@ -267,7 +275,7 @@ fn print_json(report: &impl Serialize) -> Result<(), String> {
     Ok(())
 }
 enum Prepared {
-    Http(FlowPlan, FlowInputs),
+    Http(CompiledFlow, FlowInputs),
     Flow(CompiledFlow),
 }
 fn prepare(

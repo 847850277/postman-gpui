@@ -564,6 +564,34 @@ flow:
 }
 
 #[tokio::test]
+async fn final_credential_discovery_precedes_sibling_and_label_projection() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(temp.path(), &json!({}));
+    let mut doc = draft(json!([{"id":"step_CANARY","kind":"iteration_outcome"}]));
+    doc["flow"]["outputs"] = json!([
+        {"name":"a","value":"CANARY"},
+        {"name":"headers","value":{"literal":{"authorization":"Bearer CANARY", "Set-Cookie":["sid=COOKIE_VALUE"]}}},
+        {"name":"z","value":"COOKIE_VALUE"},
+        {"name":"Authorization","value":"Bearer DIRECT_VALUE"},
+        {"name":"alias","value":"DIRECT_VALUE"},
+        {"name":"visible","value":"ok"}
+    ]);
+    for _ in 0..2 {
+        let result = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "succeeded");
+        for name in ["a", "z", "headers", "Authorization", "alias"] {
+            assert_eq!(result.outputs[name], "[REDACTED]");
+        }
+        assert_eq!(result.outputs["visible"], "ok");
+        assert!(!serde_json::to_string(&result).unwrap().contains("CANARY"));
+        doc["flow"]["outputs"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[tokio::test]
 async fn merge_checks_and_execution_preserve_types_and_taint() {
     let temp = tempfile::tempdir().unwrap();
     let server = configured(temp.path(), &json!({}));
@@ -903,29 +931,26 @@ async fn wall_deadline_cancels_transport_and_rolls_back_the_open_sqlite_transact
 }
 
 #[tokio::test]
-async fn v1_uses_the_same_network_gate_and_redacts_legacy_outputs() {
+async fn unsupported_version_prevents_all_requests() {
     let dir = tempfile::tempdir().unwrap();
     let server = configured(
         dir.path(),
         &json!({"http_allowlist":[{"schemes":["https"],"host":"ok.test"}]}),
     );
-    let mut doc = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{"id":"s","request":{"kind":"http","method":"GET","url":{"literal":"https://ok.test/"}},"exports":[{"name":"token","path":"$.token","sensitive":true}]}],"outputs":[{"name":"result","value":{"output":{"step":"s","name":"token"}}}]}});
-    let mock = Script::returning(vec![HttpResponse::success(
-        r#"{"token":"legacy-secret"}"#.into(),
-    )]);
-    let result = server
-        .run_with_transport(args(json!({"document":doc})), mock.clone())
-        .await
-        .unwrap();
-    assert_eq!(result.outcome, "succeeded");
-    assert_eq!(result.outputs["result"], "[REDACTED]");
-    doc["flow"]["steps"][0]["request"]["url"] = json!({"literal":"https://blocked.test/"});
-    let result = server
-        .run_with_transport(args(json!({"document":doc})), mock.clone())
-        .await
-        .unwrap();
-    assert_eq!(result.outcome, "failed");
-    assert_eq!(mock.calls(), 1);
+    let mock = Script::default();
+    for version in [1, 3] {
+        let doc = json!({"schema_version":version,"flow":{"name":"test","steps":[{"id":"s","kind":"http","method":"GET","url":"https://ok.test/"}]}});
+        let error = server
+            .run_with_transport(args(json!({"document":doc})), mock.clone())
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("UnsupportedVersion") && error.contains("schema_version: 2"),
+            "{error}"
+        );
+    }
+    assert_eq!(mock.calls(), 0);
 }
 
 #[tokio::test]

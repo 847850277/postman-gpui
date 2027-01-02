@@ -309,7 +309,7 @@ impl Origins {
     }
 
     // A skipped or failed output has no FlowValue to inspect. Also consult
-    // the declaration, including the inspection policy for legacy exports.
+    // the declaration.
     fn protected(&self, context: &Bindings, reference: &Reference) -> bool {
         let (step, name) = match reference {
             Reference::Output(step, name) => (step.as_str(), name.as_str()),
@@ -411,23 +411,6 @@ struct Evaluation<'a> {
 }
 
 impl Evaluation<'_> {
-    // Use a fresh bounded analysis even for v1. Its execution path keeps
-    // the legacy limits and never sees this observer's budget or errors.
-    fn protect_legacy(&self, inspect: impl FnOnce(&mut Analysis) -> Result<(), String>) {
-        if !self.context.legacy || self.private.get() {
-            return;
-        }
-        let mut analysis = Analysis::default();
-        if inspect(&mut analysis).is_err() {
-            self.private.set(true);
-            if let Some(state) = &self.observations.0 {
-                state.omitted_decisions.fetch_add(1, Ordering::Relaxed);
-            }
-        } else {
-            self.protect(analysis.sensitive, &analysis.references);
-        }
-    }
-
     fn admit(&self, decision: bool) -> bool {
         if self.private.get() {
             return false;
@@ -449,9 +432,6 @@ impl Evaluation<'_> {
 }
 
 impl Resolver for Evaluation<'_> {
-    fn legacy(&self) -> bool {
-        self.context.legacy
-    }
     fn sensitive(&self, reference: &Reference) -> bool {
         self.context.sensitive(reference)
     }
@@ -558,7 +538,6 @@ impl Observations {
             return value.evaluate(context);
         }
         let evaluation = self.evaluation(owner, context, field);
-        evaluation.protect_legacy(|analysis| analysis.value(value, 0));
         let result = value.evaluate(&evaluation);
         if matches!(field, Field::Items | Field::CarryInitial(_)) {
             let decision = match &result {
@@ -625,7 +604,6 @@ impl Observations {
             return (condition.evaluate(context), false);
         }
         let evaluation = self.evaluation(owner, context, field);
-        evaluation.protect_legacy(|analysis| analysis.condition(condition, 0));
         let result = condition.evaluate(&evaluation);
         let decision = if evaluation.private.get() {
             DecisionResult::Redacted

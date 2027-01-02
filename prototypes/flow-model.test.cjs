@@ -6,8 +6,18 @@ test('native acceptance fixtures stay aligned with the design samples', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   for (const sample of M.samples()) {
-    const fixture = fs.readFileSync(path.join(__dirname, '../tests/fixtures/flows', sample.id + '.http.yml'), 'utf8');
-    assert.equal(fixture, '# Design sample from prototypes/flow-model.js; keep semantic parity.\n' + M.yaml(sample.document) + '\n');
+    const fixture = fs.readFileSync(path.join(__dirname, '../tests/fixtures/flows/v2', sample.id + '.http.yml'), 'utf8');
+    assert.equal(sample.document.schema_version, 2);
+    assert.match(fixture, /^schema_version: 2$/m);
+    // The native samples use v2 expression shorthand, while the editor emits
+    // explicit literal and output objects. Check the ordered step contract.
+    const steps = sample.document.flow.steps.flatMap(step => [step, ...(step.steps || [])]);
+    const fields = key => Array.from(fixture.matchAll(new RegExp('^ +(?:- )?' + key + ': (.+)$', 'gm')), match => match[1]);
+    assert.deepEqual(fields('id').filter(id => !id.startsWith('{')), steps.map(step => step.id));
+    assert.deepEqual(fields('method'), steps.filter(step => step.kind === 'http').map(step => step.method));
+    assert.deepEqual(fields('path'), steps.flatMap(step => (step.exports || []).map(item => item.path)));
+    assert.deepEqual(fields('equals').map(Number), steps.flatMap(step => (step.checks || []).map(check => check.equals)));
+    assert.doesNotMatch(M.yaml(sample.document), /^ +request:/m);
   }
 });
 
@@ -65,13 +75,13 @@ test('bindings become explicit DSL expressions and keep typed outputs', () => {
 
 test('literal JSON is never mistaken for references', () => {
   const doc = M.samples()[0].document;
-  doc.flow.steps[0].request.body = {kind:'json',value:{literal:{output:{step:'missing',name:'data'},input:'not-an-input'}}};
+  doc.flow.steps[0].body = {kind:'json',value:{literal:{output:{step:'missing',name:'data'},input:'not-an-input'}}};
   assert.deepEqual(M.validate(doc), []);
 });
 
 test('missing inputs, duplicate exports and invalid polling limits are reported', () => {
   const doc = M.samples()[0].document;
-  doc.flow.steps[0].request.url = M.textExpression('https://example.com/{{missing}}');
+  doc.flow.steps[0].url = M.textExpression('https://example.com/{{missing}}');
   doc.flow.steps[0].exports.push({name:'request_id',path:'$.other'});
   const errors = M.validate(doc);
   assert.ok(errors.some(error => error.message.includes('Unknown input')));
@@ -84,10 +94,10 @@ test('missing inputs, duplicate exports and invalid polling limits are reported'
 test('HTTP conversion preserves configured headers, auth, and an explicit GET body', () => {
   const request = {title:'Example',method:'GET',url:'https://example.com',headers:[{enabled:true,key:'Accept',value:'application/json'},{enabled:false,key:'X-Omit',value:'test'}],authKind:'bearer',token:'sample-token',hasBody:true,body:'',bodyFormat:'raw'};
   const step = M.fromRequest(request,'request-1');
-  assert.equal(step.request.headers.length, 2);
-  assert.equal(step.request.headers[1].value.literal,'Bearer sample-token');
-  assert.deepEqual(step.request.body,{kind:'raw',value:{literal:''}});
-  step.request.headers[0].value.literal='changed';
+  assert.equal(step.headers.length, 2);
+  assert.equal(step.headers[1].value.literal,'Bearer sample-token');
+  assert.deepEqual(step.body,{kind:'raw',value:{literal:''}});
+  step.headers[0].value.literal='changed';
   assert.equal(request.headers[0].value,'application/json');
   assert.throws(() => M.fromRequest({...request,curlOptions:['--insecure']},'request-2'), /transport flags/);
   assert.throws(() => M.fromRequest({...request,method:'PROPFIND'},'request-3'), /does not support/);

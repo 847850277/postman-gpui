@@ -8,7 +8,6 @@ mod compiler;
 mod expression;
 pub mod field_path;
 mod inspection;
-mod legacy_json;
 mod model;
 pub mod observation;
 mod plan;

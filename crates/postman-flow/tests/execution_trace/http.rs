@@ -1,22 +1,19 @@
 use super::*;
-use postman_flow::FlowEvent as H;
+use postman_flow::HttpEvent as H;
 use postman_http::{HttpError, HttpResponse};
 use support::FakeTransport;
 
-fn http_plan(version: u8, checks: Value, exports: Value) -> CompiledFlow {
+fn http_plan(checks: Value, exports: Value) -> CompiledFlow {
     let mut request = json!({
         "kind":"http", "method":"POST",
         "url":{"literal":"https://example.test/pathSYNTH?token=querySYNTH"},
         "headers":[{"name":{"literal":"Authorization"},"value":{"literal":"Bearer authSYNTH"}}],
         "body":{"kind":"json","value":{"literal":{"private":"bodySYNTH"}}}
     });
-    if version == 1 {
-        request = json!({"request":request});
-    }
     request["id"] = json!("dbSYNTH");
     request["checks"] = checks;
     request["exports"] = exports;
-    let doc = json!({"schema_version":version,"flow":{"name":"authSYNTH","steps":[{
+    let doc = json!({"schema_version":2,"flow":{"name":"authSYNTH","steps":[{
         "id":"cookieSYNTH","kind":"for_each","items":{"literal":[1,2]},"as":"n",
         "max_iterations":2,"on_error":"continue","steps":[request]
     }]}});
@@ -24,10 +21,9 @@ fn http_plan(version: u8, checks: Value, exports: Value) -> CompiledFlow {
 }
 
 #[tokio::test]
-async fn v1_and_v2_check_positions_restart_under_the_correct_iteration_and_never_leak() {
-    for version in [1, 2] {
+async fn check_positions_restart_under_the_correct_iteration_and_never_leak() {
+    {
         let plan = http_plan(
-            version,
             json!([
                 {"kind":"status","equals":200},
                 {"kind":"header_exists","name":"X-SYNTH"},
@@ -99,15 +95,7 @@ async fn v1_and_v2_check_positions_restart_under_the_correct_iteration_and_never
             trace.summary.first_failure.unwrap().span_id,
             Some(failed.span_id)
         );
-        // Continue is a legacy success and a v2 completed-with-errors.
-        assert_eq!(
-            trace.summary.outcome,
-            Some(if version == 1 {
-                RunOutcome::Succeeded
-            } else {
-                RunOutcome::CompletedWithErrors
-            })
-        );
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::CompletedWithErrors));
         assert_eq!(failed.status, SpanStatus::Error);
         assert_eq!(passed.status, SpanStatus::Ok);
         for (iteration, step, status) in [(i0, failed, 503), (i1, passed, 200)] {
@@ -143,9 +131,8 @@ async fn v1_and_v2_check_positions_restart_under_the_correct_iteration_and_never
 
 #[tokio::test]
 async fn expected_transport_errors_keep_check_order_without_fabricating_a_response() {
-    for version in [1, 2] {
+    {
         let plan = http_plan(
-            version,
             json!([
                 {"kind":"error","equals":"timeout"}, {"kind":"error","equals":"network"}
             ]),
@@ -179,9 +166,9 @@ async fn expected_transport_errors_keep_check_order_without_fabricating_a_respon
 
 #[tokio::test]
 async fn observing_a_prepared_request_neither_polls_nor_outlives_the_stream() {
-    for version in [1, 2] {
+    {
         for cancel in [true, false] {
-            let plan = http_plan(version, json!([]), json!([]));
+            let plan = http_plan(json!([]), json!([]));
             let transport = FakeTransport::new([]);
             let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
             let mut run =
@@ -199,7 +186,7 @@ async fn observing_a_prepared_request_neither_polls_nor_outlives_the_stream() {
             }
             assert!(transport.requests().is_empty());
             if cancel {
-                run.cancellation_token().unwrap().cancel();
+                run.cancellation_token().cancel();
                 while let Some(item) = run.next().await {
                     for update in builder.observe_updates(&item, Some(&run)) {
                         sink.on_update(&update).unwrap();
@@ -255,8 +242,8 @@ async fn numeric_credentials_are_omitted_from_http_updates_and_exports_in_both_v
         assert!(!debug.contains("HttpElapsedMs(314159)"));
     }
 
-    for version in [1, 2] {
-        let plan = http_plan(version, json!([]), json!([]));
+    {
+        let plan = http_plan(json!([]), json!([]));
         // The HTTP-only build discovers the same credentials in the body.
         #[cfg(feature = "sql")]
         let body = "{}";
@@ -317,7 +304,7 @@ async fn numeric_credentials_are_omitted_from_http_updates_and_exports_in_both_v
 
 #[test]
 fn missing_or_truncated_inspections_do_not_fall_back_to_raw_response_fields() {
-    let plan = http_plan(2, json!([]), json!([]));
+    let plan = http_plan(json!([]), json!([]));
     let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
     let start = Ok(MultiEvent::Kernel(K::StepStarted {
         step_id: "dbSYNTH".into(),
@@ -344,138 +331,9 @@ fn missing_or_truncated_inspections_do_not_fall_back_to_raw_response_fields() {
         .any(|attr| matches!(attr, Attribute::HttpStatus(_) | Attribute::HttpElapsedMs(_))));
 }
 
-fn fetch() -> Value {
-    json!({"id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":"https://fixture.test/"}}})
-}
-
-fn each(id: &str, policy: &str, child: Value) -> Value {
-    json!({"id":id,"kind":"for_each","items":{"literal":[1,2]},"as":format!("{id}_item"),
-           "max_iterations":1,"on_error":policy,"steps":[child]})
-}
-
-async fn legacy(
-    step: Value,
-    response: Result<HttpResponse, HttpError>,
-    max_spans: usize,
-) -> ExecutionTrace {
-    let doc = json!({"schema_version":1, "flow":{"name":"legacy", "steps":[step]}});
-    let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
-    let mut builder = ExecutionTraceBuilder::new(
-        &plan,
-        TraceOptions {
-            limits: TraceLimits {
-                max_spans,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    );
-    let mut run = multi::execute_document(
-        plan.clone(),
-        FakeTransport::new([response]),
-        Default::default(),
-    )
-    .unwrap();
-    let mut terminal = None;
-    while let Some(item) = run.next().await {
-        if let Some(update) = builder.observe(&item, Some(&run)) {
-            terminal = update.summary.outcome;
-            if terminal.is_some() {
-                assert!(!run.cancellation_token().unwrap().is_cancelled());
-            }
-        }
-    }
-    let trace = builder.finish();
-    assert_eq!(trace.summary.outcome, terminal);
-    trace
-}
-
-#[tokio::test]
-async fn top_level_legacy_transport_cancellation_preserves_the_kernel_outcome() {
-    let trace = legacy(fetch(), Err(HttpError::Cancelled), 10).await;
-    assert_eq!(trace.summary.outcome, Some(RunOutcome::Cancelled));
-    assert_eq!(trace.spans[0].status, SpanStatus::Unset);
-    let trace = legacy(fetch(), Err(HttpError::invalid_request("cancelled")), 10).await;
-    assert_eq!(trace.summary.outcome, Some(RunOutcome::Failed));
-}
-
-#[tokio::test]
-async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
-    for recovered in [false, true] {
-        let mut steps = Vec::new();
-        if recovered {
-            let mut attempt = each("attempt", "continue", fetch());
-            attempt["items"]["literal"] = json!([1]);
-            steps.push(attempt);
-        }
-        steps.push(json!({
-            "id":"skipped", "request":fetch()["request"],
-            "when":{"eq":[{"literal":false},{"literal":true}]},
-            "exports":[{"name":"value","path":"$.value"}]
-        }));
-        let doc = json!({"schema_version":1,"flow":{
-            "name":"missing-flow-output","steps":steps,
-            "outputs":[{"name":"missingSYNTH","value":{"output":{"step":"skipped","name":"value"}}}]
-        }});
-        let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
-        let transport =
-            FakeTransport::new(recovered.then(|| Err(HttpError::invalid_request("SYNTH"))));
-        let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
-        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
-        assert!(builder.attach(&run));
-        loop {
-            let item = run.next().await.unwrap();
-            let update = builder.observe(&item, Some(&run)).unwrap();
-            assert_safe(&update);
-            if item.is_err() {
-                assert_eq!(update.summary.outcome, Some(RunOutcome::Failed));
-                assert!(!update.summary.stream_error);
-                assert_eq!(update.summary.failure_count, 1 + usize::from(recovered));
-                break;
-            }
-        }
-        assert!(run.next().await.is_none());
-        let trace = builder.finish();
-        assert_safe(&trace);
-        let skipped = trace.spans.last().unwrap();
-        assert!(skipped.skipped);
-        assert!(skipped.duration_ms.is_some());
-        assert!(decisions(skipped, "when")
-            .any(|e| e.attributes.contains(&Attribute::DecisionResult("false"))));
-        let root = &trace.spans[0];
-        assert!(root.duration_ms.is_some());
-        assert_eq!(root.links[0].span_id, skipped.span_id);
-        assert!(root.links[0]
-            .attributes
-            .contains(&Attribute::BindingAvailable(false)));
-        assert_eq!(root.status, SpanStatus::Error);
-        assert!(root.attributes.contains(&Attribute::OutputCount(0)));
-        assert_eq!(root.events.len(), 1);
-        assert_eq!(root.events[0].name, "flow.failure");
-        assert_eq!(
-            root.events[0].attributes,
-            [
-                Attribute::ErrorOrigin(FailureOrigin::FlowOutput),
-                Attribute::ErrorCategory("unavailable_output"),
-            ]
-        );
-        let first = trace.summary.first_failure.unwrap();
-        if recovered {
-            assert_eq!(first.origin, FailureOrigin::Step);
-            assert_eq!(first.iteration, [Some(0), None, None]);
-        } else {
-            assert_eq!(first.origin, FailureOrigin::FlowOutput);
-            assert_eq!(first.category, "unavailable_output");
-            assert_eq!(first.span_id, Some(root.span_id));
-            assert_eq!(first.step_id, None);
-            assert_eq!(first.iteration, [None; 3]);
-        }
-    }
-}
-
 #[test]
-fn errors_without_a_legacy_outcome_remain_stream_errors() {
-    let plan = http_plan(1, json!([]), json!([]));
+fn stream_errors_end_the_run_without_an_outcome() {
+    let plan = http_plan(json!([]), json!([]));
     let run =
         multi::execute_document(plan.clone(), FakeTransport::new([]), Default::default()).unwrap();
     for observer in [None, Some(&run)] {
@@ -487,119 +345,5 @@ fn errors_without_a_legacy_outcome_remain_stream_errors() {
         assert_eq!(update.summary.failure_count, 0);
         assert!(update.summary.first_failure.is_none());
         assert_eq!(update.span.unwrap().status, SpanStatus::Error);
-    }
-}
-
-#[tokio::test]
-async fn legacy_loop_limit_is_independent_of_a_recovered_child_failure() {
-    for max_spans in [0, 10] {
-        let trace = legacy(
-            each("outer", "continue", fetch()),
-            Err(HttpError::Timeout { timeout_ms: 5 }),
-            max_spans,
-        )
-        .await;
-        assert_eq!(trace.summary.outcome, Some(RunOutcome::Failed));
-        assert_eq!(trace.summary.failure_count, 2);
-        if max_spans > 0 {
-            assert_eq!(
-                trace.spans[1].loop_finish_reason,
-                Some(LoopFinishReason::MaxIterations)
-            );
-            assert_eq!(
-                trace.spans[1].events[0].attributes[1],
-                Attribute::ErrorCategory("max_iterations")
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn legacy_nested_loop_failures_propagate_only_when_the_parent_stops_on_the_child() {
-    for (policy, failures) in [("fail_fast", 1), ("continue", 2)] {
-        // The child and parent both report MaxIterations in either case.
-        let step = each("outer", policy, each("inner", "fail_fast", fetch()));
-        let trace = legacy(step, support::response(json!({})), 10).await;
-        assert_eq!(trace.summary.failure_count, failures, "{policy}");
-        assert_eq!(
-            trace.spans[1].loop_finish_reason,
-            Some(LoopFinishReason::MaxIterations)
-        );
-        assert_eq!(
-            trace.spans[3].loop_finish_reason,
-            Some(LoopFinishReason::MaxIterations)
-        );
-    }
-    let step = each("outer", "fail_fast", each("inner", "fail_fast", fetch()));
-    let trace = legacy(step, Err(HttpError::Timeout { timeout_ms: 5 }), 10).await;
-    assert_eq!(trace.summary.failure_count, 1);
-    assert_eq!(
-        trace.summary.first_failure.unwrap().span_id,
-        Some(trace.spans[5].span_id)
-    );
-}
-
-#[tokio::test]
-async fn legacy_repeat_timeout_after_nested_recovery_is_a_second_failure() {
-    let mut inner = each("inner", "continue", fetch());
-    inner["items"]["literal"] = json!([1]);
-    let step = json!({"id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":200,
-        "timeout_ms":100,"until":{"eq":[{"literal":false},{"literal":true}]},"steps":[inner]});
-    let trace = legacy(step, Err(HttpError::invalid_request("fixture")), 10).await;
-    assert_eq!(
-        trace.spans[1].loop_finish_reason,
-        Some(LoopFinishReason::Timeout)
-    );
-    assert_eq!(trace.summary.failure_count, 2);
-    assert_eq!(
-        trace.spans[1].events.last().unwrap().attributes[1],
-        Attribute::ErrorCategory("timeout")
-    );
-}
-
-#[tokio::test]
-async fn legacy_sibling_credential_alias_protects_comparison_and_short_circuit_reads() {
-    for guess in ["sibling-SYNTH", "different-SYNTH"] {
-        let request =
-            json!({"kind":"http","method":"GET","url":{"literal":"https://example.test"}});
-        let echo = json!({"output":{"step":"fetch","name":"echo"}});
-        let doc = json!({"schema_version":1,"flow":{"name":"siblings",
-            "inputs":[{"name":"public","default":true}],
-            "steps":[{"id":"fetch","request":request,"exports":[
-                {"name":"echo","path":"$.a"},{"name":"protected","path":"$.b","sensitive":true}
-            ]},{"id":"guarded","request":request,"when":{"or":[
-                {"eq":[echo,{"literal":guess}]},{"eq":[{"input":"public"},{"literal":true}]}
-            ]}}],
-            "outputs":[{"name":"result","value":echo}]
-        }});
-        let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
-        let transport = FakeTransport::new([
-            support::response(json!({"a":"sibling-SYNTH","b":"sibling-SYNTH"})),
-            support::response(json!({})),
-        ]);
-        let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
-        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
-        assert!(builder.attach(&run));
-        while let Some(item) = run.next().await {
-            for update in builder.observe_updates(&item, Some(&run)) {
-                assert_safe(&update);
-            }
-            if let MultiEvent::Http(H::FlowFinished { success, outputs }) = item.unwrap() {
-                assert!(success);
-                assert_eq!(outputs["result"].value(), "sibling-SYNTH");
-                assert!(!outputs["result"].is_sensitive());
-                assert_eq!(outputs["result"].inspection().kind(), "redacted");
-            }
-        }
-        let trace = builder.finish();
-        assert_safe(&trace);
-        assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
-        let guarded = &trace.spans[2];
-        assert!(guarded.links.is_empty());
-        assert!(!guarded.events.iter().any(|e| e.name == "flow.read"));
-        let when = decisions(guarded, "when").next().unwrap();
-        assert!(when
-            .attributes
-            .contains(&Attribute::DecisionResult("redacted")));
     }
 }

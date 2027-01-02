@@ -117,8 +117,8 @@ async fn observe(lab: &Lab, file: &str) -> Value {
                 });
             }
             MultiEvent::Http(
-                postman_flow::FlowEvent::RequestPrepared { inspection, .. }
-                | postman_flow::FlowEvent::ResponseReceived { inspection, .. },
+                postman_flow::HttpEvent::RequestPrepared { inspection, .. }
+                | postman_flow::HttpEvent::ResponseReceived { inspection, .. },
             ) => {
                 assert!(inspection.original_json().is_none());
             }

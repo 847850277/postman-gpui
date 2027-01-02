@@ -36,7 +36,7 @@ without a display server or desktop libraries.
 | [`postman-http`](crates/postman-http/) | HTTP request and response types, errors and the transport interface |
 | [`postman-request`](crates/postman-request/) | HTTP client, cookies, redirects and multipart uploads |
 | [`common-flow`](crates/common-flow/) | Shared compiler, expressions, control flow and execution |
-| [`http-flow`](crates/http-flow/) | HTTP protocol, response inspection and legacy v1 compatibility |
+| [`http-flow`](crates/http-flow/) | HTTP protocol, response inspection and inline step codecs |
 | [`sql-flow`](crates/sql-flow/) | Parameterized SQL, transactions and SQLite/MySQL drivers |
 | [`postman-flow`](crates/postman-flow/) | File composition, schemas and the multi-domain compiler and runtime |
 | [`postman-cli`](crates/postman-cli/) | `postman-g` commands, `.http` parsing and test reports |
@@ -77,9 +77,8 @@ cargo clippy --locked -p postman-http --all-targets -- -D warnings
 Write new HTTP workflows with `schema_version: 2` and step-level `kind: http`.
 Run `postman-g check crates/postman-flow/examples/flows/` to compile the
 [HTTPBingo examples](crates/postman-flow/examples/flows/) offline without SQL.
-Keep [legacy v1 test data](crates/postman-flow/tests/fixtures/v1/) separate from
-the executable examples. See the [upgrade table](crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
-and [editor schema](crates/postman-flow/flow-v1.schema.json) when updating examples.
+See the [upgrade table](crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+and [editor schema](crates/postman-flow/flow.schema.json) when updating examples.
 
 The [account verification example](crates/postman-flow/examples/multi_domain/api_db_verification.flow.yaml)
 registers an account over HTTP, checks the stored row with SQL and sends those values

@@ -8,11 +8,23 @@ use yaml_serde::Value as Yaml;
 pub(crate) const LIMIT: usize = 2 * 1024 * 1024;
 const MAX_DEPTH: usize = 96;
 
-pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
-    read_fragment(source, 2)
+pub(crate) fn validate_version(tree: &Value, source: &str) -> Result<(), FlowProblem> {
+    if tree.get("schema_version").and_then(Value::as_u64) == Some(2) {
+        return Ok(());
+    }
+    let mut error = super::FlowDiagnostic::unsupported_version();
+    if let Some((line, column)) = tags::scan(source)
+        .ok()
+        .flatten()
+        .or_else(|| json::version_location(source))
+    {
+        error.location.line = Some(line);
+        error.location.column = Some(column);
+    }
+    Err(error.into())
 }
 
-pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowProblem> {
+pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     let at = Location::at("$");
     if source.len() > LIMIT {
         return Err(at
@@ -26,7 +38,7 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
     // JSON is also a supported document format. In particular, JSON surrogate
     // pairs must be decoded by serde_json, rather than libyaml's string reader.
     if serde_json::from_str::<&serde_json::value::RawValue>(source).is_ok() {
-        return read_json(source, version);
+        return read_json(source);
     }
     // Value's mapping visitor rejects duplicates before a map can overwrite them.
     let root: Yaml = yaml_serde::from_str(source).map_err(|e| {
@@ -48,11 +60,14 @@ pub(crate) fn read_fragment(source: &str, version: u64) -> Result<Value, FlowPro
             diagnostic("Syntax", &at)
         }
     })?;
-    if source.contains('!') && tags::validate(source).is_err() {
+    if source.contains('!') && tags::scan(source).is_err() {
         return Err(tag_error(&at).into());
     }
     let mut value = json(root, 0, &at)?;
-    if version == 2 && value.get("schema_version").and_then(Value::as_u64) != Some(1) {
+    if value
+        .get("schema_version")
+        .is_none_or(|v| v.as_u64() == Some(2))
+    {
         get_paths::normalize(source, &mut value)?;
     }
     Ok(value)

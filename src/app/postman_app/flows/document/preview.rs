@@ -1,5 +1,5 @@
 //! Display and clipboard text must never be used for persistence or compilation.
-use super::{syntax, v2_sensitive, FlowInputSpec, RawDocument, Snapshot};
+use super::{input_sensitive, syntax, InputDraft, RawDocument, Snapshot};
 use serde_json::Value;
 use std::ops::Range;
 
@@ -7,8 +7,8 @@ const REDACTED: &str = "[REDACTED]";
 const UNSAFE: &str = "Sensitive defaults cannot be safely isolated in this YAML";
 
 impl Snapshot {
-    fn redact_default(&self, input: &FlowInputSpec) -> bool {
-        input.default.is_some() && (input.sensitive || (self.version() == 2 && v2_sensitive(input)))
+    fn redact_default(&self, input: &InputDraft) -> bool {
+        input.default.is_some() && input_sensitive(input)
     }
 
     pub fn has_sensitive_defaults(&self) -> bool {
@@ -55,7 +55,7 @@ impl Snapshot {
 }
 
 impl RawDocument {
-    fn redactions(&self, specs: &[FlowInputSpec]) -> Result<Vec<Range<usize>>, String> {
+    fn redactions(&self, specs: &[InputDraft]) -> Result<Vec<Range<usize>>, String> {
         let flow = unique(&self.root, "flow")?.ok_or(UNSAFE)?;
         let Some(inputs) = unique(flow, "inputs")? else {
             return Ok(Vec::new());
@@ -73,7 +73,7 @@ impl RawDocument {
             if spec.default.is_none() {
                 return Err(UNSAFE.into());
             }
-            if !spec.sensitive {
+            if !input_sensitive(spec) {
                 continue;
             }
             // A shared value may be defined or referenced elsewhere in the file.

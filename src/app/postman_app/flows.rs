@@ -359,15 +359,7 @@ impl FlowsView {
             let key = (flow, id.clone());
             if !self.inspectors.contains_key(&key) {
                 let variables = draft.snapshot().variables(&id);
-                let inspector = cx.new(|cx| {
-                    RequestInspector::new(
-                        step,
-                        draft.snapshot().version() == 2,
-                        variables,
-                        window,
-                        cx,
-                    )
-                });
+                let inspector = cx.new(|cx| RequestInspector::new(step, variables, window, cx));
                 let subscription =
                     cx.subscribe_in(&inspector, window, move |this, _, edit, window, cx| {
                         this.library.edit_step(flow, &id, edit);

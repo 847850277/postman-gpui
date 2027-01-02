@@ -35,8 +35,8 @@ test('URL encoding keeps duplicates, empty values, Unicode, and disabled drafts'
   assert.equal(p.body,'tag=a+%26+b&tag=%E4%B8%AD%E6%96%87&empty=');
   assert.equal(C.parse(C.stringify(p)).body,p.body);
   const step = F.fromRequest(p,'form');
-  assert.equal(step.request.body.value.literal,p.body);
-  assert.equal(step.request.headers[0].value.literal,'application/x-www-form-urlencoded');
+  assert.equal(step.body.value.literal,p.body);
+  assert.equal(step.headers[0].value.literal,'application/x-www-form-urlencoded');
   B.select(r,'none'); B.select(r,'urlencoded'); assert.equal(r.bodyDrafts.urlencoded[3].value,'secret');
 });
 

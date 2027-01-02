@@ -206,10 +206,7 @@ fn inline_expansion_preserves_before_and_after_positions_in_both_loop_kinds() {
 
 #[test]
 fn prefixed_coordinates_and_dotted_node_ids_have_distinct_origins() {
-    for version in [2, 1] {
-        if version == 1 && !cfg!(feature = "http") {
-            continue;
-        }
+    {
         for (x, other, file, field) in [
             (
                 json!("bad"),
@@ -226,14 +223,10 @@ fn prefixed_coordinates_and_dotted_node_ids_have_distinct_origins() {
             ),
         ] {
             let entry = json!({
-                "schema_version":version, "includes":[{"path":"part.yml","prefix":"p"}],
+                "schema_version":2, "includes":[{"path":"part.yml","prefix":"p"}],
                 "flow":{"name":"layout"}, "editor":{"nodes":{"p_a.x":other}}
             });
-            let child = if version == 1 {
-                json!({"id":"a","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}})
-            } else {
-                step("a")
-            };
+            let child = step("a");
             let part = json!({
                 "flow":{"steps":[child]}, "editor":{"nodes":{"a":{"x":x,"y":2}}}
             });
@@ -247,8 +240,8 @@ fn prefixed_coordinates_and_dotted_node_ids_have_distinct_origins() {
             let merged = loader.load("entry.yml").unwrap();
             let problem = multi::parse_document(&merged.yaml).err().unwrap();
             let d = &merged.diagnostics(&problem)[0];
-            assert_eq!(d.location.file.as_deref(), Some(file), "v{version} {d:?}");
-            assert_eq!(d.location.field, field, "v{version} {d:?}");
+            assert_eq!(d.location.file.as_deref(), Some(file), "{d:?}");
+            assert_eq!(d.location.field, field, "{d:?}");
             assert_eq!(
                 merged.field_origin("editor.nodes.p_a.x"),
                 Some(("part.yml", "editor.nodes.a.x"))
@@ -505,13 +498,10 @@ fn prefix_preserves_dotted_inputs_declared_in_any_fragment() {
         let plan = compile(&merged);
         let events = futures::executor::block_on(async {
             use futures::StreamExt;
-            postman_flow::kernel::execute_flow(
-                plan.typed_plan().unwrap().clone(),
-                Default::default(),
-            )
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await
+            postman_flow::kernel::execute_flow(plan.typed_plan().clone(), Default::default())
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
         });
         let postman_flow::kernel::FlowEvent::FlowFinished { report } = events.last().unwrap()
         else {
@@ -773,15 +763,15 @@ fn prefix_respects_dotted_api_parameters_in_their_own_scope() {
             "apis":{"status":{"parameters":["fetch.n"],"request":{"method":"GET",
                 "url":{"concat":[{"literal":"https://example.test/"},{"calc":"fetch.n"}]}}}},
             "flow":{"steps":[
-                {"id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test"}},"exports":[{"name":"n","path":"$.n"}]},
-                {"id":"call","request":{"kind":"api","api":"status","bindings":{"fetch.n":{"calc":"1e2-fetch.n"}}}}
+                {"id":"fetch","kind":"http","method":"GET","url":{"literal":"https://example.test"},"exports":[{"name":"n","path":"$.n"}]},
+                {"id":"call","kind":"http","api":"status","bindings":{"fetch.n":{"calc":"1e2-fetch.n"}}}
             ]}
         }),
     );
     write(
         dir.path(),
         "entry.flow.yml",
-        json!({"schema_version":1,"includes":[{"path":"part.yml","prefix":"p"}],"flow":{"name":"entry"}}),
+        json!({"schema_version":2,"includes":[{"path":"part.yml","prefix":"p"}],"flow":{"name":"entry"}}),
     );
     let merged = load(dir.path());
     let v = value(&merged);
@@ -790,7 +780,7 @@ fn prefix_respects_dotted_api_parameters_in_their_own_scope() {
         "fetch.n"
     );
     assert_eq!(
-        v["flow"]["steps"][1]["request"]["bindings"]["fetch.n"]["calc"],
+        v["flow"]["steps"][1]["bindings"]["fetch.n"]["calc"],
         "1e2-p_fetch.n"
     );
     compile(&merged);
@@ -904,7 +894,7 @@ fn invalid_versions_shapes_cycles_and_paths_fail_before_compilation() {
         json!({"schema_version":2,"includes":"part.yml","flow":{"name":"entry"}}),
     );
     write(dir.path(), "part.yml", json!({"schema_version":1}));
-    assert!(error(dir.path()).contains("IncludeVersion"));
+    assert!(error(dir.path()).contains("UnsupportedVersion"));
     write(dir.path(), "part.yml", json!({"includes":"entry.flow.yml"}));
     assert!(error(dir.path()).contains("entry.flow.yml -> part.yml -> entry.flow.yml"));
     write(
@@ -1096,7 +1086,7 @@ fn schema_accepts_include_forms_and_domain_projection_remains_closed() {
 
 #[cfg(feature = "http")]
 #[test]
-fn v1_public_catalog_inline_prefix_and_shared_schema_work_without_runtime_changes() {
+fn public_catalog_inline_prefix_and_shared_schema_work_without_runtime_changes() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -1106,9 +1096,9 @@ fn v1_public_catalog_inline_prefix_and_shared_schema_work_without_runtime_change
     write(
         dir.path(),
         "part.yml",
-        json!({"includes":"common.yml","flow":{"steps":[{"id":"fetch","request":{"kind":"api","api":"status"},"exports":[{"name":"n","path":"$.n"}]},{"id":"next","request":{"kind":"http","method":"GET","url":{"concat":[{"literal":"https://example.test/"},{"calc":"fetch.n"}]}}}]}}),
+        json!({"includes":"common.yml","flow":{"steps":[{"id":"fetch","kind":"http","api":"status","exports":[{"name":"n","path":"$.n"}]},{"id":"next","kind":"http","method":"GET","url":{"concat":[{"literal":"https://example.test/"},{"calc":"fetch.n"}]}}]}}),
     );
-    let e = json!({"schema_version":1,"includes":"common.yml","flow":{"name":"v1","steps":[{"include":"part.yml","prefix":"p"}]}});
+    let e = json!({"schema_version":2,"includes":"common.yml","flow":{"name":"catalog","steps":[{"include":"part.yml","prefix":"p"}]}});
     write(dir.path(), "entry.flow.yml", e.clone());
     let validator = jsonschema::validator_for(
         &serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap(),
@@ -1118,7 +1108,7 @@ fn v1_public_catalog_inline_prefix_and_shared_schema_work_without_runtime_change
     let merged = load(dir.path());
     assert_eq!(compile(&merged).step_count(), 2);
     assert_eq!(
-        value(&merged)["flow"]["steps"][1]["request"]["url"]["concat"][1]["calc"],
+        value(&merged)["flow"]["steps"][1]["url"]["concat"][1]["calc"],
         "p_fetch.n"
     );
     assert!(validator.is_valid(&value(&merged)));
@@ -1126,7 +1116,7 @@ fn v1_public_catalog_inline_prefix_and_shared_schema_work_without_runtime_change
 
 #[cfg(feature = "http")]
 #[test]
-fn v1_api_and_binding_errors_identify_their_fragment_fields() {
+fn api_and_binding_errors_identify_their_fragment_fields() {
     let dir = tempfile::tempdir().unwrap();
     write(
         dir.path(),
@@ -1136,12 +1126,12 @@ fn v1_api_and_binding_errors_identify_their_fragment_fields() {
     write(
         dir.path(),
         "part.yml",
-        json!({"flow":{"steps":[{"id":"fetch","request":{"kind":"api","api":"status"}}]}}),
+        json!({"flow":{"steps":[{"id":"fetch","kind":"http","api":"status"}]}}),
     );
     write(
         dir.path(),
         "entry.flow.yml",
-        json!({"schema_version":1,"includes":["common.yml","part.yml"],"flow":{"name":"entry"}}),
+        json!({"schema_version":2,"includes":["common.yml","part.yml"],"flow":{"name":"entry"}}),
     );
     let merged = load(dir.path());
     let problem = multi::parse_document(&merged.yaml)
@@ -1151,7 +1141,7 @@ fn v1_api_and_binding_errors_identify_their_fragment_fields() {
         .unwrap();
     let ds = merged.diagnostics(&problem);
     assert_eq!(ds[0].location.file.as_deref(), Some("common.yml"));
-    assert_eq!(ds[0].location.field, "apis.status.request.url.parts[0]");
+    assert_eq!(ds[0].location.field, "apis.status.request.url");
     write(
         dir.path(),
         "common.yml",
@@ -1160,7 +1150,7 @@ fn v1_api_and_binding_errors_identify_their_fragment_fields() {
     write(
         dir.path(),
         "part.yml",
-        json!({"flow":{"steps":[{"id":"fetch","request":{"kind":"api","api":"status","bindings":{"url":{"input":"absent"}}}}]}}),
+        json!({"flow":{"steps":[{"id":"fetch","kind":"http","api":"status","bindings":{"url":{"input":"absent"}}}]}}),
     );
     let merged = load(dir.path());
     let problem = multi::parse_document(&merged.yaml)
@@ -1170,8 +1160,5 @@ fn v1_api_and_binding_errors_identify_their_fragment_fields() {
         .unwrap();
     let ds = merged.diagnostics(&problem);
     assert_eq!(ds[0].location.file.as_deref(), Some("part.yml"));
-    assert_eq!(
-        ds[0].location.field,
-        "flow.steps[0].request.bindings.url.parts[0]"
-    );
+    assert_eq!(ds[0].location.field, "flow.steps[0].bindings");
 }

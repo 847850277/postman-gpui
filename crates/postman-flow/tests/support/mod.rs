@@ -4,8 +4,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use futures::TryStreamExt;
-use postman_flow::{execute_flow, FlowEvent, FlowInputs, FlowPlan, FlowSessionEnvironment};
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse, HttpTransport,
@@ -53,12 +51,4 @@ impl HttpTransport for FakeTransport {
 
 pub fn response(value: Value) -> Result<HttpResponse, HttpError> {
     Ok(HttpResponse::new(200, Vec::new(), value.to_string()))
-}
-
-pub async fn run(plan: FlowPlan, inputs: FlowInputs, transport: FakeTransport) -> Vec<FlowEvent> {
-    execute_flow(plan, transport, FlowSessionEnvironment::new(inputs))
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap()
 }

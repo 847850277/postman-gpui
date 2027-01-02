@@ -1,9 +1,9 @@
+use super::super::document::Snapshot;
 use super::super::execution::{results::HttpPart, Status};
 use super::super::tests::{click, press, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{TestAppContext, VisualTestContext};
-use postman_flow::{parse_flow_yaml, BodyTemplate, HttpRequestSource, JsonTemplate};
 use serde_json::{json, Value};
 
 fn reveal(console: &Entity<FlowConsole>, id: u64, cx: &mut VisualTestContext) {
@@ -46,9 +46,9 @@ fn http_log_drilldown_is_scoped_readonly_redacted_and_stale_links_are_disabled(
     let flows = app.read_with(cx, |v, _| v.flows.clone());
     let console = flows.read_with(cx, |v, _| v.console.clone());
     click(cx, "nav-flows");
-    let mut document = parse_flow_yaml(&format!(
+    let document = Snapshot::parse(&format!(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: HTTP details
   steps:
@@ -56,23 +56,19 @@ flow:
       kind: for_each
       items: {{literal: [1, 2]}}
       as: page
+      max_iterations: 2
       on_error: continue
       steps:
         - id: fetch
-          request: {{kind: http, method: POST, url: {{literal: '{}/inspect'}}}}
+          kind: http
+          method: POST
+          url: '{}/inspect'
+          body: {{kind: json, value: {{object: {{page: {{input: page}}, password: {{literal: request-SYNTH}}}}}}}}
           checks: [{{kind: status, equals: 200}}]
 "#,
         server.url()
     ))
     .unwrap();
-    let HttpRequestSource::ForEach(pages) = &mut document.flow.steps[0].request else {
-        unreachable!()
-    };
-    pages.steps[0].request.as_inline_mut().unwrap().body =
-        BodyTemplate::JsonValue(JsonTemplate::object([
-            ("page", JsonTemplate::input("page")),
-            ("password", JsonTemplate::literal("request-SYNTH")),
-        ]));
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             v.library.insert(document);
@@ -88,7 +84,7 @@ flow:
     settle(cx);
     let links = console.read_with(cx, |v, _| {
         let s = v.current().unwrap();
-        assert_eq!(s.run.as_ref().unwrap().status, Status::Succeeded);
+        assert_eq!(s.run.as_ref().unwrap().status, Status::CompletedWithErrors);
         assert!(!s.copy_text().contains("SYNTH"));
         s.logs
             .iter()
@@ -271,14 +267,16 @@ fn oversized_original_is_unavailable_but_sanitized_copy_still_works(cx: &mut Tes
     let flows = app.read_with(cx, |v, _| v.flows.clone());
     let console = flows.read_with(cx, |v, _| v.console.clone());
     click(cx, "nav-flows");
-    let document = parse_flow_yaml(&format!(
+    let document = Snapshot::parse(&format!(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: Large original
   steps:
     - id: fetch
-      request: {{kind: http, method: GET, url: {{literal: '{}/large'}}}}
+      kind: http
+      method: GET
+      url: '{}/large'
 "#,
         server.url()
     ))

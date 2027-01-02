@@ -68,7 +68,7 @@ From the repository root, check all eight examples without sending requests or c
 postman-g check crates/postman-flow/examples/flows/
 ```
 
-The [editor schema](crates/postman-flow/flow-v1.schema.json) selects v2 by document version.
+The [editor schema](crates/postman-flow/flow.schema.json) requires `schema_version: 2`.
 See the [manual v1 upgrade guide](docs/guide.md#upgrade-http-flows-from-v1-to-v2) for existing flows.
 
 ## HTTP → SQL → HTTP in 24 lines

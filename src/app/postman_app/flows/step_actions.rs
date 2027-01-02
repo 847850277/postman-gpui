@@ -202,11 +202,6 @@ impl FlowsView {
             &step.name
         }
         .to_owned();
-        let nested = matches!(
-            step.request,
-            postman_flow::HttpRequestSource::ForEach(_)
-                | postman_flow::HttpRequestSource::RepeatUntil(_)
-        );
         let id = id.to_owned();
         let owner = cx.weak_entity();
         self.remove_step_focus.focus(window, cx);
@@ -228,11 +223,7 @@ impl FlowsView {
                 .child(div().track_focus(&warning).debug_selector(|| "flow-remove-dialog".into()).flex().flex_col().gap_3()
                     .child(div().text_size(m::BODY).font_weight(m::SEMIBOLD).child(name.clone()))
                     .child(div().font_family(FONT_MONO).text_size(m::LABEL).text_color(MUTED.resolve(cx)).child(id.clone()))
-                    .child(div().text_size(m::LABEL).child(if nested {
-                        "This step, its contained steps, and their unfinished edits will be removed. References to them will remain unchanged."
-                    } else {
-                        "This step and its unfinished edits will be removed. References to it will remain unchanged."
-                    })))
+                    .child(div().text_size(m::LABEL).child("This step and its unfinished edits will be removed. References to it will remain unchanged.")))
                 .footer(div().flex().justify_end().gap_2()
                     .child(Button::new("flow-remove-cancel").label("Cancel").on_click(|_, w, cx| w.close_dialog(cx)))
                     .child(Button::new("flow-remove-confirm").label("Remove step").danger()

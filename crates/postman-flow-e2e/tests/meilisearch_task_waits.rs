@@ -5,7 +5,7 @@ use std::{
 };
 
 use postman_cli::{run_flow, RunReport};
-use postman_flow::LoopFinishReason;
+use postman_flow::kernel::LoopFinishReason;
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse, HttpTransport,

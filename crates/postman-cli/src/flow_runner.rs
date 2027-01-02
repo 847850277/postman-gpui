@@ -1,21 +1,17 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 
 use futures::StreamExt;
 use postman_flow::{
+    kernel::FlowInputs,
     multi::{
         compile_flow, start_compiled_flow, CompileOptions, CompiledFlow, MultiEvent, MultiSession,
     },
-    protocol::execute_flow_with_host_secrets,
     sql::SqlRuntime,
-    FlowInputs, FlowPlan, FlowSessionEnvironment,
 };
 use postman_http::{request::RequestOptions, HttpTransport};
 use serde_json::Value;
 
-use crate::{report::ReportBuilder, LoopProgress, RunReport};
+use crate::{report::ReportBuilder, FileKind, LoopProgress, RunReport};
 
 #[derive(Debug, Clone)]
 pub struct FlowCheckReport {
@@ -78,25 +74,36 @@ pub async fn run_compiled_flow<T: HttpTransport>(
     plan: CompiledFlow,
     variables: &BTreeMap<String, String>,
     session: MultiSession,
-    mut progress: impl FnMut(LoopProgress<'_>),
+    progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::new(&plan, session.sql.clone());
     let inputs = variables
         .iter()
         .map(|(name, value)| (name.clone(), parse_flow_input_value(value)));
+    run_with_inputs(transport, plan, inputs, session, FileKind::Flow, progress).await
+}
+
+async fn run_with_inputs<T: HttpTransport>(
+    transport: T,
+    plan: CompiledFlow,
+    inputs: impl IntoIterator<Item = (String, Value)>,
+    session: MultiSession,
+    kind: FileKind,
+    mut progress: impl FnMut(LoopProgress<'_>),
+) -> Result<RunReport, String> {
+    let mut report = ReportBuilder::new(&plan, session.sql.clone());
     let mut events = start_compiled_flow(transport, plan, inputs, session)?;
     while let Some(event) = events.next().await {
         match event? {
-            MultiEvent::Http(e) => report.record(e, &mut progress),
-            MultiEvent::Kernel(e) => report.record_kernel(e, &mut progress),
+            MultiEvent::Http(e) => report.record_http(e),
+            MultiEvent::Kernel(e) => report.record_kernel(e, kind, &events, &mut progress),
         }
     }
-    Ok(report.finish())
+    Ok(report.finish(&events))
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(
     transport: T,
-    plan: FlowPlan,
+    plan: CompiledFlow,
     inputs: FlowInputs,
     options: RequestOptions,
 ) -> Result<RunReport, String> {
@@ -106,30 +113,22 @@ pub async fn run_flow_plan<T: HttpTransport>(
 /// Plain HTTP files in a mixed suite share the host's credential redaction.
 pub async fn run_flow_plan_with_datasources<T: HttpTransport>(
     transport: T,
-    plan: FlowPlan,
+    plan: CompiledFlow,
     inputs: FlowInputs,
     options: RequestOptions,
     sql: Option<SqlRuntime>,
 ) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::with_datasources(sql.clone());
-    let declared: HashSet<&str> = plan
-        .inputs()
-        .iter()
-        .map(|input| input.name.as_str())
-        .collect();
-    let inputs = inputs.declared_only(|name| declared.contains(name));
-    let session = FlowSessionEnvironment::new(inputs).with_request_options(options);
-    let (_, events) = execute_flow_with_host_secrets(plan, transport, session, move |value| {
-        sql.as_ref()
-            .is_some_and(|runtime| runtime.contains_secret(value))
-    })
-    .map_err(|error| format!("failed to start flow: {error}"))?;
-    let mut events = std::pin::pin!(events);
-
-    while let Some(event) = events.next().await {
-        report.record(event.map_err(|error| error.to_string())?, &mut |_| {});
-    }
-    Ok(report.finish())
+    // Plain .http overrides are literal strings, even when they look like JSON.
+    let session = MultiSession {
+        inputs: inputs
+            .into_iter()
+            .filter(|(name, _)| plan.declares_input(name))
+            .collect(),
+        request_options: options,
+        sql,
+        ..Default::default()
+    };
+    run_with_inputs(transport, plan, [], session, FileKind::Http, |_| {}).await
 }
 
 /// CLI `--input` keeps explicit JSON types, but does not coerce `00123` into `123`.

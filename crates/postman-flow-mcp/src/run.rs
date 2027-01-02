@@ -1,6 +1,6 @@
 use super::*;
 use futures::StreamExt;
-use postman_flow::{kernel, FlowEvent as HttpEvent, StepOutcome};
+use postman_flow::kernel;
 use postman_http::HttpTransport;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
@@ -108,7 +108,6 @@ impl FlowMcpServer {
                     let finished = matches!(
                         event,
                         multi::MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { .. })
-                            | multi::MultiEvent::Http(HttpEvent::FlowFinished { .. })
                     );
                     out.observe(event, &stream, policy);
                     if finished {
@@ -118,9 +117,7 @@ impl FlowMcpServer {
             }
         };
         if expired {
-            if let Some(token) = stream.cancellation_token() {
-                token.cancel();
-            }
+            stream.cancellation_token().cancel();
             // Poll finish hooks for transaction rollback. Dropping a still-dirty
             // stream also discards its leases and the pending transport future.
             let _ = timeout(Duration::from_millis(250), async {
@@ -210,27 +207,12 @@ impl RunFlowOutput {
         policy: &HostSecurityPolicy,
     ) {
         use kernel::FlowEvent as K;
-        use multi::MultiEvent::{Http, Kernel};
+        use multi::MultiEvent::Kernel;
         match event {
             Kernel(K::StepFinished { step_id, success }) => {
                 self.step(step_id, if success { "succeeded" } else { "failed" })
             }
-            Kernel(K::StepSkipped { step_id }) | Http(HttpEvent::StepSkipped { step_id, .. }) => {
-                self.step(step_id, "skipped")
-            }
-            Http(HttpEvent::StepFinished { step_id, outcome }) => {
-                if matches!(outcome, StepOutcome::Succeeded) {
-                    self.step(step_id, "succeeded");
-                } else {
-                    self.failure(
-                        "HttpStepFailed",
-                        Some(step_id.clone()),
-                        "HTTP step failed",
-                        "Check the host allowlist, request and response checks.",
-                    );
-                    self.step(step_id, "failed");
-                }
-            }
+            Kernel(K::StepSkipped { step_id }) => self.step(step_id, "skipped"),
             Kernel(K::FlowFinished { report }) => {
                 self.outcome = match report.outcome {
                     kernel::RunOutcome::Succeeded => "succeeded",
@@ -254,23 +236,6 @@ impl RunFlowOutput {
                         || policy.secrets.is_sensitive(&name, &inspected)
                         || stream.is_sensitive_output(&name, &inspected);
                     self.output(name, inspected, sensitive);
-                }
-            }
-            Http(HttpEvent::FlowFinished { success, outputs }) => {
-                self.outcome = if success { "succeeded" } else { "failed" }.into();
-                for (name, value) in outputs {
-                    let preview = value.inspection();
-                    let sensitive = value.is_sensitive()
-                        || preview
-                            .value()
-                            .is_some_and(|v| policy.secrets.is_sensitive(&name, v))
-                        || preview.is_truncated()
-                        || !preview.redacted_paths().is_empty();
-                    self.output(
-                        name,
-                        preview.value().cloned().unwrap_or_default(),
-                        sensitive,
-                    );
                 }
             }
             _ => (),

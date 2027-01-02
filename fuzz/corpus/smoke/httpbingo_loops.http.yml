@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 flow:
   name: HTTPBingo bounded loop patterns
   inputs:
@@ -16,16 +16,15 @@ flow:
       on_error: fail_fast
       steps:
         - id: fetch-item
-          request:
-            kind: http
-            method: GET
-            url:
-              concat:
-                - input: host
-                - literal: /anything/
-                - input: item
-                - literal: "?index="
-                - input: item_index
+          kind: http
+          method: GET
+          url:
+            concat:
+              - input: host
+              - literal: /anything/
+              - input: item
+              - literal: "?index="
+              - input: item_index
           checks:
             - kind: status
               equals: 200
@@ -47,13 +46,12 @@ flow:
           - literal: Sample Slide Show
       steps:
         - id: query-document
-          request:
-            kind: http
-            method: GET
-            url:
-              concat:
-                - input: host
-                - literal: /json
+          kind: http
+          method: GET
+          url:
+            concat:
+              - input: host
+              - literal: /json
           checks:
             - kind: status
               equals: 200

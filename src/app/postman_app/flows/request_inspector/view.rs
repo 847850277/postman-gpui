@@ -261,9 +261,6 @@ impl RequestInspector {
             .child(field("Step name", div().debug_selector(|| "flow-step-name".into()).child(Input::new(&self.name).id("flow-step-name").aria_label("Step name").w_full()), cx))
             .when(self.name.read(cx).value().trim().is_empty(), |d| d.child(hint("Enter a step name. The unfinished draft is retained.", true, cx)))
             .child(div().debug_selector(|| "flow-step-id".into()).text_size(m::CAPTION).font_family(FONT_MONO).text_color(MUTED.resolve(cx)).child(self.step_id.clone()))
-            .when_some(self.readonly.clone(), |d, description| d.child(div().debug_selector(|| "flow-step-readonly".into()).child(field("Request source", hint(description, false, cx), cx)))
-                .child(hint("Configuration is read-only for API references and loop steps. Their contents are preserved.", false, cx)))
-            .when(self.readonly.is_none(), |d| d
                 .child(div().id(("flow-field-anchor", 0usize)).anchor_scroll(Some(self.request_anchors[0].clone())).child(self.url_control(cx)))
                 .child(div().flex().flex_col().gap_2().child(hint("AVAILABLE VARIABLES", false, cx))
                     .when(self.variables.is_empty(), |d| d.child(hint("No declared inputs or preceding step exports.", false, cx)))
@@ -271,11 +268,7 @@ impl RequestInspector {
                 .child(div().id(("flow-field-anchor", 1usize)).anchor_scroll(Some(self.request_anchors[1].clone())).child(self.headers_control(cx)))
                 .child(div().id(("flow-field-anchor", 2usize)).anchor_scroll(Some(self.request_anchors[2].clone())).child(field("BODY EXPRESSION", source("flow-body-source", &self.body, 11.), cx)))
                 .when_some(self.body_error.clone(), |d, error| d.child(hint(format!("{error} Draft retained; body not applied."), true, cx)))
-                .child(hint(if self.v2 {
-                    "Empty means no body. In json, decimals become strings. Use json_template for literal decimal numbers."
-                } else {
-                    "JSON expressions preserve types and references. Empty means no body. Shape checks do not compile or run the flow."
-                }, false, cx)))
+ .child(hint("Empty means no body. In json, decimals become strings. Use json_template for literal decimal numbers.", false, cx))
             .child(div().id(("flow-field-anchor", 3usize)).anchor_scroll(Some(self.request_anchors[3].clone())).child(self.condition_control(cx))).into_any_element()
     }
     fn condition_control(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -286,8 +279,7 @@ impl RequestInspector {
                 .ghost().xsmall().accessibility_label("Run condition")
                 .on_click(cx.listener(|this, _, _, cx| { this.condition_open = !this.condition_open; cx.notify(); }))))
             .content(div().pt_2().flex().flex_col().gap_2().min_w_0()
-                .when(self.readonly.is_none(), |d| d.child(source("flow-condition-source", &self.condition, 9.)))
-                .when(self.readonly.is_some(), |d| d.child(hint(self.condition.read(cx).value(), false, cx)))
+ .child(source("flow-condition-source", &self.condition, 9.))
                 .when_some(self.condition_error.clone(), |d, error| d.child(hint(format!("{error} Draft retained; condition not applied."), true, cx)))
                 .child(hint("Native condition expression. Blank always runs the step. References and operand types are checked when compiling the flow.", false, cx)))
             .into_any_element()

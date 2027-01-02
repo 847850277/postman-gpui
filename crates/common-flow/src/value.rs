@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, sync::Arc};
+use std::{collections::BTreeMap, fmt};
 
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, FixedOffset};
@@ -24,20 +24,15 @@ pub enum FlowValueKind {
     },
 }
 
-#[derive(PartialEq, Eq)]
-enum LegacyJsonFormat {
-    Number(serde_json::Number),
-    ObjectOrder(Vec<String>),
-}
-
 /// A typed value with monotonic sensitivity. Debug/Serialize use redacted JSON projection.
 /// Raw access and lossless persistence are explicitly named operations.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FlowValue {
     value: FlowValueKind,
     sensitive: bool,
-    legacy_format: Option<Arc<LegacyJsonFormat>>,
-    legacy_sensitive: Option<bool>,
+    /// True when the entire value (not merely a descendant or sensitive key)
+    /// was explicitly marked sensitive (e.g. `sensitive: true` input or `.sensitive()`).
+    whole_sensitive: bool,
 }
 
 impl FlowValue {
@@ -52,8 +47,7 @@ impl FlowValue {
         Self {
             value,
             sensitive,
-            legacy_format: None,
-            legacy_sensitive: None,
+            whole_sensitive: false,
         }
     }
     pub fn null() -> Self {
@@ -61,13 +55,16 @@ impl FlowValue {
     }
     pub fn sensitive(mut self) -> Self {
         self.sensitive = true;
-        if self.legacy_sensitive.is_some() {
-            self.legacy_sensitive = Some(true);
-        }
+        self.whole_sensitive = true;
         self
     }
     pub fn is_sensitive(&self) -> bool {
         self.sensitive
+    }
+    /// True when the whole value itself was marked sensitive rather than only
+    /// containing a sensitive descendant or sensitive object key.
+    pub fn is_whole_sensitive(&self) -> bool {
+        self.whole_sensitive
     }
     pub fn value(&self) -> &FlowValueKind {
         &self.value
@@ -77,17 +74,6 @@ impl FlowValue {
             self = self.sensitive();
         }
         self
-    }
-    /// Protect an adapter-classified credential or alias in inspection and
-    /// observations while preserving v1's explicit execution sensitivity.
-    pub fn taint_inspection(mut self, sensitive: bool) -> Self {
-        self.legacy_sensitive.get_or_insert(self.sensitive);
-        self.sensitive |= sensitive;
-        self
-    }
-    /// V1's explicit execution taint. Safe Debug/Serialize still use all inferred taint.
-    pub fn is_legacy_sensitive(&self) -> bool {
-        self.legacy_sensitive.unwrap_or(self.sensitive)
     }
     pub fn inspection(&self) -> Value {
         if self.sensitive {
@@ -125,6 +111,34 @@ impl FlowValue {
             }
         }
     }
+    /// Unredacted projection for values originating in ordinary JSON. Retains
+    /// the source integer/float distinction and does not interpret user keys.
+    /// For lossless storage of arbitrary kernel types use to_typed_json.
+    pub fn to_plain_json(&self) -> Value {
+        match &self.value {
+            FlowValueKind::Int(n) => serde_json::Number::from_i128(*n)
+                .map(Value::Number)
+                .unwrap_or_else(|| self.to_json()),
+            FlowValueKind::Decimal(n) => n
+                .to_string()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or_else(|| self.to_json()),
+            FlowValueKind::Array(items) => {
+                Value::Array(items.iter().map(Self::to_plain_json).collect())
+            }
+            FlowValueKind::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_plain_json()))
+                    .collect(),
+            ),
+            _ => self.to_json(),
+        }
+    }
+
     /// Explicitly unredacted, tagged, lossless serialization (including sensitivity).
     /// Unlike JSON projection, tagged-looking user objects cannot collide with types.
     pub fn to_typed_json(&self) -> Value {
@@ -159,85 +173,8 @@ impl FlowValue {
             ),
         })
     }
-    /// Import v1 JSON, retaining its integer/float spelling and explicit sensitivity policy.
-    /// Credential discovery for display belongs to the legacy facade's bounded inspector.
-    pub fn from_legacy_json(value: Value) -> Self {
-        let format = match &value {
-            Value::Number(n) => Some(LegacyJsonFormat::Number(n.clone())),
-            Value::Object(fields) if !fields.keys().is_sorted() => Some(
-                LegacyJsonFormat::ObjectOrder(fields.keys().cloned().collect()),
-            ),
-            _ => None,
-        };
-        let kind = match value {
-            Value::Array(v) => {
-                FlowValueKind::Array(v.into_iter().map(Self::from_legacy_json).collect())
-            }
-            Value::Object(v) => FlowValueKind::Object(
-                v.into_iter()
-                    .map(|(k, v)| (k, Self::from_legacy_json(v)))
-                    .collect(),
-            ),
-            v => Self::from_json(v).value,
-        };
-        let mut result = Self::legacy(kind);
-        result.legacy_format = format.map(Arc::new);
-        result
-    }
-    pub(crate) fn legacy(value: FlowValueKind) -> Self {
-        let sensitive = match &value {
-            FlowValueKind::Array(v) => v.iter().any(Self::is_legacy_sensitive),
-            FlowValueKind::Object(v) => v.values().any(Self::is_legacy_sensitive),
-            _ => false,
-        };
-        Self {
-            legacy_sensitive: Some(sensitive),
-            ..Self::new(value)
-        }
-    }
-    /// Explicit unredacted v1 projection. Native Decimal/large Int projection is unchanged.
-    pub fn to_legacy_json(&self) -> Value {
-        if let Some(LegacyJsonFormat::Number(number)) = self.legacy_format.as_deref() {
-            return Value::Number(number.clone());
-        }
-        match &self.value {
-            FlowValueKind::Int(v) => i64::try_from(*v)
-                .map(Value::from)
-                .or_else(|_| u64::try_from(*v).map(Value::from))
-                .unwrap_or_else(|_| self.to_json()),
-            FlowValueKind::Decimal(v) => v
-                .to_string()
-                .parse::<f64>()
-                .ok()
-                .and_then(serde_json::Number::from_f64)
-                .map(Value::Number)
-                .unwrap_or_else(|| self.to_json()),
-            FlowValueKind::Array(v) => Value::Array(v.iter().map(Self::to_legacy_json).collect()),
-            FlowValueKind::Object(fields) => {
-                let object = if let Some(LegacyJsonFormat::ObjectOrder(keys)) =
-                    self.legacy_format.as_deref()
-                {
-                    keys.iter()
-                        .map(|key| (key.clone(), fields[key].to_legacy_json()))
-                        .collect()
-                } else {
-                    fields
-                        .iter()
-                        .map(|(key, value)| (key.clone(), value.to_legacy_json()))
-                        .collect()
-                };
-                Value::Object(object)
-            }
-            _ => self.to_json(),
-        }
-    }
-    pub fn legacy_text(&self) -> String {
-        match &self.value {
-            FlowValueKind::String(v) => v.clone(),
-            _ => self.to_legacy_json().to_string(),
-        }
-    }
-    pub(crate) fn as_text(&self) -> String {
+    /// Unredacted text conversion used by kernel interpolation and domain encoders.
+    pub fn as_text(&self) -> String {
         match &self.value {
             FlowValueKind::String(v) => v.clone(),
             FlowValueKind::Int(v) => v.to_string(),
@@ -307,12 +244,6 @@ impl From<BigDecimal> for FlowValue {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireValue {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_sensitive: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_number: Option<serde_json::Number>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    legacy_key_order: Option<Vec<String>>,
     sensitive: bool,
     value: WireKind,
 }
@@ -342,16 +273,10 @@ enum WireKind {
 }
 impl From<&FlowValue> for WireValue {
     fn from(v: &FlowValue) -> Self {
-        let (legacy_number, legacy_key_order) = match v.legacy_format.as_deref() {
-            Some(LegacyJsonFormat::Number(n)) => (Some(n.clone()), None),
-            Some(LegacyJsonFormat::ObjectOrder(keys)) => (None, Some(keys.clone())),
-            None => (None, None),
-        };
         Self {
-            legacy_sensitive: v.legacy_sensitive,
-            legacy_number,
-            legacy_key_order,
-            sensitive: v.sensitive,
+            // Descendant sensitivity is reconstructed by FlowValue::new.
+            // This bit records only an explicit mark on this node.
+            sensitive: v.whole_sensitive,
             value: match &v.value {
                 FlowValueKind::Null => WireKind::Null,
                 FlowValueKind::Bool(v) => WireKind::Bool(*v),
@@ -380,7 +305,7 @@ impl From<&FlowValue> for WireValue {
 impl TryFrom<WireValue> for FlowValue {
     type Error = String;
     fn try_from(w: WireValue) -> Result<Self, Self::Error> {
-        let mut value = Self::new(match w.value {
+        let value = Self::new(match w.value {
             WireKind::Null => FlowValueKind::Null,
             WireKind::Bool(v) => FlowValueKind::Bool(v),
             WireKind::Int(v) => FlowValueKind::Int(v.parse().map_err(|_| "invalid int")?),
@@ -405,24 +330,6 @@ impl TryFrom<WireValue> for FlowValue {
             WireKind::Timestamp { value, timezone } => FlowValueKind::Timestamp { value, timezone },
         })
         .taint(w.sensitive);
-        if let Some(number) = w.legacy_number {
-            if Self::from_json(Value::Number(number.clone())).value != value.value {
-                return Err("legacy number does not match typed value".into());
-            }
-            value.legacy_format = Some(Arc::new(LegacyJsonFormat::Number(number)));
-        }
-        if let Some(keys) = w.legacy_key_order {
-            let FlowValueKind::Object(fields) = &value.value else {
-                return Err("legacy key order requires an object".into());
-            };
-            let mut ordered: Vec<_> = keys.iter().collect();
-            ordered.sort_unstable();
-            if !ordered.into_iter().eq(fields.keys()) {
-                return Err("legacy key order does not match object fields".into());
-            }
-            value.legacy_format = Some(Arc::new(LegacyJsonFormat::ObjectOrder(keys)));
-        }
-        value.legacy_sensitive = w.legacy_sensitive;
         Ok(value)
     }
 }

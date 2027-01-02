@@ -16,10 +16,13 @@ fn request(
     cx: &mut VisualTestContext,
 ) -> postman_flow::HttpRequestTemplate {
     flows.read_with(cx, |v, _| {
-        match &v.library.active().unwrap().selected().unwrap().request {
-            HttpRequestSource::Inline(r) => r.clone(),
-            _ => panic!("inline request"),
-        }
+        v.library
+            .active()
+            .unwrap()
+            .selected()
+            .unwrap()
+            .request
+            .clone()
     })
 }
 fn revision(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> u64 {
@@ -442,27 +445,15 @@ fn long_source_errors_fit_the_inspector_at_all_supported_sizes(cx: &mut TestAppC
 fn loops_remain_readonly_and_selection_keeps_their_nested_documents(cx: &mut TestAppContext) {
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |app, _| app.flows.clone());
-    let document = postman_flow::parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
+    let document = super::super::document::Snapshot::parse(include_str!(
+        "../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
     ))
     .unwrap();
-    let loop_id = document
-        .flow
-        .steps
-        .iter()
-        .find(|s| {
-            matches!(
-                s.request,
-                HttpRequestSource::ForEach(_) | HttpRequestSource::RepeatUntil(_)
-            )
-        })
-        .unwrap()
-        .id
-        .clone();
+    let loop_id = "collect-items";
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             v.library.insert(document.clone());
-            v.library.select_step(&loop_id);
+            v.library.select_step(loop_id);
             v.sync_fields(w, cx);
             v.sync_picker(w, cx);
             cx.notify();
@@ -470,11 +461,11 @@ fn loops_remain_readonly_and_selection_keeps_their_nested_documents(cx: &mut Tes
     });
     click(cx, "nav-flows");
     settle(cx);
-    assert!(cx.debug_bounds("flow-step-readonly").is_some());
+    assert!(cx.debug_bounds("flow-yaml-editor").is_some());
     assert!(cx.debug_bounds("flow-body-source").is_none());
     assert!(cx.debug_bounds("flow-step-url").is_none());
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().snapshot(), &document.into())
+        assert_eq!(v.library.active().unwrap().snapshot(), &document)
     });
 }
 

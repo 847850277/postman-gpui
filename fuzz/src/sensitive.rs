@@ -58,6 +58,7 @@ fn transformations(secret: &FlowValue, data: &[u8]) {
     private(&derived);
     assert!(derived.to_json().to_string().contains(CANARY));
     let restored = FlowValue::from_typed_json(derived.to_typed_json()).unwrap();
+    assert_eq!(derived.is_whole_sensitive(), restored.is_whole_sensitive());
     assert_eq!(derived, restored);
     private(&restored);
 
@@ -100,13 +101,15 @@ fn inspection(secret: &FlowValue) {
     let mixed = json!({"rows":[{"echo":raw, "label":PUBLIC}]});
     let before = HttpInspector::default().inspect_value("rows", &mixed, false);
     assert!(before.json().unwrap().contains(CANARY));
-    let event = inspector.redact_event(http_flow::FlowEvent::OutputExported {
+    let event = inspector.redact_event(http_flow::HttpEvent::RequestPrepared {
         step_id: "read".into(),
-        name: "rows".into(),
-        value: before,
+        inspection: before,
     });
     sanitized(&format!("{event:?}"));
-    let http_flow::FlowEvent::OutputExported { value, .. } = event else {
+    let http_flow::HttpEvent::RequestPrepared {
+        inspection: value, ..
+    } = event
+    else {
         unreachable!()
     };
     sanitized(&value.json().unwrap());
@@ -130,7 +133,8 @@ fn output_events(secret: &FlowValue, fail: bool, declared: bool) {
     let mut outputs = vec![
         json!({"name":"first","value":{"concat":[{"literal":"prefix-"},{"input":"item"}]}}),
         json!({"name":"label","value":{"literal":PUBLIC}}),
-        json!({"name":"fallback","value":{"get":{"value":{"object":{"row":{"input":"item"}}},"path":["missing"],"default":{"literal":PUBLIC}}}}),
+        json!({"name":"fallback","value":{"get":{"value":{"object":{"row":{"input":"item"}}},"path":["missing"],"default":{"literal":"fallback-alias"}}}}),
+        json!({"name":"alias","value":"fallback-alias"}),
     ];
     if fail {
         outputs.push(
@@ -180,6 +184,7 @@ fn output_events(secret: &FlowValue, fail: bool, declared: bool) {
                     .to_string()
                     .contains(CANARY));
                 private(&report.outputs["fallback"]);
+                private(&report.outputs["alias"]);
                 public(&report.outputs["label"]);
                 sanitized(&serde_json::to_string(&report).unwrap());
             }

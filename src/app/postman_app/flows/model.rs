@@ -1,10 +1,7 @@
 //! Session documents. Selection and filtering never mutate the engine's source document.
-use super::document::{Snapshot, StepRow};
+use super::document::{HttpDraft, InputDraft, Snapshot, StepRow};
 use crate::models::HttpMethod;
-use postman_flow::{
-    FlowDefinition, HttpRequestSource, HttpRequestTemplate, HttpStepDefinition, TemplatePart,
-    TextTemplate,
-};
+use postman_flow::{HttpRequestTemplate, HttpStepDefinition, TemplatePart, TextTemplate};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -43,7 +40,7 @@ impl FlowDraft {
     pub(super) fn id(&self) -> FlowId {
         self.id
     }
-    pub(super) fn flow(&self) -> &FlowDefinition {
+    pub(super) fn flow(&self) -> &HttpDraft {
         self.snapshot.flow()
     }
     pub(super) fn snapshot(&self) -> &Snapshot {
@@ -142,7 +139,7 @@ impl FlowLibrary {
     }
     pub(super) fn create(&mut self, name: &str) -> Result<FlowId, &'static str> {
         validate_name(name)?;
-        Ok(self.insert(Snapshot::HttpV2(FlowDefinition::new(name.trim()))))
+        Ok(self.insert(Snapshot::HttpV2(HttpDraft::new(name.trim()))))
     }
     pub(super) fn insert(&mut self, document: impl Into<Snapshot>) -> FlowId {
         let snapshot = document.into();
@@ -188,12 +185,7 @@ impl FlowLibrary {
             }
         }
     }
-    pub(super) fn edit_inputs(
-        &mut self,
-        flow: FlowId,
-        values: &[postman_flow::FlowInputSpec],
-        _invalid: bool,
-    ) {
+    pub(super) fn edit_inputs(&mut self, flow: FlowId, values: &[InputDraft], _invalid: bool) {
         if let Some(draft) = self.drafts.iter_mut().find(|d| d.id == flow) {
             let result = draft.snapshot.set_inputs(values);
             draft.record_source_result("flow.inputs".into(), result);
@@ -297,13 +289,6 @@ impl FlowLibrary {
                 .get(index.min(steps.len().saturating_sub(1)))
                 .map(|s| s.id.clone());
         }
-        // Nested IDs are scoped by the DSL. A surviving node with the same ID still owns layout.
-        if let Snapshot::Legacy(doc) = &mut draft.snapshot {
-            let surviving = step_ids(&doc.flow.steps);
-            doc.editor
-                .nodes
-                .retain(|id, _| !ids.contains(id) || surviving.contains(id));
-        }
         draft.changed();
         Some(RemovedStep { index, ids })
     }
@@ -336,40 +321,35 @@ impl FlowLibrary {
         let Some(step) = flow.steps.iter_mut().find(|s| s.id == id) else {
             return;
         };
+        let request = &mut step.request;
         let changed = match edit {
             StepEdit::Name(value) => replace_if_changed(&mut step.name, value.clone()),
-            _ => match &mut step.request {
-                HttpRequestSource::Inline(request) => match edit {
-                    StepEdit::Method(value) => replace_if_changed(&mut request.method, *value),
-                    StepEdit::Url(value) => {
-                        request.url = value.clone();
-                        true
-                    }
-                    StepEdit::Headers(value) => {
-                        request.headers = value.clone();
-                        true
-                    }
-                    StepEdit::Body(value) => {
-                        request.body = value.clone();
-                        true
-                    }
-                    StepEdit::Checks(value) => {
-                        step.checks = value.clone();
-                        true
-                    }
-                    StepEdit::Exports(value) => {
-                        step.exports = value.clone();
-                        true
-                    }
-                    StepEdit::Condition(value) => {
-                        step.when = value.clone();
-                        true
-                    }
-                    StepEdit::Invalid => true,
-                    StepEdit::Name(_) => unreachable!(),
-                },
-                _ => false,
-            },
+            StepEdit::Method(value) => replace_if_changed(&mut request.method, *value),
+            StepEdit::Url(value) => {
+                request.url = value.clone();
+                true
+            }
+            StepEdit::Headers(value) => {
+                request.headers = value.clone();
+                true
+            }
+            StepEdit::Body(value) => {
+                request.body = value.clone();
+                true
+            }
+            StepEdit::Checks(value) => {
+                step.checks = value.clone();
+                true
+            }
+            StepEdit::Exports(value) => {
+                step.exports = value.clone();
+                true
+            }
+            StepEdit::Condition(value) => {
+                step.when = value.clone();
+                true
+            }
+            StepEdit::Invalid => true,
         };
         if changed {
             draft.changed();
@@ -389,19 +369,7 @@ pub(super) struct RemovedStep {
 }
 
 fn step_ids(steps: &[HttpStepDefinition]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    fn visit(steps: &[HttpStepDefinition], ids: &mut HashSet<String>) {
-        for step in steps {
-            ids.insert(step.id.clone());
-            match &step.request {
-                HttpRequestSource::ForEach(value) => visit(&value.steps, ids),
-                HttpRequestSource::RepeatUntil(value) => visit(&value.steps, ids),
-                _ => {}
-            }
-        }
-    }
-    visit(steps, &mut ids);
-    ids
+    steps.iter().map(|s| s.id.clone()).collect()
 }
 
 pub(super) enum StepEdit {
@@ -446,23 +414,19 @@ pub(super) fn literal_url(url: &TextTemplate) -> Option<&str> {
 }
 
 pub(super) fn request_summary(step: &HttpStepDefinition) -> (Option<HttpMethod>, String) {
-    match &step.request {
-        HttpRequestSource::Inline(request) => (
-            Some(request.method),
-            literal_url(&request.url)
-                .map(|url| {
-                    if url.is_empty() {
-                        "No URL yet".into()
-                    } else {
-                        url.into()
-                    }
-                })
-                .unwrap_or_else(|| "URL expression · preserved".into()),
-        ),
-        HttpRequestSource::Api(api) => (None, format!("API reference · {}", api.api_id)),
-        HttpRequestSource::ForEach(_) => (None, "For each · preserved".into()),
-        HttpRequestSource::RepeatUntil(_) => (None, "Repeat until · preserved".into()),
-    }
+    let request = &step.request;
+    (
+        Some(request.method),
+        literal_url(&request.url)
+            .map(|url| {
+                if url.is_empty() {
+                    "No URL yet".into()
+                } else {
+                    url.into()
+                }
+            })
+            .unwrap_or_else(|| "URL expression · preserved".into()),
+    )
 }
 
 #[cfg(test)]

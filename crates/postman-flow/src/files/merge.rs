@@ -39,10 +39,9 @@ pub(super) fn serialize(node: &Node) -> Result<String, FlowProblem> {
     Ok(yaml)
 }
 
-pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<Node, FlowProblem> {
+pub(super) fn expand(loader: &FileLoader, root: Node) -> Result<Node, FlowProblem> {
     let mut merger = Merger {
         loader,
-        version,
         stack: vec![root.origin.file.clone()],
         loads: 1,
         scanning: true,
@@ -60,7 +59,6 @@ pub(super) fn expand(loader: &FileLoader, root: Node, version: u64) -> Result<No
 }
 struct Merger<'a> {
     loader: &'a FileLoader,
-    version: u64,
     stack: Vec<Arc<str>>,
     loads: usize,
     scanning: bool,
@@ -127,8 +125,10 @@ impl Merger<'_> {
                 spec.origin
                     .error("IncludeRead", format!("{}: {e}", at.file))
             })?;
-            let tree = multi::yaml::read_fragment(&source, self.version)
-                .map_err(|p| attach_file(p, &at))?;
+            let tree = multi::yaml::read(&source).map_err(|p| attach_file(p, &at))?;
+            if tree.get("schema_version").is_some() {
+                multi::yaml::validate_version(&tree, &source).map_err(|p| attach_file(p, &at))?;
+            }
             self.sources.insert(path, tree.clone());
             tree
         };
@@ -139,7 +139,7 @@ impl Merger<'_> {
             if let Some(prefix) = prefix {
                 let mut visible = self.inputs.clone();
                 visible.extend(self.locals.iter().cloned());
-                prefix::apply(&mut node, &prefix, &visible, self.version)?;
+                prefix::apply(&mut node, &prefix, &visible)?;
             }
         }
         Ok(node)
@@ -157,14 +157,6 @@ impl Merger<'_> {
                 "editor",
             ],
         )?;
-        if let Some(version) = own.get("schema_version") {
-            if !matches!(&version.value, Data::Scalar(v) if v.as_u64() == Some(self.version)) {
-                return Err(version.origin.error(
-                    "IncludeVersion",
-                    "All included schema versions must match the entry document",
-                ));
-            }
-        }
         if self.scanning {
             if let Some(Node {
                 value: Data::Array(inputs),

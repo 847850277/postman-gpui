@@ -12,7 +12,7 @@ use core::{
 use futures::future::BoxFuture;
 use http_flow::{
     protocol::{self, CompiledCheck, JsonPath},
-    ExpectedError, FlowEvent,
+    ExpectedError, HttpEvent,
 };
 use postman_http::{
     request::{HttpMethod, RedirectPolicy, Request, RequestBody, RequestOptions},
@@ -21,7 +21,9 @@ use postman_http::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    ops::Range,
     sync::Arc,
 };
 
@@ -32,8 +34,44 @@ pub(super) struct Api {
     parameters: Vec<String>,
     request: Template,
 }
+/// Field of a parsed HTTP file, indexed in source order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HttpFileField {
+    Url,
+    HeaderName(usize),
+    HeaderValue(usize),
+    Body,
+    Check(usize),
+}
+
+impl HttpFileField {
+    fn binding(self) -> String {
+        match self {
+            Self::Url => "url".into(),
+            Self::HeaderName(i) => format!("header_{i}_name"),
+            Self::HeaderValue(i) => format!("header_{i}_value"),
+            Self::Body => "body".into(),
+            Self::Check(i) => format!("check_{i}"),
+        }
+    }
+}
+
+/// Maximum interpolated bytes per plain HTTP request.
+pub const MAX_HTTP_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// One plain HTTP request. Ranges refer to parts of the flattened template,
+/// so built-ins and captures are resolved only once, including within secrets.
+pub struct HttpFileStep {
+    pub line: usize,
+    pub request: http_flow::HttpStepDefinition,
+    pub sensitive_parts: BTreeMap<HttpFileField, Vec<Range<usize>>>,
+}
+
 #[derive(Serialize)]
 pub(super) struct Http {
+    // Host-only bindings for computed credentials in plain HTTP files.
+    #[serde(skip)]
+    pub(super) file_secrets: Option<BTreeMap<HttpFileField, Vec<Range<usize>>>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checks: Vec<Check>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -182,7 +220,40 @@ struct Domain {
     reads: Reads,
     executor: Arc<Executable>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonPolicy {
+    Flow,
+    PlainHttp,
+}
+impl JsonPolicy {
+    fn reference(self, expr: Expr) -> ValueReference {
+        match self {
+            Self::Flow => expr.into_ref(),
+            Self::PlainHttp => expr.http_reference(),
+        }
+    }
+    fn project(self, value: &FlowValue) -> Value {
+        match self {
+            Self::Flow => wire_value(value),
+            Self::PlainHttp => value.to_plain_json(),
+        }
+    }
+    fn text(self, value: &FlowValue) -> String {
+        match self.project(value) {
+            Value::String(s) => s,
+            v => v.to_string(),
+        }
+    }
+}
+
+enum Interpolation {
+    PrivateValue,
+    Concat(Vec<Range<usize>>),
+}
+
 struct Executable {
+    json: JsonPolicy,
+    interpolations: BTreeMap<String, Interpolation>,
     id: String,
     method: HttpMethod,
     body: BodyKind,
@@ -239,6 +310,7 @@ pub(super) fn validate_apis(apis: &BTreeMap<String, Api>) -> Result<(), FlowProb
         at.api_id = safe_id(id);
         http_flow::validate_definition_name(id).map_err(|_| diagnostic("InvalidName", &at))?;
         let domain = Http {
+            file_secrets: None,
             source: Source::Inline(Box::new(api.request.clone())),
             checks: vec![],
             exports: vec![],
@@ -296,6 +368,7 @@ impl Http {
             Source::Inline(Box::new(decode(Value::Object(fields), at)?))
         };
         Ok(Self {
+            file_secrets: None,
             checks,
             exports,
             source,
@@ -342,6 +415,11 @@ impl Http {
             }
         };
         let mut reads = Reads::new();
+        let json = if self.file_secrets.is_some() {
+            JsonPolicy::PlainHttp
+        } else {
+            JsonPolicy::Flow
+        };
         let mut bind = |name: String, expr: ValueReference| {
             let v = match &bindings {
                 None => expr,
@@ -365,11 +443,11 @@ impl Http {
                     bindings: bindings.clone(),
                     value: Box::new(value.clone().into_ref()),
                 },
-                None => value.clone().into_ref(),
+                None => json.reference(value.clone()),
             };
             if value
                 .constant_value()
-                .is_some_and(|value| serde_json::from_str::<Value>(&text_value(&value)).is_err())
+                .is_some_and(|value| serde_json::from_str::<Value>(&json.text(&value)).is_err())
             {
                 let field = if bindings.is_some() {
                     "bindings"
@@ -386,7 +464,18 @@ impl Http {
                     .into());
             }
         }
-        let url = template.url.into_ref();
+        // URLs and text bodies are parsed again for inspection. Retain the
+        // individual parts so a private query value cannot taint public fields.
+        let mut interpolations = BTreeMap::new();
+        let mut request_text = |name: &str, expr: Expr| {
+            if json == JsonPolicy::Flow && expr.is_interpolation() {
+                interpolations.insert(name.to_owned(), Interpolation::Concat(Vec::new()));
+                expr.http_reference()
+            } else {
+                json.reference(expr)
+            }
+        };
+        let url = request_text("url", template.url);
         if let ValueReference::Literal(value) = &url {
             if !matches!(value.value(), FlowValueKind::String(s) if !s.trim().is_empty()) {
                 return Err(at
@@ -399,10 +488,10 @@ impl Http {
                     .into());
             }
         }
-        bind("url".into(), url);
+        bind(HttpFileField::Url.binding(), url);
         let headers = template.headers.len();
         for (i, h) in template.headers.into_iter().enumerate() {
-            let name = h.name.into_ref();
+            let name = json.reference(h.name);
             if let ValueReference::Literal(v) = &name {
                 if !matches!(v.value(),FlowValueKind::String(s) if header_name(s)) {
                     return Err(diagnostic(
@@ -412,8 +501,11 @@ impl Http {
                     .into());
                 }
             }
-            bind(format!("header_{i}_name"), name);
-            bind(format!("header_{i}_value"), h.value.into_ref());
+            bind(HttpFileField::HeaderName(i).binding(), name);
+            bind(
+                HttpFileField::HeaderValue(i).binding(),
+                json.reference(h.value),
+            );
         }
         let (body, body_expr) = match template.body {
             Body::None {} => (BodyKind::None, None),
@@ -424,7 +516,7 @@ impl Http {
             Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
         };
         if let Some(value) = body_expr {
-            bind("body".into(), value.into_ref());
+            bind(HttpFileField::Body.binding(), request_text("body", value));
         }
         let signature_param = if let Some(Auth::HmacSha256 { param, secret }) = template.auth {
             protocol::validate_signature_param(&param).map_err(|_| {
@@ -493,9 +585,31 @@ impl Http {
                 ),
             };
             if let Some(value) = expected {
-                reads.insert(format!("check_{i}"), value.into_ref());
+                reads.insert(HttpFileField::Check(i).binding(), json.reference(value));
             }
             checks.push(check);
+        }
+        if let Some(secrets) = self.file_secrets {
+            for (field, ranges) in secrets {
+                let name = field.binding();
+                let interpolation = match reads.get(&name) {
+                    Some(ValueReference::Array(parts))
+                        if ranges.iter().all(|r| !r.is_empty() && r.end <= parts.len()) =>
+                    {
+                        Interpolation::Concat(ranges)
+                    }
+                    Some(_) if ranges.iter().all(|r| *r == (0..1)) => Interpolation::PrivateValue,
+                    _ => return Err(diagnostic("InvalidRequest", at).into()),
+                };
+                interpolations.insert(name, interpolation);
+            }
+            for (name, expr) in &reads {
+                if matches!(expr, ValueReference::Array(_)) {
+                    interpolations
+                        .entry(name.clone())
+                        .or_insert_with(|| Interpolation::Concat(vec![]));
+                }
+            }
         }
         let mut exports = BTreeMap::new();
         for (i, e) in self.exports.into_iter().enumerate() {
@@ -509,6 +623,8 @@ impl Http {
         Ok(Arc::new(Domain {
             reads,
             executor: Arc::new(Executable {
+                json,
+                interpolations,
                 id: id.into(),
                 method,
                 headers,
@@ -544,13 +660,6 @@ pub(super) fn wire_value(v: &FlowValue) -> Value {
         _ => v.to_json(),
     }
 }
-fn text_value(v: &FlowValue) -> String {
-    match wire_value(v) {
-        Value::String(s) => s,
-        v => v.to_string(),
-    }
-}
-
 // Request encoding turns Decimal into strings; JSON assertions must retain the
 // number/string distinction and compare numbers without an f64 round-trip.
 fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
@@ -584,8 +693,78 @@ fn json_matches(actual: &Value, expected: &FlowValue) -> bool {
     }
 }
 impl Executable {
+    // A complete capture keeps its type. Concatenations arrive as arrays of
+    // evaluated parts, distinct from an array returned by a single capture.
+    fn interpolate<'a>(
+        &self,
+        inputs: &'a core::FlowInputs,
+        inspector: &mut protocol::HttpInspector,
+    ) -> Result<Cow<'a, core::FlowInputs>, StepError> {
+        let mut rendered = Cow::Borrowed(inputs);
+        let mut remaining = MAX_HTTP_FILE_BYTES;
+        let mut charge = |bytes| {
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| StepError::new("HttpRequest", "expanded request exceeds 16 MiB"))?;
+            Ok::<_, StepError>(())
+        };
+        // Captures and generated values were unknown at parse time. Include
+        // complete fields as well as repeated parts in one request budget.
+        if self.json == JsonPolicy::PlainHttp {
+            for (name, value) in inputs {
+                if !matches!(
+                    self.interpolations.get(name),
+                    Some(Interpolation::Concat(_))
+                ) {
+                    charge(match value.value() {
+                        FlowValueKind::String(s) => s.len(),
+                        _ => self.json.text(value).len(),
+                    })?;
+                }
+            }
+        }
+        for (name, interpolation) in &self.interpolations {
+            let value = &inputs[name];
+            let (Interpolation::Concat(ranges), FlowValueKind::Array(parts)) =
+                (interpolation, value.value())
+            else {
+                rendered
+                    .to_mut()
+                    .insert(name.clone(), value.clone().sensitive());
+                continue;
+            };
+            let mut text = String::new();
+            let mut offsets = Vec::with_capacity(parts.len() + 1);
+            for part in parts {
+                offsets.push(text.len());
+                if part.is_sensitive() {
+                    observe_flow_value(inspector, "", part);
+                }
+                let fragment = match self.json {
+                    JsonPolicy::Flow => part.as_text(),
+                    JsonPolicy::PlainHttp => self.json.text(part),
+                };
+                if self.json == JsonPolicy::PlainHttp {
+                    charge(fragment.len())?;
+                }
+                text.push_str(&fragment);
+            }
+            offsets.push(text.len());
+            for range in ranges {
+                let secret = &text[offsets[range.start]..offsets[range.end]];
+                inspector.observe(&Value::from(secret), true);
+            }
+            let mut field = FlowValue::from(text);
+            if value.is_whole_sensitive() || ranges.contains(&(0..parts.len())) {
+                field = field.sensitive();
+            }
+            rendered.to_mut().insert(name.clone(), field);
+        }
+        Ok(rendered)
+    }
+
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
-        let text = |name: &str| text_value(&inputs[name]);
+        let text = |name: &str| self.json.text(&inputs[name]);
         let url = text("url");
         if url.trim().is_empty() {
             return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
@@ -599,7 +778,7 @@ impl Executable {
         }
         r.body = match self.body {
             BodyKind::None => RequestBody::None,
-            BodyKind::Json => RequestBody::Json(wire_value(&inputs["body"]).to_string()),
+            BodyKind::Json => RequestBody::Json(self.json.project(&inputs["body"]).to_string()),
             BodyKind::JsonTemplate => {
                 let body = text("body");
                 serde_json::from_str::<Value>(&body)
@@ -643,24 +822,25 @@ impl Executable {
         session: &mut HttpSession,
         response: Result<&HttpResponse, &HttpError>,
         cx: &mut core::StepContext<'_>,
+        inputs: &core::FlowInputs,
     ) -> Result<bool, StepError> {
         let mut passed = true;
         for (i, check) in self.checks.iter().enumerate() {
             let result = match (response, check) {
-                (Ok(r), CompiledCheck::JsonValue { path, .. }) => {
+                (Ok(r), CompiledCheck::JsonValue { path, .. }) if self.json == JsonPolicy::Flow => {
                     protocol::evaluate_json_check(path, r, || {
-                        let expected = &cx.inputs[&format!("check_{i}")];
+                        let expected = &inputs[&format!("check_{i}")];
                         Ok(move |actual: &Value| json_matches(actual, expected))
                     })
                 }
                 (Ok(r), _) => protocol::evaluate_check(check, r, || {
-                    Ok(wire_value(&cx.inputs[&format!("check_{i}")]))
+                    Ok(self.json.project(&inputs[&format!("check_{i}")]))
                 }),
                 (Err(e), _) => protocol::evaluate_error_check(check, e),
             };
             passed &= result.success;
             session
-                .emit(FlowEvent::CheckFinished {
+                .emit(HttpEvent::CheckFinished {
                     step_id: self.id.clone(),
                     check: cx.redact(&result.description),
                     inspection: protocol::inspect_check(check, response.ok()),
@@ -672,6 +852,43 @@ impl Executable {
         Ok(passed)
     }
 }
+pub(super) fn observe_flow_value(
+    inspector: &mut protocol::HttpInspector,
+    name: &str,
+    value: &FlowValue,
+) {
+    // Discover credentials with their parent names intact (notably Bearer and
+    // Cookie). Only explicit private nodes need additional registration.
+    let whole = name == "hmac_key" || value.is_whole_sensitive();
+    inspector.observe_named(name, &wire_value(value), whole);
+    if !whole {
+        observe_private_children(inspector, value);
+    }
+}
+
+fn observe_private_children(inspector: &mut protocol::HttpInspector, value: &FlowValue) {
+    if !value.is_sensitive() {
+        return;
+    }
+    if value.is_whole_sensitive() {
+        inspector.observe(&wire_value(value), true);
+        return;
+    }
+    match value.value() {
+        FlowValueKind::Object(fields) => {
+            for field in fields.values() {
+                observe_private_children(inspector, field);
+            }
+        }
+        FlowValueKind::Array(items) => {
+            for item in items {
+                observe_private_children(inspector, item);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl core::StepExecutor for Executable {
     fn execute<'a>(
         &'a self,
@@ -683,11 +900,27 @@ impl core::StepExecutor for Executable {
                 .get_mut::<HttpSession>()
                 .ok_or_else(|| StepError::new("HttpSession", "missing HTTP run hooks"))?
                 .clone();
-            let request = self.prepare(cx.inputs)?;
+            let inputs = self.interpolate(
+                cx.inputs,
+                &mut session.inspector.lock().expect("HTTP inspection"),
+            )?;
+            let request = self.prepare(&inputs)?;
             let inspection = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
-                for (name, v) in cx.inputs {
-                    inspector.observe(&wire_value(v), v.is_sensitive() || name == "hmac_key");
+                for (name, v) in inputs.iter() {
+                    observe_flow_value(&mut inspector, name, v);
+                }
+                // Protect the exact transmitted spelling too, including any
+                // signature or encoding added after the expression resolved.
+                if inputs["url"].is_whole_sensitive() {
+                    inspector.observe(&Value::from(request.url.as_str()), true);
+                }
+                if inputs.get("body").is_some_and(|v| {
+                    v.is_whole_sensitive() && !matches!(v.value(), FlowValueKind::Null)
+                }) {
+                    if let Some(text) = request.body.as_text() {
+                        inspector.observe(&Value::from(text), true);
+                    }
                 }
                 if let Some(param) = &self.signature_param {
                     let encoded = request
@@ -711,7 +944,7 @@ impl core::StepExecutor for Executable {
                 }
             };
             session
-                .emit(FlowEvent::RequestPrepared {
+                .emit(HttpEvent::RequestPrepared {
                     step_id: self.id.clone(),
                     inspection,
                 })
@@ -725,12 +958,26 @@ impl core::StepExecutor for Executable {
                         .iter()
                         .any(|c| matches!(c, CompiledCheck::Error(_)))
                     {
-                        let matched = self.checks(&mut session, Err(&e), &mut cx).await?;
+                        let matched = self.checks(&mut session, Err(&e), &mut cx, &inputs).await?;
                         if matched && self.exports.is_empty() {
                             return Ok(FlowOutputs::new());
                         }
                     }
-                    let mut failure = StepError::new("HttpTransport", "HTTP transport failed");
+                    let mut failure = StepError::new(
+                        "HttpTransport",
+                        match e {
+                            HttpError::Network(_) => "HTTP network error",
+                            HttpError::Timeout { .. } => "HTTP timeout",
+                            HttpError::Cancelled => "HTTP request cancelled",
+                            HttpError::EmptyUrl => "HTTP URL is empty",
+                            HttpError::InvalidRequest(_) => "HTTP invalid request",
+                            HttpError::InvalidResponse(_) => "HTTP invalid response",
+                            HttpError::ResponseTooLarge { .. } => "HTTP response too large",
+                            HttpError::RedirectLimitExceeded { .. } => {
+                                "HTTP redirect limit exceeded"
+                            }
+                        },
+                    );
                     failure.kind = match e {
                         HttpError::Timeout { .. } => core::StepErrorKind::Timeout,
                         HttpError::Cancelled => core::StepErrorKind::Cancelled,
@@ -746,7 +993,7 @@ impl core::StepExecutor for Executable {
                     inspector.observe(v, false);
                     for (name, (path, sensitive)) in &self.exports {
                         if let Ok(value) = path.resolve(v) {
-                            inspector.observe(value, *sensitive || core::sensitive_name(name));
+                            inspector.observe_named(name, value, *sensitive);
                         }
                     }
                 }
@@ -774,14 +1021,17 @@ impl core::StepExecutor for Executable {
                 (inspection, outputs)
             };
             session
-                .emit(FlowEvent::ResponseReceived {
+                .emit(HttpEvent::ResponseReceived {
                     step_id: self.id.clone(),
                     status: response.status,
                     elapsed_ms: response.elapsed_ms,
                     inspection,
                 })
                 .await?;
-            if !self.checks(&mut session, Ok(&response), &mut cx).await? {
+            if !self
+                .checks(&mut session, Ok(&response), &mut cx, &inputs)
+                .await?
+            {
                 return Err(StepError::new("HttpCheck", "HTTP response check failed"));
             }
             outputs

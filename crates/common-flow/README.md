@@ -45,8 +45,7 @@ the original value. Missing keys and out-of-bounds indices alone use the optiona
 lazy default; type mismatches fail and present nulls remain null. Selection never
 serializes the value, preserving exact native types and monotonic sensitivity,
 including source siblings and unused default branches. Both expressions share
-the existing depth and scope checks. The v2 document facade exposes this as `get`;
-the v1 wire language is unchanged.
+the existing depth and scope checks. The v2 document facade exposes this as `get`.
 
 `ValueReference::merge(items)` evaluates object operands from left to right into
 a new object. Later fields replace earlier fields, including entire nested
@@ -190,7 +189,7 @@ redacted when an adapter later discovers a new secret.
 An error marked sensitive protects all buffered logs from that step before emission;
 its value also becomes a redaction pattern for subsequent echoes in the same run.
 
-## Arithmetic and v1 compatibility
+## Decimal arithmetic
 
 Flow DSL v2 uses Decimal arithmetic. For HTTP, the structured JSON encoder
 sends Decimal as a string, while the kernel uses the tagged report projection
@@ -212,41 +211,20 @@ and evaluation: at most 64 nested levels, 4096 tokens, and 64 KiB source.
   scale zero. Precision is bounded to 1..=1000 and division scale to 0..=1000.
   Intermediate coefficient digits and absolute scale are bounded to 4096.
   `round(max / current, 4)` is supported; the division scale still applies first.
-  Floor/ceil/abs are available in both modes. Modes cannot be mixed implicitly.
-- `Expression::parse`, `evaluate`, and `evaluate_calc` preserve v1 **f64** behavior,
-  including finite checks, division by zero errors, quoted names, subtraction,
-  input-before-output lookup, and single-argument `round(x)` (ties away from zero).
-  Text templates preserve v1 f64 formatting. `evaluate_legacy_json` explicitly
-  reproduces v1 JSON number projection for adapters. A typed legacy calc result stores the finite
-  f64 result's shortest decimal representation, so subsequent legacy evaluation
-  round-trips back to that same f64. This does not imply exact decimal arithmetic.
-
-`compile_legacy_flow` is an explicit compatibility policy on the same compiler
-and runtime. It permits v1 built-in shadowing, preserves
-explicit sensitivity flags and JSON comparison/error semantics, and makes
-`Continue` skip the rest of a failed iteration before advancing to the next.
-Successful completion of such a loop remains successful even with captured
-failures. Default `compile_flow` uses the v2 behavior described below.
-
-`FlowValue::from_legacy_json` retains JSON numeric provenance (including `1.0`,
-`-0.0` and full `u64` integers). `to_legacy_json` and `legacy_text` are explicit,
-unredacted compatibility projections; normal `to_json` remains typed/tagged.
-`is_legacy_sensitive` reports v1 explicit execution taint separately from inferred
-credential taint. Safe `Serialize`, `Debug` and `inspection` continue honoring
-all inferred taint. Tagged round-trips preserve optional legacy provenance and
-reject a number that disagrees with its typed value. The public `sensitive_name`
-helper includes the CORS `Access-Control-Allow-*` exception.
+  Floor, ceil and abs are also available.
+- `Expression::parse` uses the default Decimal context. Use `evaluate_decimal` to
+  evaluate a parsed expression with a variable lookup function.
 
 ## Ordered control flow and failure capture
 
 `when`, typed conditions, short-circuit And/Or, and first-*available* coalesce
-(including null) follow v1 semantics. Numeric/string comparisons retain v1 numeric
+(including null) use the same scope rules. Numeric/string comparisons use numeric
 coercion without losing large integer bits. A skipped step has no outputs.
 
 Both loop kinds require 1..=10000 iterations and permit at most three nesting
 levels. Loop bodies get fresh output scope each iteration. For-each item/index
 bindings are restored afterward; only explicit collections escape the body.
-Unavailable/skipped outputs are omitted from collections as in v1. Repeat uses
+Unavailable/skipped outputs are omitted from collections. Repeat uses
 explicit carries, tests `fail_when` before `until`, and fails on exhaustion or
 timeout. Intervals are 1..=60000 ms and timeouts 1..=86400000 ms. Parent deadlines
 also bound nested bodies and pending domain futures.

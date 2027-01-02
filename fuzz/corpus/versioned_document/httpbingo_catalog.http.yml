@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 apis:
   httpbingo.uuid:
     parameters: [host]
@@ -22,11 +22,10 @@ flow:
       default: null
   steps:
     - id: seed
-      request:
-        kind: api
-        api: httpbingo.uuid
-        bindings:
-          host: { input: host }
+      kind: http
+      api: httpbingo.uuid
+      bindings:
+        host: { input: host }
       checks:
         - kind: status
           equals: 200
@@ -34,27 +33,26 @@ flow:
         - name: correlation_id
           path: $.uuid
     - id: echo
-      request:
-        kind: http
-        method: POST
-        url:
-          concat:
-            - input: host
-            - literal: /anything/yaml/
-            - output: { step: seed, name: correlation_id }
-        headers:
-          - name: { literal: Content-Type }
-            value: { literal: application/json }
-        body:
-          kind: json
-          value:
-            object:
-              client: { input: client }
-              correlation_id:
-                output: { step: seed, name: correlation_id }
-              optional: { input: optional }
-              literal_data:
-                literal: { input: this-is-data }
+      kind: http
+      method: POST
+      url:
+        concat:
+          - input: host
+          - literal: /anything/yaml/
+          - output: { step: seed, name: correlation_id }
+      headers:
+        - name: { literal: Content-Type }
+          value: { literal: application/json }
+      body:
+        kind: json
+        value:
+          object:
+            client: { input: client }
+            correlation_id:
+              output: { step: seed, name: correlation_id }
+            optional: { input: optional }
+            literal_data:
+              literal: { input: this-is-data }
       checks:
         - kind: status
           equals: 200

@@ -273,6 +273,13 @@ class McpTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        # These tests stub CLI execution. Only FixtureTests and RealCliProxyTests
+        # need listening sockets to verify actual requests.
+        self.server = mock.Mock(url="http://fixture.test", records=[])
+        self.enterContext(mock.patch.object(smoke, "running_server",
+                                            return_value=contextlib.nullcontext(self.server)))
+
     def test_body_matrix_uses_v2_http_steps_and_distinct_body_modes(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -304,12 +311,16 @@ class RunnerTests(unittest.TestCase):
 
     def test_flow_report_requires_matching_request_count_and_passing_assertions(self):
         fixture = Path("flow.http.yml")
-        request = {"status": 200, "success": True, "assertions": [{"success": True}]}
-        report = {"success": True, "files": [{"report": {"success": True, "requests": [request]}}]}
+        request = {"status": 200, "success": True, "assertions": [{"expression": "status == 200", "success": True}]}
+        report = {"schema_version": 1, "success": True, "files": [{"path": str(fixture), "report": {"success": True, "requests": [request]}}]}
         smoke.verify_flow_report(fixture, report, 1)
         with self.assertRaises(smoke.SmokeError):
             smoke.verify_flow_report(fixture, report, 2)
-        for assertions in ([], [{"success": False}], [{}]):
+        for assertions in ([], [{"success": True}], [{}],
+                           [{"expression": "status == 201", "success": True}],
+                           [{"expression": "body contains expected value", "success": True}],
+                           [{"expression": "status == 200", "success": False}],
+                           [{"expression": "status == 200", "success": True}, {"success": False}]):
             request["assertions"] = assertions
             with self.subTest(assertions=assertions), self.assertRaises(smoke.SmokeError):
                 smoke.verify_flow_report(fixture, report, 1)
@@ -318,10 +329,10 @@ class RunnerTests(unittest.TestCase):
         settings = {key: "http://127.0.0.1:1" for key in
                     ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")}
         settings.update({"POSTMAN_SMOKE_SENTINEL": "preserved", "FTP_PROXY": "preserved"})
-        result = subprocess.CompletedProcess([], 0, '{"success":true}', "")
-        with mock.patch.dict(os.environ, settings), smoke.running_server() as server:
+        result = subprocess.CompletedProcess([], 0, '{"schema_version":1,"success":true}', "")
+        with mock.patch.dict(os.environ, settings):
             with mock.patch.object(smoke.subprocess, "run", return_value=result) as run:
-                smoke.run_cli(Path("cli"), Path("fixture"), server)
+                smoke.run_cli(Path("cli"), Path("fixture"), self.server)
             child = run.call_args.kwargs["env"]
             self.assertFalse(any(key.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY") for key in child))
             self.assertEqual(child["POSTMAN_SMOKE_SENTINEL"], "preserved")
@@ -386,24 +397,55 @@ class RunnerTests(unittest.TestCase):
             self.assertIn("SHA256", report["error"])
 
     def test_failed_cli_and_invalid_reports_are_not_success(self):
-        with smoke.running_server() as server:
-            for check in (True, False):
-                for code, stdout in ((1, ""), (0, "not JSON"), (0, '{"success":false}')):
-                    with self.subTest(check=check, code=code, stdout=stdout):
-                        result = subprocess.CompletedProcess([], code, stdout, "diagnostic")
-                        with mock.patch.object(smoke.subprocess, "run", return_value=result):
-                            with self.assertRaises(smoke.SmokeError):
-                                smoke.run_cli(Path("cli"), Path("fixture.http.yml"), server, check=check)
+        for check in (True, False):
+            for code, stdout in ((1, ""), (0, "not JSON"), (0, '{"schema_version":1,"success":false}')):
+                with self.subTest(check=check, code=code, stdout=stdout):
+                    result = subprocess.CompletedProcess([], code, stdout, "diagnostic")
+                    with mock.patch.object(smoke.subprocess, "run", return_value=result):
+                        with self.assertRaises(smoke.SmokeError):
+                            smoke.run_cli(Path("cli"), Path("fixture.http.yml"), self.server, check=check)
+
+    def test_cli_requires_the_report_version_for_both_commands(self):
+        for version in (None, 0, 2, "1", True, 1.0, 1):
+            report = {"success": True}
+            if version is not None:
+                report["schema_version"] = version
+            result = subprocess.CompletedProcess([], 0, json.dumps(report), "")
+            for check in (False, True):
+                with self.subTest(version=version, check=check), mock.patch.object(
+                        smoke.subprocess, "run", return_value=result):
+                    args = Path("cli"), Path("fixture"), self.server
+                    if type(version) is int and version == 1:
+                        self.assertEqual(smoke.run_cli(*args, check=check), report)
+                    else:
+                        with self.assertRaisesRegex(smoke.SmokeError, "schema version"):
+                            smoke.run_cli(*args, check=check)
+
+    def test_check_requires_one_matching_successful_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = str(Path(temporary) / "body-matrix.http.yml")
+            passing = {"path": path, "report": {"success": True}}
+            for files in (None, [], {}, [None], [{}], [{"report": {"success": True}}],
+                          [passing, passing], [dict(passing, path="other.http.yml")],
+                          [dict(passing, report={})], [dict(passing, report={"success": False})],
+                          [dict(passing, report={"success": 1})]):
+                with self.subTest(files=files), mock.patch.object(
+                        smoke, "run_cli", return_value={"schema_version": 1, "success": True, "files": files}) as run:
+                    with self.assertRaisesRegex(smoke.SmokeError, "failed file check"):
+                        smoke.check_cli(Path("cli"), Path(temporary))
+                    run.assert_called_once()
 
     def test_successful_report_without_observed_bytes_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
-            with mock.patch.object(smoke, "run_cli", return_value={"success": True}):
+            path = str(Path(temporary) / "body-matrix.http.yml")
+            report = {"schema_version": 1, "success": True, "files": [{"path": path, "report": {"success": True}}]}
+            with mock.patch.object(smoke, "run_cli", return_value=report):
                 with self.assertRaisesRegex(smoke.SmokeError, "Expected 35 requests"):
                     smoke.check_cli(Path("cli"), Path(temporary))
 
     def test_check_network_side_effect_is_rejected(self):
         def run(binary, fixture, server, check=False):
-            server.capture("GET", "/unexpected", {}, b"")
+            server.records.append({"method": "GET", "path": "/unexpected"})
             return {"success": True}
         with tempfile.TemporaryDirectory() as temporary:
             with mock.patch.object(smoke, "run_cli", side_effect=run):

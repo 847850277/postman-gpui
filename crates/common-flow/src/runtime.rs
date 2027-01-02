@@ -69,7 +69,7 @@ impl Clock for SystemClock {
 }
 pub trait RandomProvider: Send + Sync {
     fn uuid(&self) -> uuid::Uuid;
-    /// The runtime normalizes to the v1 range 0..1000.
+    /// The runtime normalizes to the range 0..1000.
     fn random_int(&self) -> u64;
 }
 #[derive(Default)]
@@ -245,19 +245,11 @@ pub fn execute_flow(
             .ok_or_else(|| FlowError {
                 message: format!("required input '{}' is missing", input.name),
             })?;
-        let value = value.taint(input.sensitive || (!plan.legacy && sensitive_name(&input.name)));
-        inputs.insert(
-            input.name.clone(),
-            if plan.legacy {
-                value.taint_inspection(sensitive_name(&input.name))
-            } else {
-                value
-            },
-        );
+        let value = value.taint(input.sensitive || sensitive_name(&input.name));
+        inputs.insert(input.name.clone(), value);
     }
     let context = Bindings {
         origins: None,
-        legacy: plan.legacy,
         inputs,
         outputs: BTreeMap::new(),
         sensitive_steps: BTreeSet::new(),
@@ -288,7 +280,6 @@ pub fn execute_flow(
 #[derive(Clone)]
 struct Bindings {
     origins: Option<Box<Origins>>,
-    legacy: bool,
     inputs: FlowInputs,
     outputs: BTreeMap<(String, String), FlowValue>,
     // Availability and sensitivity are independent: skipped/failed outputs can
@@ -301,9 +292,6 @@ struct Bindings {
     random: Arc<dyn RandomProvider>,
 }
 impl Resolver for Bindings {
-    fn legacy(&self) -> bool {
-        self.legacy
-    }
     fn resolve(&self, r: &Reference) -> Result<FlowValue, String> {
         match r {
             Reference::Symbol(name) => {
@@ -312,11 +300,7 @@ impl Resolver for Bindings {
                 } else if let Some((step, output)) = name.split_once('.') {
                     self.resolve(&Reference::Output(step.into(), output.into()))
                 } else {
-                    Err(if self.legacy {
-                        format!("input `{name}` is not bound")
-                    } else {
-                        "calc reference is unavailable".into()
-                    })
+                    Err("calc reference is unavailable".into())
                 }
             }
             Reference::Input(name) => self
@@ -332,24 +316,12 @@ impl Resolver for Bindings {
                     "$randomInt" => Some(FlowValue::from((self.random.random_int() % 1000) as i64)),
                     _ => None,
                 })
-                .ok_or_else(|| {
-                    if self.legacy {
-                        format!("input `{name}` is not bound")
-                    } else {
-                        "input is unavailable".into()
-                    }
-                }),
+                .ok_or_else(|| "input is unavailable".into()),
             Reference::Output(step, name) => self
                 .outputs
                 .get(&(step.clone(), name.clone()))
                 .cloned()
-                .ok_or_else(|| {
-                    if self.legacy {
-                        format!("output `{step}.{name}` is not available at runtime")
-                    } else {
-                        "step output is unavailable (failed or skipped step)".into()
-                    }
-                }),
+                .ok_or_else(|| "step output is unavailable (failed or skipped step)".into()),
         }
     }
     fn sensitive(&self, r: &Reference) -> bool {
@@ -363,22 +335,13 @@ impl Resolver for Bindings {
                     })
                 }
             }
-            Reference::Input(n) => self.inputs.get(n).is_some_and(|v| {
-                if self.legacy {
-                    v.is_legacy_sensitive()
-                } else {
-                    v.is_sensitive()
-                }
-            }),
+            Reference::Input(n) => self.inputs.get(n).is_some_and(FlowValue::is_sensitive),
             Reference::Output(s, n) => {
                 self.sensitive_steps.contains(s)
-                    || self.outputs.get(&(s.clone(), n.clone())).is_some_and(|v| {
-                        if self.legacy {
-                            v.is_legacy_sensitive()
-                        } else {
-                            v.is_sensitive()
-                        }
-                    })
+                    || self
+                        .outputs
+                        .get(&(s.clone(), n.clone()))
+                        .is_some_and(FlowValue::is_sensitive)
             }
         }
     }
@@ -407,45 +370,6 @@ impl Resolver for Bindings {
     }
 }
 impl Bindings {
-    fn legacy_redact(&self, message: &str) -> String {
-        let mut secrets = self
-            .inputs
-            .values()
-            .chain(self.outputs.values())
-            .filter(|v| v.is_legacy_sensitive())
-            .flat_map(|v| {
-                let raw = v.legacy_text();
-                let encoded = if raw.is_empty() {
-                    String::new()
-                } else {
-                    v.to_legacy_json().to_string()
-                };
-                let unquoted =
-                    if encoded.len() >= 2 && encoded.starts_with('"') && encoded.ends_with('"') {
-                        encoded[1..encoded.len() - 1].to_owned()
-                    } else {
-                        String::new()
-                    };
-                [raw, encoded, unquoted]
-            })
-            .filter(|v| !v.is_empty())
-            .collect::<Vec<_>>();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
-        secrets
-            .into_iter()
-            .fold(message.to_owned(), |text, secret| {
-                text.replace(&secret, "[REDACTED]")
-            })
-    }
-    fn legacy_expression_sensitive(&self, value: &ValueReference) -> bool {
-        let mut analysis = Analysis {
-            legacy: true,
-            ..Default::default()
-        };
-        let _ = analysis.value(value, 0);
-        analysis.references.iter().any(|r| self.sensitive(r))
-    }
     fn value_sensitive(&self, value: &ValueReference) -> bool {
         let mut a = Analysis::default();
         let _ = a.value(value, 0);
@@ -487,41 +411,48 @@ struct Redactor {
 }
 impl Redactor {
     fn remember(&mut self, value: &FlowValue) {
-        if !value.is_sensitive() {
+        self.remember_subtree(value, false);
+    }
+    fn remember_subtree(&mut self, value: &FlowValue, private: bool) {
+        if self.exhausted || !(private || value.is_sensitive()) {
             return;
         }
-        self.remember_kind(value.value());
-    }
-    fn remember_kind(&mut self, value: &FlowValueKind) {
-        match value {
+        let whole = private || value.is_whole_sensitive();
+        match value.value() {
             FlowValueKind::Array(items) => {
                 for item in items {
-                    self.remember_kind(item.value());
+                    self.remember_subtree(item, whole);
                 }
             }
             FlowValueKind::Object(fields) => {
-                for value in fields.values() {
-                    self.remember_kind(value.value());
+                for (key, field) in fields {
+                    if whole {
+                        self.remember_text(key);
+                    }
+                    self.remember_subtree(field, whole || sensitive_name(key));
                 }
             }
-            _ => {
-                let text = FlowValue::new(value.clone()).as_text();
-                if text.is_empty() {
-                    return;
-                }
-                let json = serde_json::to_string(&text).expect("string");
-                for text in [text, json] {
-                    if self.secrets.contains(&text) {
-                        continue;
-                    }
-                    self.bytes = self.bytes.saturating_add(text.len());
-                    if self.bytes > 256 * 1024 || self.secrets.len() >= 2048 {
-                        self.exhausted = true;
-                        return;
-                    }
-                    self.secrets.push(text);
-                }
+            // Null marks an absent value. It remains masked when explicitly
+            // private, but is not a credential shared by every nullable field.
+            FlowValueKind::Null => {}
+            _ => self.remember_text(&value.as_text()),
+        }
+    }
+    fn remember_text(&mut self, text: &str) {
+        if text.is_empty() || self.exhausted {
+            return;
+        }
+        let json = serde_json::to_string(text).expect("string");
+        for pattern in [text, &json] {
+            if self.secrets.iter().any(|s| s == pattern) {
+                continue;
             }
+            self.bytes = self.bytes.saturating_add(pattern.len());
+            if self.bytes > 256 * 1024 || self.secrets.len() >= 2048 {
+                self.exhausted = true;
+                return;
+            }
+            self.secrets.push(pattern.to_owned());
         }
     }
     fn contains(&self, text: &str) -> bool {
@@ -538,7 +469,7 @@ impl Redactor {
         }
     }
     fn protect(&self, value: FlowValue) -> FlowValue {
-        if self.exhausted || self.secrets.is_empty() {
+        if self.exhausted || self.secrets.is_empty() || value.is_sensitive() {
             return value.taint(self.exhausted);
         }
         // Keep whole-value matches. JSON escaping can split a secret embedded
@@ -666,9 +597,7 @@ async fn drive(
         None => RunOutcome::Cancelled,
         Some(Err(error)) if error.reason == LoopFinishReason::Cancelled => RunOutcome::Cancelled,
         Some(Err(_)) => RunOutcome::Failed,
-        Some(Ok(())) if runner.context.legacy || runner.failures.is_empty() => {
-            RunOutcome::Succeeded
-        }
+        Some(Ok(())) if runner.failures.is_empty() => RunOutcome::Succeeded,
         Some(Ok(())) => RunOutcome::CompletedWithErrors,
     };
     if outcome == RunOutcome::Cancelled {
@@ -687,30 +616,22 @@ async fn drive(
                 &output.value,
             ) {
                 Ok(value) => {
+                    let whole =
+                        sensitive_name(&output.name) || (*sensitive && !value.is_sensitive());
                     outputs.insert(
                         output.name.clone(),
-                        if runner.context.legacy {
-                            value.taint_inspection(sensitive_name(&output.name))
-                        } else {
-                            runner.redactor.protect(value.taint(*sensitive))
-                        },
+                        runner.redactor.protect(value.taint(whole)),
                     );
                 }
                 Err(message) => {
                     // A failed expression has no result value to carry runtime taint.
-                    let private = *sensitive
-                        || (!runner.context.legacy
-                            && runner.context.value_sensitive(&output.value));
+                    let private = *sensitive || runner.context.value_sensitive(&output.value);
                     runner.failure(
                         FailureOrigin::FlowOutput,
                         "$outputs",
                         StepError::new(
                             "UnavailableOutput",
-                            if runner.context.legacy {
-                                format!("compiled flow output '{}' is unavailable", output.name)
-                            } else {
-                                format!("outputs.{}: {message}", output.name)
-                            },
+                            format!("outputs.{}: {message}", output.name),
                         ),
                         private,
                     );
@@ -733,7 +654,7 @@ async fn drive(
     drop(std::mem::take(&mut runner.resources));
     let report = RunReport {
         outcome,
-        outputs,
+        outputs: protect_output_aliases(outputs),
         failures: runner.failures.clone(),
         elapsed_ms: if environment.normalize_durations {
             0
@@ -764,7 +685,9 @@ impl Runner {
     async fn emit(&mut self, event: FlowEvent) {
         if matches!(
             event,
-            FlowEvent::OutputExported { .. } | FlowEvent::FlowFinished { .. }
+            FlowEvent::FlowStarted { .. }
+                | FlowEvent::OutputExported { .. }
+                | FlowEvent::FlowFinished { .. }
         ) {
             self.refresh_inspection_context();
         }
@@ -785,9 +708,7 @@ impl Runner {
         } else {
             "DomainError".into()
         };
-        let message = if self.context.legacy {
-            self.context.legacy_redact(&error.message.legacy_text())
-        } else if sensitive || error.message.is_sensitive() {
+        let message = if sensitive || error.message.is_sensitive() {
             "[REDACTED]".into()
         } else {
             self.redactor.text(&error.message.as_text())
@@ -842,21 +763,19 @@ impl Runner {
             ActionPlan::RepeatUntil { .. } => Operation::Loop(step.ordinal, LoopKind::RepeatUntil),
         };
         let invocation = self.observations.start(parent, operation);
-        let mut sensitive =
-            !self.context.legacy && (step.sensitive || self.context.control_sensitive);
+        let mut sensitive = step.sensitive || self.context.control_sensitive;
         if let Some(when) = &step.when {
-            sensitive |= !self.context.legacy && self.context.condition_sensitive(when);
+            sensitive |= self.context.condition_sensitive(when);
         }
-        sensitive |= !self.context.legacy
-            && match &step.action {
-                ActionPlan::Domain { reads, .. } => reads
-                    .values()
-                    .any(|value| self.context.value_sensitive(value)),
-                ActionPlan::ForEach { items, .. } => self.context.value_sensitive(items),
-                ActionPlan::RepeatUntil { carry, .. } => carry
-                    .iter()
-                    .any(|c| self.context.value_sensitive(&c.initial)),
-            };
+        sensitive |= match &step.action {
+            ActionPlan::Domain { reads, .. } => reads
+                .values()
+                .any(|value| self.context.value_sensitive(value)),
+            ActionPlan::ForEach { items, .. } => self.context.value_sensitive(items),
+            ActionPlan::RepeatUntil { carry, .. } => carry
+                .iter()
+                .any(|c| self.context.value_sensitive(&c.initial)),
+        };
         if sensitive {
             self.context.sensitive_steps.insert(step.id.clone());
         }
@@ -876,17 +795,6 @@ impl Runner {
                 Ok(true) => {}
                 Err(message) => {
                     self.observations.finish(invocation);
-                    if self.context.legacy {
-                        self.emit(FlowEvent::StepStarted {
-                            step_id: step.id.clone(),
-                        })
-                        .await;
-                    }
-                    let message = if self.context.legacy {
-                        format!("failed to evaluate condition: {message}")
-                    } else {
-                        message
-                    };
                     self.failure(
                         FailureOrigin::Step,
                         &step.id,
@@ -966,11 +874,7 @@ impl Runner {
                             pending_deadline: false,
                             error: Some(StepError::new(
                                 "UnavailableInput",
-                                crate::expression::at_expression(
-                                    &self.context,
-                                    &format!("reads.{name}"),
-                                    message,
-                                ),
+                                crate::expression::at_expression(&format!("reads.{name}"), message),
                             )),
                             reason: LoopFinishReason::StepFailed,
                         })?;
@@ -984,20 +888,10 @@ impl Runner {
                     self.observations
                         .lazy_read(invocation, &self.context, reads, name, value)
                         .map_err(|message| {
-                            crate::expression::at_expression(
-                                &self.context,
-                                &format!("reads.{name}"),
-                                message,
-                            )
+                            crate::expression::at_expression(&format!("reads.{name}"), message)
                         })
                 };
-                let redact = |text: &str| {
-                    if self.context.legacy {
-                        self.context.legacy_redact(text)
-                    } else {
-                        self.redactor.text(text)
-                    }
-                };
+                let redact = |text: &str| self.redactor.text(text);
                 let mut logs = Vec::new();
                 self.refresh_inspection_context();
                 let future = executor.execute(StepContext {
@@ -1054,7 +948,7 @@ impl Runner {
                 } else if let Err(error) = &result {
                     self.redactor
                         .remember(&error.message.clone().taint(taint || declared_sensitive));
-                    if !self.context.legacy && error_sensitive {
+                    if error_sensitive {
                         self.context.sensitive_steps.insert(step.id.clone());
                     }
                 }
@@ -1101,14 +995,9 @@ impl Runner {
                     ));
                 }
                 for (name, value) in outputs {
-                    let value = if self.context.legacy {
-                        value
-                            .taint(writes[&name].sensitive)
-                            .taint_inspection(step.sensitive || sensitive_name(&name))
-                    } else {
-                        self.redactor
-                            .protect(value.taint(taint || writes[&name].sensitive))
-                    };
+                    let value = self
+                        .redactor
+                        .protect(value.taint(taint || writes[&name].sensitive));
                     self.redactor.remember(&value);
                     self.context
                         .outputs
@@ -1132,8 +1021,6 @@ impl Runner {
                 collect,
                 sensitivity,
             } => {
-                let legacy_item_sensitive =
-                    self.context.legacy && self.context.legacy_expression_sensitive(items);
                 let items =
                     match self
                         .observations
@@ -1178,21 +1065,14 @@ impl Runner {
                 for (index, item) in values.iter().take(*max_iterations).enumerate() {
                     self.context = outer.clone();
                     self.context.failures.clear();
-                    self.context.control_sensitive |=
-                        !self.context.legacy && (sensitive || items.is_sensitive());
-                    self.context.inputs.insert(
-                        item_name.clone(),
-                        item.clone().taint(if self.context.legacy {
-                            legacy_item_sensitive
-                        } else {
-                            items.is_sensitive()
-                        }),
-                    );
+                    self.context.control_sensitive |= sensitive || items.is_sensitive();
+                    self.context
+                        .inputs
+                        .insert(item_name.clone(), item.clone().taint(items.is_sensitive()));
                     if let Some(name) = index_name {
                         self.context.inputs.insert(
                             name.clone(),
-                            FlowValue::from(index as i128)
-                                .taint(!self.context.legacy && items.is_sensitive()),
+                            FlowValue::from(index as i128).taint(items.is_sensitive()),
                         );
                     }
                     let iteration = self
@@ -1232,30 +1112,16 @@ impl Runner {
                         index,
                     })
                     .await;
-                    result = self
-                        .sequence(
-                            steps,
-                            if self.context.legacy {
-                                LoopErrorPolicy::FailFast
-                            } else {
-                                *on_error
-                            },
-                            deadline,
-                            iteration,
-                        )
-                        .await;
+                    result = self.sequence(steps, *on_error, deadline, iteration).await;
                     self.observations.finish(iteration);
                     let site = invocation
                         .zip(iteration)
                         .map(|(owner, body)| owner.in_iteration(body));
                     executed += 1;
-                    // As in v1, unavailable/skipped outputs do not add collection items.
+                    // Unavailable/skipped outputs do not add collection items.
                     // Continue can collect successful recovery steps; summary paths retain
                     // original iteration indices independently of compact collections.
                     for (ordinal, c) in collect.iter().enumerate() {
-                        if self.context.legacy && result.is_err() {
-                            break;
-                        }
                         let value = self
                             .context
                             .outputs
@@ -1283,10 +1149,9 @@ impl Runner {
                                 decision,
                             );
                         }
-                        if !self.context.legacy
-                            && self
-                                .context
-                                .sensitive(&Reference::Output(c.step_id.clone(), c.output.clone()))
+                        if self
+                            .context
+                            .sensitive(&Reference::Output(c.step_id.clone(), c.output.clone()))
                         {
                             collected_sensitive.insert(c.name.clone());
                         }
@@ -1300,25 +1165,12 @@ impl Runner {
                     self.emit(FlowEvent::IterationFinished {
                         step_id: step.id.clone(),
                         index,
-                        failures: if self.context.legacy && result.is_ok() {
-                            vec![]
-                        } else {
-                            self.context.failures.clone()
-                        },
+                        failures: self.context.failures.clone(),
                     })
                     .await;
                     self.path.pop();
                     if result.is_err() {
-                        if self.context.legacy
-                            && *on_error == LoopErrorPolicy::Continue
-                            && result
-                                .as_ref()
-                                .is_err_and(|e| e.reason != LoopFinishReason::Cancelled)
-                        {
-                            result = Ok(());
-                        } else {
-                            break;
-                        }
+                        break;
                     }
                 }
                 self.context = outer;
@@ -1343,16 +1195,12 @@ impl Runner {
                     for collection in collect {
                         let name = collection.name.clone();
                         let values = collected.remove(&name).expect("compiled collection");
-                        let value = if self.context.legacy {
-                            FlowValue::legacy(FlowValueKind::Array(values))
-                        } else {
-                            FlowValue::new(FlowValueKind::Array(values)).taint(
-                                sensitivity[&name]
-                                    || sensitive
-                                    || items.is_sensitive()
-                                    || collected_sensitive.contains(&name),
-                            )
-                        };
+                        let value = FlowValue::new(FlowValueKind::Array(values)).taint(
+                            sensitivity[&name]
+                                || sensitive
+                                || items.is_sensitive()
+                                || collected_sensitive.contains(&name),
+                        );
                         self.context
                             .outputs
                             .insert((step.id.clone(), name.clone()), value.clone());
@@ -1371,16 +1219,6 @@ impl Runner {
                     reason,
                 })
                 .await;
-                if self.context.legacy {
-                    if let Err(error) = &mut result {
-                        if error.reason != LoopFinishReason::MaxIterations {
-                            error.error = Some(StepError::new(
-                                "IterationFailed",
-                                "for_each iteration failed",
-                            ));
-                        }
-                    }
-                }
                 result
             }
             ActionPlan::RepeatUntil {
@@ -1415,7 +1253,7 @@ impl Runner {
                         &c.initial,
                     ) {
                         Ok(value) => value,
-                        Err(message) => {
+                        Err(_) => {
                             self.observations.finish(invocation);
                             self.emit(FlowEvent::LoopFinished {
                                 step_id: step.id.clone(),
@@ -1425,18 +1263,12 @@ impl Runner {
                             .await;
                             return Err(ExecutionError::new(
                                 "UnavailableCarry",
-                                &if self.context.legacy {
-                                    format!("failed to initialize carry '{}': {message}", c.name)
-                                } else {
-                                    "initial carry unavailable".into()
-                                },
+                                "initial carry unavailable",
                                 LoopFinishReason::StepFailed,
                             ));
                         }
                     };
-                    let sensitive =
-                        self.context.legacy && self.context.legacy_expression_sensitive(&c.initial);
-                    locals.insert(c.name.clone(), value.taint(sensitive));
+                    locals.insert(c.name.clone(), value);
                 }
                 let mut result = Err(ExecutionError::new(
                     "MaxIterations",
@@ -1497,40 +1329,31 @@ impl Runner {
                         .await;
                     self.observations.finish(iteration);
                     executed += 1;
-                    if !self.context.legacy || body.is_err() {
-                        self.emit(FlowEvent::IterationFinished {
-                            step_id: step.id.clone(),
-                            index,
-                            failures: self.context.failures.clone(),
-                        })
-                        .await;
-                    }
+                    self.emit(FlowEvent::IterationFinished {
+                        step_id: step.id.clone(),
+                        index,
+                        failures: self.context.failures.clone(),
+                    })
+                    .await;
                     self.path.pop();
                     if let Err(error) = body {
-                        let mut error = error;
-                        if self.context.legacy {
-                            error.error = Some(StepError::new(
-                                "IterationFailed",
-                                "repeat_until body failed",
-                            ));
-                        }
                         result = Err(error);
                         break;
                     }
                     let condition = (|| {
-                        if !self.context.legacy && self.context.clock.monotonic_ms() >= deadline {
+                        if self.context.clock.monotonic_ms() >= deadline {
                             return Err(ExecutionError::timeout());
                         }
                         if let Some(fail) = fail_when {
-                            let failed = self.observations
+                            let failed = self
+                                .observations
                                 .condition(site, &self.context, Field::FailWhen, fail)
-                                .map_err(|message| {
-                                    let message = if self.context.legacy {
-                                        format!("failed to evaluate repeat_until failure condition: {message}")
-                                    } else {
-                                        "repeat failure condition unavailable".into()
-                                    };
-                                    ExecutionError::new("ConditionFailed", &message, LoopFinishReason::StepFailed)
+                                .map_err(|_| {
+                                    ExecutionError::new(
+                                        "ConditionFailed",
+                                        "repeat failure condition unavailable",
+                                        LoopFinishReason::StepFailed,
+                                    )
                                 })?;
                             if failed {
                                 return Err(ExecutionError::new(
@@ -1542,43 +1365,14 @@ impl Runner {
                         }
                         self.observations
                             .condition(site, &self.context, Field::Until, until)
-                            .map_err(|message| {
+                            .map_err(|_| {
                                 ExecutionError::new(
                                     "ConditionFailed",
-                                    &if self.context.legacy {
-                                        format!(
-                                            "failed to evaluate repeat_until condition: {message}"
-                                        )
-                                    } else {
-                                        "repeat condition unavailable".into()
-                                    },
+                                    "repeat condition unavailable",
                                     LoopFinishReason::StepFailed,
                                 )
                             })
                     })();
-                    if self.context.legacy {
-                        let failures = if condition.as_ref().is_err_and(|e| {
-                            e.error
-                                .as_ref()
-                                .is_some_and(|e| e.code == "ConditionFailed")
-                        }) {
-                            vec![IterationFailure {
-                                origin: FailureOrigin::Step,
-                                iteration: self.path.clone(),
-                                failed_step: step.id.clone(),
-                                code: "ConditionFailed".into(),
-                                message: "condition evaluation failed".into(),
-                            }]
-                        } else {
-                            vec![]
-                        };
-                        self.emit(FlowEvent::IterationFinished {
-                            step_id: step.id.clone(),
-                            index,
-                            failures,
-                        })
-                        .await;
-                    }
                     match condition {
                         Ok(true) => {
                             result = Ok(());
@@ -1626,14 +1420,7 @@ impl Runner {
                         } else {
                             result = Err(ExecutionError::new(
                                 "UnavailableCarry",
-                                &if self.context.legacy {
-                                    format!(
-                                        "carry '{}' source '{}.{}' is unavailable",
-                                        c.name, c.step_id, c.output
-                                    )
-                                } else {
-                                    "carry source unavailable".into()
-                                },
+                                "carry source unavailable",
                                 LoopFinishReason::StepFailed,
                             ));
                             break;

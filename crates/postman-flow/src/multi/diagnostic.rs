@@ -70,6 +70,16 @@ pub struct FlowDiagnostic {
     pub hint: String,
 }
 
+impl FlowDiagnostic {
+    /// The same repair guidance is used in schema discovery and document diagnostics.
+    pub fn unsupported_version() -> Self {
+        diagnostic(
+            "UnsupportedVersion",
+            &FlowDiagnosticLocation::at("schema_version"),
+        )
+    }
+}
+
 impl fmt::Display for FlowDiagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(file) = &self.location.file {
@@ -86,10 +96,6 @@ impl fmt::Display for FlowDiagnostic {
 pub enum FlowProblem {
     Document(Box<FlowDiagnostic>),
     Compile(Vec<core::Diagnostic>),
-    #[cfg(feature = "http")]
-    LegacyDocument(http_flow::DocumentError),
-    #[cfg(feature = "http")]
-    LegacyCompile(Vec<http_flow::Diagnostic>),
 }
 
 impl From<FlowDiagnostic> for FlowProblem {
@@ -103,34 +109,6 @@ impl FlowProblem {
         match self {
             Self::Document(d) => vec![(**d).clone()],
             Self::Compile(ds) => ds.iter().map(from_core).collect(),
-            #[cfg(feature = "http")]
-            Self::LegacyCompile(ds) => ds
-                .iter()
-                .map(|d| {
-                    let mut at = FlowDiagnosticLocation::at(&safe_path(&d.location.field));
-                    at.step_id = d.location.step_id.as_deref().and_then(safe_id);
-                    at.api_id = d.location.api_id.as_deref().and_then(safe_id);
-                    let code=format!("{:?}", d.code);
-                    // Legacy InvalidRequest covers several field-specific repairs.
-                    let hint=match d.message.as_str() {
-                        "HTTP status must be between 100 and 599"=>Some("Use a status from 100 through 599."),
-                        "header name cannot be empty"=>Some("Supply an HTTP header name."),
-                        "request URL is empty"=>Some("Supply a nonempty URL or URL expression."),
-                        "signature parameter must be a nonempty URL-unreserved name"=>Some("Use only URL-unreserved characters in the HMAC parameter name."),
-                        "hmac_sha256 signs URL query parameters and an optional url_encoded body"=>Some("Use an empty or url_encoded body with HMAC signing."),
-                        "literal JSON template is not valid JSON"=>Some("Supply a valid JSON value or correct the template."),
-                        _=>None,
-                    };
-                    match hint {Some(hint)=>at.error(&code,&d.message,hint),None=>diagnostic(&code,&at)}
-                })
-                .collect(),
-            #[cfg(feature = "http")]
-            Self::LegacyDocument(d) => {
-                let mut at = FlowDiagnosticLocation::at(&safe_path(&d.field));
-                at.line = d.line;
-                at.column = d.column;
-                vec![schema_error(&at, &d.message, &format!("{:?}", d.code))]
-            }
         }
     }
 }
@@ -284,7 +262,7 @@ pub(super) fn diagnostic(code: &str, at: &FlowDiagnosticLocation) -> FlowDiagnos
         ),
         "UnsupportedVersion" => (
             "Unsupported schema_version",
-            "Use schema_version 2 or enable HTTP for version 1.",
+            "Use schema_version: 2. See the Flow v2 reference (crates/postman-flow/README.md) or call MCP schema {}.",
         ),
         "Syntax" => (
             "Invalid YAML syntax",

@@ -67,7 +67,7 @@ curl -fsSL https://raw.githubusercontent.com/847850277/postman-gpui/main/install
 postman-g check crates/postman-flow/examples/flows/
 ```
 
-[编辑器 Schema](crates/postman-flow/flow-v1.schema.json) 按文档版本选择 v2 分支。
+[编辑器 Schema](crates/postman-flow/flow.schema.json) 仅支持 Flow v2。
 已有 v1 流程请参考[手动升级指南](docs/guide-zh.md#从-v1-手动升级-http-流程到-v2)。
 
 ## 24 行串起 HTTP → SQL → HTTP

@@ -1,5 +1,5 @@
 use crate::{
-    calc::{ArithmeticMode, Expression},
+    calc::Expression,
     observation::{DecisionError, DecisionResult, Operator},
     FlowValue, FlowValueKind,
 };
@@ -15,7 +15,7 @@ use budget::{Budget, BudgetedResolver};
 pub use get::ValuePathSegment;
 
 /// Shared typed expression AST. `JsonTemplate` is the migration-friendly alias.
-/// Coalesce selects the first *available* value (including null), as in v1.
+/// Coalesce selects the first *available* value (including null).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ValueReference {
     Input(String),
@@ -227,7 +227,6 @@ pub(crate) enum Reference {
 }
 #[derive(Default)]
 pub(crate) struct Analysis {
-    pub(crate) legacy: bool,
     pub(crate) scope_depth: usize,
     pub references: BTreeSet<Reference>,
     pub sensitive: bool,
@@ -265,18 +264,8 @@ impl AnalyzedValue {
     }
 }
 impl Analysis {
-    // V1 retains its original per-expression depth/token limits. The aggregate
-    // analysis budgets belong to typed expressions, including unused branches.
-    fn account(&self, work: impl FnOnce(&Budget) -> Result<(), String>) -> Result<(), String> {
-        if self.legacy {
-            Ok(())
-        } else {
-            work(&self.budget)
-        }
-    }
     fn child(&self) -> Self {
         Self {
-            legacy: self.legacy,
             scope_depth: self.scope_depth,
             budget: self.budget.clone(),
             references: BTreeSet::new(),
@@ -286,7 +275,7 @@ impl Analysis {
         }
     }
     fn reference(&mut self, reference: Reference) -> Result<(), String> {
-        self.account(|budget| budget.reference(&reference))?;
+        self.budget.reference(&reference)?;
         self.references.insert(reference);
         Ok(())
     }
@@ -295,15 +284,15 @@ impl Analysis {
         self.iteration_failures |= facts.iteration_failures;
         self.transforms |= facts.transforms;
         for reference in &facts.references {
-            self.account(|budget| budget.reference(reference))?;
+            self.budget.reference(reference)?;
             self.references.insert(reference.clone());
         }
         Ok(())
     }
     fn calc(&mut self, expr: &Expression) -> Result<(), String> {
-        self.account(|budget| budget.operations(expr.instruction_count()))?;
+        self.budget.operations(expr.instruction_count())?;
         for name in expr.variables() {
-            self.account(|budget| budget.analysis_bytes(name.len()))?;
+            self.budget.analysis_bytes(name.len())?;
             self.reference(calc_reference(name))?;
         }
         Ok(())
@@ -317,19 +306,18 @@ impl Analysis {
     }
     fn text(&mut self, text: &TextTemplate, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
-        self.account(Budget::analysis_node)?;
+        self.budget.analysis_node()?;
         for part in &text.parts {
-            self.account(Budget::analysis_node)?;
+            self.budget.analysis_node()?;
             match part {
                 TemplatePart::Literal(_) => {}
                 TemplatePart::Input(name) => {
-                    self.account(|budget| budget.analysis_bytes(name.len()))?;
+                    self.budget.analysis_bytes(name.len())?;
                     self.reference(Reference::Input(name.clone()))?;
                 }
                 TemplatePart::StepOutput { step_id, name } => {
-                    self.account(|budget| {
-                        budget.analysis_bytes(step_id.len().saturating_add(name.len()))
-                    })?;
+                    self.budget
+                        .analysis_bytes(step_id.len().saturating_add(name.len()))?;
                     self.reference(Reference::Output(step_id.clone(), name.clone()))?;
                 }
                 TemplatePart::Calc(expr) => self.calc(expr)?,
@@ -347,14 +335,11 @@ impl Analysis {
     }
     pub(crate) fn value(&mut self, value: &ValueReference, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
-        if self.legacy {
-            return self.visit_value(value, depth);
-        }
         let cached = self.budget.cached_value(value);
         let facts = if let Some(facts) = cached {
             facts
         } else {
-            self.account(Budget::analysis_node)?;
+            self.budget.analysis_node()?;
             let mut node = self.child();
             node.visit_value(value, depth)?;
             let facts = Rc::new(AnalyzedValue {
@@ -372,13 +357,12 @@ impl Analysis {
         match value {
             ValueReference::Literal(value) => self.sensitive |= value.is_sensitive(),
             ValueReference::Input(name) => {
-                self.account(|budget| budget.analysis_bytes(name.len()))?;
+                self.budget.analysis_bytes(name.len())?;
                 self.reference(Reference::Input(name.clone()))?;
             }
             ValueReference::StepOutput { step_id, name } => {
-                self.account(|budget| {
-                    budget.analysis_bytes(step_id.len().saturating_add(name.len()))
-                })?;
+                self.budget
+                    .analysis_bytes(step_id.len().saturating_add(name.len()))?;
                 self.reference(Reference::Output(step_id.clone(), name.clone()))?;
             }
             ValueReference::Scope { bindings, value } => {
@@ -394,7 +378,7 @@ impl Analysis {
                 self.iteration_failures |= inner.iteration_failures;
                 self.transforms |= inner.transforms;
                 for reference in inner.references {
-                    self.account(|budget| budget.operations(1))?;
+                    self.budget.operations(1)?;
                     match &reference {
                         Reference::Input(name) | Reference::Symbol(name)
                             if bindings.contains_key(name) => {}
@@ -448,9 +432,7 @@ impl Analysis {
                 }
             }
             ValueReference::Calc(expr) => self.calc(expr)?,
-            ValueReference::String(text) => {
-                self.text(text, if self.legacy { 0 } else { depth + 1 })?
-            }
+            ValueReference::String(text) => self.text(text, depth + 1)?,
             ValueReference::Array(items)
             | ValueReference::Coalesce(items)
             | ValueReference::Merge(items) => {
@@ -464,7 +446,7 @@ impl Analysis {
             }
             ValueReference::Object(fields) => {
                 for (key, value) in fields {
-                    self.account(|budget| budget.analysis_bytes(key.len()))?;
+                    self.budget.analysis_bytes(key.len())?;
                     self.sensitive |= crate::inspection::sensitive_name(key);
                     self.value(value, depth + 1)?;
                 }
@@ -480,14 +462,11 @@ impl Analysis {
         depth: usize,
         body: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
-        if self.legacy {
-            return Err("array transforms require typed expressions".into());
-        }
         if max_items == 0 {
             return Err("max_items must be positive".into());
         }
         for (field, name) in [("as", Some(names.0)), ("index_as", names.1)] {
-            self.account(|budget| budget.analysis_bytes(name.map_or(0, str::len)))?;
+            self.budget.analysis_bytes(name.map_or(0, str::len))?;
             if name.is_some_and(|name| name.trim().is_empty() || crate::is_builtin_variable(name)) {
                 return Err(format!(
                     "{field}: binding must be nonempty and cannot shadow a built-in"
@@ -506,7 +485,7 @@ impl Analysis {
         self.sensitive |= inner.sensitive;
         self.iteration_failures |= inner.iteration_failures;
         for reference in inner.references {
-            self.account(|budget| budget.operations(1))?;
+            self.budget.operations(1)?;
             if !matches!(&reference, Reference::Input(name) | Reference::Symbol(name)
                 if name == names.0 || Some(name.as_str()) == names.1)
             {
@@ -517,7 +496,7 @@ impl Analysis {
     }
     pub(crate) fn condition(&mut self, expr: &ConditionExpr, depth: usize) -> Result<(), String> {
         Self::depth(depth)?;
-        self.account(Budget::analysis_node)?;
+        self.budget.analysis_node()?;
         match expr {
             ConditionExpr::Eq(a, b)
             | ConditionExpr::Ne(a, b)
@@ -536,9 +515,7 @@ impl Analysis {
             }
             ConditionExpr::Not(inner) => self.condition(inner, depth + 1)?,
         }
-        if !self.legacy {
-            self.budget.cache_condition(expr);
-        }
+        self.budget.cache_condition(expr);
         Ok(())
     }
 }
@@ -550,9 +527,6 @@ pub(crate) trait Resolver {
     fn protect(&self, _sensitive: bool, _references: &BTreeSet<Reference>) {}
     fn budget(&self) -> Option<&Rc<Budget>> {
         None
-    }
-    fn legacy(&self) -> bool {
-        false
     }
     fn resolve(&self, reference: &Reference) -> Result<FlowValue, String>;
     fn sensitive(&self, reference: &Reference) -> bool;
@@ -576,17 +550,11 @@ impl Resolver for ConstantResolver {
 }
 impl ValueReference {
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<FlowValue, String> {
-        let taint = if context.legacy() {
-            false
-        } else {
-            let Some(budget) = context.budget() else {
-                return BudgetedResolver::new(context).value(self);
-            };
-            budget.analyze(self)?.sensitive(context)?
+        let Some(budget) = context.budget() else {
+            return BudgetedResolver::new(context).value(self);
         };
-        if let Some(budget) = context.budget() {
-            budget.evaluation_operations(1)?;
-        }
+        let taint = budget.analyze(self)?.sensitive(context)?;
+        budget.evaluation_operations(1)?;
         let value = match self {
             Self::Literal(v) => v.clone(),
             Self::Input(name) => context.resolve(&Reference::Input(name.clone()))?,
@@ -637,59 +605,47 @@ impl ValueReference {
             )?,
             Self::String(text) => text.evaluate(context)?,
             Self::Calc(expr) => evaluate_calc(expr, context)?,
-            Self::Array(items) => make_value(
-                context.legacy(),
-                FlowValueKind::Array(
-                    items
-                        .iter()
-                        .enumerate()
-                        .map(|(ix, v)| {
-                            v.evaluate(context)
-                                .map_err(|e| at_expression(context, &format!("array[{ix}]"), e))
-                        })
-                        .collect::<Result<_, _>>()?,
-                ),
-            ),
-            Self::Object(fields) => make_value(
-                context.legacy(),
-                FlowValueKind::Object(
-                    fields
-                        .iter()
-                        .map(|(k, v)| {
-                            Ok((
-                                k.clone(),
-                                v.evaluate(context).map_err(|e| {
-                                    at_expression(
-                                        context,
-                                        &format!("object.{}", get::diagnostic_key(k)),
-                                        e,
-                                    )
-                                })?,
-                            ))
-                        })
-                        .collect::<Result<_, String>>()?,
-                ),
-            ),
+            Self::Array(items) => {
+                let mut total_bytes = 0usize;
+                let mut values = Vec::with_capacity(items.len());
+                for (ix, v) in items.iter().enumerate() {
+                    let evaluated = v
+                        .evaluate(context)
+                        .map_err(|e| at_expression(&format!("array[{ix}]"), e))?;
+                    budget.array_element_bytes(&mut total_bytes, &evaluated)?;
+                    values.push(evaluated);
+                }
+                FlowValue::new(FlowValueKind::Array(values))
+            }
+            Self::Object(fields) => FlowValue::new(FlowValueKind::Object(
+                fields
+                    .iter()
+                    .map(|(k, v)| {
+                        Ok((
+                            k.clone(),
+                            v.evaluate(context).map_err(|e| {
+                                at_expression(&format!("object.{}", get::diagnostic_key(k)), e)
+                            })?,
+                        ))
+                    })
+                    .collect::<Result<_, String>>()?,
+            )),
         };
-        if let Some(budget) = context.budget() {
-            budget.result(&value)?;
-        }
-        if context.legacy() {
-            let mut analysis = Analysis {
-                legacy: true,
-                ..Default::default()
-            };
-            analysis.value(self, 0)?;
-            Ok(value.taint_inspection(
-                analysis.sensitive
-                    || analysis
-                        .references
-                        .iter()
-                        .any(|r| context.inspection_sensitive(r)),
-            ))
+        budget.result(&value)?;
+        let preserve_granularity = matches!(
+            self,
+            Self::Literal(_)
+                | Self::Input(_)
+                | Self::Array(_)
+                | Self::Object(_)
+                | Self::Scope { .. }
+        );
+        let taint = if preserve_granularity {
+            taint && !value.is_sensitive()
         } else {
-            Ok(value.taint(taint))
-        }
+            taint
+        };
+        Ok(value.taint(taint))
     }
 }
 fn first_available(
@@ -719,12 +675,8 @@ fn first_available(
     );
     Err(unavailable.into())
 }
-pub(crate) fn at_expression(context: &dyn Resolver, field: &str, error: String) -> String {
-    if context.legacy() {
-        error
-    } else {
-        format!("{field}: {error}")
-    }
+pub(crate) fn at_expression(field: &str, error: String) -> String {
+    format!("{field}: {error}")
 }
 impl TextTemplate {
     fn evaluate(&self, context: &dyn Resolver) -> Result<FlowValue, String> {
@@ -743,29 +695,8 @@ impl TextTemplate {
                 TemplatePart::Coalesce(items) => first_available(
                     items.iter().map(|v| v.evaluate(context)),
                     context,
-                    if context.legacy() {
-                        "none of the coalesce candidates were available at runtime"
-                    } else {
-                        "no available text candidate"
-                    },
+                    "no available text candidate",
                 )?,
-                TemplatePart::Calc(expr) if expr.mode() == ArithmeticMode::LegacyF64 => {
-                    if let Some(budget) = context.budget() {
-                        budget.evaluation_operations(expr.instruction_count())?;
-                    }
-                    let value = legacy_calc(expr, context)?;
-                    let text = if value.fract() == 0.0 && value.abs() < 1e15 {
-                        (value as i64).to_string()
-                    } else {
-                        value.to_string()
-                    };
-                    FlowValue::from(text).taint(
-                        context.legacy()
-                            && expr
-                                .variables()
-                                .any(|n| context.sensitive(&calc_reference(n))),
-                    )
-                }
                 TemplatePart::Calc(expr) => evaluate_calc(expr, context)?,
             };
             if let Some(budget) = context.budget() {
@@ -773,61 +704,10 @@ impl TextTemplate {
                 // or locals to the growing string, not only the final string.
                 budget.result(&value)?;
             }
-            sensitive |= if context.legacy() {
-                value.is_legacy_sensitive()
-            } else {
-                value.is_sensitive()
-            };
-            result.push_str(&if context.legacy() {
-                value.legacy_text()
-            } else {
-                value.as_text()
-            });
+            sensitive |= value.is_sensitive();
+            result.push_str(&value.as_text());
         }
         Ok(FlowValue::from(result).taint(sensitive))
-    }
-}
-fn legacy_calc(expr: &Expression, context: &dyn Resolver) -> Result<f64, String> {
-    expr.evaluate(|name| {
-        let value = context.resolve(&calc_reference(name))?;
-        if context.legacy() {
-            legacy_number(&value)
-        } else {
-            match value.value() {
-                FlowValueKind::Int(_) | FlowValueKind::Decimal(_) | FlowValueKind::String(_) => {
-                    value
-                        .as_text()
-                        .trim()
-                        .parse::<f64>()
-                        .map_err(|_| "calc requires a numeric value".into())
-                }
-                _ => Err("calc requires a numeric value".into()),
-            }
-        }
-    })
-    .map_err(|error| {
-        if let Some(error) = context.budget().and_then(|budget| budget.error()) {
-            error.into()
-        } else if context.legacy() {
-            error.to_string()
-        } else {
-            "legacy calculation failed".into()
-        }
-    })
-}
-fn legacy_number(value: &FlowValue) -> Result<f64, String> {
-    let value = value.to_legacy_json();
-    match &value {
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| "number cannot convert to f64".to_owned()),
-        serde_json::Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .map_err(|e| format!("cannot parse string '{s}' as number: {e}")),
-        _ => Err(format!(
-            "cannot use non-numeric value '{value:?}' in calculation"
-        )),
     }
 }
 fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue, String> {
@@ -837,29 +717,22 @@ fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue,
     let lookup = |name: &str| context.resolve(&calc_reference(name));
     // Typed values/text already use cached conservative dependency analysis.
     // Do not rescan the arithmetic AST for sensitivity on every array element.
-    let sensitive = context.legacy()
-        && expr
-            .variables()
-            .any(|n| context.sensitive(&calc_reference(n)));
-    let result = match expr.mode() {
-        ArithmeticMode::LegacyF64 if context.legacy() => FlowValue::from_legacy_json(
-            expr.evaluate_legacy_json(|name| legacy_number(&context.resolve(&calc_reference(name))?))
-                .map_err(|error| error.to_string())?
-        ),
-        ArithmeticMode::LegacyF64 => {
-            let value = legacy_calc(expr, context)?;
-            if value.fract() == 0.0 && value.abs() < 1e15 { FlowValue::from(value as i64) }
-            else { FlowValue::from(value.to_string().parse::<BigDecimal>().expect("finite f64")) }
-        }
-        ArithmeticMode::Decimal(_) => FlowValue::from(expr.evaluate_decimal(|name| {
-            match lookup(name)?.value() {
-                FlowValueKind::Int(v) => Ok(BigDecimal::from(*v)),
-                FlowValueKind::Decimal(v) => Ok(v.clone()),
-                _ => Err("Decimal calc requires Int or Decimal; strings require explicit domain conversion".into()),
-            }
-        }).map_err(|_| context.budget().and_then(|budget| budget.error()).unwrap_or("decimal calculation failed"))?),
-    };
-    Ok(result.taint(sensitive))
+    Ok(FlowValue::from(
+        expr.evaluate_decimal(|name| match lookup(name)?.value() {
+            FlowValueKind::Int(v) => Ok(BigDecimal::from(*v)),
+            FlowValueKind::Decimal(v) => Ok(v.clone()),
+            _ => Err(
+                "Decimal calc requires Int or Decimal; strings require explicit domain conversion"
+                    .into(),
+            ),
+        })
+        .map_err(|_| {
+            context
+                .budget()
+                .and_then(|budget| budget.error())
+                .unwrap_or("decimal calculation failed")
+        })?,
+    ))
 }
 impl ConditionExpr {
     pub(crate) fn operator(&self) -> Operator {
@@ -878,15 +751,11 @@ impl ConditionExpr {
     }
 
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<bool, String> {
-        if !context.legacy() {
-            let Some(budget) = context.budget() else {
-                return BudgetedResolver::new(context).condition(self);
-            };
-            budget.analyze_condition(self)?;
-        }
-        if let Some(budget) = context.budget() {
-            budget.evaluation_operations(1)?;
-        }
+        let Some(budget) = context.budget() else {
+            return BudgetedResolver::new(context).condition(self);
+        };
+        budget.analyze_condition(self)?;
+        budget.evaluation_operations(1)?;
         Ok(match self {
             Self::And(items) => {
                 for item in items {
@@ -905,59 +774,18 @@ impl ConditionExpr {
                 false
             }
             Self::Not(v) => !v.evaluate(context)?,
-            Self::Eq(a, b) => equal_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            ),
-            Self::Ne(a, b) => !equal_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            ),
-            Self::Gt(a, b) => compare_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            )?
-            .is_gt(),
-            Self::Gte(a, b) => !compare_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            )?
-            .is_lt(),
-            Self::Lt(a, b) => compare_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            )?
-            .is_lt(),
-            Self::Lte(a, b) => !compare_mode(
-                &a.evaluate(context)?,
-                &b.evaluate(context)?,
-                context.legacy(),
-            )?
-            .is_gt(),
+            Self::Eq(a, b) => equal(&a.evaluate(context)?, &b.evaluate(context)?),
+            Self::Ne(a, b) => !equal(&a.evaluate(context)?, &b.evaluate(context)?),
+            Self::Gt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
+            Self::Gte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
+            Self::Lt(a, b) => compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_lt(),
+            Self::Lte(a, b) => !compare(&a.evaluate(context)?, &b.evaluate(context)?)?.is_gt(),
             Self::In(a, b) => {
                 let a = a.evaluate(context)?;
                 match b.evaluate(context)?.value() {
-                    FlowValueKind::Array(items) => {
-                        items.iter().any(|b| equal_mode(&a, b, context.legacy()))
-                    }
-                    FlowValueKind::String(text) => text.contains(&if context.legacy() {
-                        a.legacy_text()
-                    } else {
-                        a.as_text()
-                    }),
-                    _ => {
-                        return Err(if context.legacy() {
-                            "`in` condition expects an array or string on the right-hand side"
-                        } else {
-                            "in expects an array or string"
-                        }
-                        .into())
-                    }
+                    FlowValueKind::Array(items) => items.iter().any(|b| equal(&a, b)),
+                    FlowValueKind::String(text) => text.contains(&a.as_text()),
+                    _ => return Err("in expects an array or string".into()),
                 }
             }
         })
@@ -1018,27 +846,6 @@ fn compare(a: &FlowValue, b: &FlowValue) -> Result<std::cmp::Ordering, String> {
     Err("cannot compare these value types".into())
 }
 
-fn make_value(legacy: bool, kind: FlowValueKind) -> FlowValue {
-    if legacy {
-        FlowValue::legacy(kind)
-    } else {
-        FlowValue::new(kind)
-    }
-}
-fn equal_mode(a: &FlowValue, b: &FlowValue, legacy: bool) -> bool {
-    if legacy {
-        crate::legacy_json::values_equal(&a.to_legacy_json(), &b.to_legacy_json())
-    } else {
-        equal(a, b)
-    }
-}
-fn compare_mode(a: &FlowValue, b: &FlowValue, legacy: bool) -> Result<std::cmp::Ordering, String> {
-    if legacy {
-        crate::legacy_json::compare_values(&a.to_legacy_json(), &b.to_legacy_json())
-    } else {
-        compare(a, b)
-    }
-}
 struct ScopedResolver<'a> {
     bindings: &'a BTreeMap<String, ValueReference>,
     parent: &'a dyn Resolver,
@@ -1049,9 +856,6 @@ impl Resolver for ScopedResolver<'_> {
     }
     fn budget(&self) -> Option<&Rc<Budget>> {
         self.parent.budget()
-    }
-    fn legacy(&self) -> bool {
-        self.parent.legacy()
     }
     fn resolve(&self, reference: &Reference) -> Result<FlowValue, String> {
         match reference {

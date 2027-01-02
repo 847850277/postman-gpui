@@ -1,6 +1,5 @@
 //! Bounded projection of engine events. Only safe inspection values enter UI/copy state.
-use postman_flow::FlowDocument;
-use postman_flow::{FlowEvent, LoopFinishReason, StepOutcome};
+use super::{HttpEvent, LoopFinishReason, LoopKind, RunEvent};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,27 +84,6 @@ impl Run {
                 .collect(),
         }
     }
-    pub(super) fn new(id: u64, revision: u64, document: &FlowDocument) -> Self {
-        Self {
-            id,
-            revision,
-            results: super::results::Results::new(document),
-            status: Status::Running,
-            elapsed: Duration::ZERO,
-            started: Instant::now(),
-            loops: Vec::new(),
-            output_count: 0,
-            steps: document
-                .flow
-                .steps
-                .iter()
-                .map(|step| Step {
-                    id: step.id.clone(),
-                    status: Status::NotExecuted,
-                })
-                .collect(),
-        }
-    }
     pub(in super::super) fn label(&self, revision: u64) -> String {
         format!(
             "{} · {:.1}s{}",
@@ -144,12 +122,12 @@ impl Run {
             self.output_count = 0;
         }
     }
-    pub(super) fn event(&mut self, event: FlowEvent, observed: Instant) -> Option<Feedback> {
+    pub(super) fn event(&mut self, event: RunEvent, observed: Instant) -> Option<Feedback> {
         self.tick();
         self.results.event(&event, observed);
         let http = self.results.http_target(&event, self.id);
         let (id, status, message, terminal_step) = match event {
-            FlowEvent::FlowStarted { total_steps, .. } => {
+            RunEvent::Started { total_steps, .. } => {
                 return Some(Feedback {
                     status: Status::Running,
                     message: format!("Run started · {total_steps} top-level steps."),
@@ -157,16 +135,16 @@ impl Run {
                     http: None,
                 })
             }
-            FlowEvent::StepStarted { step_id, .. } => {
+            RunEvent::StepStarted { step_id, .. } => {
                 (step_id, Status::Running, "Step started.".into(), false)
             }
-            FlowEvent::StepSkipped { step_id, .. } => (
+            RunEvent::StepSkipped { step_id, .. } => (
                 step_id,
                 Status::Skipped,
                 "Skipped by run condition.".into(),
                 true,
             ),
-            FlowEvent::RequestPrepared { step_id, .. } => (
+            RunEvent::Http(HttpEvent::RequestPrepared { step_id, .. }) => (
                 step_id,
                 Status::Running,
                 if http.is_some() {
@@ -177,12 +155,12 @@ impl Run {
                 .into(),
                 false,
             ),
-            FlowEvent::ResponseReceived {
+            RunEvent::Http(HttpEvent::ResponseReceived {
                 step_id,
                 status,
                 elapsed_ms,
                 ..
-            } => (
+            }) => (
                 step_id,
                 Status::Running,
                 format!(
@@ -195,9 +173,9 @@ impl Run {
                 ),
                 false,
             ),
-            FlowEvent::CheckFinished {
+            RunEvent::Http(HttpEvent::CheckFinished {
                 step_id, success, ..
-            } => (
+            }) => (
                 step_id,
                 if success {
                     Status::Succeeded
@@ -212,24 +190,25 @@ impl Run {
                 .into(),
                 false,
             ),
-            FlowEvent::OutputExported { step_id, .. } => (
+            RunEvent::OutputExported { step_id, .. } => (
                 step_id,
                 Status::Running,
                 "Output extracted · values omitted from logs.".into(),
                 false,
             ),
-            FlowEvent::StepFinished { step_id, outcome } => match outcome {
-                StepOutcome::Succeeded => {
+            RunEvent::StepFinished { step_id, success } => {
+                if success {
                     (step_id, Status::Succeeded, "Step succeeded.".into(), true)
+                } else {
+                    (
+                        step_id,
+                        Status::Failed,
+                        "Step failed. Inspect Error for details.".into(),
+                        true,
+                    )
                 }
-                StepOutcome::Failed { message } => (
-                    step_id,
-                    Status::Failed,
-                    failure_summary(&message).into(),
-                    true,
-                ),
-            },
-            FlowEvent::LoopStarted {
+            }
+            RunEvent::LoopStarted {
                 step_id,
                 kind,
                 limit,
@@ -241,26 +220,26 @@ impl Run {
                     format!(
                         "{} started · limit {limit}.",
                         match kind {
-                            postman_flow::LoopKind::ForEach => "For each",
-                            postman_flow::LoopKind::RepeatUntil => "Repeat until",
+                            LoopKind::ForEach => "For each",
+                            LoopKind::RepeatUntil => "Repeat until",
                         }
                     ),
                     false,
                 )
             }
-            FlowEvent::IterationStarted { step_id, index } => (
+            RunEvent::IterationStarted { step_id, index } => (
                 step_id,
                 Status::Running,
                 format!("Iteration {} started.", index + 1),
                 false,
             ),
-            FlowEvent::IterationFinished {
+            RunEvent::IterationFinished {
                 step_id,
                 index,
-                outcome,
+                success,
             } => (
                 step_id,
-                if matches!(outcome, StepOutcome::Succeeded) {
+                if success {
                     Status::Succeeded
                 } else {
                     Status::Failed
@@ -268,7 +247,7 @@ impl Run {
                 format!("Iteration {} finished.", index + 1),
                 false,
             ),
-            FlowEvent::LoopWaiting {
+            RunEvent::LoopWaiting {
                 step_id,
                 index,
                 interval_ms,
@@ -278,11 +257,10 @@ impl Run {
                 format!("Waiting {interval_ms} ms after iteration {}.", index + 1),
                 false,
             ),
-            FlowEvent::LoopFinished {
+            RunEvent::LoopFinished {
                 step_id,
                 total_executed,
                 reason,
-                success,
             } => {
                 let owner = self
                     .loops
@@ -292,7 +270,10 @@ impl Run {
                 if self.loops.last() == Some(&step_id) {
                     self.loops.pop();
                 }
-                let status = if success {
+                let status = if matches!(
+                    reason,
+                    LoopFinishReason::Completed | LoopFinishReason::ConditionMet
+                ) {
                     Status::Succeeded
                 } else if reason == LoopFinishReason::Cancelled {
                     Status::Cancelled
@@ -310,11 +291,6 @@ impl Run {
                     ),
                 });
             }
-            FlowEvent::FlowFinished { success, outputs } => {
-                self.output_count = if success { outputs.len() } else { 0 };
-                // Completion is committed only after the worker has dropped the stream.
-                return None;
-            }
         };
         let owner = self.loops.first().cloned().unwrap_or_else(|| id.clone());
         if let Some(step) = self.steps.iter_mut().find(|s| s.id == owner) {
@@ -330,33 +306,6 @@ impl Run {
             step: Some(owner),
             http,
         })
-    }
-}
-
-pub(super) fn failure_summary(message: &str) -> &'static str {
-    if message.starts_with("HTTP request timed out") {
-        "Request timed out."
-    } else if message.starts_with("HTTP network error:") {
-        "Network request failed. Check connectivity and the request URL."
-    } else if message.starts_with("output '") && message.ends_with("requires a JSON response body")
-    {
-        "Extraction failed: response body is not valid JSON."
-    } else if message.starts_with("output '") && message.contains("could not be exported:") {
-        "Extraction failed: JSON path could not be resolved."
-    } else if message.starts_with("failed to evaluate condition:") {
-        "Run condition could not be evaluated; no request sent."
-    } else if message == "one or more response checks failed" {
-        "Response checks failed."
-    } else if message.starts_with("invalid HTTP request:") {
-        "Invalid HTTP request. Review URL, headers and body/file references."
-    } else if message.starts_with("HTTP redirect limit exceeded") {
-        "HTTP redirect limit exceeded."
-    } else if message.starts_with("HTTP response body size") {
-        "HTTP response exceeded the size limit."
-    } else if message == "HTTP request was cancelled" {
-        "HTTP transport cancelled the request."
-    } else {
-        "Step failed. Review conditions, request configuration and output expressions."
     }
 }
 

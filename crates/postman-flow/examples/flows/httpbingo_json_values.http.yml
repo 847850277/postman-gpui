@@ -14,8 +14,10 @@ flow:
       default: true
     - name: optional
       default: null
+    # Nested non-integers in --input serialize as Decimal strings, e.g. --input 'object={"price":"1.5"}'.
     - name: object
       default: {active: false, missing: null, name: "实验\"小学\""}
+    # Nested non-integers in --input serialize as Decimal strings, e.g. --input 'array=["1.5"]'.
     - name: array
       default: [7, false, null, "00123", {line: "第一行\n第二行"}]
     - name: numeric_string

@@ -404,17 +404,6 @@ async fn failed_get_body_never_sends_a_request_and_api_scope_is_checked() {
     assert!(compile(&source).is_err());
 }
 
-#[cfg(feature = "http")]
-#[test]
-fn v1_keeps_its_existing_expression_language() {
-    let source = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{"id":"send","request":{"kind":"http","method":"GET","url":{"literal":"http://fixture.test/"}}}],"outputs":[{"name":"value","value":{"get":{"value":{"literal":{}},"path":[]}}}]}});
-    let schema: Value = serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
-    assert!(!jsonschema::validator_for(&schema)
-        .unwrap()
-        .is_valid(&source));
-    assert!(multi::parse_document(&source.to_string()).is_err());
-}
-
 #[cfg(feature = "sql")]
 #[tokio::test]
 async fn sql_get_parameters_preserve_binding_types_and_fail_before_acquiring_a_connection() {

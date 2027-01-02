@@ -1,26 +1,26 @@
-/* Editable Flow v1 samples and local preview helpers. No network execution. */
+/* Editable Flow v2 samples and local preview helpers. No network execution. */
 (function(root) {
  'use strict';
  const copy = value => JSON.parse(JSON.stringify(value));
  const literal = value => ({literal:value});
  const output = (step,name) => ({output:{step,name}});
  const url = path => ({concat:[{input:'base_url'},literal(path)]});
- const http = (id,name,method,path,status=200) => ({id,name,request:{kind:'http',method,url:url(path),headers:[{name:literal('Accept'),value:literal('application/json')}]},checks:[{kind:'status',equals:status}],exports:[]});
+ const http = (id,name,method,path,status=200) => ({id,name,kind:'http',method,url:url(path),headers:[{name:literal('Accept'),value:literal('application/json')}],checks:[{kind:'status',equals:status}],exports:[]});
  function samples() {
   const uuid = http('generate-id','Generate UUID','GET','/uuid');
   uuid.exports=[{name:'request_id',path:'$.uuid'}];
   const echo = http('echo-json','Echo JSON','POST','/post');
-  echo.request.headers.push({name:literal('Content-Type'),value:literal('application/json')});
-  echo.request.body={kind:'json',value:{object:{id:output('generate-id','request_id'),name:{input:'user_name'}}}};
+  echo.headers.push({name:literal('Content-Type'),value:literal('application/json')});
+  echo.body={kind:'json',value:{object:{id:output('generate-id','request_id'),name:{input:'user_name'}}}};
   echo.exports=[{name:'request_id',path:'$.json.id'},{name:'name',path:'$.json.name'}];
   const patch = http('echo-status','Echo status','PATCH','/patch');
-  patch.request.headers.push({name:literal('Content-Type'),value:literal('application/json')});
-  patch.request.body={kind:'json',value:{object:{id:output('echo-json','request_id'),status:literal('active')}}};
+  patch.headers.push({name:literal('Content-Type'),value:literal('application/json')});
+  patch.body={kind:'json',value:{object:{id:output('echo-json','request_id'),status:literal('active')}}};
   patch.when={ne:[output('echo-json','name'),literal('')]};patch.exports=[{name:'status',path:'$.json.status'}];
   const query=http('query-status','Echo ready status','GET','/anything/health?status=ready');query.exports=[{name:'status',path:'$.args.status[0]'}];
   return [
-   {id:'echo-chain',description:'Generate an ID and pass it through JSON echo requests.',document:{schema_version:1,flow:{name:'UUID and JSON echo',inputs:[{name:'base_url',default:'https://httpbingo.org'},{name:'user_name',default:'Maya Chen'}],steps:[uuid,echo,patch],outputs:[{name:'request_id',value:output('generate-id','request_id')},{name:'status',value:{coalesce:[output('echo-status','status'),literal('not echoed')]}}]}}},
-   {id:'poll-status',description:'Check an echoed value with a bounded polling loop.',document:{schema_version:1,flow:{name:'Poll echoed status',inputs:[{name:'base_url',default:'https://httpbingo.org'}],steps:[{id:'wait-ready',name:'Wait for echoed ready status',kind:'repeat_until',max_iterations:3,interval_ms:1000,timeout_ms:10000,until:{eq:[output('query-status','status'),literal('ready')]},steps:[query]}],outputs:[]}}}
+   {id:'echo-chain',description:'Generate an ID and pass it through JSON echo requests.',document:{schema_version:2,flow:{name:'UUID and JSON echo',inputs:[{name:'base_url',default:'https://httpbingo.org'},{name:'user_name',default:'Maya Chen'}],steps:[uuid,echo,patch],outputs:[{name:'request_id',value:output('generate-id','request_id')},{name:'status',value:{coalesce:[output('echo-status','status'),literal('not echoed')]}}]}}},
+   {id:'poll-status',description:'Check an echoed value with a bounded polling loop.',document:{schema_version:2,flow:{name:'Poll echoed status',inputs:[{name:'base_url',default:'https://httpbingo.org'}],steps:[{id:'wait-ready',name:'Wait for echoed ready status',kind:'repeat_until',max_iterations:3,interval_ms:1000,timeout_ms:10000,until:{eq:[output('query-status','status'),literal('ready')]},steps:[query]}],outputs:[]}}}
   ];
  }
  function expressionLabel(expr) {
@@ -78,6 +78,7 @@
   return Object.values(value).flatMap(inputReferences);
  }
  function validate(document) {
+  if(document.schema_version!==2)return [{message:'UnsupportedVersion at schema_version. Use schema_version: 2. See the Flow v2 reference or call MCP schema {}.'}];
   const errors=[],flow=document.flow,known={},inputs=new Set(flow.inputs.map(item=>item.name));
   if(!flow.name.trim())errors.push({message:'Give this flow a name.'});
   if(!flow.steps.length)errors.push({message:'Add at least one request step.'});
@@ -87,8 +88,8 @@
     const fail=message=>errors.push({step:step.id,message});
     if(!step.id||ids.has(step.id))fail('Step IDs must be unique.');ids.add(step.id);
     if(!step.name.trim())fail('Give the step a name.');
-    for(const name of inputReferences({request:step.request,when:step.when}))if(!inputs.has(name))fail('Unknown input: '+name);
-    for(const ref of references({request:step.request,when:step.when}))if(!scope[ref.step]?.includes(ref.name))fail('Unresolved reference: '+ref.step+'.'+ref.name+'. Place its source earlier in the flow.');
+    for(const name of inputReferences({url:step.url,headers:step.headers,body:step.body,when:step.when}))if(!inputs.has(name))fail('Unknown input: '+name);
+    for(const ref of references({url:step.url,headers:step.headers,body:step.body,when:step.when}))if(!scope[ref.step]?.includes(ref.name))fail('Unresolved reference: '+ref.step+'.'+ref.name+'. Place its source earlier in the flow.');
     const exportNames=new Set();
     for(const item of step.exports||[]){if(exportNames.has(item.name))fail('Export names must be unique.');exportNames.add(item.name);}
     if(step.kind==='repeat_until') {
@@ -97,8 +98,8 @@
      const childScope={...scope};checkSteps(step.steps,childScope);
      for(const ref of references(step.until))if(!childScope[ref.step]?.includes(ref.name))fail('Unknown polling result: '+ref.step+'.'+ref.name);
     } else {
-     if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(step.request?.method))fail('Choose a method supported by Flow v1.');
-     const text=expressionLabel(step.request.url);
+     if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(step.method))fail('Choose a method supported by Flow v2.');
+     const text=expressionLabel(step.url);
      if(!text.trim())fail('Enter a request URL.');
      else {try{const test=new URL(text.replace(/\{\{base_url\}\}/g,'https://preview.invalid').replace(/\{\{[^}]+\}\}/g,'value'));if(!['http:','https:'].includes(test.protocol))throw new Error();}catch(_){fail('Use an HTTP(S) URL or {{base_url}} with a path.');}}
      for(const item of step.exports||[])if(!item.name||!/^\$(?:\.[\w-]+|\[\d+\])*$/.test(item.path))fail('Exports need a name and a JSONPath such as $.json.id.');
@@ -113,12 +114,12 @@
  function fromRequest(request,id) {
   try{const url=new URL(request.url);if(!['http:','https:'].includes(url.protocol))throw new Error();}catch(_){throw new Error('Enter an absolute HTTP(S) request URL before adding it to a flow.');}
   if(request.hasBody&&['multipart','binary'].includes(request.bodyFormat))throw new Error('Form-data and binary bodies cannot be added to a flow in this preview. Use JSON, Raw, or URL encoded.');
-  if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(request.method))throw new Error('Flow v1 does not support '+request.method+'. Choose a standard HTTP method first.');
+  if(!['GET','POST','PUT','PATCH','DELETE','HEAD','OPTIONS'].includes(request.method))throw new Error('Flow v2 does not support '+request.method+'. Choose a standard HTTP method first.');
   if(request.curlOptions?.length)throw new Error('Remove cURL transport flags before adding this request to a flow.');
   if(request.headers.some(h=>h.enabled&&h.key&&!h.value&&!h.forceEmpty))throw new Error('cURL header suppression cannot be transferred to a flow in this preview.');
-  const step={id,name:request.title||'HTTP request',request:{kind:'http',method:request.method,url:literal(request.url),headers:request.headers.filter(h=>h.enabled&&h.key).map(h=>({name:literal(h.key),value:literal(h.value)}))},checks:[],exports:[]};
-  if(request.authKind==='bearer'&&request.token&&!step.request.headers.some(h=>h.name.literal.toLowerCase()==='authorization'))step.request.headers.push({name:literal('Authorization'),value:literal('Bearer '+request.token)});
-  if(request.hasBody)step.request.body={kind:request.bodyFormat==='json'?'json_template':'raw',value:literal(request.body)};
+  const step={id,name:request.title||'HTTP request',kind:'http',method:request.method,url:literal(request.url),headers:request.headers.filter(h=>h.enabled&&h.key).map(h=>({name:literal(h.key),value:literal(h.value)})),checks:[],exports:[]};
+  if(request.authKind==='bearer'&&request.token&&!step.headers.some(h=>h.name.literal.toLowerCase()==='authorization'))step.headers.push({name:literal('Authorization'),value:literal('Bearer '+request.token)});
+  if(request.hasBody)step.body={kind:request.bodyFormat==='json'?'json_template':'raw',value:literal(request.body)};
   return step;
  }
  function yaml(value,depth=0) {

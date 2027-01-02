@@ -93,7 +93,7 @@ impl Redactor {
         }
     }
 
-    fn remember_text(&mut self, text: &str) {
+    fn insert_secret_variants(&mut self, text: &str) {
         if text.is_empty() || self.exhausted {
             return;
         }
@@ -118,11 +118,39 @@ impl Redactor {
             self.secrets.insert(pattern.to_owned());
         }
     }
+    fn remember_text(&mut self, text: &str) {
+        self.remember_text_depth(text, 0, 0);
+    }
+    fn remember_text_depth(&mut self, text: &str, value_depth: usize, decode_depth: usize) {
+        self.insert_secret_variants(text);
+        if self.exhausted || decode_depth >= 4 {
+            return;
+        }
+        if text.contains('%') {
+            let decoded = percent_encoding::percent_decode_str(text).decode_utf8_lossy();
+            if decoded.as_ref() != text {
+                self.insert_secret_variants(decoded.as_ref());
+            }
+        }
+        if !self.exhausted && text.contains('\\') {
+            let quoted = format!("\"{text}\"");
+            if let Ok(unescaped) = serde_json::from_str::<String>(&quoted) {
+                if unescaped != text {
+                    self.insert_secret_variants(&unescaped);
+                }
+            }
+        }
+        let trimmed = text.trim_start();
+        if !self.exhausted
+            && (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with('"'))
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                self.remember_depth(&parsed, value_depth, decode_depth + 1);
+            }
+        }
+    }
     fn remember_url_component(&mut self, raw: &str) {
         self.remember_text(raw);
-        if !self.exhausted {
-            self.remember_text(&percent_encoding::percent_decode_str(raw).decode_utf8_lossy());
-        }
     }
     pub(crate) fn body(&mut self, body: &postman_http::request::RequestBody) {
         use postman_http::request::{MultipartValue, RequestBody};
@@ -141,33 +169,65 @@ impl Redactor {
             }
             RequestBody::Json(text) | RequestBody::Raw(text) => {
                 if let Ok(value) = serde_json::from_str::<Value>(text) {
+                    if self.secrets.contains(text) {
+                        self.remember(&value);
+                    }
                     self.discover(&value);
+                } else if self.secrets.contains(text) && text.contains('=') {
+                    self.form_secrets(text);
                 }
             }
             _ => {}
         }
     }
     fn form_secrets(&mut self, text: &str) {
-        for (name, value) in url::form_urlencoded::parse(text.as_bytes()) {
-            if sensitive_name(&name) {
+        self.parameter_secrets(text, self.secrets.contains(text));
+    }
+    // A whole private source protects every pair. Mixed templates register
+    // their private fragments independently, including encoded values.
+    fn parameter_secrets(&mut self, text: &str, whole: bool) {
+        for pair in text.split('&') {
+            let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+                continue;
+            };
+            let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            if whole || self.contains_secret(raw_name) {
+                self.remember_text(&name);
+            }
+            if whole || sensitive_name(&name) || self.contains_secret(raw_value) {
+                self.remember_text(raw_value);
                 self.remember_text(&value);
             }
         }
     }
     pub(crate) fn remember(&mut self, value: &Value) {
+        self.remember_depth(value, 0, 0);
+    }
+    fn remember_depth(&mut self, value: &Value, value_depth: usize, decode_depth: usize) {
+        if self.exhausted {
+            return;
+        }
+        if value_depth > 32 {
+            // Fail closed beyond the maximum preview traversal depth.
+            self.exhausted = true;
+            return;
+        }
         match value {
             Value::Object(v) => {
-                for value in v.values() {
-                    self.remember(value);
+                for (key, value) in v {
+                    self.remember_text_depth(key, value_depth, decode_depth);
+                    self.remember_depth(value, value_depth + 1, decode_depth);
                 }
             }
             Value::Array(v) => {
                 for value in v {
-                    self.remember(value);
+                    self.remember_depth(value, value_depth + 1, decode_depth);
                 }
             }
-            Value::String(v) => self.remember_text(v),
-            v => self.remember_text(&v.to_string()),
+            // Null stays masked at its private slot but is not a text alias.
+            Value::Null => {}
+            Value::String(v) => self.remember_text_depth(v, value_depth, decode_depth),
+            v => self.insert_secret_variants(&v.to_string()),
         }
     }
     pub(crate) fn discover(&mut self, value: &Value) {
@@ -175,13 +235,9 @@ impl Redactor {
             Value::Object(v) => {
                 for (key, value) in v {
                     if sensitive_name(key) {
-                        self.remember(value);
-                        if let Value::String(text) = value {
-                            self.headers(&[(key.clone(), text.clone())]);
-                        }
-                    } else {
-                        self.discover(value);
+                        self.credential(key, value);
                     }
+                    self.discover(value);
                 }
             }
             Value::Array(v) => {
@@ -190,6 +246,18 @@ impl Redactor {
                 }
             }
             _ => {}
+        }
+    }
+    // Repeated headers may be represented as nested arrays in JSON.
+    fn credential(&mut self, name: &str, value: &Value) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.credential(name, item);
+                }
+            }
+            Value::String(text) => self.credential_header(name, text),
+            _ => self.remember(value),
         }
     }
     pub(crate) fn headers(&mut self, headers: &[(String, String)]) {
@@ -203,52 +271,57 @@ impl Redactor {
                     self.url(url.as_str());
                 }
             }
-            if !sensitive_name(name) {
-                continue;
+            if sensitive_name(name) {
+                self.credential_header(name, value);
             }
-            self.remember_text(value);
-            if name.eq_ignore_ascii_case("authorization")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-            {
-                if let Some((_, token)) = value.split_once(char::is_whitespace) {
-                    self.remember_text(token.trim());
-                }
+        }
+    }
+    fn credential_header(&mut self, name: &str, value: &str) {
+        self.remember_text(value);
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            if let Some((_, token)) = value.split_once(char::is_whitespace) {
+                self.remember_text(token.trim());
             }
-            // Only cookies contain name=value pairs. '=' in an opaque header
-            // (notably Basic's Base64 padding) must not become its own secret.
-            if !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("set-cookie") {
-                continue;
-            }
-            for part in value
-                .split(';')
-                .take(if name.eq_ignore_ascii_case("set-cookie") {
-                    1
-                } else {
-                    usize::MAX
-                })
-            {
-                if let Some((_, value)) = part.split_once('=') {
-                    self.remember_text(value.trim());
-                }
+        }
+        // Only cookies contain name=value pairs. '=' in an opaque header
+        // (notably Basic's Base64 padding) must not become its own secret.
+        if !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("set-cookie") {
+            return;
+        }
+        for part in value
+            .split(';')
+            .take(if name.eq_ignore_ascii_case("set-cookie") {
+                1
+            } else {
+                usize::MAX
+            })
+        {
+            if let Some((_, value)) = part.split_once('=') {
+                self.remember_text(value.trim());
             }
         }
     }
     pub(crate) fn url(&mut self, source: &str) {
         if let Ok(url) = url::Url::parse(source) {
+            // Decomposition changes both spelling and scope. A private URL
+            // also protects the base, path segments and decoded query pairs.
+            let private = self.secrets.contains(source);
+            if private {
+                if let Some(host) = url.host_str() {
+                    self.remember_text(host);
+                }
+                for part in url.path().split('/') {
+                    self.remember_url_component(part);
+                }
+            }
             self.remember_url_component(url.username());
             if let Some(p) = url.password() {
                 self.remember_url_component(p);
             }
-            // Keep both the original wire spelling and form-decoded value.
-            for pair in url.query().unwrap_or_default().split('&') {
-                if let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
-                    if sensitive_name(&name) {
-                        self.remember_text(&value);
-                        if let Some((_, raw)) = pair.split_once('=') {
-                            self.remember_text(raw);
-                        }
-                    }
-                }
+            if let Some(query) = url.query() {
+                self.parameter_secrets(query, private);
             }
             if let Some(f) = url.fragment() {
                 self.remember_url_component(f);
@@ -303,10 +376,12 @@ impl Redactor {
         match value {
             Value::Object(fields) => {
                 let mut result = serde_json::Map::new();
+                let previous_paths = paths.len();
                 for (key, value) in fields {
                     budget.consume(key.len())?;
-                    // A secret used as a key must not reach display, paths or copied JSON.
+                    // Discard child pointers when replacing the entire subtree.
                     if self.contains_secret(key) {
+                        paths.truncate(previous_paths);
                         return Some(redact(paths));
                     }
                     let child = format!("{path}/{}", key.replace('~', "~0").replace('/', "~1"));
@@ -384,7 +459,7 @@ impl Redactor {
     fn host_sensitive(&self, value: &Value) -> bool {
         self.host_secret
             .as_ref()
-            .is_some_and(|check| check(&common_flow::FlowValue::from_legacy_json(value.clone())))
+            .is_some_and(|check| check(&common_flow::FlowValue::from_json(value.clone())))
     }
 }
 struct Budget {
@@ -414,20 +489,12 @@ impl HttpInspector {
 
     /// Apply host-known secrets to event inspections without changing execution
     /// values, restoring omitted data, or enabling original-value retention.
-    pub fn redact_event(&self, mut event: crate::FlowEvent) -> crate::FlowEvent {
-        use crate::FlowEvent;
+    pub fn redact_event(&self, mut event: crate::HttpEvent) -> crate::HttpEvent {
+        use crate::HttpEvent;
         match &mut event {
-            FlowEvent::RequestPrepared { inspection, .. }
-            | FlowEvent::ResponseReceived { inspection, .. }
-            | FlowEvent::OutputExported {
-                value: inspection, ..
-            } => {
+            HttpEvent::RequestPrepared { inspection, .. }
+            | HttpEvent::ResponseReceived { inspection, .. } => {
                 *inspection = self.redact_inspection(inspection);
-            }
-            FlowEvent::FlowFinished { outputs, .. } => {
-                for output in outputs.values_mut() {
-                    output.inspection = self.redact_inspection(&output.inspection);
-                }
             }
             _ => {}
         }
@@ -459,13 +526,19 @@ impl HttpInspector {
     /// Bounded local inspection with sanitized defaults and an explicit original.
     /// Original data is for desktop reveal only, never logs or remote reports.
     pub fn inspect_value(&mut self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
-        self.observe(value, sensitive);
+        self.observe_named(name, value, sensitive);
         let mut preview = self.0.inspect(name, value, sensitive);
         preview.original_json = self.0.inspect_http(name, value).original_json;
         preview
     }
     pub fn observe(&mut self, value: &Value, sensitive: bool) {
-        if sensitive {
+        self.observe_named("", value, sensitive);
+    }
+    /// A binding can itself be a credential header, just like a nested field.
+    pub fn observe_named(&mut self, name: &str, value: &Value, sensitive: bool) {
+        if !name.is_empty() && sensitive_name(name) {
+            self.0.credential(name, value);
+        } else if sensitive {
             self.0.remember(value);
         }
         self.0.discover(value);

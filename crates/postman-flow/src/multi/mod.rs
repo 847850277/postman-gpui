@@ -1,4 +1,4 @@
-//! Versioned authoring, static domain selection and caller-polled execution.
+//! Flow v2 authoring, static domain selection and caller-polled execution.
 pub(crate) mod diagnostic;
 mod document;
 mod expr;
@@ -18,6 +18,8 @@ pub use document::{
     input_value, parse_document, parse_versioned_document, write_document_yaml, Document, Layout,
     MultiDocument, Position,
 };
+#[cfg(feature = "http")]
+pub use http::{HttpFileField, HttpFileStep, MAX_HTTP_FILE_BYTES};
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
@@ -96,66 +98,36 @@ pub struct StepInfo {
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
+    /// HTTP export names in declaration order, independent of kernel map order.
+    pub http_exports: Vec<String>,
 }
 
 #[derive(Clone)]
 pub struct CompiledFlow {
-    plan: VersionedPlan,
+    plan: core::FlowPlan,
+    #[cfg(feature = "sql")]
+    datasources: std::sync::Arc<sql_flow::SqlCompileCatalog>,
     steps: BTreeMap<String, StepInfo>,
-    // V1 events omit the error policy needed to distinguish a recovered
-    // iteration from a failure propagated through the enclosing loop.
-    #[cfg(feature = "http")]
-    legacy_continue: std::collections::BTreeSet<String>,
-}
-#[derive(Clone)]
-enum VersionedPlan {
-    #[cfg(feature = "http")]
-    Legacy(http_flow::FlowPlan),
-    Multi {
-        plan: core::FlowPlan,
-        #[cfg(feature = "sql")]
-        datasources: std::sync::Arc<sql_flow::SqlCompileCatalog>,
-    },
 }
 impl CompiledFlow {
     pub fn schema_version(&self) -> u64 {
-        match &self.plan {
-            #[cfg(feature = "http")]
-            VersionedPlan::Legacy(_) => 1,
-            VersionedPlan::Multi { .. } => 2,
-        }
+        2
     }
 
     pub fn name(&self) -> &str {
-        match &self.plan {
-            #[cfg(feature = "http")]
-            VersionedPlan::Legacy(plan) => plan.name(),
-            VersionedPlan::Multi { plan, .. } => plan.name(),
-        }
+        self.plan.name()
     }
     pub fn step_count(&self) -> usize {
-        match &self.plan {
-            #[cfg(feature = "http")]
-            VersionedPlan::Legacy(plan) => plan.step_count(),
-            VersionedPlan::Multi { plan, .. } => plan.step_count(),
-        }
+        self.plan.step_count()
     }
     pub fn steps(&self) -> &BTreeMap<String, StepInfo> {
         &self.steps
     }
     pub fn declares_input(&self, name: &str) -> bool {
-        match &self.plan {
-            #[cfg(feature = "http")]
-            VersionedPlan::Legacy(plan) => plan.inputs().iter().any(|i| i.name == name),
-            VersionedPlan::Multi { plan, .. } => plan.inputs().iter().any(|i| i.name == name),
-        }
+        self.plan.inputs().iter().any(|i| i.name == name)
     }
-    pub fn typed_plan(&self) -> Option<&core::FlowPlan> {
-        match &self.plan {
-            #[cfg(feature = "http")]
-            VersionedPlan::Legacy(_) => None,
-            VersionedPlan::Multi { plan, .. } => Some(plan),
-        }
+    pub fn typed_plan(&self) -> &core::FlowPlan {
+        &self.plan
     }
 }
 
@@ -177,12 +149,7 @@ pub fn start_compiled_flow<'a, T: postman_http::HttpTransport + 'a>(
         if !plan.declares_input(&name) {
             continue;
         }
-        let value = if plan.schema_version() == 1 {
-            core::FlowValue::from_legacy_json(raw)
-        } else {
-            input_value(raw)?
-        };
-        session.inputs.insert(name, value);
+        session.inputs.insert(name, input_value(raw)?);
     }
     execute_document(plan, transport, session)
 }

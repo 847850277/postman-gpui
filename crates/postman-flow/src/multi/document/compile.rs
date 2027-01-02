@@ -3,67 +3,6 @@ use crate::multi::outcome::IterationOutcome;
 use common_flow::{FlowDefinition, FlowInputSpec, FlowOutputSpec, StepAction, StepDefinition};
 use std::sync::Arc;
 
-impl Document {
-    pub fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
-        match self {
-            #[cfg(feature = "http")]
-            Self::V1(d) => {
-                if !options.domains.http {
-                    return Err(disabled("HTTP domain", &Location::at("schema_version")));
-                }
-                let plan = http_flow::compile_flow(
-                    &d.flow,
-                    &d.apis,
-                    &http_flow::CompileEnvironment {
-                        max_steps: options.max_steps,
-                    },
-                )
-                .map_err(FlowProblem::LegacyCompile)?;
-                let mut steps = BTreeMap::new();
-                let mut legacy_continue = Default::default();
-                legacy_steps(&d.flow.steps, &mut steps, &mut legacy_continue);
-                Ok(CompiledFlow {
-                    plan: VersionedPlan::Legacy(plan),
-                    steps,
-                    legacy_continue,
-                })
-            }
-            Self::V2(d) => d.compile(options),
-        }
-    }
-}
-#[cfg(feature = "http")]
-fn legacy_steps(
-    source: &[http_flow::HttpStepDefinition],
-    steps: &mut BTreeMap<String, StepInfo>,
-    legacy_continue: &mut std::collections::BTreeSet<String>,
-) {
-    for step in source {
-        let (kind, limit) = match &step.request {
-            http_flow::HttpRequestSource::ForEach(l) => {
-                if l.on_error == http_flow::LoopErrorPolicy::Continue {
-                    legacy_continue.insert(step.id.clone());
-                }
-                legacy_steps(&l.steps, steps, legacy_continue);
-                (StepKind::ForEach, Some(l.max_iterations))
-            }
-            http_flow::HttpRequestSource::RepeatUntil(l) => {
-                legacy_steps(&l.steps, steps, legacy_continue);
-                (StepKind::RepeatUntil, Some(l.max_iterations))
-            }
-            _ => (StepKind::Http, None),
-        };
-        steps.insert(
-            step.id.clone(),
-            StepInfo {
-                name: step.name.clone(),
-                kind,
-                limit,
-            },
-        );
-    }
-}
-
 #[derive(Default)]
 struct ReadLocations {
     #[cfg(feature = "http")]
@@ -128,7 +67,7 @@ struct Compiler {
     info: BTreeMap<String, StepInfo>,
 }
 impl MultiDocument {
-    fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
+    pub fn compile(self, options: &CompileOptions) -> Result<CompiledFlow, FlowProblem> {
         let source = self.source;
         #[cfg(feature = "sql")]
         let catalog = {
@@ -200,14 +139,10 @@ impl MultiDocument {
             FlowProblem::Compile(errors)
         })?;
         Ok(CompiledFlow {
-            plan: VersionedPlan::Multi {
-                plan,
-                #[cfg(feature = "sql")]
-                datasources: catalog,
-            },
+            plan,
+            #[cfg(feature = "sql")]
+            datasources: catalog,
             steps: compiler.info,
-            #[cfg(feature = "http")]
-            legacy_continue: Default::default(),
         })
     }
 }
@@ -229,6 +164,11 @@ impl Compiler {
     }
     fn step(&mut self, step: Step, at: &Location) -> Result<StepDefinition, FlowProblem> {
         let id = step.id;
+        let http_exports = match &step.action {
+            #[cfg(feature = "http")]
+            Action::Http(h) => h.inspection().2,
+            _ => Vec::new(),
+        };
         let (kind, limit, action) = match step.action {
             #[cfg(feature = "http")]
             Action::Http(h) => {
@@ -353,6 +293,7 @@ impl Compiler {
                 name: name.clone(),
                 kind,
                 limit,
+                http_exports,
             },
         );
         Ok(StepDefinition {

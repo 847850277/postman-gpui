@@ -588,3 +588,54 @@ async fn skipped_output_taint_is_iteration_scoped_and_reaches_empty_collections(
     assert_eq!(report.outputs["values"].to_json(), json!([]));
     assert!(report.outputs["values"].is_sensitive());
 }
+
+#[tokio::test]
+async fn final_outputs_protect_aliases_across_names_and_nested_values_in_any_order() {
+    for reverse in [false, true] {
+        let mut flow = definition(vec![echo("step", ValueReference::literal("public"))]);
+        for (name, value) in [
+            ("other", json!("alias-CANARY")),
+            ("token", json!([{"private-CANARY": "alias-CANARY"}])),
+            ("nested", json!([{"note": "prefix-alias-CANARY"}])),
+            ("key", json!("private-CANARY")),
+            ("ordinary", json!("visible")),
+        ] {
+            output(
+                &mut flow,
+                name,
+                ValueReference::literal(FlowValue::from_json(value)),
+            );
+        }
+        if reverse {
+            flow.outputs.reverse();
+        }
+        let (events, report) = run(&flow, environment()).await;
+        for name in ["other", "token", "nested", "key"] {
+            assert_eq!(report.outputs[name].inspection(), "[REDACTED]");
+        }
+        assert_eq!(report.outputs["ordinary"].inspection(), "visible");
+        assert!(!format!("{report:?} {events:?}").contains("CANARY"));
+        assert!(!serde_json::to_string(&events).unwrap().contains("CANARY"));
+    }
+}
+
+#[test]
+fn whole_sensitivity_survives_typed_storage_without_promoting_mixed_containers() {
+    let mixed = FlowValue::from_json(json!([{"page":1,"password":"pw-CANARY"}]));
+    let whole = mixed.clone().sensitive();
+    assert_ne!(mixed, whole);
+    for source in [mixed, whole] {
+        let restored = FlowValue::from_typed_json(source.to_typed_json()).unwrap();
+        assert_eq!(source, restored);
+        let outputs = protect_output_aliases(FlowOutputs::from([
+            ("container".into(), restored),
+            ("key".into(), "page".into()),
+            ("number".into(), 1_i64.into()),
+            ("echo".into(), "pw-CANARY".into()),
+        ]));
+        assert!(outputs["echo"].is_sensitive());
+        for name in ["key", "number"] {
+            assert_eq!(outputs[name].is_sensitive(), source.is_whole_sensitive());
+        }
+    }
+}

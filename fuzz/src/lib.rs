@@ -48,15 +48,14 @@ pub fn calc(data: &[u8]) {
     let Some(source) = text(data, 64 * 1024 + 1) else {
         return;
     };
-    let legacy = Expression::parse(source);
     let context = DecimalContext::default();
     let decimal = Expression::parse_decimal(source, context);
 
     // Identifier ranges are byte offsets used by expression editors. Check
     // them once per source, including decimal-only syntax such as round(x, 2).
-    if let Ok(expr) = legacy.as_ref().or(decimal.as_ref()) {
+    if decimal.is_ok() {
         let mut end = 0;
-        for (range, name) in identifier_spans(source, expr.mode()).expect("parsed expression") {
+        for (range, name) in identifier_spans(source).expect("parsed expression") {
             assert!(end <= range.start && range.start < range.end);
             end = range.end;
             let token = &source[range];
@@ -66,11 +65,6 @@ pub fn calc(data: &[u8]) {
         }
     }
 
-    if let Ok(expr) = legacy {
-        if let Ok(value) = expr.evaluate(|name| binding(name).map(f64::from)) {
-            assert!(value.is_finite());
-        }
-    }
     if let Ok(expr) = decimal {
         if let Ok(value) = expr.evaluate_decimal(|name| binding(name).map(Into::into)) {
             assert!(value.normalized().digits() <= context.precision);

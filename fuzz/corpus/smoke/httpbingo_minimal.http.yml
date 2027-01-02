@@ -1,77 +1,46 @@
+schema_version: 2
 flow:
-  inputs:
-  - default: https://httpbingo.org
-    name: host
-  - default: postman-flow-headless
-    name: client
   name: httpbingo-minimal
+  inputs:
+    - name: host
+      default: https://httpbingo.org
+    - name: client
+      default: postman-flow-headless
   steps:
-  - checks:
-    - equals: 200
-      kind: status
-    exports:
-    - name: correlation_id
-      path: $.uuid
-    id: generate-correlation-id
-    name: Generate a correlation id
-    request:
-      headers:
-      - name:
-          literal: Accept
-        value:
-          literal: application/json
+    - id: generate-correlation-id
+      name: Generate a correlation id
       kind: http
       method: GET
-      url:
-        concat:
-        - input: host
-        - literal: /uuid
-  - checks:
-    - equals: 200
-      kind: status
-    - equals:
-        literal: POST
-      kind: jsonpath
-      path: $.method
-    - equals:
-        input: client
-      kind: jsonpath
-      path: $.json.client
-    - equals:
-        output:
-          name: correlation_id
-          step: generate-correlation-id
-      kind: jsonpath
-      path: $.json.correlation_id
-    id: echo-http-request
-    name: Reuse the correlation id
-    request:
-      body:
-        kind: json
-        value:
-          object:
-            client:
-              input: client
-            correlation_id:
-              output:
-                name: correlation_id
-                step: generate-correlation-id
+      url: {concat: [{input: host}, /uuid]}
       headers:
-      - name:
-          literal: Accept
-        value:
-          literal: application/json
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
+        - {name: Accept, value: application/json}
+      checks:
+        - {kind: status, equals: 200}
+      exports:
+        - {name: correlation_id, path: $.uuid}
+
+    - id: echo-http-request
+      name: Reuse the correlation id
       kind: http
       method: POST
       url:
         concat:
-        - input: host
-        - literal: /anything/headless-e2e/
-        - output:
-            name: correlation_id
-            step: generate-correlation-id
-schema_version: 1
+          - {input: host}
+          - /anything/headless-e2e/
+          - {step: generate-correlation-id, output: correlation_id}
+      headers:
+        - {name: Accept, value: application/json}
+        - {name: Content-Type, value: application/json}
+      body:
+        kind: json
+        value:
+          object:
+            client: {input: client}
+            correlation_id: {step: generate-correlation-id, output: correlation_id}
+      checks:
+        - {kind: status, equals: 200}
+        - {kind: jsonpath, path: $.method, equals: POST}
+        - {kind: jsonpath, path: $.json.client, equals: {input: client}}
+        - kind: jsonpath
+          path: $.json.correlation_id
+          equals: {step: generate-correlation-id, output: correlation_id}

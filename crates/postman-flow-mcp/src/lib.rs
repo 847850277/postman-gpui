@@ -11,7 +11,7 @@ pub use cli::{init_cli_tracing, run_cli};
 pub use policy::{parse_domains, FlowMcpConfig, HostSecurityPolicy};
 use postman_flow::{
     files::{classify_file, FileKind, FileLoader},
-    multi::{self, CompileOptions, CompiledFlow, DomainSet, FlowDiagnostic, FlowProblem},
+    multi::{self, CompileOptions, CompiledFlow, FlowDiagnostic, FlowProblem},
 };
 pub use run::{RunFlowOutput, RunStep};
 pub use transport::PolicyHttpTransport;
@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const PROTOCOL_URI: &str = "flow://protocol";
-const WORKFLOW: &str = r#"Use schema {} for the active v2 JSON Schema, or schema {"schema_version":1} for legacy HTTP. Edit files with your own editor. Keep includes intact.
+const WORKFLOW: &str = r#"Use schema {} for the active v2 JSON Schema. Edit files with your own editor. Keep includes intact.
 
 Use check {"path":"account.flow.yml"} after edits. This compiles without executing or writing files. If valid=false, fix diagnostics at location.file and location.field using code and hint, then check again.
 A minimal v2 draft to check is {"document":{"schema_version":2,"flow":{"name":"demo","steps":[{"id":"state","kind":"iteration_outcome"}]}}}.
@@ -180,31 +180,25 @@ impl FlowMcpServer {
             idempotent_hint = true,
             open_world_hint = false
         ),
-        description = "Get the Flow JSON Schema and authoring rules. Use {} for v2 with all active domains, schema_version=1 for legacy HTTP, or domains to select a subset."
+        description = "Get the Flow JSON Schema and authoring rules. Use {} for v2 with all active domains or domains to select a subset."
     )]
     pub fn schema(
         &self,
         Parameters(args): Parameters<SchemaArguments>,
     ) -> Result<Json<DslSchemaOutput>, String> {
         let version = args.schema_version.unwrap_or(2);
+        if version != 2 {
+            return Err(FlowDiagnostic::unsupported_version().to_string());
+        }
         let enabled = self.options.domains;
         let domains = match args.domains {
             Some(names) => parse_domains(names.iter().map(String::as_str))?,
-            None if version == 1 => DomainSet::HTTP,
             None => enabled,
         };
         if !enabled.contains(domains) {
             return Err("requested domain is disabled on this server".into());
         }
-        let schema = match version {
-            1 if domains == DomainSet::HTTP => {
-                serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON)
-                    .expect("embedded v1 schema")
-            }
-            1 => return Err("schema_version 1 requires the HTTP domain alone".into()),
-            2 => multi::multi_flow_schema_json(domains),
-            _ => return Err("unsupported schema_version (expected 1 or 2)".into()),
-        };
+        let schema = multi::multi_flow_schema_json(domains);
         let mut rules = vec![
             "Use declared inputs, loop bindings and exports of earlier visible steps.".into(),
             "Bound for_each and repeat_until. Use collect exports and carry to share results across loop boundaries.".into(),

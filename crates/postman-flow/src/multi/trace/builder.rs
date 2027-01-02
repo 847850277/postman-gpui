@@ -19,8 +19,6 @@ const FRAME_COUNT: usize = 8;
 struct Step<'a> {
     id: &'a str,
     kind: StepKind,
-    #[cfg(feature = "http")]
-    continues: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -31,7 +29,7 @@ struct Frame<'a> {
     failures_at_start: usize,
     reported: bool,
     #[cfg(feature = "http")]
-    http: http::HttpFrame,
+    checks: usize,
 }
 
 /// A single pass over one run. Borrows only the compiled step metadata. No
@@ -44,8 +42,6 @@ pub struct ExecutionTraceBuilder<'a> {
     engine: Option<observations::Engine>,
     frames: [Frame<'a>; FRAME_COUNT],
     depth: usize,
-    #[cfg(feature = "http")]
-    cancelled: bool,
 }
 
 impl<'a> ExecutionTraceBuilder<'a> {
@@ -58,8 +54,6 @@ impl<'a> ExecutionTraceBuilder<'a> {
             steps.extend(flow.steps().iter().map(|(id, info)| Step {
                 id,
                 kind: info.kind,
-                #[cfg(feature = "http")]
-                continues: flow.legacy_continue.contains(id),
             }));
         }
         Self {
@@ -69,13 +63,10 @@ impl<'a> ExecutionTraceBuilder<'a> {
             engine: None,
             frames,
             depth: 0,
-            #[cfg(feature = "http")]
-            cancelled: false,
         }
     }
 
-    /// Observe one item *after* polling. Supply its run for live inspection
-    /// and the v1 kernel outcome. Offline observers can pass None.
+    /// Observe one item after polling. Supply the run for live inspection.
     /// An error terminates observation without retaining the error string.
     /// Returns the primary update only. Use [Self::observe_updates] for a live sink.
     pub fn observe(
@@ -125,12 +116,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
         }
         // Cancellation closes all active timers (innermost first) without
         // individual StepFinished or IterationFinished lifecycle events.
-        let finishing = match item {
-            Ok(MultiEvent::Kernel(K::FlowFinished { .. })) => true,
-            #[cfg(feature = "http")]
-            Ok(MultiEvent::Http(crate::FlowEvent::FlowFinished { .. })) => true,
-            _ => false,
-        };
+        let finishing = matches!(item, Ok(MultiEvent::Kernel(K::FlowFinished { .. })));
         let mut closing = closing.filter(|_| finishing);
         self.drain(false, self.frames[0].span, closing.as_deref_mut());
         if let (Some(ids), Some(engine)) = (closing, &mut self.engine) {
@@ -144,19 +130,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
         let changed = match item {
             Ok(MultiEvent::Kernel(event)) => self.kernel(event, run),
             #[cfg(feature = "http")]
-            Ok(MultiEvent::Http(event)) => self.http(event, run),
-            #[cfg(feature = "http")]
-            Err(_) if run.and_then(MultiRun::legacy_outcome) == Some(RunOutcome::Failed) => {
-                // The v1 adapter replaces FlowFinished with Err only for the
-                // first unavailable flow output. It exposes no output values.
-                self.failure(
-                    self.frames[0].span,
-                    FailureOrigin::FlowOutput,
-                    category("UnavailableOutput"),
-                    None,
-                );
-                Projection::for_span(self.complete(RunOutcome::Failed, None, 0))
-            }
+            Ok(MultiEvent::Http(event)) => self.http(event),
             Err(_) => {
                 self.recorder.trace.summary.stream_error = true;
                 let root = self.frames[0].span;
@@ -222,7 +196,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             iteration,
             failures_at_start: self.recorder.trace.summary.failure_count,
             #[cfg(feature = "http")]
-            http: http::HttpFrame::new(step.is_some_and(|s| s.continues)),
+            checks: 0,
             ..Default::default()
         };
         if let Some(index) = iteration {
@@ -295,38 +269,15 @@ impl<'a> ExecutionTraceBuilder<'a> {
     }
 
     fn kernel_failure(&mut self, id: Option<SpanId>, failure: &IterationFailure) {
-        self.failure(id, failure.origin, category(&failure.code), Some(failure));
-    }
-
-    fn failure(
-        &mut self,
-        id: Option<SpanId>,
-        origin: FailureOrigin,
-        category: &'static str,
-        source: Option<&IterationFailure>,
-    ) {
+        let origin = failure.origin;
+        let category = category(&failure.code);
         self.recorder.trace.summary.failure_count += 1;
         if self.recorder.trace.summary.first_failure.is_none() {
             let mut iteration = [None; 3];
-            let step = if let Some(failure) = source {
-                for (slot, at) in iteration.iter_mut().zip(&failure.iteration) {
-                    *slot = Some(at.index);
-                }
-                (origin == FailureOrigin::Step).then_some(failure.failed_step.as_str())
-            } else if origin == FailureOrigin::Step {
-                // Legacy StepOutcome carries no IterationFailure.
-                let path = self
-                    .frames
-                    .iter()
-                    .take(self.depth)
-                    .filter_map(|frame| frame.iteration);
-                for (slot, index) in iteration.iter_mut().zip(path) {
-                    *slot = Some(index);
-                }
-                self.active().step
-            } else {
-                None
-            };
+            for (slot, at) in iteration.iter_mut().zip(&failure.iteration) {
+                *slot = Some(at.index);
+            }
+            let step = (origin == FailureOrigin::Step).then_some(failure.failed_step.as_str());
             self.recorder.trace.summary.first_failure = Some(TraceFailure {
                 span_id: id,
                 step_id: step.and_then(|id| self.ordinal(id)),
@@ -386,16 +337,11 @@ impl<'a> ExecutionTraceBuilder<'a> {
         }
     }
 
-    fn complete(
-        &mut self,
-        outcome: RunOutcome,
-        duration: Option<u64>,
-        outputs: usize,
-    ) -> Option<SpanId> {
+    fn complete(&mut self, outcome: RunOutcome, duration: u64, outputs: usize) -> Option<SpanId> {
         self.recorder.trace.summary.outcome = Some(outcome);
         let root = self.frames[0].span;
-        if let (Some(id), Some(ms)) = (root, duration) {
-            self.recorder.trace.spans[id.index()].duration_ms = Some(ms);
+        if let Some(id) = root {
+            self.recorder.trace.spans[id.index()].duration_ms = Some(duration);
         }
         if outcome != RunOutcome::Cancelled {
             self.status(root, outcome != RunOutcome::Failed);
@@ -431,11 +377,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             K::Log { .. } => return Projection::NoChange,
             K::FlowFinished { report } => {
                 self.reconcile(&report.failures, self.frames[0]);
-                self.complete(
-                    report.outcome,
-                    Some(report.elapsed_ms),
-                    report.outputs.len(),
-                )
+                self.complete(report.outcome, report.elapsed_ms, report.outputs.len())
             }
         };
         Projection::for_span(span)

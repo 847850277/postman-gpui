@@ -169,6 +169,46 @@ impl Budget {
         Ok(())
     }
 
+    pub(super) fn array_element_bytes(
+        &self,
+        total: &mut usize,
+        value: &FlowValue,
+    ) -> Result<(), String> {
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            let bytes = match value.value() {
+                FlowValueKind::Null => 0,
+                FlowValueKind::Bool(_) => 1,
+                FlowValueKind::Int(_) => 16,
+                FlowValueKind::Decimal(v) => usize::try_from(v.digits())
+                    .unwrap_or(usize::MAX)
+                    .saturating_add(16),
+                FlowValueKind::String(v) => v.len(),
+                FlowValueKind::Bytes(v) => v.len(),
+                FlowValueKind::Timestamp { timezone, .. } => {
+                    32 + timezone.as_ref().map_or(0, String::len)
+                }
+                FlowValueKind::Array(items) => {
+                    pending.extend(items);
+                    0
+                }
+                FlowValueKind::Object(fields) => {
+                    pending.extend(fields.values());
+                    fields
+                        .keys()
+                        .fold(0usize, |size, key| size.saturating_add(key.len()))
+                }
+            };
+            *total = total.saturating_add(bytes);
+            if *total > MAX_RESULT_BYTES {
+                self.error
+                    .set(Some("expression result byte budget exceeded"));
+                return Err("expression result byte budget exceeded".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn result(&self, value: &FlowValue) -> Result<(), String> {
         if !self.evaluation.get() {
             return self.operations(0);
@@ -258,9 +298,6 @@ impl Resolver for BudgetedResolver<'_> {
     fn budget(&self) -> Option<&Rc<Budget>> {
         Some(&self.budget)
     }
-    fn legacy(&self) -> bool {
-        self.parent.legacy()
-    }
     fn resolve(&self, reference: &Reference) -> Result<FlowValue, String> {
         self.parent.resolve(reference)
     }
@@ -280,60 +317,6 @@ mod tests {
     use super::super::ConstantResolver;
     use super::*;
     use crate::{ConditionExpr, ValuePathSegment, ValueReference as V};
-
-    #[test]
-    fn legacy_analysis_uses_no_new_operations_nodes_bytes_or_cache() {
-        use crate::{calc, TemplatePart, TextTemplate};
-        let budget = Rc::new(Budget::new(0, 0, 0));
-        budget.analysis_nodes.set(0);
-        budget.analysis_bytes.set(0);
-        let mut analysis = Analysis {
-            legacy: true,
-            budget: budget.clone(),
-            ..Default::default()
-        };
-        let value = V::Scope {
-            bindings: [("local".into(), V::input("outer"))].into(),
-            value: Box::new(V::object([
-                ("token", V::input("local")),
-                (
-                    "calculated",
-                    V::Calc(calc::Expression::parse("local + 1").unwrap()),
-                ),
-                (
-                    "text",
-                    V::String(TextTemplate::parts([
-                        TemplatePart::input("local"),
-                        TemplatePart::Calc(calc::Expression::parse("local + 1").unwrap()),
-                    ])),
-                ),
-            ])),
-        };
-        let condition = ConditionExpr::Eq(value, V::step_output("previous", "result"));
-        analysis.condition(&condition, 0).unwrap();
-        assert!(analysis.sensitive);
-        assert_eq!(
-            analysis.references,
-            BTreeSet::from([
-                Reference::Input("outer".into()),
-                Reference::Output("previous".into(), "result".into()),
-            ])
-        );
-        assert!(!budget.exhausted());
-        assert_eq!(budget.operations.get(), 0);
-        assert_eq!(budget.analysis_nodes.get(), 0);
-        assert_eq!(budget.analysis_bytes.get(), 0);
-        assert!(budget.values.borrow().is_empty());
-        assert!(budget.conditions.borrow().is_empty());
-        assert!(analysis.value(&V::literal(0_i64), 65).is_err());
-        assert!(analysis.value(&V::coalesce([]), 0).is_err());
-        assert!(Analysis {
-            budget,
-            ..Default::default()
-        }
-        .condition(&condition, 0)
-        .is_err());
-    }
 
     fn evaluate(
         value: &V,

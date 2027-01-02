@@ -1,6 +1,6 @@
 //! Rename only local step identities and expression references, never literal payloads.
 use super::{Data, FlowProblem, Node, Origin, LIMIT};
-use common_flow::calc::{self, ArithmeticMode};
+use common_flow::calc;
 use std::collections::BTreeSet;
 
 pub(super) fn valid(prefix: &str) -> bool {
@@ -15,13 +15,7 @@ pub(super) fn apply(
     root: &mut Node,
     prefix: &str,
     inputs: &BTreeSet<String>,
-    version: u64,
 ) -> Result<(), FlowProblem> {
-    let mode = if version == 1 {
-        ArithmeticMode::LegacyF64
-    } else {
-        ArithmeticMode::Decimal(Default::default())
-    };
     let mut budget = Budget {
         remaining: LIMIT.saturating_sub(super::merge::serialize(root)?.len()),
         growth: prefix.len() + 1,
@@ -38,10 +32,10 @@ pub(super) fn apply(
         if let Data::Object(flow) = &mut flow.value {
             if let Some(steps) = flow.get_mut("steps") {
                 rename_steps(steps, prefix, &mut budget)?;
-                step_references(steps, &ids, inputs, prefix, mode, &mut budget)?;
+                step_references(steps, &ids, inputs, prefix, &mut budget)?;
             }
             if let Some(outputs) = flow.get_mut("outputs") {
-                references(outputs, &ids, inputs, prefix, mode, &mut budget)?;
+                references(outputs, &ids, inputs, prefix, &mut budget)?;
             }
         }
     }
@@ -62,7 +56,7 @@ pub(super) fn apply(
                     .collect(),
                 _ => BTreeSet::new(),
             };
-            references(api, &ids, &parameters, prefix, mode, &mut budget)?;
+            references(api, &ids, &parameters, prefix, &mut budget)?;
         }
     }
     if let Some(editor) = fields.get_mut("editor") {
@@ -144,7 +138,6 @@ fn step_references(
     ids: &BTreeSet<String>,
     inputs: &BTreeSet<String>,
     prefix: &str,
-    mode: ArithmeticMode,
     budget: &mut Budget,
 ) -> Result<(), FlowProblem> {
     let Data::Array(steps) = &mut steps.value else {
@@ -154,7 +147,7 @@ fn step_references(
         let repeat = step.get("kind").and_then(Node::text) == Some("repeat_until");
         let for_each = step.get("kind").and_then(Node::text) == Some("for_each");
         if !repeat && !for_each {
-            references(step, ids, inputs, prefix, mode, budget)?;
+            references(step, ids, inputs, prefix, budget)?;
             continue;
         }
         let mut child_inputs = inputs.clone();
@@ -181,14 +174,14 @@ fn step_references(
         if let Data::Object(fields) = &mut step.value {
             for (key, value) in fields {
                 if key == "steps" {
-                    step_references(value, ids, &child_inputs, prefix, mode, budget)?;
+                    step_references(value, ids, &child_inputs, prefix, budget)?;
                 } else {
                     let scope = if repeat && matches!(key.as_str(), "until" | "fail_when") {
                         &child_inputs
                     } else {
                         inputs
                     };
-                    references(value, ids, scope, prefix, mode, budget)?;
+                    references(value, ids, scope, prefix, budget)?;
                 }
             }
         }
@@ -201,7 +194,6 @@ fn references(
     ids: &BTreeSet<String>,
     inputs: &BTreeSet<String>,
     prefix: &str,
-    mode: ArithmeticMode,
     budget: &mut Budget,
 ) -> Result<(), FlowProblem> {
     match &mut node.value {
@@ -223,11 +215,11 @@ fn references(
                             }
                         }
                         if let Some(items) = transform.get_mut("items") {
-                            references(items, ids, inputs, prefix, mode, budget)?;
+                            references(items, ids, inputs, prefix, budget)?;
                         }
                         let body = if kind == "map" { "value" } else { "where" };
                         if let Some(value) = transform.get_mut(body) {
-                            references(value, ids, &locals, prefix, mode, budget)?;
+                            references(value, ids, &locals, prefix, budget)?;
                         }
                         return Ok(());
                     }
@@ -237,7 +229,7 @@ fn references(
                     origin,
                 }) = fields.get_mut("calc")
                 {
-                    *calc = calculation(calc, ids, inputs, prefix, mode, budget, origin)?;
+                    *calc = calculation(calc, ids, inputs, prefix, budget, origin)?;
                     return Ok(());
                 }
                 // Object expression keys and binding names are data, not syntax.
@@ -247,7 +239,7 @@ fn references(
                 }) = fields.get_mut("object")
                 {
                     for value in values.values_mut() {
-                        references(value, ids, inputs, prefix, mode, budget)?;
+                        references(value, ids, inputs, prefix, budget)?;
                     }
                     return Ok(());
                 }
@@ -269,17 +261,17 @@ fn references(
                 if key == "bindings" || key == "params" {
                     if let Data::Object(values) = &mut value.value {
                         for value in values.values_mut() {
-                            references(value, ids, inputs, prefix, mode, budget)?;
+                            references(value, ids, inputs, prefix, budget)?;
                         }
                         continue;
                     }
                 }
-                references(value, ids, inputs, prefix, mode, budget)?;
+                references(value, ids, inputs, prefix, budget)?;
             }
         }
         Data::Array(items) => {
             for item in items {
-                references(item, ids, inputs, prefix, mode, budget)?;
+                references(item, ids, inputs, prefix, budget)?;
             }
         }
         Data::Scalar(_) => (),
@@ -294,11 +286,10 @@ fn calculation(
     ids: &BTreeSet<String>,
     inputs: &BTreeSet<String>,
     prefix: &str,
-    mode: ArithmeticMode,
     budget: &mut Budget,
     at: &Origin,
 ) -> Result<String, FlowProblem> {
-    let identifiers = calc::identifier_spans(source, mode).map_err(|_| {
+    let identifiers = calc::identifier_spans(source).map_err(|_| {
         at.error(
             "InvalidExpression",
             "Invalid calculation or calculation exceeds source/token limits",

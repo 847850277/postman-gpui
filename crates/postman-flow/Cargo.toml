@@ -11,7 +11,7 @@ repository.workspace = true
 [features]
 default = ["http", "sql"]
 http = ["dep:http-flow", "dep:postman-http"]
-sql = ["dep:sql-flow"]
+sql = ["dep:sql-flow", "dep:url"]
 
 [dependencies]
 schemars = { version = "1", optional = true }
@@ -26,7 +26,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 serde_path_to_error = "0.1"
 yaml_serde = "0.10.7"
 libyaml-rs = "0.3"
-url = "2"
+url = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
@@ -50,51 +50,12 @@ jsonschema = { version = "0.33", default-features = false }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 tempfile = "3"
 
-# The v1 regression targets exercise the HTTP facade. SQL-only and kernel-only
-# builds can also check all enabled targets without importing HTTP types.
-
-[[test]]
-name = "advanced_features"
-required-features = ["http"]
-
-[[test]]
-name = "branching"
-required-features = ["http"]
-
-[[test]]
-name = "compiler_runtime"
-required-features = ["http"]
-
 [[test]]
 name = "field_expressions"
 required-features = ["http"]
 
 [[test]]
-name = "http_inspection"
-required-features = ["http"]
-
-[[test]]
-name = "inspection"
-required-features = ["http"]
-
-[[test]]
-name = "json_schema"
-required-features = ["http"]
-
-[[test]]
-name = "loops"
-required-features = ["http"]
-
-[[test]]
-name = "step_wire_validation"
-required-features = ["http"]
-
-[[test]]
 name = "transport"
-required-features = ["http"]
-
-[[test]]
-name = "yaml_document"
 required-features = ["http"]
 
 [[example]]

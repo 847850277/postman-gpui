@@ -1,7 +1,6 @@
 //! Session-only inspection. IDs are row indices within a run, never unscoped DSL IDs.
-use super::model::{failure_summary, loop_reason, Status};
-use postman_flow::{FlowDocument, HttpRequestSource, HttpStepDefinition};
-use postman_flow::{FlowEvent, InspectionValue, StepOutcome};
+use super::model::{loop_reason, Status};
+use super::{HttpEvent, InspectionValue, RunEvent};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -56,32 +55,6 @@ impl Template {
             exports: step.exports.len(),
             limit: None,
             interval: None,
-        })
-    }
-    fn from_step(step: &HttpStepDefinition) -> Arc<Self> {
-        Arc::new(Self {
-            generic: false,
-            id: step.id.clone(),
-            name: step.name.chars().take(256).collect(),
-            children: match &step.request {
-                HttpRequestSource::ForEach(v) => v.steps.iter().map(Self::from_step).collect(),
-                HttpRequestSource::RepeatUntil(v) => v.steps.iter().map(Self::from_step).collect(),
-                _ => Vec::new(),
-            },
-            checks: step.checks.len(),
-            exports: match &step.request {
-                HttpRequestSource::ForEach(v) => v.collect.len(),
-                _ => step.exports.len(),
-            },
-            limit: match &step.request {
-                HttpRequestSource::ForEach(v) => Some(v.max_iterations),
-                HttpRequestSource::RepeatUntil(v) => Some(v.max_iterations),
-                _ => None,
-            },
-            interval: match &step.request {
-                HttpRequestSource::RepeatUntil(v) => Some(v.interval_ms),
-                _ => None,
-            },
         })
     }
 }
@@ -257,15 +230,6 @@ impl Results {
             }
         }
     }
-    pub fn new(document: &FlowDocument) -> Self {
-        let mut result = Self::default();
-        for step in &document.flow.steps {
-            let template = Template::from_step(step);
-            result.templates.push(template.clone());
-            result.insert(None, template, None);
-        }
-        result
-    }
     fn insert(
         &mut self,
         parent: Option<usize>,
@@ -357,10 +321,10 @@ impl Results {
     fn node(&mut self, id: Option<usize>) -> Option<&mut Node> {
         id.map(|id| Arc::make_mut(&mut self.nodes[id]))
     }
-    pub fn http_target(&self, event: &FlowEvent, run: u64) -> Option<HttpTarget> {
+    pub(super) fn http_target(&self, event: &RunEvent, run: u64) -> Option<HttpTarget> {
         let part = match event {
-            FlowEvent::RequestPrepared { .. } => HttpPart::Request,
-            FlowEvent::ResponseReceived { .. } => HttpPart::Response,
+            RunEvent::Http(HttpEvent::RequestPrepared { .. }) => HttpPart::Request,
+            RunEvent::Http(HttpEvent::ResponseReceived { .. }) => HttpPart::Response,
             _ => return None,
         };
         let node = self.active.last().copied().flatten()?;
@@ -381,10 +345,10 @@ impl Results {
             }
         }
     }
-    pub fn event(&mut self, event: &FlowEvent, observed: Instant) {
+    pub(super) fn event(&mut self, event: &RunEvent, observed: Instant) {
         let active = self.active.last().copied().flatten();
         match event {
-            FlowEvent::StepStarted { step_id, .. } => {
+            RunEvent::StepStarted { step_id, .. } => {
                 let id = self.step(step_id);
                 if let Some(n) = self.node(id) {
                     n.status = Status::Running;
@@ -402,32 +366,32 @@ impl Results {
                 self.active_templates.push(template);
                 self.active.push(id);
             }
-            FlowEvent::StepSkipped { step_id, .. } => {
+            RunEvent::StepSkipped { step_id, .. } => {
                 let id = self.step(step_id);
                 if let Some(n) = self.node(id) {
                     n.status = Status::Skipped;
                     n.detail = "Run condition was false; step not executed.".into();
                 }
             }
-            FlowEvent::RequestPrepared { inspection, .. } => {
+            RunEvent::Http(HttpEvent::RequestPrepared { inspection, .. }) => {
                 self.retain_http(active, HttpPart::Request, inspection);
             }
-            FlowEvent::ResponseReceived {
+            RunEvent::Http(HttpEvent::ResponseReceived {
                 status,
                 elapsed_ms,
                 inspection,
                 ..
-            } => {
+            }) => {
                 if let Some(n) = self.node(active) {
                     n.response = Some((*status, *elapsed_ms));
                 }
                 self.retain_http(active, HttpPart::Response, inspection);
             }
-            FlowEvent::CheckFinished {
+            RunEvent::Http(HttpEvent::CheckFinished {
                 success,
                 inspection,
                 ..
-            } => {
+            }) => {
                 if let Some(n) = self.node(active) {
                     n.check_count += 1;
                     if n.checks.len() < MAX_CHECKS {
@@ -438,7 +402,7 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::OutputExported { name, value, .. } => {
+            RunEvent::OutputExported { name, value, .. } => {
                 let retain =
                     self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
                 if let Some(n) = self.node(active) {
@@ -452,19 +416,17 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::StepFinished { outcome, .. } => {
+            RunEvent::StepFinished { success, .. } => {
                 if let Some(n) = self.node(active) {
-                    n.finish(outcome_status(outcome), observed);
-                    if let StepOutcome::Failed { message } = outcome {
-                        if n.detail.is_empty() {
-                            n.detail = failure_summary(message).into();
-                        }
+                    n.finish(outcome_status(*success), observed);
+                    if !success && n.detail.is_empty() {
+                        n.detail = "Step failed. Inspect Error for details.".into();
                     }
                 }
                 self.active.pop();
                 self.active_templates.pop();
             }
-            FlowEvent::LoopStarted { limit, kind, .. } => {
+            RunEvent::LoopStarted { limit, kind, .. } => {
                 if let Some(n) = self.node(active) {
                     n.limit = Some(*limit);
                     n.executed = Some(0);
@@ -476,7 +438,7 @@ impl Results {
                     iteration: None,
                 });
             }
-            FlowEvent::IterationStarted { index, .. } => {
+            RunEvent::IterationStarted { index, .. } => {
                 let parent = self.loops.last().and_then(|f| f.node);
                 let template = self.loops.last().and_then(|f| f.template.clone());
                 let id = if let Some((parent, template)) = parent.zip(template.clone()) {
@@ -505,16 +467,16 @@ impl Results {
                     frame.iteration = id;
                 }
             }
-            FlowEvent::IterationFinished { outcome, .. } => {
+            RunEvent::IterationFinished { success, .. } => {
                 let id = self.loops.last().and_then(|f| f.iteration);
                 if let Some(n) = self.node(id) {
-                    n.finish(outcome_status(outcome), observed);
+                    n.finish(outcome_status(*success), observed);
                 }
                 if let Some(frame) = self.loops.last_mut() {
                     frame.iteration = None;
                 }
             }
-            FlowEvent::LoopWaiting { interval_ms, .. } => {
+            RunEvent::LoopWaiting { interval_ms, .. } => {
                 let id = self.loops.last().and_then(|f| f.node);
                 if let Some(n) = self.node(id) {
                     n.interval = Some(*interval_ms);
@@ -523,7 +485,7 @@ impl Results {
                     n.status = Status::Waiting;
                 }
             }
-            FlowEvent::LoopFinished {
+            RunEvent::LoopFinished {
                 total_executed,
                 reason,
                 ..
@@ -536,24 +498,7 @@ impl Results {
                     }
                 }
             }
-            FlowEvent::FlowFinished { success, outputs } => {
-                // Only worker completion commits these as final returns.
-                self.complete = false;
-                self.output_count = if *success { outputs.len() } else { 0 };
-                self.outputs = if *success {
-                    outputs
-                        .iter()
-                        .take(MAX_VALUES)
-                        .map(|(name, value)| NamedValue {
-                            name: name.clone(),
-                            value: value.inspection().clone(),
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            }
-            FlowEvent::FlowStarted { .. } => {}
+            RunEvent::Started { .. } => {}
         }
     }
     pub fn finish(&mut self, status: Status) {
@@ -602,8 +547,8 @@ impl Results {
         serde_json::to_string_pretty(&values).ok()
     }
 }
-fn outcome_status(outcome: &StepOutcome) -> Status {
-    if matches!(outcome, StepOutcome::Succeeded) {
+fn outcome_status(success: bool) -> Status {
+    if success {
         Status::Succeeded
     } else {
         Status::Failed
