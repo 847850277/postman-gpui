@@ -46,6 +46,7 @@ flow:
         step("lookup"),
         K::StepFailed {
             failure: kernel::IterationFailure {
+                metadata: Default::default(),
                 origin: kernel::FailureOrigin::Step,
                 iteration: vec![kernel::IterationLocation {
                     step_id: "groups".into(),
@@ -153,4 +154,77 @@ flow:
     assert_eq!(d.execution.assertion_index, Some(0));
     assert!(d.execution.context.is_empty());
     assert!(!serde_json::to_string(&d).unwrap().contains("canary"));
+}
+
+#[test]
+fn retained_assertion_does_not_replace_an_independent_terminal_failure() {
+    let plan = multi::compile_flow(
+        r#"
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: read
+  steps:
+    - {id: query, kind: sql, datasource: db, dialect: sqlite, sql: "SELECT 1"}
+"#,
+        &Default::default(),
+    )
+    .unwrap();
+    let evidence = TraceEvidence {
+        assertions: vec![json!([
+            {"flow.assertion.index":1},
+            {"flow.assertion.outcome":"failed"},
+            {"flow.assertion.predicate":"eq"},
+            {"flow.error.category":"sql_assertion"}
+        ])],
+        ..Default::default()
+    };
+    for (code, category) in [
+        ("SqlDriver", FailureCategory::SqlDriver),
+        ("Timeout", FailureCategory::Timeout),
+        ("Cancelled", FailureCategory::Cancelled),
+        ("RunTimeout", FailureCategory::RunTimeout),
+    ] {
+        let mut failures = Failures::default();
+        failures.observe(
+            &MultiEvent::Kernel(step("query")),
+            &plan,
+            &HttpEvidence::default(),
+        );
+        if code == "RunTimeout" {
+            failures.interrupted(code);
+        } else {
+            failures.record(
+                &kernel::IterationFailure {
+                    origin: kernel::FailureOrigin::Step,
+                    metadata: Default::default(),
+                    iteration: vec![],
+                    failed_step: "query".into(),
+                    code: code.into(),
+                    message: "driver-canary".into(),
+                },
+                None,
+                None,
+            );
+        }
+        let d = failures.pending[0].diagnostic(&plan, &evidence, None);
+        assert_eq!(d.code, code);
+        assert_eq!(d.execution.category, category);
+        assert_eq!(d.message, category.guidance().0);
+        assert_eq!(d.location.field, "flow.steps[0]");
+        assert_eq!(d.execution.assertion_index, None);
+        assert!(d.execution.context.is_empty());
+    }
+}
+
+#[test]
+fn sql_limits_and_parameter_errors_have_distinct_repair_guidance() {
+    for (code, name, suggestion) in [
+        ("SqlResultLimit", "sql_result_limit", "LIMIT"),
+        ("SqlParameters", "sql_parameters", "parameter bindings"),
+    ] {
+        let category = FailureCategory::from_code(|candidate| candidate == code);
+        assert_eq!(serde_json::to_value(category).unwrap(), name);
+        assert!(category.guidance().1.contains(suggestion));
+    }
 }

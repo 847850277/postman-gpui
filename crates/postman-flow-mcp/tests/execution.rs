@@ -1781,3 +1781,186 @@ async fn invalid_items_keeps_the_top_level_get_or_coalesce_field() {
         assert_eq!(run.diagnostics[0].location.field, "flow.steps[0].items");
     }
 }
+
+#[tokio::test]
+async fn failed_bindings_and_invalid_urls_protect_credential_aliases_in_fragment_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("common")).unwrap();
+    let file = "common/verify_step.yml";
+    let server = configured(dir.path(), &json!({}));
+    let mut unresolved = http("");
+    unresolved["url"] = json!({"get":{"value":{"literal":{}},"path":["missing"]}});
+    let mut form = unresolved.clone();
+    form["body"] =
+        json!({"kind":"url_encoded","value":{"literal":"token=common%2Fverify_step.yml"}});
+    unresolved["headers"] = json!([{"name":"Authorization","value":{"input":"origin"}}]);
+    let relative = http("/api?token=common/verify_step.yml");
+    let mut signed = relative.clone();
+    signed["auth"] = json!({"type":"hmac_sha256","secret":{"literal":"signing-canary"}});
+    for (fetch, code, category) in [
+        (
+            unresolved,
+            "UnavailableInput",
+            FailureCategory::UnavailableInput,
+        ),
+        (form, "UnavailableInput", FailureCategory::UnavailableInput),
+        (signed, "HttpSigning", FailureCategory::HttpRequest),
+        (relative, "HttpTransport", FailureCategory::HostPolicy),
+    ] {
+        fs::write(
+            dir.path().join(file),
+            json!({"flow":{"steps":[fetch]}}).to_string(),
+        )
+        .unwrap();
+        let mut source = json!({"document": draft(json!([{"include":file}]))});
+        if fetch.get("headers").is_some() {
+            source["document"]["flow"]["inputs"] = json!([{"name":"origin"}]);
+            source["inputs"] = json!({"origin":format!("Bearer {file}")});
+        }
+        let run = server
+            .run_with_transport(args(source), Script::default())
+            .await
+            .unwrap();
+        let d = &run.diagnostics[0];
+        assert_eq!(d.code, code);
+        assert_eq!(d.execution.category, category);
+        assert_eq!(d.location.file.as_deref(), Some("[REDACTED]"), "{code}");
+        let wire = serde_json::to_string(&run).unwrap();
+        assert!(
+            !wire.contains(file) && !wire.contains("signing-canary"),
+            "{wire}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redacted_transport_code_keeps_policy_evidence_and_all_failed_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(dir.path(), &json!({}));
+    let mut fetch = http("https://denied.test");
+    fetch["checks"] = json!(vec![json!({"kind":"error","equals":"timeout"}); 70]);
+    let mut doc = draft(json!([fetch]));
+    doc["flow"]["inputs"] = json!([{"name":"private","sensitive":true}]);
+    let run = server
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"private":"Http"}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.diagnostics.len(), 32);
+    assert_eq!(run.omitted_diagnostics, 38);
+    assert!(!run.omitted_diagnostics_redacted);
+    for (index, d) in run.diagnostics.iter().enumerate() {
+        assert_eq!(d.execution.category, FailureCategory::HostPolicy);
+        assert_eq!(d.execution.check_index, Some(index));
+        assert_eq!(d.location.field, format!("flow.steps[0].checks[{index}]"));
+        assert!(!d.code.contains("Http"));
+    }
+}
+
+#[tokio::test]
+async fn redacted_items_code_keeps_its_category_and_source_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let mut doc = draft(json!([{
+        "kind":"for_each","id":"rows","as":"row","items":{"input":"private"},"max_iterations":1,
+        "steps":[{"kind":"iteration_outcome","id":"body"}]
+    }]));
+    doc["flow"]["inputs"] = json!([{"name":"private","sensitive":true}]);
+    let run = server
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"private":"Items"}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    let d = &run.diagnostics[0];
+    assert!(!d.code.contains("Items"));
+    assert_eq!(d.execution.category, FailureCategory::InvalidItems);
+    assert_eq!(d.location.field, "flow.steps[0].items");
+}
+
+#[tokio::test]
+async fn failed_repeat_predicates_keep_the_field_after_redaction_or_trace_saturation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let bad = json!({"merge":[{"literal":null}]});
+    let decisions = vec![json!({"coalesce":[{"literal":1}]}); 70];
+    for (role, predicate) in [
+        ("until", json!({"eq":[{"input":"private"},bad]})),
+        ("until", json!({"eq":[{"array":decisions},bad]})),
+        ("fail_when", json!({"eq":[{"input":"private"},bad]})),
+    ] {
+        let mut poll = json!({
+            "kind":"repeat_until","id":"poll","interval_ms":1,"timeout_ms":1000,"max_iterations":2,
+            "until":{"eq":[{"literal":0},{"literal":1}]},
+            "steps":[{"kind":"iteration_outcome","id":"body"}]
+        });
+        poll[role] = predicate;
+        let mut doc = draft(json!([poll]));
+        doc["flow"]["inputs"] = json!([{"name":"private","sensitive":true}]);
+        let run = server
+            .run_with_transport(
+                args(json!({"document":doc,"inputs":{"private":"predicate-canary"}})),
+                Script::default(),
+            )
+            .await
+            .unwrap();
+        let d = &run.diagnostics[0];
+        assert_eq!(d.code, "ConditionFailed");
+        assert_eq!(d.location.field, format!("flow.steps[0].{role}"));
+        assert_eq!(d.execution.iteration[0].index, Some(0));
+        assert!(!serde_json::to_string(&run)
+            .unwrap()
+            .contains("predicate-canary"));
+    }
+}
+
+#[tokio::test]
+async fn unavailable_repeat_carry_points_to_the_failed_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    for (initial, field) in [
+        (
+            json!({"get":{"value":{"literal":{}},"path":["missing"]}}),
+            "initial",
+        ),
+        (json!({"literal":0}), "from"),
+    ] {
+        let doc = draft(json!([{
+            "kind":"repeat_until","id":"poll","interval_ms":1,"timeout_ms":1000,"max_iterations":2,
+            "until":{"eq":[{"literal":0},{"literal":1}]},
+            "carry":[{"name":"count","initial":initial,"from":{"step":"body","name":"failure_count"}}],
+            "steps":[{"kind":"iteration_outcome","id":"body","when":{"eq":[{"literal":0},{"literal":1}]}}]
+        }]));
+        let run = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        let d = &run.diagnostics[0];
+        assert_eq!(d.code, "UnavailableCarry");
+        assert_eq!(d.location.field, format!("flow.steps[0].carry[0].{field}"));
+    }
+}
+
+#[tokio::test]
+async fn credential_matching_the_omission_count_hides_the_number_but_signals_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let mut fetch = http("https://ok.test");
+    fetch["headers"] = json!([{"name":"X-Api-Key","value":"418"}]);
+    fetch["checks"] = json!(vec![json!({"kind":"status","equals":404}); 450]);
+    let run = server
+        .run_with_transport(
+            args(json!({"document":draft(json!([fetch]))})),
+            Script::returning(vec![HttpResponse::success("{}".into())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.diagnostics.len(), 32);
+    let wire = serde_json::to_value(run).unwrap();
+    assert_eq!(wire["omitted_diagnostics_redacted"], true);
+    assert!(wire.get("omitted_diagnostics").is_none());
+    assert!(!wire.to_string().contains("418"));
+}

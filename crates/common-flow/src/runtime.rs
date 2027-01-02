@@ -513,14 +513,20 @@ struct ExecutionError {
     // A deadline race inside a domain step belongs to the nearest repeat.
     // Once that repeat handles it, outer loops only propagate the failure.
     pending_deadline: bool,
-    error: Option<StepError>,
+    error: Option<(&'static str, String)>,
+    field: Option<Field>,
     reason: LoopFinishReason,
 }
 impl ExecutionError {
-    fn new(code: &str, message: &str, reason: LoopFinishReason) -> Self {
+    fn at(mut self, field: Field) -> Self {
+        self.field = Some(field);
+        self
+    }
+    fn new(code: &'static str, message: impl Into<String>, reason: LoopFinishReason) -> Self {
         Self {
             pending_deadline: reason == LoopFinishReason::Timeout,
-            error: Some(StepError::new(code, message)),
+            error: Some((code, message.into())),
+            field: None,
             reason,
         }
     }
@@ -528,6 +534,7 @@ impl ExecutionError {
         Self {
             pending_deadline: false,
             error: None,
+            field: None,
             reason: LoopFinishReason::StepFailed,
         }
     }
@@ -575,7 +582,7 @@ async fn drive(
                 })
                 .await;
             if let Err(error) = environment.hooks.on_run_start(&mut runner.resources).await {
-                runner.failure(FailureOrigin::RunStart, "$run_start", error, true);
+                runner.failure(FailureOrigin::RunStart, "$run_start", error, true, None);
                 return Err(ExecutionError::failed());
             }
             runner
@@ -634,6 +641,7 @@ async fn drive(
                             format!("outputs.{}: {message}", output.name),
                         ),
                         private,
+                        Some(Field::FlowOutput(index)),
                     );
                     outcome = RunOutcome::Failed;
                 }
@@ -645,7 +653,7 @@ async fn drive(
         .on_run_finish(outcome, &mut runner.resources)
         .await
     {
-        runner.failure(FailureOrigin::RunFinish, "$run_finish", error, true);
+        runner.failure(FailureOrigin::RunFinish, "$run_finish", error, true, None);
         if outcome != RunOutcome::Cancelled {
             outcome = RunOutcome::Failed;
         }
@@ -676,6 +684,7 @@ impl Runner {
             Err(ExecutionError {
                 pending_deadline: false,
                 error: None,
+                field: None,
                 reason: LoopFinishReason::Cancelled,
             })
         } else {
@@ -697,13 +706,20 @@ impl Runner {
         self.hooks
             .on_inspection_context(&self.context.inputs, &self.context.outputs);
     }
-    fn failure(&mut self, origin: FailureOrigin, step: &str, error: StepError, sensitive: bool) {
-        let code = if error.code.len() <= 128
+    fn failure(
+        &mut self,
+        origin: FailureOrigin,
+        step: &str,
+        error: StepError,
+        sensitive: bool,
+        field: Option<Field>,
+    ) {
+        let valid = error.code.len() <= 128
             && error
                 .code
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        {
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+        let code = if valid {
             self.redactor.text(&error.code)
         } else {
             "DomainError".into()
@@ -715,6 +731,10 @@ impl Runner {
         };
         let failure = IterationFailure {
             origin,
+            metadata: FailureMetadata {
+                field,
+                masked_code: (valid && code != error.code).then(|| error.code.into()),
+            },
             iteration: self.path.clone(),
             failed_step: step.into(),
             code,
@@ -800,6 +820,7 @@ impl Runner {
                         &step.id,
                         StepError::new("ConditionFailed", message),
                         sensitive,
+                        Some(Field::When),
                     );
                     self.emit(FlowEvent::StepFailed {
                         failure: self.failures.last().expect("recorded failure").clone(),
@@ -826,8 +847,14 @@ impl Runner {
         };
         self.observations.finish(invocation);
         if let Err(error) = &result {
-            if let Some(error) = &error.error {
-                self.failure(FailureOrigin::Step, &step.id, error.clone(), sensitive);
+            if let Some((code, message)) = &error.error {
+                self.failure(
+                    FailureOrigin::Step,
+                    &step.id,
+                    StepError::new(*code, message.as_str()),
+                    sensitive,
+                    error.field,
+                );
             }
         }
         if result.is_err() {
@@ -870,13 +897,14 @@ impl Runner {
                     let value = self
                         .observations
                         .value(invocation, &self.context, Field::Read(ordinal), value)
-                        .map_err(|message| ExecutionError {
-                            pending_deadline: false,
-                            error: Some(StepError::new(
+                        .map_err(|message| {
+                            executor.on_binding_failure(&bindings, &mut self.resources);
+                            ExecutionError::new(
                                 "UnavailableInput",
                                 crate::expression::at_expression(&format!("reads.{name}"), message),
-                            )),
-                            reason: LoopFinishReason::StepFailed,
+                                LoopFinishReason::StepFailed,
+                            )
+                            .at(Field::Read(ordinal))
                         })?;
                     taint |= value.is_sensitive();
                     bindings.insert(name.clone(), value);
@@ -971,10 +999,12 @@ impl Runner {
                             &step.id,
                             error,
                             taint || declared_sensitive,
+                            None,
                         );
                         return Err(ExecutionError {
                             pending_deadline: deadline_expired,
                             error: None,
+                            field: None,
                             reason: if cancelled {
                                 LoopFinishReason::Cancelled
                             } else if deadline_expired {
@@ -1041,9 +1071,10 @@ impl Runner {
                             .await;
                             return Err(ExecutionError::new(
                                 "InvalidItems",
-                                &message,
+                                message,
                                 LoopFinishReason::StepFailed,
-                            ));
+                            )
+                            .at(Field::Items));
                         }
                     };
                 let FlowValueKind::Array(values) = items.value() else {
@@ -1265,7 +1296,8 @@ impl Runner {
                                 "UnavailableCarry",
                                 "initial carry unavailable",
                                 LoopFinishReason::StepFailed,
-                            ));
+                            )
+                            .at(Field::CarryInitial(ordinal)));
                         }
                     };
                     locals.insert(c.name.clone(), value);
@@ -1354,13 +1386,15 @@ impl Runner {
                                         "repeat failure condition unavailable",
                                         LoopFinishReason::StepFailed,
                                     )
+                                    .at(Field::FailWhen)
                                 })?;
                             if failed {
                                 return Err(ExecutionError::new(
                                     "FailureCondition",
                                     "repeat_until failure condition matched",
                                     LoopFinishReason::FailureCondition,
-                                ));
+                                )
+                                .at(Field::FailWhen));
                             }
                         }
                         self.observations
@@ -1371,6 +1405,7 @@ impl Runner {
                                     "repeat condition unavailable",
                                     LoopFinishReason::StepFailed,
                                 )
+                                .at(Field::Until)
                             })
                     })();
                     match condition {
@@ -1422,7 +1457,8 @@ impl Runner {
                                 "UnavailableCarry",
                                 "carry source unavailable",
                                 LoopFinishReason::StepFailed,
-                            ));
+                            )
+                            .at(Field::CarryUpdate(ordinal)));
                             break;
                         }
                     }

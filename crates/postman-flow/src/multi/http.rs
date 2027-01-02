@@ -733,7 +733,10 @@ impl Executable {
             }
         }
         for (name, interpolation) in &self.interpolations {
-            let value = &inputs[name];
+            let Some(value) = inputs.get(name) else {
+                // A later binding failed. Inspect only completed reads.
+                continue;
+            };
             let (Interpolation::Concat(ranges), FlowValueKind::Array(parts)) =
                 (interpolation, value.value())
             else {
@@ -772,32 +775,46 @@ impl Executable {
         Ok(rendered)
     }
 
+    // Also used to discover aliases from the resolved prefix of a failed
+    // binding set. Only a complete set proceeds to validation and signing.
+    fn render(
+        &self,
+        inputs: &core::FlowInputs,
+        inspector: &mut protocol::HttpInspector,
+    ) -> Request {
+        for (name, value) in inputs {
+            observe_flow_value(inspector, name, value);
+        }
+        let text = |name: &str| inputs.get(name).map(|value| self.json.text(value));
+        let mut request = Request::new(self.method, text("url").unwrap_or_default());
+        for i in 0..self.headers {
+            if let (Some(name), Some(value)) = (
+                text(&format!("header_{i}_name")),
+                text(&format!("header_{i}_value")),
+            ) {
+                request.add_header(name, value);
+            }
+        }
+        if let Some(body) = inputs.get("body") {
+            request.body = match self.body {
+                BodyKind::None => RequestBody::None,
+                BodyKind::Json => RequestBody::Json(self.json.project(body).to_string()),
+                BodyKind::JsonTemplate => RequestBody::Json(self.json.text(body)),
+                BodyKind::File => RequestBody::File(self.json.text(body).into()),
+                BodyKind::Raw => RequestBody::Raw(self.json.text(body)),
+                BodyKind::UrlEncoded => RequestBody::UrlEncoded(self.json.text(body)),
+            };
+        }
+        request
+    }
+
     fn prepare(
         &self,
         inputs: &core::FlowInputs,
         inspector: &mut protocol::HttpInspector,
         retain_originals: bool,
     ) -> Result<(Request, http_flow::InspectionValue), StepError> {
-        for (name, value) in inputs {
-            observe_flow_value(inspector, name, value);
-        }
-        let text = |name: &str| self.json.text(&inputs[name]);
-        let mut request = Request::new(self.method, text("url"));
-        for i in 0..self.headers {
-            request.add_header(
-                text(&format!("header_{i}_name")),
-                text(&format!("header_{i}_value")),
-            );
-        }
-        request.body = match self.body {
-            BodyKind::None => RequestBody::None,
-            BodyKind::Json => RequestBody::Json(self.json.project(&inputs["body"]).to_string()),
-            BodyKind::JsonTemplate => RequestBody::Json(text("body")),
-            BodyKind::File => RequestBody::File(text("body").into()),
-            BodyKind::Raw => RequestBody::Raw(text("body")),
-            BodyKind::UrlEncoded => RequestBody::UrlEncoded(text("body")),
-        };
-
+        let mut request = self.render(inputs, inspector);
         // Discover credentials under their rendered header names, and in the
         // URL and body, even if validation or signing prevents an exchange.
         let inspect = |inspector: &mut protocol::HttpInspector, request: &Request| {
@@ -828,7 +845,7 @@ impl Executable {
                 .map_err(|_| StepError::new("HttpRequest", "invalid rendered JSON body"))?;
         }
         if let Some(param) = &self.signature_param {
-            protocol::sign_request(&mut request, &text("hmac_key"), param)
+            protocol::sign_request(&mut request, &self.json.text(&inputs["hmac_key"]), param)
                 .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
             let encoded = request
                 .body
@@ -943,6 +960,18 @@ fn observe_private_children(inspector: &mut protocol::HttpInspector, value: &Flo
 }
 
 impl core::StepExecutor for Executable {
+    fn on_binding_failure(&self, resolved: &core::FlowInputs, resources: &mut core::ResourceBag) {
+        let Some(session) = resources.get_mut::<HttpSession>() else {
+            return;
+        };
+        let mut inspector = session.inspector.lock().expect("HTTP inspection");
+        let inputs = self
+            .interpolate(resolved, &mut inspector)
+            .unwrap_or(Cow::Borrowed(resolved));
+        let partial = self.render(&inputs, &mut inspector);
+        inspector.observe_request(&partial);
+    }
+
     fn execute<'a>(
         &'a self,
         mut cx: core::StepContext<'a>,

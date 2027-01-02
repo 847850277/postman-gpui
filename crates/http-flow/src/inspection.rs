@@ -181,11 +181,11 @@ impl Redactor {
         }
     }
     fn form_secrets(&mut self, text: &str) {
-        self.parameter_secrets(text, self.secrets.contains(text));
+        self.parameter_secrets(text, self.secrets.contains(text), sensitive_name);
     }
     // A whole private source protects every pair. Mixed templates register
     // their private fragments independently, including encoded values.
-    fn parameter_secrets(&mut self, text: &str, whole: bool) {
+    fn parameter_secrets(&mut self, text: &str, whole: bool, private_name: fn(&str) -> bool) {
         for pair in text.split('&') {
             let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
                 continue;
@@ -194,7 +194,7 @@ impl Redactor {
             if whole || self.contains_secret(raw_name) {
                 self.remember_text(&name);
             }
-            if whole || sensitive_name(&name) || self.contains_secret(raw_value) {
+            if whole || private_name(&name) || self.contains_secret(raw_value) {
                 self.remember_text(raw_value);
                 self.remember_text(&value);
             }
@@ -304,10 +304,23 @@ impl Redactor {
         }
     }
     pub(crate) fn url(&mut self, source: &str) {
+        let private = self.secrets.contains(source);
+        let query_credentials = |name: &str| {
+            sensitive_name(name)
+                || matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "key"
+                        | "auth"
+                        | "passwd"
+                        | "sig"
+                        | "signature"
+                        | "x-amz-signature"
+                        | "x-goog-signature"
+                )
+        };
         if let Ok(url) = url::Url::parse(source) {
             // Decomposition changes both spelling and scope. A private URL
             // also protects the base, path segments and decoded query pairs.
-            let private = self.secrets.contains(source);
             if private {
                 if let Some(host) = url.host_str() {
                     self.remember_text(host);
@@ -321,11 +334,17 @@ impl Redactor {
                 self.remember_url_component(p);
             }
             if let Some(query) = url.query() {
-                self.parameter_secrets(query, private);
+                self.parameter_secrets(query, private, query_credentials);
             }
             if let Some(f) = url.fragment() {
                 self.remember_url_component(f);
             }
+        } else if let Some((_, query)) =
+            source.split('#').next().unwrap_or_default().split_once('?')
+        {
+            // Invalid and relative URLs can fail before signing or transport.
+            // Discover raw and decoded credentials without accepting the URL.
+            self.parameter_secrets(query, private, query_credentials);
         }
     }
     pub(crate) fn inspect(&self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
@@ -572,10 +591,14 @@ impl HttpInspector {
         &mut self,
         request: &postman_http::request::Request,
     ) -> InspectionValue {
+        self.observe_request(request);
+        self.0.request(request)
+    }
+    /// Register credentials without constructing or retaining a preview.
+    pub fn observe_request(&mut self, request: &postman_http::request::Request) {
         self.0.url(&request.url);
         self.0.headers(&request.headers);
         self.0.body(&request.body);
-        self.0.request(request)
     }
     pub fn response(&mut self, response: &postman_http::HttpResponse) -> InspectionValue {
         let mut preview = self.response_for_local_inspection(response);

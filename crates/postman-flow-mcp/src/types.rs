@@ -160,6 +160,8 @@ pub enum FailureCategory {
     SqlAssertion,
     SqlProjection,
     SqlDriver,
+    SqlResultLimit,
+    SqlParameters,
     SqlType,
     SqlTransaction,
     SqlLifecycle,

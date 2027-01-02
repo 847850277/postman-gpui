@@ -37,7 +37,7 @@ const WORKFLOW: &str = r#"Use schema {} for the active v2 JSON Schema. Edit file
 Use check {"path":"account.flow.yml"} after edits. This compiles without executing or writing files. If valid=false, fix diagnostics at location.file and location.field using code and hint, then check again.
 A minimal v2 draft to check is {"document":{"schema_version":2,"flow":{"name":"demo","steps":[{"id":"state","kind":"iteration_outcome"}]}}}.
 
-Use run only when requested and enabled. For example, run {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Pass only declared inputs. Keep credentials in sensitive runtime inputs. Inspect outcome, steps, outputs and diagnostics before reporting success or retrying. For failures, use location.file and location.field with the zero-based indices and loop path in execution. Check omitted_diagnostics for additional failures.
+Use run only when requested and enabled. For example, run {"path":"account.flow.yml","inputs":{"customer":"Ada"}}. Pass only declared inputs. Keep credentials in sensitive runtime inputs. Inspect outcome, steps, outputs and diagnostics before reporting success or retrying. For failures, use location.file and location.field with the zero-based indices and loop path in execution. Check omitted_diagnostics or omitted_diagnostics_redacted for additional failures.
 
 Both check and run take exactly one source. Use path relative to --root (.http.yml, .http.yaml, .flow.yml or .flow.yaml), yaml for full YAML text, or document for a complete JSON object."#;
 

@@ -344,9 +344,14 @@ The fragment defines it at position 0. All indices are zero-based.
   or a transport error (`http_transport` with a categorical `transport_error`).
   A host deadline returns `timed_out` and `RunTimeout` with the active step
   when known.
+- For `sql_result_limit`, reduce the result size with `LIMIT`, filtering or
+  aggregation. For `sql_parameters`, match declared parameter bindings to
+  the placeholders in the statement.
 - The `diagnostics` array holds at most 32 entries and 16 KiB of compact JSON.
   When either limit excludes entries, `omitted_diagnostics` gives the number
-  left out. Diagnostic labels longer than 1,024 bytes or containing control
+  left out. If that number matches a credential, the count is withheld and
+  `omitted_diagnostics_redacted` is `true`. Both fields are absent when all
+  diagnostics fit. Diagnostic labels longer than 1,024 bytes or containing control
   characters are masked. Successful runs keep the compact shape shown in B and C.
 
 ## Host configuration

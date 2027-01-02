@@ -1,6 +1,43 @@
 use super::*;
 
 impl FailureCategory {
+    pub(super) fn from_code(matches: impl Fn(&'static str) -> bool) -> Self {
+        use FailureCategory::*;
+        [
+            ("HttpCheck", HttpCheck),
+            ("HttpRequest", HttpRequest),
+            ("HttpSigning", HttpRequest),
+            ("HttpTransport", HttpTransport),
+            ("HttpExport", HttpExport),
+            ("SqlAssertion", SqlAssertion),
+            ("SqlProjection", SqlProjection),
+            ("SqlDriver", SqlDriver),
+            ("SqlResultLimit", SqlResultLimit),
+            ("SqlParameters", SqlParameters),
+            ("SqlType", SqlType),
+            ("SqlTransaction", SqlTransaction),
+            ("SqlTransactionFailed", SqlTransaction),
+            ("SqlUnclosedTransaction", SqlTransaction),
+            ("SqlLifecycle", SqlLifecycle),
+            ("SqlDatasource", SqlLifecycle),
+            ("SqlConfiguration", SqlLifecycle),
+            ("ConditionFailed", Expression),
+            ("InvalidExpression", Expression),
+            ("UnavailableInput", UnavailableInput),
+            ("UnavailableOutput", UnavailableOutput),
+            ("UnavailableCarry", UnavailableCarry),
+            ("InvalidItems", InvalidItems),
+            ("FailureCondition", FailureCondition),
+            ("MaxIterations", MaxIterations),
+            ("Timeout", Timeout),
+            ("Cancelled", Cancelled),
+            ("RunTimeout", RunTimeout),
+        ]
+        .into_iter()
+        .find_map(|(code, category)| matches(code).then_some(category))
+        .unwrap_or(Other)
+    }
+
     pub(super) fn guidance(self) -> (&'static str, &'static str) {
         use FailureCategory::*;
         match self {
@@ -39,6 +76,14 @@ impl FailureCategory {
             SqlDriver => (
                 "Database operation failed.",
                 "Check the datasource connection and statement against the database schema.",
+            ),
+            SqlResultLimit => (
+                "SQL result exceeded the configured limit.",
+                "Reduce the result size with LIMIT, filtering or aggregation.",
+            ),
+            SqlParameters => (
+                "SQL parameter binding failed.",
+                "Match the declared parameter bindings to the statement placeholders.",
             ),
             SqlType => (
                 "SQL value conversion failed.",
@@ -102,6 +147,13 @@ impl FailureCategory {
 
 impl ExecutionDiagnostic {
     pub(super) fn assertion(&mut self, attributes: &Value) -> bool {
+        use FailureCategory::*;
+        if !matches!(
+            self.category,
+            SqlAssertion | SqlProjection | SqlType | UnavailableInput
+        ) {
+            return false;
+        }
         let Some(attributes) = attributes.as_array() else {
             return false;
         };

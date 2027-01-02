@@ -448,3 +448,29 @@ fn deeply_nested_secrets_are_registered_and_fail_closed_past_preview_depth() {
     deep.observe(&wrap(40, json!("TOO-DEEP-CANARY")), true);
     assert!(deep.is_sensitive("echo", &json!("anything")));
 }
+
+#[test]
+fn unparseable_urls_still_protect_raw_and_decoded_query_credentials() {
+    for base in ["/api", "https://[invalid"] {
+        let mut r = Redactor::default();
+        r.url(&format!(
+            "{base}?%74oken=common%2fverify.yml&sig=private+signature&page=visible#fragment"
+        ));
+        for alias in [
+            "common%2fverify.yml",
+            "common/verify.yml",
+            "private+signature",
+            "private signature",
+        ] {
+            assert_eq!(
+                r.inspect("echo", &json!(alias), false).kind(),
+                "redacted",
+                "{alias}"
+            );
+        }
+        assert_eq!(
+            r.inspect("echo", &json!("visible"), false).value(),
+            Some(&json!("visible"))
+        );
+    }
+}

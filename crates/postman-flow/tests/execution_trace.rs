@@ -285,6 +285,7 @@ fn terminal_only_origins_are_typed_and_untrusted_diagnostics_never_cross_the_bou
         FailureOrigin::RunFinish,
     ]
     .map(|origin| IterationFailure {
+        metadata: Default::default(),
         origin,
         failed_step: "SYNTH".into(),
         iteration: vec![],
@@ -509,6 +510,7 @@ fn ignored_observations_and_replayed_failures_never_consume_update_budget() {
     let mut builder = ExecutionTraceBuilder::new(&plan, TraceOptions::default());
     let stale = Ok(MultiEvent::Kernel(K::StepFailed {
         failure: IterationFailure {
+            metadata: Default::default(),
             origin: FailureOrigin::Step,
             iteration: vec![kernel::IterationLocation {
                 step_id: "outer".into(),
@@ -522,6 +524,7 @@ fn ignored_observations_and_replayed_failures_never_consume_update_budget() {
     assert!(builder.observe(&stale, None).is_none());
     let fail = Ok(MultiEvent::Kernel(K::StepFailed {
         failure: IterationFailure {
+            metadata: Default::default(),
             origin: FailureOrigin::Step,
             iteration: vec![],
             failed_step: "badSYNTH".into(),
@@ -585,6 +588,7 @@ fn fixed_summary_is_fully_charged_even_for_tiny_byte_budgets() {
                 report: RunReport {
                     outcome: RunOutcome::Failed,
                     failures: vec![IterationFailure {
+                        metadata: Default::default(),
                         origin: FailureOrigin::RunFinish,
                         iteration: vec![],
                         failed_step: "SYNTH".into(),

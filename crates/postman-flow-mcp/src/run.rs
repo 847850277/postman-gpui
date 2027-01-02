@@ -6,7 +6,7 @@ use super::*;
 use crate::transport::{HttpEvidence, HttpFailure};
 use futures::StreamExt;
 use postman_flow::{
-    kernel::{self, FlowEvent as K, LoopFinishReason},
+    kernel::{self, observation::Field, FlowEvent as K, LoopFinishReason},
     multi::{
         trace::{Attribute, SpanStatus, TraceSpan},
         ExecutionTrace, MultiEvent,
@@ -45,6 +45,9 @@ pub struct RunFlowOutput {
     /// Additional diagnostics excluded by the count or serialized byte budget.
     #[serde(skip_serializing_if = "is_zero")]
     pub omitted_diagnostics: usize,
+    /// Additional diagnostics were omitted and the count is sensitive.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub omitted_diagnostics_redacted: bool,
 }
 #[derive(Debug, Serialize, JsonSchema)]
 /// Observed result of a single step.
@@ -104,6 +107,7 @@ impl FlowMcpServer {
             redacted_outputs: vec![],
             diagnostics: vec![],
             omitted_diagnostics: 0,
+            omitted_diagnostics_redacted: false,
         };
         let mut stream = multi::start_compiled_flow(transport, compiled.clone(), args.inputs, session)
             .map_err(|_| "cannot bind run inputs or datasource profiles (check host connections in --datasources or --policy)")?;
@@ -278,11 +282,13 @@ struct Checks {
 
 struct Failure {
     code: String,
+    category: FailureCategory,
+    field: Option<Field>,
     step_id: Option<String>,
     origin: FailureOrigin,
     iteration: Vec<kernel::IterationLocation>,
     end: Option<LoopEnd>,
-    http: Option<HttpFailure>,
+    transport_error: Option<&'static str>,
     checks: Checks,
 }
 
@@ -376,14 +382,7 @@ impl Failures {
                         return;
                     }
                 }
-                // An expected HTTP error can be followed by a kernel deadline
-                // while its checks are still being emitted.
-                let http = if failure.code == "HttpTransport" {
-                    evidence.take()
-                } else {
-                    None
-                };
-                self.record(failure, end, http);
+                self.record(failure, end, Some(evidence));
             }
             Kernel(K::FlowFinished { report }) => {
                 // Step failures (including recovered ones) were observed in order.
@@ -404,12 +403,27 @@ impl Failures {
         &mut self,
         failure: &kernel::IterationFailure,
         end: Option<LoopEnd>,
-        http: Option<HttpFailure>,
+        evidence: Option<&HttpEvidence>,
     ) {
-        let checks = match failure.code.as_str() {
-            "HttpTransport" | "HttpCheck" => std::mem::take(&mut self.checks),
+        // Expected transport errors may be followed by a kernel deadline
+        // during check delivery. Only the terminal failure owns evidence.
+        let mut category = FailureCategory::from_code(|code| failure.is_code(code));
+        let checks = match category {
+            FailureCategory::HttpTransport | FailureCategory::HttpCheck => {
+                std::mem::take(&mut self.checks)
+            }
             _ => Checks::default(),
         };
+        let mut transport_error = None;
+        if category == FailureCategory::HttpTransport {
+            match evidence.and_then(HttpEvidence::take) {
+                Some(HttpFailure::HostPolicy) => category = FailureCategory::HostPolicy,
+                Some(HttpFailure::Timeout) => category = FailureCategory::HttpTimeout,
+                Some(HttpFailure::Cancelled) => category = FailureCategory::Cancelled,
+                Some(HttpFailure::Transport(kind)) => transport_error = Some(kind),
+                None => {}
+            }
+        }
         // Count once, independently of trace retention and both output limits.
         let full = self.total >= MAX_DIAGNOSTICS;
         self.total += checks.failed_count.max(1);
@@ -418,6 +432,8 @@ impl Failures {
         }
         self.pending.push(Failure {
             code: failure.code.clone(),
+            category,
+            field: failure.metadata.field,
             step_id: Some(failure.failed_step.clone()),
             origin: match failure.origin {
                 kernel::FailureOrigin::Step => FailureOrigin::Step,
@@ -427,7 +443,7 @@ impl Failures {
             },
             iteration: failure.iteration.clone(),
             end,
-            http,
+            transport_error,
             checks,
         });
     }
@@ -442,6 +458,8 @@ impl Failures {
             0,
             Failure {
                 code: code.into(),
+                category: FailureCategory::from_code(|candidate| candidate == code),
+                field: None,
                 origin: if step_id.is_some() {
                     FailureOrigin::Step
                 } else {
@@ -450,7 +468,7 @@ impl Failures {
                 step_id,
                 iteration,
                 end: None,
-                http: None,
+                transport_error: None,
                 checks: Checks::default(),
             },
         );
@@ -498,7 +516,12 @@ impl Failures {
                 out.diagnostics.push(diagnostic);
             }
         }
-        out.omitted_diagnostics = self.total - out.diagnostics.len();
+        let omitted = self.total - out.diagnostics.len();
+        if omitted != 0 && protected(&Value::from(omitted)) {
+            out.omitted_diagnostics_redacted = true;
+        } else {
+            out.omitted_diagnostics = omitted;
+        }
     }
 }
 
@@ -508,7 +531,6 @@ struct TraceEvidence {
     status: Option<u16>,
     checks: Vec<usize>,
     assertions: Vec<Value>,
-    decision_field: Option<&'static str>,
 }
 
 impl TraceEvidence {
@@ -539,26 +561,10 @@ impl TraceEvidence {
                         .assertions
                         .push(serde_json::to_value(&event.attributes).expect("trace attributes"));
                 }
-                "flow.decision" => evidence.decision(&event.attributes),
                 _ => {}
             }
         }
         evidence
-    }
-
-    fn decision(&mut self, attrs: &[Attribute]) {
-        // Only the enclosing predicate identifies a failed condition. A
-        // nested get/coalesce may have recovered through a fallback.
-        if attrs.contains(&Attribute::DecisionResult("error"))
-            && !attrs
-                .iter()
-                .any(|a| matches!(a, Attribute::DecisionOperator("get" | "coalesce")))
-        {
-            self.decision_field = attrs.iter().find_map(|attr| match attr {
-                Attribute::DecisionRole(role @ ("when" | "until" | "fail_when")) => Some(*role),
-                _ => None,
-            });
-        }
     }
 }
 
@@ -605,7 +611,7 @@ impl Failure {
             _ => "flow".into(),
         };
         let mut context = BTreeMap::new();
-        if let Some(HttpFailure::Transport(kind)) = self.http {
+        if let Some(kind) = self.transport_error {
             context.insert("transport_error", Value::from(kind));
         }
         if let Some(index) = check_index {
@@ -618,7 +624,7 @@ impl Failure {
             }
         }
         let mut execution = ExecutionDiagnostic {
-            category: self.category(),
+            category: self.category,
             origin: self.origin,
             step_index: step.map(|s| s.step_index),
             check_index,
@@ -652,18 +658,20 @@ impl Failure {
                 });
             }
         }
-        // InvalidItems identifies the whole items expression, even when the
-        // top-level operator is get/coalesce or its decision was redacted.
-        let suffix = match self.end.map(|end| end.reason) {
-            Some(LoopFinishReason::MaxIterations) => Some("max_iterations"),
-            Some(LoopFinishReason::FailureCondition) => Some("fail_when"),
-            _ if self.code == "InvalidItems" => Some("items"),
-            _ if self.code == "ConditionFailed" => evidence.decision_field,
-            _ => None,
-        };
-        if let Some(suffix) = suffix {
-            field.push('.');
-            field.push_str(suffix);
+        // Control fields belong to the terminal evaluation, independently
+        // of predicate visibility and bounded decision-event retention.
+        match self.field {
+            Some(Field::When) => field.push_str(".when"),
+            Some(Field::Items) => field.push_str(".items"),
+            Some(Field::Until) => field.push_str(".until"),
+            Some(Field::FailWhen) => field.push_str(".fail_when"),
+            Some(Field::CarryInitial(i)) => field.push_str(&format!(".carry[{i}].initial")),
+            Some(Field::CarryUpdate(i)) => field.push_str(&format!(".carry[{i}].from")),
+            _ => match self.category {
+                FailureCategory::MaxIterations => field.push_str(".max_iterations"),
+                FailureCategory::FailureCondition => field.push_str(".fail_when"),
+                _ => {}
+            },
         }
         let (message, hint) = execution.category.guidance();
         RunDiagnostic {
@@ -676,38 +684,6 @@ impl Failure {
             message: message.into(),
             hint: hint.into(),
             execution,
-        }
-    }
-
-    fn category(&self) -> FailureCategory {
-        use FailureCategory::*;
-        match self.code.as_str() {
-            "HttpCheck" => HttpCheck,
-            "HttpRequest" | "HttpSigning" => HttpRequest,
-            "HttpTransport" => match self.http {
-                Some(HttpFailure::HostPolicy) => HostPolicy,
-                Some(HttpFailure::Timeout) => HttpTimeout,
-                Some(HttpFailure::Cancelled) => Cancelled,
-                Some(HttpFailure::Transport(_)) | None => HttpTransport,
-            },
-            "HttpExport" => HttpExport,
-            "SqlAssertion" => SqlAssertion,
-            "SqlProjection" => SqlProjection,
-            "SqlDriver" => SqlDriver,
-            "SqlType" => SqlType,
-            "SqlTransaction" | "SqlTransactionFailed" | "SqlUnclosedTransaction" => SqlTransaction,
-            "SqlLifecycle" | "SqlDatasource" | "SqlConfiguration" => SqlLifecycle,
-            "ConditionFailed" | "InvalidExpression" => Expression,
-            "UnavailableInput" => UnavailableInput,
-            "UnavailableOutput" => UnavailableOutput,
-            "UnavailableCarry" => UnavailableCarry,
-            "InvalidItems" => InvalidItems,
-            "FailureCondition" => FailureCondition,
-            "MaxIterations" => MaxIterations,
-            "Timeout" => Timeout,
-            "Cancelled" => Cancelled,
-            "RunTimeout" => RunTimeout,
-            _ => Other,
         }
     }
 }

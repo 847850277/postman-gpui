@@ -146,6 +146,14 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
                 assert!(properties.get(name).is_some(), "missing {name} in {output}");
             }
             assert!(output["properties"].get("omitted_diagnostics").is_some());
+            assert_eq!(
+                output["properties"]["omitted_diagnostics_redacted"]["type"],
+                "boolean"
+            );
+            let categories = &output["$defs"]["FailureCategory"]["enum"];
+            for name in ["sql_result_limit", "sql_parameters"] {
+                assert!(categories.as_array().unwrap().contains(&json!(name)));
+            }
         }
         if name == "schema" {
             let input_schema = &tool["inputSchema"];
