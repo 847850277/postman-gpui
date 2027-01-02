@@ -56,6 +56,9 @@ impl HttpFileField {
     }
 }
 
+/// Maximum interpolated bytes per plain HTTP request.
+pub const MAX_HTTP_FILE_BYTES: usize = 16 * 1024 * 1024;
+
 /// One plain HTTP request. Ranges refer to parts of the flattened template,
 /// so built-ins and captures are resolved only once, including within secrets.
 pub struct HttpFileStep {
@@ -226,7 +229,7 @@ impl JsonPolicy {
     fn reference(self, expr: Expr) -> ValueReference {
         match self {
             Self::Flow => expr.into_ref(),
-            Self::PlainHttp => expr.file_reference(),
+            Self::PlainHttp => expr.http_reference(),
         }
     }
     fn project(self, value: &FlowValue) -> Value {
@@ -461,7 +464,18 @@ impl Http {
                     .into());
             }
         }
-        let url = json.reference(template.url);
+        // URLs and text bodies are parsed again for inspection. Retain the
+        // individual parts so a private query value cannot taint public fields.
+        let mut interpolations = BTreeMap::new();
+        let mut request_text = |name: &str, expr: Expr| {
+            if json == JsonPolicy::Flow && expr.is_interpolation() {
+                interpolations.insert(name.to_owned(), Interpolation::Concat(Vec::new()));
+                expr.http_reference()
+            } else {
+                json.reference(expr)
+            }
+        };
+        let url = request_text("url", template.url);
         if let ValueReference::Literal(value) = &url {
             if !matches!(value.value(), FlowValueKind::String(s) if !s.trim().is_empty()) {
                 return Err(at
@@ -502,7 +516,7 @@ impl Http {
             Body::UrlEncoded { value } => (BodyKind::UrlEncoded, Some(value)),
         };
         if let Some(value) = body_expr {
-            bind(HttpFileField::Body.binding(), json.reference(value));
+            bind(HttpFileField::Body.binding(), request_text("body", value));
         }
         let signature_param = if let Some(Auth::HmacSha256 { param, secret }) = template.auth {
             protocol::validate_signature_param(&param).map_err(|_| {
@@ -575,7 +589,6 @@ impl Http {
             }
             checks.push(check);
         }
-        let mut interpolations = BTreeMap::new();
         if let Some(secrets) = self.file_secrets {
             for (field, ranges) in secrets {
                 let name = field.binding();
@@ -686,8 +699,30 @@ impl Executable {
         &self,
         inputs: &'a core::FlowInputs,
         inspector: &mut protocol::HttpInspector,
-    ) -> Cow<'a, core::FlowInputs> {
+    ) -> Result<Cow<'a, core::FlowInputs>, StepError> {
         let mut rendered = Cow::Borrowed(inputs);
+        let mut remaining = MAX_HTTP_FILE_BYTES;
+        let mut charge = |bytes| {
+            remaining = remaining
+                .checked_sub(bytes)
+                .ok_or_else(|| StepError::new("HttpRequest", "expanded request exceeds 16 MiB"))?;
+            Ok::<_, StepError>(())
+        };
+        // Captures and generated values were unknown at parse time. Include
+        // complete fields as well as repeated parts in one request budget.
+        if self.json == JsonPolicy::PlainHttp {
+            for (name, value) in inputs {
+                if !matches!(
+                    self.interpolations.get(name),
+                    Some(Interpolation::Concat(_))
+                ) {
+                    charge(match value.value() {
+                        FlowValueKind::String(s) => s.len(),
+                        _ => self.json.text(value).len(),
+                    })?;
+                }
+            }
+        }
         for (name, interpolation) in &self.interpolations {
             let value = &inputs[name];
             let (Interpolation::Concat(ranges), FlowValueKind::Array(parts)) =
@@ -702,7 +737,17 @@ impl Executable {
             let mut offsets = Vec::with_capacity(parts.len() + 1);
             for part in parts {
                 offsets.push(text.len());
-                text.push_str(&self.json.text(part));
+                if part.is_sensitive() {
+                    observe_flow_value(inspector, "", part);
+                }
+                let fragment = match self.json {
+                    JsonPolicy::Flow => part.as_text(),
+                    JsonPolicy::PlainHttp => self.json.text(part),
+                };
+                if self.json == JsonPolicy::PlainHttp {
+                    charge(fragment.len())?;
+                }
+                text.push_str(&fragment);
             }
             offsets.push(text.len());
             for range in ranges {
@@ -710,12 +755,12 @@ impl Executable {
                 inspector.observe(&Value::from(secret), true);
             }
             let mut field = FlowValue::from(text);
-            if value.is_sensitive() || !ranges.is_empty() {
+            if value.is_whole_sensitive() || ranges.contains(&(0..parts.len())) {
                 field = field.sensitive();
             }
             rendered.to_mut().insert(name.clone(), field);
         }
-        rendered
+        Ok(rendered)
     }
 
     fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
@@ -809,13 +854,13 @@ impl Executable {
 }
 pub(super) fn observe_flow_value(
     inspector: &mut protocol::HttpInspector,
+    name: &str,
     value: &FlowValue,
-    force_sensitive: bool,
 ) {
     // Discover credentials with their parent names intact (notably Bearer and
     // Cookie). Only explicit private nodes need additional registration.
-    let whole = force_sensitive || value.is_whole_sensitive();
-    inspector.observe(&wire_value(value), whole);
+    let whole = name == "hmac_key" || value.is_whole_sensitive();
+    inspector.observe_named(name, &wire_value(value), whole);
     if !whole {
         observe_private_children(inspector, value);
     }
@@ -858,22 +903,21 @@ impl core::StepExecutor for Executable {
             let inputs = self.interpolate(
                 cx.inputs,
                 &mut session.inspector.lock().expect("HTTP inspection"),
-            );
+            )?;
             let request = self.prepare(&inputs)?;
             let inspection = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
                 for (name, v) in inputs.iter() {
-                    observe_flow_value(&mut inspector, v, name == "hmac_key");
+                    observe_flow_value(&mut inspector, name, v);
                 }
                 // Protect the exact transmitted spelling too, including any
                 // signature or encoding added after the expression resolved.
                 if inputs["url"].is_whole_sensitive() {
                     inspector.observe(&Value::from(request.url.as_str()), true);
                 }
-                if inputs
-                    .get("body")
-                    .is_some_and(FlowValue::is_whole_sensitive)
-                {
+                if inputs.get("body").is_some_and(|v| {
+                    v.is_whole_sensitive() && !matches!(v.value(), FlowValueKind::Null)
+                }) {
                     if let Some(text) = request.body.as_text() {
                         inspector.observe(&Value::from(text), true);
                     }
@@ -949,7 +993,7 @@ impl core::StepExecutor for Executable {
                     inspector.observe(v, false);
                     for (name, (path, sensitive)) in &self.exports {
                         if let Ok(value) = path.resolve(v) {
-                            inspector.observe(value, *sensitive || core::sensitive_name(name));
+                            inspector.observe_named(name, value, *sensitive);
                         }
                     }
                 }

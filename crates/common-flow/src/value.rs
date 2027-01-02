@@ -173,7 +173,8 @@ impl FlowValue {
             ),
         })
     }
-    pub(crate) fn as_text(&self) -> String {
+    /// Unredacted text conversion used by kernel interpolation and domain encoders.
+    pub fn as_text(&self) -> String {
         match &self.value {
             FlowValueKind::String(v) => v.clone(),
             FlowValueKind::Int(v) => v.to_string(),

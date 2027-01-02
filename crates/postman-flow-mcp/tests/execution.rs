@@ -564,6 +564,34 @@ flow:
 }
 
 #[tokio::test]
+async fn final_credential_discovery_precedes_sibling_and_label_projection() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = configured(temp.path(), &json!({}));
+    let mut doc = draft(json!([{"id":"step_CANARY","kind":"iteration_outcome"}]));
+    doc["flow"]["outputs"] = json!([
+        {"name":"a","value":"CANARY"},
+        {"name":"headers","value":{"literal":{"authorization":"Bearer CANARY", "Set-Cookie":["sid=COOKIE_VALUE"]}}},
+        {"name":"z","value":"COOKIE_VALUE"},
+        {"name":"Authorization","value":"Bearer DIRECT_VALUE"},
+        {"name":"alias","value":"DIRECT_VALUE"},
+        {"name":"visible","value":"ok"}
+    ]);
+    for _ in 0..2 {
+        let result = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, "succeeded");
+        for name in ["a", "z", "headers", "Authorization", "alias"] {
+            assert_eq!(result.outputs[name], "[REDACTED]");
+        }
+        assert_eq!(result.outputs["visible"], "ok");
+        assert!(!serde_json::to_string(&result).unwrap().contains("CANARY"));
+        doc["flow"]["outputs"].as_array_mut().unwrap().reverse();
+    }
+}
+
+#[tokio::test]
 async fn merge_checks_and_execution_preserve_types_and_taint() {
     let temp = tempfile::tempdir().unwrap();
     let server = configured(temp.path(), &json!({}));

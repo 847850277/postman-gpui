@@ -81,7 +81,19 @@ impl MultiRun<'_> {
 impl Stream for MultiRun<'_> {
     type Item = Result<MultiEvent, String>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.events.as_mut().poll_next(cx)
+        let event = self.events.as_mut().poll_next(cx);
+        // Final expressions can introduce credentials absent from all earlier
+        // bindings. Discover them before any host classifies siblings or labels.
+        #[cfg(feature = "http")]
+        if let Poll::Ready(Some(Ok(MultiEvent::Kernel(core::FlowEvent::FlowFinished { report })))) =
+            &event
+        {
+            let mut inspector = self.inspector.lock().expect("HTTP inspection");
+            for (name, value) in report.outputs.iter().filter(|(_, v)| v.is_sensitive()) {
+                super::http::observe_flow_value(&mut inspector, name, value);
+            }
+        }
+        event
     }
 }
 
@@ -99,12 +111,12 @@ impl core::RunHooks for Hooks {
         outputs: &std::collections::BTreeMap<(String, String), core::FlowValue>,
     ) {
         let mut inspector = self.http.inspector.lock().expect("HTTP inspection");
-        for value in inputs
-            .values()
-            .chain(outputs.values())
-            .filter(|v| v.is_sensitive())
+        for (name, value) in inputs
+            .iter()
+            .chain(outputs.iter().map(|((_, name), value)| (name, value)))
+            .filter(|(_, v)| v.is_sensitive())
         {
-            super::http::observe_flow_value(&mut inspector, value, false);
+            super::http::observe_flow_value(&mut inspector, name, value);
         }
     }
     fn on_run_start<'a>(

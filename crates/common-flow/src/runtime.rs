@@ -685,7 +685,9 @@ impl Runner {
     async fn emit(&mut self, event: FlowEvent) {
         if matches!(
             event,
-            FlowEvent::OutputExported { .. } | FlowEvent::FlowFinished { .. }
+            FlowEvent::FlowStarted { .. }
+                | FlowEvent::OutputExported { .. }
+                | FlowEvent::FlowFinished { .. }
         ) {
             self.refresh_inspection_context();
         }

@@ -420,6 +420,38 @@ async fn private_keys_and_their_aliases_are_absent_from_http_events_and_exports(
 }
 
 #[tokio::test]
+async fn mixed_url_and_body_interpolations_keep_public_fields_visible() {
+    for kind in ["json_template", "raw", "url_encoded"] {
+        let form = kind == "url_encoded";
+        let parts = if form {
+            json!(["page=1&note=", {"input":"encoded_token"}])
+        } else {
+            json!([r#"{"page":1,"note":""#, {"input":"token"}, r#""}"#])
+        };
+        let mut step = request(json!({"kind":kind, "value":{"concat":parts}}));
+        step["url"] = json!({"concat":["https://example.test/?page=1&token=",{"input":"token"}]});
+        let mut doc = flow(step);
+        doc["flow"]["inputs"] = json!([
+            {"name":"token","default":"CANARY"},
+            {"name":"encoded_token","default":"%45NCODED"}
+        ]);
+        let echo = if form { "ENCODED" } else { "CANARY" };
+        let (req, resp) = previews(doc, json!({"page":1,"id":"order-132","echo":echo})).await;
+        assert_eq!(req["query"], json!([{"page":"1"},{"token":"[REDACTED]"}]));
+        let body = if form {
+            json!([{"page":"1"},{"note":"[REDACTED]"}])
+        } else {
+            json!({"page":1,"note":"[REDACTED]"})
+        };
+        assert_eq!(req["body"]["value"], body);
+        assert_eq!(
+            resp["body"]["value"],
+            json!({"page":1,"id":"order-132","echo":"[REDACTED]"})
+        );
+    }
+}
+
+#[tokio::test]
 async fn decomposed_sensitive_text_and_structured_credentials_protect_neutral_echoes() {
     for (kind, text) in [
         ("raw", r#"{"note":"CANARY"}"#),

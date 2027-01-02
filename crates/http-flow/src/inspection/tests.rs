@@ -2,6 +2,39 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn repeated_credential_headers_protect_neutral_echoes() {
+    let mut inspector = HttpInspector::default();
+    inspector.observe(
+        &json!({
+            "Authorization": ["Bearer CANARY"],
+            "Set-Cookie": [["sid=COOKIE_VALUE; Path=/"]]
+        }),
+        false,
+    );
+    let preview =
+        inspector.inspect_value("echo", &json!(["CANARY", "COOKIE_VALUE", "visible"]), false);
+    assert_eq!(
+        preview.value().unwrap(),
+        &json!(["[REDACTED]", "[REDACTED]", "visible"])
+    );
+}
+
+#[test]
+fn private_null_only_masks_its_own_slot() {
+    let mut inspector = HttpInspector::default();
+    let preview = inspector.inspect_value(
+        "value",
+        &json!({"token":null,"public":null,"name":"nullable"}),
+        false,
+    );
+    assert_eq!(
+        preview.value().unwrap(),
+        &json!({"token":"[REDACTED]","public":null,"name":"nullable"})
+    );
+    assert!(!inspector.is_sensitive("other", &Value::Null));
+}
+
+#[test]
 fn host_credentials_cover_typed_scalars_and_escaped_json_in_text() {
     let mut inspector =
         HttpInspector::with_host_secrets(|value| value.to_json().to_string().contains("314159"));

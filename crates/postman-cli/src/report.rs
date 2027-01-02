@@ -113,6 +113,22 @@ pub struct LoopReport {
 }
 
 impl LoopReport {
+    // ActiveLoop retains its internal ID for matching kernel events. Only
+    // the projected labels are exposed to live callbacks and final reports.
+    fn mask_labels(&mut self, run: &MultiRun<'_>) {
+        mask(run, &mut self.step_id);
+        mask(run, &mut self.name);
+        for frame in &mut self.loop_path {
+            mask(run, &mut frame.step_id);
+        }
+        for name in &mut self.captures {
+            mask(run, name);
+        }
+        if let Some(error) = &mut self.error {
+            mask(run, error);
+        }
+    }
+
     pub fn display_name(&self) -> String {
         display_name(&self.loop_path, &self.name)
     }
@@ -353,6 +369,7 @@ impl ReportBuilder {
                     report.skipped = true;
                     report.success = true;
                     report.error = Some(format!("Skipped: {reason}"));
+                    report.mask_labels(run);
                     progress(LoopProgress::Finished(report));
                 } else if self.steps[&step_id].kind == StepKind::Http {
                     let mut request = self.new_request(&step_id, &name);
@@ -399,6 +416,7 @@ impl ReportBuilder {
                     if report.reason.is_none() && !success {
                         report.reason = Some(LoopFinishReason::StepFailed);
                     }
+                    report.mask_labels(run);
                     progress(LoopProgress::Finished(report));
                 } else if let Some(mut request) = self.requests.remove(&step_id) {
                     if success {
@@ -425,6 +443,7 @@ impl ReportBuilder {
                         wait_interval_ms: None,
                         wait_elapsed_ms: None,
                     });
+                    report.mask_labels(run);
                     progress(LoopProgress::IterationStarted {
                         report,
                         iteration: index + 1,
@@ -467,6 +486,7 @@ impl ReportBuilder {
                     if let Some(iteration) = report.iterations.last_mut() {
                         iteration.wait_interval_ms = Some(interval_ms);
                     }
+                    report.mask_labels(run);
                     progress(LoopProgress::Waiting {
                         report,
                         iteration: index + 1,
@@ -653,11 +673,7 @@ impl ReportBuilder {
     pub(crate) fn finish(mut self, run: &MultiRun<'_>) -> RunReport {
         // A later request can identify a credential that was public at the
         // time an earlier step, capture or assertion was recorded.
-        let mask = |text: &mut String| {
-            if private_label(run, text) {
-                *text = "[REDACTED]".into();
-            }
-        };
+        let mask = |text: &mut String| mask(run, text);
         let mask_path = |path: &mut Vec<LoopIteration>| {
             for frame in path {
                 mask(&mut frame.step_id);
@@ -678,11 +694,7 @@ impl ReportBuilder {
             }
         }
         for report in &mut self.report.loops {
-            mask(&mut report.step_id);
-            mask(&mut report.name);
-            mask_path(&mut report.loop_path);
-            report.captures.iter_mut().for_each(mask);
-            report.error.iter_mut().for_each(mask);
+            report.mask_labels(run);
             for iteration in &mut report.iterations {
                 iteration.error.iter_mut().for_each(mask);
             }
@@ -695,6 +707,12 @@ impl ReportBuilder {
             }
         }
         self.report
+    }
+}
+
+fn mask(run: &MultiRun<'_>, text: &mut String) {
+    if private_label(run, text) {
+        *text = "[REDACTED]".into();
     }
 }
 

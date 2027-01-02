@@ -19,7 +19,7 @@ pub use document::{
     MultiDocument, Position,
 };
 #[cfg(feature = "http")]
-pub use http::{HttpFileField, HttpFileStep};
+pub use http::{HttpFileField, HttpFileStep, MAX_HTTP_FILE_BYTES};
 pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]

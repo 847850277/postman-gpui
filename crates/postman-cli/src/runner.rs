@@ -8,7 +8,14 @@ use postman_flow::{
 use postman_http::{request::RequestOptions, HttpTransport};
 
 pub fn compile_http_file(file: &HttpFile) -> Result<CompiledFlow, String> {
-    file.to_document()
+    compile_with_overrides(file, &BTreeMap::new())
+}
+
+fn compile_with_overrides(
+    file: &HttpFile,
+    overrides: &BTreeMap<String, String>,
+) -> Result<CompiledFlow, String> {
+    file.document_with_overrides(overrides)
         .map_err(|e| e.to_string())?
         .compile(&Default::default())
         .map_err(|e| e.to_string())
@@ -49,15 +56,7 @@ pub fn prepare_http_file(
     file: &HttpFile,
     overrides: &BTreeMap<String, String>,
 ) -> Result<(CompiledFlow, FlowInputs), String> {
-    let mut effective_file = file.clone();
-    for name in overrides.keys() {
-        if let Some(default) = effective_file.variables.get_mut(name) {
-            // Keep the input declaration, but do not inline its replaced template.
-            // Overrides are literal runtime values, even if they contain `{{...}}`.
-            default.clear();
-        }
-    }
-    let plan = compile_http_file(&effective_file)?;
+    let plan = compile_with_overrides(file, overrides)?;
     let mut merged = file.variables.clone();
     merged.extend(overrides.clone());
     let mut inputs = FlowInputs::new();
@@ -736,6 +735,41 @@ X-Other: {{echoed}}
     }
 
     #[tokio::test]
+    async fn mixed_request_preserves_public_capture_aliases_in_the_final_report() {
+        let file = parse_http_file(
+            r#"
+@token = CANARY
+# @capture page = jsonpath "$.page"
+# @capture order = jsonpath "$.order"
+# @capture echo = jsonpath "$.echo"
+GET https://example.test/
+
+###
+POST https://example.test/?page=1&token={{token}}
+Content-Type: application/json
+
+{"page":1,"note":"{{token}}"}
+"#,
+        )
+        .unwrap();
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::success(
+                r#"{"page":1,"order":"order-132","echo":"CANARY"}"#.into(),
+            )),
+            Ok(HttpResponse::success("{}".into())),
+        ]);
+        let report = HeadlessRunner::new(transport)
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.outputs["page"], 1);
+        assert_eq!(report.outputs["order"], "order-132");
+        assert_eq!(report.outputs["echo"], "[REDACTED]");
+        assert_eq!(report.redacted_outputs, ["echo"]);
+    }
+
+    #[tokio::test]
     async fn computed_credential_is_observed_from_the_exact_generated_parts() {
         #[derive(Clone)]
         struct Echo;
@@ -897,6 +931,42 @@ X-Row: row={{data}}
             assert_eq!(report.requests[0].error.as_deref(), Some(label));
             assert!(!format!("{report:?}").contains("CANARY"));
         }
+    }
+
+    #[test]
+    fn repeated_literal_variables_and_overrides_are_charged_per_occurrence() {
+        let source = format!(
+            "@piece = {}\n\nPOST https://example.test/\n\n{}",
+            "p".repeat(200_000),
+            "{{piece}}".repeat(90)
+        );
+        let file = parse_http_file(&source).unwrap();
+        let err = file.to_document().err().unwrap();
+        assert_eq!(err.line, 3);
+        assert!(err.message.contains("16 MiB"));
+        let small = BTreeMap::from([("piece".into(), "short".into())]);
+        assert!(prepare_http_file(&file, &small).is_ok());
+        let large = BTreeMap::from([("piece".into(), "x".repeat(200_000))]);
+        assert!(prepare_http_file(&file, &large).is_err());
+    }
+
+    #[tokio::test]
+    async fn repeated_captures_share_the_runtime_request_budget() {
+        let source = format!(
+            "# @capture piece = jsonpath \"$.piece\"\nGET https://example.test/\n###\nPOST https://example.test/\n\n{}",
+            "{{piece}}".repeat(90)
+        );
+        let body = serde_json::json!({"piece":"a".repeat(200_000)});
+        let transport = FakeTransport::new([Ok(HttpResponse::success(body.to_string()))]);
+        let report = HeadlessRunner::new(transport.clone())
+            .run(&parse_http_file(&source).unwrap(), &BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(transport.requests().len(), 1);
+        assert_eq!(
+            report.requests[1].error.as_deref(),
+            Some("expanded request exceeds 16 MiB")
+        );
     }
 
     #[tokio::test]

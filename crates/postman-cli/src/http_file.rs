@@ -4,7 +4,7 @@ use std::{
 };
 
 use postman_flow::{
-    multi::{Document, HttpFileField as Field, HttpFileStep},
+    multi::{Document, HttpFileField as Field, HttpFileStep, MAX_HTTP_FILE_BYTES},
     BodyTemplate, HttpRequestTemplate, HttpStepDefinition, JsonTemplate, ResponseCheck,
     ResponseExport, TemplatePart, TextTemplate,
 };
@@ -21,6 +21,13 @@ pub struct HttpFile {
 
 impl HttpFile {
     pub fn to_document(&self) -> Result<Document, ParseError> {
+        self.document_with_overrides(&BTreeMap::new())
+    }
+
+    pub(crate) fn document_with_overrides(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<Document, ParseError> {
         let mut captured = BTreeMap::new();
         let mut inputs: BTreeMap<_, _> = self
             .variables
@@ -32,7 +39,7 @@ impl HttpFile {
         let mut seen_ids = BTreeSet::new();
         for (i, request) in self.requests.iter().enumerate() {
             let line = request.source_line;
-            let mut expansion = Expansion::new(&captured, &self.variables, line);
+            let mut expansion = Expansion::new(&captured, &self.variables, overrides, line);
             let mut step_id = if request.name.is_empty() || seen_ids.contains(&request.name) {
                 format!("step_{}", i + 1)
             } else {
@@ -172,6 +179,7 @@ const MAX_VARIABLE_EXPANSION_DEPTH: usize = 16;
 struct Expansion<'a> {
     captured: &'a BTreeMap<String, (String, String)>,
     variables: &'a BTreeMap<String, String>,
+    overrides: &'a BTreeMap<String, String>,
     line: usize,
     inputs: BTreeSet<String>,
     sensitive_parts: BTreeMap<Field, Vec<std::ops::Range<usize>>>,
@@ -183,11 +191,13 @@ impl<'a> Expansion<'a> {
     fn new(
         captured: &'a BTreeMap<String, (String, String)>,
         variables: &'a BTreeMap<String, String>,
+        overrides: &'a BTreeMap<String, String>,
         line: usize,
     ) -> Self {
         Self {
             captured,
             variables,
+            overrides,
             line,
             inputs: Default::default(),
             sensitive_parts: Default::default(),
@@ -196,15 +206,12 @@ impl<'a> Expansion<'a> {
         }
     }
 
-    // Bound recursive expansion before allocating the flattened template. Count
-    // source text at each use, independent of JSON escaping and generated fields.
-    fn charge(&mut self, text: &str) -> Result<(), ParseError> {
-        self.bytes = self.bytes.saturating_add(text.len());
-        self.substitutions = self
-            .substitutions
-            .saturating_add(text.matches("{{").count());
-        if self.bytes > 16 * 1024 * 1024 || self.substitutions > 100_000 {
-            return Err(ParseError::new(self.line, "expanded request exceeds 16 MiB or 100000 substitutions; reduce variable expansion"));
+    // Charge literal bytes at each use, before allocating flattened parts.
+    // Intermediate template syntax is separately bounded by the substitution count.
+    fn charge(&mut self, bytes: usize) -> Result<(), ParseError> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > MAX_HTTP_FILE_BYTES || self.substitutions > 100_000 {
+            return Err(ParseError::new(self.line, "expanded request exceeds 16 MiB or 100000 substitutions. Reduce variable expansion."));
         }
         Ok(())
     }
@@ -225,7 +232,6 @@ impl<'a> Expansion<'a> {
         parts: &mut Vec<TemplatePart>,
         expanding: &mut Vec<String>,
     ) -> Result<(), ParseError> {
-        self.charge(template)?;
         let line = self.line;
         if expanding.len() > MAX_VARIABLE_EXPANSION_DEPTH {
             return Err(ParseError::new(
@@ -237,6 +243,8 @@ impl<'a> Expansion<'a> {
         let mut remaining = template;
 
         while let Some(open) = remaining.find("{{") {
+            self.substitutions += 1;
+            self.charge(open)?;
             if open > 0 {
                 parts.push(TemplatePart::Literal(remaining[..open].to_owned()));
             }
@@ -265,7 +273,7 @@ impl<'a> Expansion<'a> {
                     ),
                 ));
             } else if let Some(value) = self.variables.get(name) {
-                if value.contains("{{") {
+                if value.contains("{{") && !self.overrides.contains_key(name) {
                     expanding.push(name.to_owned());
                     let start = parts.len();
                     self.expand(field, value, parts, expanding)?;
@@ -277,10 +285,13 @@ impl<'a> Expansion<'a> {
                             .push(start..parts.len());
                     }
                 } else {
+                    // Overrides are literal, even when they contain template syntax.
+                    self.charge(self.overrides.get(name).unwrap_or(value).len())?;
                     self.inputs.insert(name.to_owned());
                     parts.push(TemplatePart::Input(input_name(name)));
                 }
             } else {
+                self.charge(self.overrides.get(name).map_or(0, String::len))?;
                 self.inputs.insert(name.to_owned());
                 parts.push(TemplatePart::Input(
                     if postman_flow::kernel::is_builtin_variable(name) {
@@ -294,6 +305,7 @@ impl<'a> Expansion<'a> {
             remaining = &after_open[close + 2..];
         }
         if !remaining.is_empty() {
+            self.charge(remaining.len())?;
             parts.push(TemplatePart::Literal(remaining.to_owned()));
         }
         Ok(())

@@ -47,6 +47,65 @@ fn response(value: Value) -> Result<HttpResponse, HttpError> {
 }
 
 #[tokio::test]
+async fn final_output_credentials_mask_siblings_and_report_labels_but_not_null_aliases() {
+    let source = r#"
+schema_version: 2
+flow:
+  name: reports
+  steps: [{id: state_CANARY, kind: iteration_outcome}]
+  outputs:
+    - {name: other, value: CANARY}
+    - {name: data, value: {literal: {authorization: "Bearer CANARY", password: null}}}
+    - {name: nullable, value: {literal: null}}
+"#;
+    let report = run_flow(
+        FakeTransport::new([]),
+        Path::new("offline.flow.yml"),
+        source,
+        &BTreeMap::new(),
+        RequestOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(report.outputs["other"], "[REDACTED]");
+    assert!(report.outputs["nullable"].is_null());
+    assert_eq!(report.steps[0].step_id, "[REDACTED]");
+    assert!(!serde_json::to_string(&report).unwrap().contains("CANARY"));
+}
+
+#[tokio::test]
+async fn sensitive_input_masks_loop_labels_before_the_first_callback() {
+    let source = POLL.replace(
+        "  inputs:",
+        "  inputs:\n    - {name: token, default: wait-task}",
+    );
+    let mut progress = Vec::new();
+    let report = run_flow_with_progress(
+        FakeTransport::new([
+            response(json!({"state":"pending"})),
+            response(json!({"state":"done"})),
+        ]),
+        Path::new("poll.http.yml"),
+        &source,
+        &BTreeMap::new(),
+        RequestOptions::default(),
+        |event| {
+            assert!(!format!("{event:?}").contains("wait-task"));
+            progress.push(event.to_string());
+        },
+    )
+    .await
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(progress.len(), 4);
+    assert!(progress
+        .iter()
+        .all(|line| line.contains("[REDACTED]") && !line.contains("wait-task")));
+    assert_eq!(report.loops[0].step_id, "[REDACTED]");
+}
+
+#[tokio::test]
 async fn reports_poll_iterations_timing_waits_and_live_progress() {
     let transport = FakeTransport::new([
         response(json!({"state":"pending"})),

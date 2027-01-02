@@ -153,12 +153,21 @@ impl Redactor {
         }
     }
     fn form_secrets(&mut self, text: &str) {
-        let whole = self.secrets.contains(text);
-        for (name, value) in url::form_urlencoded::parse(text.as_bytes()) {
-            if whole {
+        self.parameter_secrets(text, self.secrets.contains(text));
+    }
+    // A whole private source protects every pair. Mixed templates register
+    // their private fragments independently, including encoded values.
+    fn parameter_secrets(&mut self, text: &str, whole: bool) {
+        for pair in text.split('&') {
+            let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
+                continue;
+            };
+            let (raw_name, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            if whole || self.secrets.contains(raw_name) {
                 self.remember_text(&name);
             }
-            if whole || sensitive_name(&name) {
+            if whole || sensitive_name(&name) || self.secrets.contains(raw_value) {
+                self.remember_text(raw_value);
                 self.remember_text(&value);
             }
         }
@@ -176,6 +185,8 @@ impl Redactor {
                     self.remember(value);
                 }
             }
+            // Null stays masked at its private slot but is not a text alias.
+            Value::Null => {}
             Value::String(v) => self.remember_text(v),
             v => self.remember_text(&v.to_string()),
         }
@@ -185,10 +196,7 @@ impl Redactor {
             Value::Object(v) => {
                 for (key, value) in v {
                     if sensitive_name(key) {
-                        self.remember(value);
-                        if let Value::String(text) = value {
-                            self.headers(&[(key.clone(), text.clone())]);
-                        }
+                        self.credential(key, value);
                     }
                     self.discover(value);
                 }
@@ -199,6 +207,18 @@ impl Redactor {
                 }
             }
             _ => {}
+        }
+    }
+    // Repeated headers may be represented as nested arrays in JSON.
+    fn credential(&mut self, name: &str, value: &Value) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    self.credential(name, item);
+                }
+            }
+            Value::String(text) => self.credential_header(name, text),
+            _ => self.remember(value),
         }
     }
     pub(crate) fn headers(&mut self, headers: &[(String, String)]) {
@@ -212,33 +232,35 @@ impl Redactor {
                     self.url(url.as_str());
                 }
             }
-            if !sensitive_name(name) {
-                continue;
+            if sensitive_name(name) {
+                self.credential_header(name, value);
             }
-            self.remember_text(value);
-            if name.eq_ignore_ascii_case("authorization")
-                || name.eq_ignore_ascii_case("proxy-authorization")
-            {
-                if let Some((_, token)) = value.split_once(char::is_whitespace) {
-                    self.remember_text(token.trim());
-                }
+        }
+    }
+    fn credential_header(&mut self, name: &str, value: &str) {
+        self.remember_text(value);
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            if let Some((_, token)) = value.split_once(char::is_whitespace) {
+                self.remember_text(token.trim());
             }
-            // Only cookies contain name=value pairs. '=' in an opaque header
-            // (notably Basic's Base64 padding) must not become its own secret.
-            if !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("set-cookie") {
-                continue;
-            }
-            for part in value
-                .split(';')
-                .take(if name.eq_ignore_ascii_case("set-cookie") {
-                    1
-                } else {
-                    usize::MAX
-                })
-            {
-                if let Some((_, value)) = part.split_once('=') {
-                    self.remember_text(value.trim());
-                }
+        }
+        // Only cookies contain name=value pairs. '=' in an opaque header
+        // (notably Basic's Base64 padding) must not become its own secret.
+        if !name.eq_ignore_ascii_case("cookie") && !name.eq_ignore_ascii_case("set-cookie") {
+            return;
+        }
+        for part in value
+            .split(';')
+            .take(if name.eq_ignore_ascii_case("set-cookie") {
+                1
+            } else {
+                usize::MAX
+            })
+        {
+            if let Some((_, value)) = part.split_once('=') {
+                self.remember_text(value.trim());
             }
         }
     }
@@ -259,19 +281,8 @@ impl Redactor {
             if let Some(p) = url.password() {
                 self.remember_url_component(p);
             }
-            // Keep both the original wire spelling and form-decoded value.
-            for pair in url.query().unwrap_or_default().split('&') {
-                if let Some((name, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() {
-                    if private {
-                        self.remember_text(&name);
-                    }
-                    if private || sensitive_name(&name) {
-                        self.remember_text(&value);
-                        if let Some((_, raw)) = pair.split_once('=') {
-                            self.remember_text(raw);
-                        }
-                    }
-                }
+            if let Some(query) = url.query() {
+                self.parameter_secrets(query, private);
             }
             if let Some(f) = url.fragment() {
                 self.remember_url_component(f);
@@ -476,13 +487,19 @@ impl HttpInspector {
     /// Bounded local inspection with sanitized defaults and an explicit original.
     /// Original data is for desktop reveal only, never logs or remote reports.
     pub fn inspect_value(&mut self, name: &str, value: &Value, sensitive: bool) -> InspectionValue {
-        self.observe(value, sensitive);
+        self.observe_named(name, value, sensitive);
         let mut preview = self.0.inspect(name, value, sensitive);
         preview.original_json = self.0.inspect_http(name, value).original_json;
         preview
     }
     pub fn observe(&mut self, value: &Value, sensitive: bool) {
-        if sensitive {
+        self.observe_named("", value, sensitive);
+    }
+    /// A binding can itself be a credential header, just like a nested field.
+    pub fn observe_named(&mut self, name: &str, value: &Value, sensitive: bool) {
+        if !name.is_empty() && sensitive_name(name) {
+            self.0.credential(name, value);
+        } else if sensitive {
             self.0.remember(value);
         }
         self.0.discover(value);
