@@ -155,7 +155,7 @@ jobs:
 
       - name: Install cargo-packager
         shell: bash
-        run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+        run: cargo install cargo-packager --version "=$CARGO_PACKAGER_VERSION" --locked
 
       - name: Build and package universal macOS application
         if: runner.os == 'macOS'
@@ -183,12 +183,11 @@ jobs:
           python scripts/release.py package --platform windows
           --target x86_64-pc-windows-msvc --formats nsis
 
-      - name: Build and package Windows postman-g binary
+      - name: Archive the Windows postman-g binary used by NSIS
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build --locked --release -p postman-cli --bin postman-g
-          Compress-Archive -Path target\release\postman-g.exe -DestinationPath dist\postman-g-windows-x86_64.zip
+          Compress-Archive -Path target\x86_64-pc-windows-msvc\release\postman-g.exe -DestinationPath dist\postman-g-windows-x86_64.zip
 
       - name: Build and package Linux application
         if: runner.os == 'Linux'
@@ -239,49 +238,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist -Filter *.exe | Select-Object -First 1
-          if (-not $installer) { throw "NSIS installer was not generated" }
-          $signed = "false"
-          if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
-            $signature = Get-AuthenticodeSignature $installer.FullName
-            if ($signature.Status -ne "Valid") {
-              throw "Installer signature is not valid: $($signature.Status)"
-            }
-            $signed = "true"
-          }
-          $installDirectory = Join-Path $env:LOCALAPPDATA "Postman GPUI"
-          try {
-            $installProcess = Start-Process $installer.FullName -ArgumentList "/S" -Wait -PassThru
-            if ($installProcess.ExitCode -ne 0) {
-              throw "Silent install failed with exit code $($installProcess.ExitCode)"
-            }
-            $installedApplication = Join-Path $installDirectory "postman-gpui.exe"
-            if (-not (Test-Path $installedApplication)) {
-              throw "Installed application was not found at $installedApplication"
-            }
-            $assetCheck = Start-Process $installedApplication -ArgumentList "--verify-runtime-assets" -Wait -PassThru
-            if ($assetCheck.ExitCode -ne 0) {
-              throw "Installed application asset check failed with exit code $($assetCheck.ExitCode)"
-            }
-            $licenseFiles = Get-ChildItem (Join-Path $installDirectory "licenses") -File
-            if ($licenseFiles.Count -ne 3) {
-              throw "Installed application did not contain all font license files"
-            }
-          } finally {
-            $uninstaller = Join-Path $installDirectory "uninstall.exe"
-            if (Test-Path $uninstaller) {
-              $uninstallProcess = Start-Process $uninstaller -ArgumentList "/S" -Wait -PassThru
-              if ($uninstallProcess.ExitCode -ne 0) {
-                throw "Silent uninstall failed with exit code $($uninstallProcess.ExitCode)"
-              }
-            }
-          }
-          for ($attempt = 0; $attempt -lt 10 -and (Test-Path $installDirectory); $attempt++) {
-            Start-Sleep -Milliseconds 500
-          }
-          if (Test-Path $installDirectory) {
-            throw "Silent uninstall left the application directory behind"
-          }
+          ./scripts/validate_windows_installer.ps1
+          $signed = if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) { "true" } else { "false" }
           @(
             "tag=${{ needs.validate.outputs.tag }}"
             "commit=${{ needs.validate.outputs.commit }}"

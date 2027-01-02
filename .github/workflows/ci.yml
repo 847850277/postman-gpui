@@ -15,6 +15,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PACKAGER_VERSION: "0.11.8"
   RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
@@ -219,6 +220,36 @@ jobs:
         else
           target/release/postman-gpui --verify-runtime-assets
         fi
+
+    - name: Cache Windows cargo-packager
+      if: runner.os == 'Windows'
+      id: packager-cache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cargo/bin/cargo-packager.exe
+        key: ci-packager-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PACKAGER_VERSION }}-${{ env.RUST_TOOLCHAIN }}
+
+    - name: Install Windows cargo-packager
+      if: runner.os == 'Windows' && steps.packager-cache.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: cargo install cargo-packager --version "=$env:CARGO_PACKAGER_VERSION" --locked
+
+    - name: Install NSIS
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+          choco install nsis --yes --no-progress
+        }
+
+    - name: Package Windows installer from the tested release binaries
+      if: runner.os == 'Windows'
+      run: python scripts/release.py package --platform windows --formats nsis --skip-build --binaries-dir target/release
+
+    - name: Validate Windows installer
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: ./scripts/validate_windows_installer.ps1
 
   release-configuration:
     if: *regular-ci
