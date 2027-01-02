@@ -190,7 +190,7 @@ impl FlowsView {
             .as_ref()
             .and_then(|(p, _)| p.file_name())
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| suggested_name(&document.http.flow.name));
+            .unwrap_or_else(|| suggested_name(&document.flow().name));
         let selection = cx.prompt_for_new_path(&directory, Some(&filename));
         cx.spawn_in(window, async move |this, cx| {
             let result = selection.await;
@@ -277,7 +277,7 @@ impl FlowsView {
                         storage::remember(
                             &mut this.files.recent,
                             write.path,
-                            write.document.http.flow.name,
+                            write.document.flow().name.clone(),
                         );
                     }
                     this.files.error = None;
@@ -423,7 +423,11 @@ impl FlowsView {
                         loaded.bytes,
                         document.clone(),
                     );
-                    storage::remember(&mut this.files.recent, loaded.path, document.http.flow.name);
+                    storage::remember(
+                        &mut this.files.recent,
+                        loaded.path,
+                        document.flow().name.clone(),
+                    );
                     this.sync_fields(window, cx);
                     this.sync_picker(window, cx);
                     this.persist_recent(window, cx);
@@ -447,7 +451,7 @@ fn suggested_name(name: &str) -> String {
         .take(70)
         .collect();
     format!(
-        "{}.http.yml",
+        "{}.flow.yml",
         if name.trim_matches('-').is_empty() {
             "flow"
         } else {

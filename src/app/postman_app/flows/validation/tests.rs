@@ -241,7 +241,7 @@ fn yaml_is_readonly_roundtrips_full_documents_and_isolates_flow_editor_state(
     assert_eq!(preview(&flows, cx), yaml);
     assert_eq!(editor.read_with(cx, |v, _| v.selected_range()), selection);
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &doc);
+        assert_eq!(v.library.active().unwrap().snapshot(), &doc.into());
         assert_eq!(v.library.active().unwrap().revision(), rev);
     });
     add(cx);
@@ -407,5 +407,21 @@ fn yaml_reports_native_codec_depth_limits_even_for_compiler_valid_documents(
         assert!(!v.current);
         assert!(v.source.is_none());
         assert!(v.status.contains("LimitExceeded"));
+    });
+}
+
+#[gpui_kit::test]
+fn v2_url_diagnostic_focuses_the_blank_request(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Draft");
+    add(cx);
+    click(cx, "flow-check");
+    assert!(logs(cx).contains("flow.steps[0].url"));
+    locate_first(&flows, cx);
+    cx.update(|w, cx| {
+        let inspector = flows.read(cx).inspector().unwrap().read(cx);
+        assert!(inspector.url().focus_handle(cx).is_focused(w));
     });
 }

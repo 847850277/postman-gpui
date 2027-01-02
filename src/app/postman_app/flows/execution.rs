@@ -8,7 +8,7 @@ pub(super) use model::{Feedback, Run, Status};
 #[cfg(test)]
 mod tests;
 
-use super::{FlowId, FlowsEvent, FlowsView};
+use super::{document::Snapshot, FlowId, FlowsEvent, FlowsView};
 use crate::http::executor::RequestExecutor;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
@@ -55,6 +55,34 @@ enum Message {
         code: String,
         value: postman_flow::InspectionValue,
     },
+}
+
+/// Bind only declared parameters. Runtime overrides never change the saved defaults.
+fn bind_inputs(
+    document: &Snapshot,
+    values: &postman_flow::FlowInputs,
+) -> Result<postman_flow::kernel::FlowInputs, String> {
+    let mut inputs = postman_flow::kernel::FlowInputs::new();
+    for spec in &document.flow().inputs {
+        let Some(value) = values.get(&spec.name) else {
+            continue;
+        };
+        let value = if document.version() == 1 {
+            postman_flow::kernel::FlowValue::from_legacy_json(value.clone())
+        } else {
+            postman_flow::multi::input_value(value.clone())
+                .map_err(|_| format!("Invalid typed value for input {}.", spec.name))?
+        };
+        inputs.insert(
+            spec.name.clone(),
+            if spec.sensitive {
+                value.sensitive()
+            } else {
+                value
+            },
+        );
+    }
+    Ok(inputs)
 }
 
 impl FlowsView {
@@ -164,51 +192,25 @@ impl FlowsView {
                 super::validation::Target::Datasources, window, cx));
             return;
         }
-        for spec in &draft.document().flow.inputs {
-            if let Some(value) = inputs.get(&spec.name) {
-                let value = if draft.snapshot().version() == 1 {
-                    Ok(postman_flow::kernel::FlowValue::from_legacy_json(
-                        value.clone(),
-                    ))
-                } else {
-                    postman_flow::multi::input_value(value.clone())
-                };
-                match value {
-                    Ok(value) => {
-                        session.inputs.insert(
-                            spec.name.clone(),
-                            if spec.sensitive {
-                                value.sensitive()
-                            } else {
-                                value
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        self.console.update(cx, |v, cx| {
-                            v.reject_run(
-                                flow,
-                                revision,
-                                vec![format!("Invalid typed value for input {}.", spec.name)],
-                                window,
-                                cx,
-                            )
-                        });
-                        return;
-                    }
-                }
+        session.inputs = match bind_inputs(draft.snapshot(), &inputs) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                self.console.update(cx, |v, cx| {
+                    v.reject_run(flow, revision, vec![error], window, cx)
+                });
+                return;
             }
-        }
+        };
         self.execution.next_id += 1;
         let id = self.execution.next_id;
-        let run = if draft.snapshot().is_raw() {
+        let run = if let Snapshot::Legacy(doc) = draft.snapshot() {
+            Run::new(id, revision, doc)
+        } else {
             Run::from_summary(
                 id,
                 revision,
                 &draft.snapshot().summary().expect("compiled document"),
             )
-        } else {
-            Run::new(id, revision, draft.document())
         };
         self.execution.runs.insert(flow, run.clone());
         self.console

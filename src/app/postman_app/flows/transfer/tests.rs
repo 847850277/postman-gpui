@@ -49,7 +49,22 @@ fn http_transfer_copies_live_edits_once_and_opens_an_independent_request(cx: &mu
     flows.read_with(cx, |v, cx| {
         let d = v.library.active().unwrap();
         assert_eq!(d.revision(), 1);
-        assert_eq!(d.document().flow.steps.len(), 1);
+        let snapshot = d.snapshot();
+        let yaml = snapshot.yaml().unwrap();
+        assert!(yaml.starts_with("schema_version: 2\n"));
+        assert_eq!(
+            snapshot
+                .compile(&Default::default())
+                .unwrap()
+                .schema_version(),
+            2
+        );
+        let copy = super::super::document::Snapshot::parse(&yaml).unwrap();
+        assert_eq!(
+            &copy, snapshot,
+            "request options and literals must round-trip"
+        );
+        assert_eq!(d.flow().steps.len(), 1);
         let s = d.selected().unwrap();
         assert!(s.checks.is_empty() && s.exports.is_empty() && s.when.is_none());
         assert!(v.details && !v.inputs_open);
@@ -81,7 +96,7 @@ fn http_transfer_copies_live_edits_once_and_opens_an_independent_request(cx: &mu
     click(cx, "add-request-to-flow");
     click(cx, "flow-transfer-cancel");
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document().flow.steps.len(), 1)
+        assert_eq!(v.library.active().unwrap().flow().steps.len(), 1)
     });
 }
 
@@ -164,7 +179,10 @@ fn add_step_chooses_an_inactive_http_tab_without_switching_it(cx: &mut TestAppCo
             v.library.active().unwrap().selected().unwrap().id,
             "request-2"
         );
-        assert_eq!(v.library.active().unwrap().revision(), 2);
+        let draft = v.library.active().unwrap();
+        assert_eq!(draft.revision(), 2);
+        assert_eq!(draft.snapshot().version(), 2);
+        assert_eq!(draft.flow().steps[0].id, "request-1");
     });
 }
 
@@ -267,7 +285,7 @@ fn existing_duplicate_destinations_keep_editors_console_and_keyboard_focus(
     settle(cx);
     press(cx, "enter");
     flows.read_with(cx, |v, _| {
-        assert!(v.library.active().unwrap().document().flow.steps.is_empty())
+        assert!(v.library.active().unwrap().flow().steps.is_empty())
     });
     for _ in 0..10 {
         if cx.update(|w, _| w.find("flow-transfer-submit").focused() == Some(true)) {
@@ -280,12 +298,12 @@ fn existing_duplicate_destinations_keep_editors_console_and_keyboard_focus(
     settle(cx);
     flows.read_with(cx, |v, _| {
         assert_eq!(v.library.active().unwrap().id(), FlowId(1));
-        assert_eq!(v.library.active().unwrap().document().flow.steps.len(), 2);
+        assert_eq!(v.library.active().unwrap().flow().steps.len(), 2);
         assert_eq!(
             v.inspectors.get(&(FlowId(1), "request-1".into())).unwrap(),
             &retained
         );
-        assert!(v.library.drafts()[1].document().flow.steps.is_empty());
+        assert!(v.library.drafts()[1].flow().steps.is_empty());
     });
     cx.update(|w, _| {
         assert_eq!(
@@ -336,7 +354,7 @@ fn long_duplicate_lists_and_invalid_new_names_remain_atomic(cx: &mut TestAppCont
             v.library
                 .drafts()
                 .iter()
-                .map(|d| d.document().flow.steps.len())
+                .map(|d| d.flow().steps.len())
                 .sum::<usize>(),
             1
         );
@@ -358,7 +376,7 @@ fn canvas_cancel_returns_to_its_trigger_and_space_still_adds_a_blank_step(cx: &m
     press(cx, "space");
     settle(cx);
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document().flow.steps.len(), 1)
+        assert_eq!(v.library.active().unwrap().flow().steps.len(), 1)
     });
 }
 
@@ -383,7 +401,7 @@ fn repeated_confirmation_callbacks_append_once_and_keep_the_same_selection(
         assert_eq!(v.library.drafts().len(), 1);
         let draft = v.library.active().unwrap();
         assert_eq!(draft.revision(), 1);
-        assert_eq!(draft.document().flow.steps.len(), 1);
+        assert_eq!(draft.flow().steps.len(), 1);
         assert_eq!(draft.selected().unwrap().id, "request-1");
     });
 }

@@ -1,10 +1,21 @@
 use super::*;
+use postman_flow::{
+    parse_flow_yaml, write_flow_yaml, ConditionExpr, FlowDocument, JsonTemplate,
+    RequestOptionOverrides,
+};
+
+fn legacy(draft: &FlowDraft) -> &FlowDocument {
+    let Snapshot::Legacy(doc) = draft.snapshot() else {
+        panic!("expected the original v1 document")
+    };
+    doc
+}
 
 #[test]
 fn failed_source_edits_remain_blocking_until_the_same_field_is_restored() {
     let source = "schema_version: 2\nflow:\n  name: Mixed\n  inputs: [{name: n, default: &shared 1}]\n  steps: [{id: fetch, kind: http, method: GET, url: https://example.test}]\n";
     let snapshot = Snapshot::parse(source).unwrap();
-    let original = snapshot.http.flow.inputs.clone();
+    let original = snapshot.flow().inputs.clone();
     let mut changed = original.clone();
     changed[0].default = Some(serde_json::json!(2));
     let mut library = FlowLibrary::default();
@@ -23,9 +34,6 @@ fn failed_source_edits_remain_blocking_until_the_same_field_is_restored() {
     library.edit_inputs(id, &original, false);
     assert!(library.get(id).unwrap().source_error().is_none());
 }
-use postman_flow::{
-    parse_flow_yaml, write_flow_yaml, ConditionExpr, JsonTemplate, RequestOptionOverrides,
-};
 
 #[test]
 fn structural_edits_preserve_ids_references_and_opaque_definitions() {
@@ -49,7 +57,7 @@ fn structural_edits_preserve_ids_references_and_opaque_definitions() {
                 .unwrap();
             let mut expected = document.clone();
             expected.flow.steps.swap(0, 1);
-            assert_eq!(library.active().unwrap().document(), &expected);
+            assert_eq!(legacy(library.active().unwrap()), &expected);
             assert_eq!(library.active().unwrap().selected().unwrap().id, first);
             assert_eq!(
                 parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
@@ -58,7 +66,7 @@ fn structural_edits_preserve_ids_references_and_opaque_definitions() {
             library
                 .reorder_step(flow, &first, StepDirection::Up)
                 .unwrap();
-            assert_eq!(library.active().unwrap().document(), &document);
+            assert_eq!(legacy(library.active().unwrap()), &document);
         }
         let before = library.active().unwrap().revision();
         let removed = library.remove_step(flow, &first).unwrap();
@@ -69,7 +77,7 @@ fn structural_edits_preserve_ids_references_and_opaque_definitions() {
             .editor
             .nodes
             .retain(|id, _| !removed.ids.contains(id) || surviving.contains(id));
-        assert_eq!(library.active().unwrap().document(), &expected);
+        assert_eq!(legacy(library.active().unwrap()), &expected);
         assert_eq!(library.active().unwrap().revision(), before + 1);
         assert_eq!(
             parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
@@ -101,10 +109,10 @@ fn removal_selection_tombstones_and_flow_isolation() {
     );
     let second = library.create("Second").unwrap();
     library.append_step();
-    let other = library.active().unwrap().document().clone();
+    let other = library.active().unwrap().snapshot().clone();
     library.remove_step(first, "request-1").unwrap();
     assert_eq!(library.active().unwrap().id(), second);
-    assert_eq!(library.active().unwrap().document(), &other);
+    assert_eq!(library.active().unwrap().snapshot(), &other);
     library.select(first);
     assert!(library.active().unwrap().selected().is_none());
     library.append_step();
@@ -158,7 +166,7 @@ fn imported_nested_ids_are_reserved_after_removal() {
 
 #[test]
 fn structural_edits_leave_dependency_errors_for_the_compiler() {
-    use postman_flow::{compile_flow, CompileEnvironment, ResponseExport};
+    use postman_flow::ResponseExport;
     let mut library = FlowLibrary::default();
     let flow = library.create("References").unwrap();
     library.append_step();
@@ -181,20 +189,23 @@ fn structural_edits_leave_dependency_errors_for_the_compiler() {
                 .unwrap(),
         ),
     );
-    let valid = library.active().unwrap().document().clone();
-    assert!(compile_flow(&valid.flow, &valid.apis, &CompileEnvironment::default()).is_ok());
+    let valid = library.active().unwrap().snapshot().clone();
+    assert_eq!(
+        valid.compile(&Default::default()).unwrap().schema_version(),
+        2
+    );
     library
         .reorder_step(flow, "request-2", StepDirection::Up)
         .unwrap();
-    let draft = library.active().unwrap().document();
-    assert!(compile_flow(&draft.flow, &draft.apis, &CompileEnvironment::default()).is_err());
+    let draft = library.active().unwrap().snapshot();
+    assert!(draft.compile(&Default::default()).is_err());
     library
         .reorder_step(flow, "request-2", StepDirection::Down)
         .unwrap();
     library.remove_step(flow, "request-1").unwrap();
-    let draft = library.active().unwrap().document();
-    assert_eq!(draft.flow.steps[0], valid.flow.steps[1]);
-    assert!(compile_flow(&draft.flow, &draft.apis, &CompileEnvironment::default()).is_err());
+    let draft = library.active().unwrap().snapshot();
+    assert_eq!(draft.flow().steps[0], valid.flow().steps[1]);
+    assert!(draft.compile(&Default::default()).is_err());
 }
 
 #[test]
@@ -215,7 +226,7 @@ fn documents_keep_identity_selection_and_unfinished_edits() {
     library.append_step();
     edit(&mut library, StepEdit::Name(String::new()));
     library.select_step("request-1");
-    let original = library.active().unwrap().document().clone();
+    let original = library.active().unwrap().snapshot().clone();
     let revision = library.active().unwrap().revision();
     let second = library.create("第一个流程").unwrap();
     assert_ne!(first, second, "names do not identify documents");
@@ -225,7 +236,7 @@ fn documents_keep_identity_selection_and_unfinished_edits() {
         StepEdit::Url(TextTemplate::literal("https://httpbingo.org/get")),
     );
     library.select(first);
-    assert_eq!(library.active().unwrap().document(), &original);
+    assert_eq!(library.active().unwrap().snapshot(), &original);
     assert_eq!(
         library.active().unwrap().selected().unwrap().id,
         "request-1"
@@ -267,9 +278,9 @@ fn basic_edits_preserve_catalog_expressions_conditions_options_and_layout() {
         &mut library,
         StepEdit::Url(TextTemplate::literal("https://httpbingo.org/get")),
     );
-    assert_eq!(library.active().unwrap().document(), &original);
+    assert_eq!(legacy(library.active().unwrap()), &original);
     library.select_step("echo");
-    assert_eq!(library.active().unwrap().document(), &original);
+    assert_eq!(legacy(library.active().unwrap()), &original);
     edit(&mut library, StepEdit::Name("Updated echo".into()));
     edit(&mut library, StepEdit::Method(HttpMethod::PATCH));
     let mut expected = original;
@@ -277,18 +288,19 @@ fn basic_edits_preserve_catalog_expressions_conditions_options_and_layout() {
     if let HttpRequestSource::Inline(request) = &mut expected.flow.steps[1].request {
         request.method = HttpMethod::PATCH;
     }
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
     assert_eq!(
         parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
         expected
     );
     library.append_step();
     let draft = library.active().unwrap();
-    assert_eq!(draft.document().flow.steps[..2], expected.flow.steps);
-    assert_eq!(draft.document().apis, expected.apis);
-    assert_eq!(draft.document().editor, expected.editor);
-    assert_eq!(draft.document().flow.inputs, expected.flow.inputs);
-    assert_eq!(draft.document().flow.outputs, expected.flow.outputs);
+    assert_eq!(draft.flow().steps[..2], expected.flow.steps);
+    let doc = legacy(draft);
+    assert_eq!(doc.apis, expected.apis);
+    assert_eq!(doc.editor, expected.editor);
+    assert_eq!(draft.flow().inputs, expected.flow.inputs);
+    assert_eq!(draft.flow().outputs, expected.flow.outputs);
 }
 
 fn edit(library: &mut FlowLibrary, edit: StepEdit) {
@@ -337,11 +349,11 @@ fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
         r.headers = headers;
         r.body = body;
     }
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
     let revision = library.active().unwrap().revision();
     library.edit_step(id, "echo", &StepEdit::Invalid);
     assert_eq!(library.active().unwrap().revision(), revision + 1);
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
     library.edit_step(
         id,
         "seed",
@@ -358,7 +370,7 @@ fn request_field_edits_and_invalid_revisions_preserve_every_other_field() {
     );
     library.select(id);
     expected.flow.steps[1].name = "Target identity".into();
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
 }
 
 #[test]
@@ -396,10 +408,10 @@ fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
     ] {
         library.edit_step(first, "seed", &edit); // API is readonly, including delayed events.
     }
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
     let second = library.create("Other flow").unwrap();
     library.append_step();
-    let other = library.active().unwrap().document().clone();
+    let other = library.active().unwrap().snapshot().clone();
     for edit in [
         StepEdit::Checks(checks.clone()),
         StepEdit::Exports(exports.clone()),
@@ -408,12 +420,12 @@ fn definition_edits_preserve_requests_references_catalog_and_other_flows() {
         library.edit_step(first, "echo", &edit);
     }
     assert_eq!(library.active().unwrap().id(), second);
-    assert_eq!(library.active().unwrap().document(), &other);
+    assert_eq!(library.active().unwrap().snapshot(), &other);
     library.select(first);
     expected.flow.steps[1].checks = checks;
     expected.flow.steps[1].exports = exports;
     expected.flow.steps[1].when = condition;
-    assert_eq!(library.active().unwrap().document(), &expected);
+    assert_eq!(legacy(library.active().unwrap()), &expected);
     assert_eq!(
         parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
         expected
@@ -443,7 +455,7 @@ fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
             .is_err());
         assert_eq!(library.active().unwrap().id(), other);
         assert_eq!(library.drafts().len(), 2);
-        assert_eq!(library.drafts()[0].document(), &document);
+        assert_eq!(legacy(&library.drafts()[0]), &document);
         assert_eq!(library.drafts()[0].revision(), 0);
     }
     library
@@ -458,7 +470,7 @@ fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
     let step = draft.selected().unwrap().clone();
     let mut expected = document;
     expected.flow.steps.push(step.clone());
-    assert_eq!(draft.document(), &expected);
+    assert_eq!(legacy(draft), &expected);
     library.remove_step(target, &step.id).unwrap();
     library
         .append_request(
@@ -469,4 +481,74 @@ fn transfer_is_atomic_and_preserves_destination_fields_and_reserved_ids() {
         .unwrap();
     assert_ne!(library.active().unwrap().selected().unwrap().id, step.id);
     assert_eq!(library.drafts()[1].revision(), 0);
+}
+
+#[test]
+fn native_v2_reopens_empty_and_unfinished_drafts_with_structural_editing() {
+    let mut library = FlowLibrary::default();
+    let flow = library.create("Native").unwrap();
+    let empty = library.get(flow).unwrap().snapshot();
+    let yaml = empty.yaml().unwrap();
+    assert!(yaml.starts_with("schema_version: 2\n"));
+    assert!(yaml.contains("steps: []"));
+    assert_eq!(&Snapshot::parse(&yaml).unwrap(), empty);
+    library.append_step();
+    edit(&mut library, StepEdit::Name("Unfinished".into()));
+    library.append_step();
+    library
+        .reorder_step(flow, "request-2", StepDirection::Up)
+        .unwrap();
+    let draft = library.get(flow).unwrap().snapshot();
+    let yaml = draft.yaml().unwrap();
+    let tree: serde_json::Value = yaml_serde::from_str(&yaml).unwrap();
+    let first = &tree["flow"]["steps"][0];
+    assert_eq!(first["kind"], "http");
+    assert_eq!(first["method"], "GET");
+    assert_eq!(first["url"]["literal"], "");
+    assert!(first.get("request").is_none());
+    assert!(draft.compile(&Default::default()).is_err());
+
+    let snapshot = Snapshot::parse(&yaml).unwrap();
+    assert_eq!(&snapshot, draft);
+    let reopened = library.insert(snapshot.clone());
+    library.associate(
+        reopened,
+        "native.flow.yml".into(),
+        yaml.into_bytes(),
+        snapshot,
+    );
+    library
+        .reorder_step(reopened, "request-2", StepDirection::Down)
+        .unwrap();
+    assert!(library.active().unwrap().is_dirty());
+    library
+        .reorder_step(reopened, "request-2", StepDirection::Up)
+        .unwrap();
+    assert!(!library.active().unwrap().is_dirty());
+    library.remove_step(reopened, "request-2").unwrap();
+    assert_eq!(
+        library.active().unwrap().selected().unwrap().name,
+        "Unfinished"
+    );
+    library.append_step();
+    assert_eq!(library.active().unwrap().selected_id(), Some("request-3"));
+    assert!(library.active().unwrap().is_dirty());
+}
+
+#[test]
+fn unrelated_source_bytes_prevent_structural_edits_and_transfer() {
+    let mut library = FlowLibrary::default();
+    library.create("Native").unwrap();
+    library.append_step();
+    let yaml = library.active().unwrap().snapshot().yaml().unwrap();
+    let source = format!("# retain this comment\n{yaml}");
+    let flow = library.insert(Snapshot::parse(&source).unwrap());
+    assert!(library.active().unwrap().selected().is_some());
+    assert!(library
+        .validate_destination(&TransferDestination::Existing(flow))
+        .is_err());
+    library.append_step();
+    assert!(library.remove_step(flow, "request-1").is_none());
+    assert_eq!(library.active().unwrap().revision(), 0);
+    assert_eq!(library.active().unwrap().snapshot().yaml().unwrap(), source);
 }

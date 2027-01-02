@@ -79,9 +79,9 @@ pub(super) fn open(path: &Path) -> Result<Loaded, String> {
     let text = std::str::from_utf8(&bytes).map_err(|_| "Flow files must be UTF-8 YAML.")?;
     let document = Snapshot::parse(text).map_err(|e| {
         if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("rs")) {
-            format!("Open a Flow YAML document (.http.yml, .yml or .yaml). This selection appears to be Rust source; choose the matching YAML in crates/postman-flow/examples/flows/.\n{e}")
+            format!("Open a Flow YAML document (.flow.yml, .http.yml, .yml or .yaml). This selection appears to be Rust source; choose the matching YAML in crates/postman-flow/examples/flows/.\n{e}")
         } else {
-            format!("Cannot open this Flow YAML document. Choose a Flow file (.http.yml, .yml or .yaml), or correct the YAML and try again.\n{e}")
+            format!("Cannot open this Flow YAML document. Choose a Flow file (.flow.yml, .http.yml, .yml or .yaml), or correct the YAML and try again.\n{e}")
         }
     })?;
     Ok(Loaded {

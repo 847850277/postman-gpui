@@ -2,7 +2,7 @@
 use super::{syntax, FlowInputSpec, Value};
 use serde_json::json;
 
-fn encode(input: &FlowInputSpec) -> Value {
+pub(super) fn encode(input: &FlowInputSpec) -> Value {
     let mut value = json!({"name": input.name, "sensitive": input.sensitive});
     if let Some(default) = &input.default {
         value["default"] = default.clone();

@@ -19,7 +19,7 @@ fn synthetic_ids_cannot_redirect_edits_to_unknown_steps() {
     doc.edit_raw("__studio_step_0", &StepEdit::Method(HttpMethod::POST))
         .unwrap();
     assert!(doc.yaml().unwrap().contains(unknown));
-    assert_eq!(doc.http.flow.steps.len(), 1);
+    assert_eq!(doc.flow().steps.len(), 1);
     assert_eq!(doc.rows()[1].method, Some(HttpMethod::POST));
 }
 
@@ -31,7 +31,7 @@ fn input_edits_and_splices_preserve_untouched_declarations() {
     ] {
         let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
         let mut doc = Snapshot::parse(&yaml).unwrap();
-        let mut values = doc.http.flow.inputs.clone();
+        let mut values = doc.flow().inputs.clone();
         values[1].default = Some(json!(3));
         doc.set_inputs(&values).unwrap();
         assert_eq!(doc.yaml().unwrap(), yaml.replace("default: 2", "default: 3"));
@@ -41,7 +41,7 @@ fn input_edits_and_splices_preserve_untouched_declarations() {
         values.remove(1);
         doc.set_inputs(&values).unwrap();
         assert!(doc.yaml().unwrap().contains("# retain this comment"));
-        assert_eq!(doc.http.flow.inputs, values);
+        assert_eq!(doc.flow().inputs, values);
         doc.compile(&Default::default()).unwrap();
     }
 }
@@ -56,11 +56,11 @@ fn inserting_and_removing_inputs_preserves_other_source_bytes() {
         for index in 0..=2 {
             let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
             let mut doc = Snapshot::parse(&yaml).unwrap();
-            let original = doc.http.flow.inputs.clone();
+            let original = doc.flow().inputs.clone();
             let mut values = original.clone();
             values.insert(index, FlowInputSpec { name: "inserted".into(), default: None, sensitive: false });
             doc.set_inputs(&values).unwrap();
-            assert_eq!(doc.http.flow.inputs, values);
+            assert_eq!(doc.flow().inputs, values);
             doc.set_inputs(&original).unwrap();
             assert_eq!(doc.yaml().unwrap(), yaml);
         }
@@ -72,10 +72,10 @@ fn removing_a_standalone_sequence_entry_removes_its_dash() {
     let yaml = source(HTTP).replace("  steps:", "  inputs:\n    -\n      name: first\n      default: 1\n    # keep second\n    -\n      name: second\n      default: 2\n  steps:");
     for index in [0, 1] {
         let mut doc = Snapshot::parse(&yaml).unwrap();
-        let mut values = doc.http.flow.inputs.clone();
+        let mut values = doc.flow().inputs.clone();
         values.remove(index);
         doc.set_inputs(&values).unwrap();
-        assert_eq!(doc.http.flow.inputs, values);
+        assert_eq!(doc.flow().inputs, values);
         assert!(doc.yaml().unwrap().contains("# keep second"));
         doc.compile(&Default::default()).unwrap();
     }
@@ -86,7 +86,7 @@ fn changing_an_anchored_key_value_preserves_aliases_but_removal_is_rejected() {
     let yaml = source(HTTP).replace("  steps:", "  inputs:\n    - name: first\n      ? &field default\n      : 1\n    - name: second\n      ? *field\n      : 2\n  steps:");
     let mut doc = Snapshot::parse(&yaml).unwrap();
     doc.compile(&Default::default()).unwrap();
-    let mut values = doc.http.flow.inputs.clone();
+    let mut values = doc.flow().inputs.clone();
     values[0].default = Some(json!(3));
     doc.set_inputs(&values).unwrap();
     let saved = doc.yaml().unwrap();
@@ -101,7 +101,7 @@ fn changing_an_anchored_key_value_preserves_aliases_but_removal_is_rejected() {
 fn input_patches_keep_unmodified_anchors_and_reject_changes_to_shared_values() {
     let yaml = source(HTTP).replace("  steps:", "  inputs:\n    - {name: first, default: &shared 1}\n    - {name: second, default: *shared}\n    - {name: third, default: 3}\n  steps:");
     let mut doc = Snapshot::parse(&yaml).unwrap();
-    let mut values = doc.http.flow.inputs.clone();
+    let mut values = doc.flow().inputs.clone();
     values[2].default = Some(json!(4));
     doc.set_inputs(&values).unwrap();
     assert_eq!(
@@ -122,13 +122,13 @@ fn removing_inline_inputs_preserves_comments_between_entries() {
     let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
     for removed in [0, 1] {
         let mut doc = Snapshot::parse(&yaml).unwrap();
-        let mut values = doc.http.flow.inputs.clone();
+        let mut values = doc.flow().inputs.clone();
         values.remove(removed);
         doc.set_inputs(&values).unwrap();
         let saved = doc.yaml().unwrap();
         assert!(saved.contains("# first comment, including a comma"));
         assert!(saved.contains("# second comment"));
-        assert_eq!(doc.http.flow.inputs, values);
+        assert_eq!(doc.flow().inputs, values);
         doc.compile(&Default::default()).unwrap();
     }
 }
@@ -139,13 +139,13 @@ fn removing_adjacent_inline_inputs_preserves_every_intervening_comment() {
     let yaml = source(HTTP).replace("  steps:", &format!("{inputs}  steps:"));
     for removed in [0..2, 1..3] {
         let mut doc = Snapshot::parse(&yaml).unwrap();
-        let mut values = doc.http.flow.inputs.clone();
+        let mut values = doc.flow().inputs.clone();
         values.drain(removed);
         doc.set_inputs(&values).unwrap();
         let saved = doc.yaml().unwrap();
         assert!(saved.contains("# comment A"));
         assert!(saved.contains("# comment B"));
-        assert_eq!(doc.http.flow.inputs, values);
+        assert_eq!(doc.flow().inputs, values);
         doc.compile(&Default::default()).unwrap();
     }
 }
@@ -163,7 +163,7 @@ fn form_projection_preserves_block_scalar_chomping() {
             projected["body"]["value"],
             decoded["flow"]["steps"][0]["body"]["value"]
         );
-        assert_eq!(doc.http.flow.steps.len(), 1);
+        assert_eq!(doc.flow().steps.len(), 1);
     }
 }
 
@@ -235,7 +235,7 @@ fn adding_field_before_explicit_yaml_key_preserves_the_entry() {
         .unwrap();
     doc.compile(&Default::default()).unwrap();
     assert!(doc.yaml().unwrap().contains("? id\n      : fetch"));
-    assert_eq!(doc.http.flow.steps[0].name, "Named");
+    assert_eq!(doc.flow().steps[0].name, "Named");
 }
 
 #[test]
@@ -248,5 +248,45 @@ fn nested_anchor_redefinition_keeps_the_latest_declaration() {
     let doc = Snapshot::parse(yaml).unwrap();
     assert_eq!(doc.rows()[0].id, "fetch");
     assert_eq!(doc.yaml().unwrap(), yaml);
-    assert!(doc.http.flow.steps.is_empty());
+    assert!(doc.flow().steps.is_empty());
+}
+
+#[test]
+fn editing_http_preserves_sql_transactions_comments_and_shared_input_bytes() {
+    let yaml = r#"schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Mixed
+  inputs:
+    - {name: first, default: &value 7}
+    - {name: second, default: *value}
+  steps:
+    - {id: fetch, kind: http, method: GET, url: 'https://example.test'} # keep endpoint
+    # preserve the entire transaction
+    - {id: begin, kind: sql_transaction, datasource: db, dialect: sqlite, action: begin, transaction: t}
+    - id: query
+      kind: sql
+      transaction: t
+      datasource: db
+      dialect: sqlite
+      sql: |
+        SELECT 1
+    - {id: end, kind: sql_transaction, datasource: db, dialect: sqlite, action: commit, transaction: t}
+"#;
+    let mut doc = Snapshot::parse(yaml).unwrap();
+    assert!(doc.is_raw());
+    assert_eq!(doc.flow().steps.len(), 1);
+    assert_eq!(doc.rows().len(), 4);
+    for id in ["begin", "query", "end"] {
+        assert!(doc.step_yaml(id).unwrap().contains("kind: sql"));
+        assert!(doc.edit_raw(id, &StepEdit::Name("ignored".into())).is_err());
+    }
+    doc.edit_raw("fetch", &StepEdit::Method(HttpMethod::PATCH))
+        .unwrap();
+    assert_eq!(
+        doc.yaml().unwrap(),
+        yaml.replace("method: GET", "method: \"PATCH\"")
+    );
+    assert_eq!(doc.summary().unwrap().step_count, 4);
+    assert_eq!(doc.compile(&Default::default()).unwrap().step_count(), 4);
 }

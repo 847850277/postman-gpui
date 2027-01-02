@@ -233,7 +233,7 @@ fn toolbar_and_console_execute_real_http_and_rerun_with_fresh_results(cx: &mut T
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     click(cx, "nav-flows");
     let id = install(&flows, document(&format!("{}/flow", server.url())), cx);
-    let before = flows.read_with(cx, |v, _| v.library.get(id).unwrap().document().clone());
+    let before = flows.read_with(cx, |v, _| v.library.get(id).unwrap().snapshot().clone());
     click(cx, "flow-run");
     settle(cx);
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
@@ -253,7 +253,7 @@ fn toolbar_and_console_execute_real_http_and_rerun_with_fresh_results(cx: &mut T
         assert_eq!(run.id, 2);
         assert_eq!(run.status, Status::Succeeded);
         assert!(run.steps.iter().all(|s| s.status == Status::Succeeded));
-        assert_eq!(*v.library.get(id).unwrap().document(), before);
+        assert_eq!(*v.library.get(id).unwrap().snapshot(), before);
         assert!(v.execution.tasks.is_empty());
     });
     mock.assert();
@@ -767,7 +767,7 @@ flow:
     settle(cx);
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
     flows.read_with(cx, |v, _| {
-        assert_eq!(*v.library.get(id).unwrap().document(), doc)
+        assert_eq!(*v.library.get(id).unwrap().snapshot(), doc.into())
     });
     api.assert();
     click(cx, "nav-http");

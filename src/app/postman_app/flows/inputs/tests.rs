@@ -17,7 +17,13 @@ fn editor(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Entity<Input
     })
 }
 fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> FlowDocument {
-    flows.read_with(cx, |v, _| v.library.active().unwrap().document().clone())
+    flows.read_with(cx, |v, _| {
+        let super::super::document::Snapshot::Legacy(doc) = v.library.active().unwrap().snapshot()
+        else {
+            panic!("expected the legacy input fixture")
+        };
+        doc.clone()
+    })
 }
 fn revision(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> u64 {
     flows.read_with(cx, |v, _| v.library.active().unwrap().revision())
@@ -382,6 +388,35 @@ fn environment_commits_cancel_and_overrides_are_independent(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn editing_a_typed_sensitive_default_masks_both_editors_before_check(cx: &mut TestAppContext) {
+    use postman_flow::kernel::FlowValue;
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Typed draft");
+    click(cx, "flow-inputs");
+    named_click(cx, "flow-input-add");
+    name(cx, 0, "value");
+    row_click(cx, "flow-input-has-default", 0);
+    named_click(cx, "flow-input-default-0-json");
+    let typed = json!({"typed": FlowValue::from_json(json!(42)).sensitive().to_typed_json()});
+    source(cx, "default", 0, &typed.to_string());
+    cx.update(|w, _| assert!(w.try_find("flow-input-default-0").is_none()));
+    click(cx, "flow-inputs-run-tab");
+    row_click(cx, "flow-input-override", 0);
+    cx.update(|w, _| assert!(w.try_find("flow-input-runtime-0").is_none()));
+    flows.read_with(cx, |v, _| {
+        let snapshot = v.library.active().unwrap().snapshot();
+        let reopened = super::super::document::Snapshot::parse(&snapshot.yaml().unwrap()).unwrap();
+        assert_eq!(&reopened, snapshot);
+        assert_eq!(
+            reopened.flow().inputs,
+            [FlowInputSpec::with_default("value", typed).sensitive()]
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn sensitive_reveal_is_temporary_and_parameter_errors_are_redacted(cx: &mut TestAppContext) {
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |a, _| a.flows.clone());
@@ -595,7 +630,11 @@ fn check_ignores_runtime_errors_but_tracks_hidden_definition_errors_and_recovery
     click(cx, "flow-yaml-copy");
     let yaml = cx.read_from_clipboard().unwrap().text().unwrap();
     assert!(!yaml.contains("runtime-draft"));
-    assert_eq!(parse_flow_yaml(&yaml).unwrap(), document(&flows, cx));
+    let copied = super::super::document::Snapshot::parse(&yaml).unwrap();
+    assert_eq!(copied.version(), 2);
+    flows.read_with(cx, |v, _| {
+        assert_eq!(v.library.active().unwrap().snapshot(), &copied)
+    });
     click(cx, "flow-inputs");
     click(cx, "flow-inputs-definitions-tab");
     row_click(cx, "flow-input-has-default", 0);

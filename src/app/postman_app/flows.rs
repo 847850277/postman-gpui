@@ -305,7 +305,7 @@ impl FlowsView {
         if !self.inputs.contains_key(&flow) {
             let editor = cx.new(|cx| {
                 inputs::InputsInspector::new(
-                    &draft.document().flow.inputs,
+                    draft.snapshot(),
                     self.environments.clone(),
                     window,
                     cx,
@@ -348,7 +348,7 @@ impl FlowsView {
             )
         });
         self.title.update(cx, |input, cx| {
-            let name = &draft.document().flow.name;
+            let name = &draft.flow().name;
             if flow_changed || input.value().as_ref() != name {
                 input.set_value(name.clone(), window, cx);
             }

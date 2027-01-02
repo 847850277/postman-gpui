@@ -37,6 +37,7 @@ struct Row {
 }
 pub(super) struct InputsInspector {
     rows: Vec<Row>,
+    v2: bool,
     next_id: u64,
     definitions: bool,
     scroll: [ScrollHandle; 2],
@@ -52,7 +53,7 @@ impl Focusable for InputsInspector {
 }
 impl InputsInspector {
     pub(super) fn new(
-        values: &[FlowInputSpec],
+        document: &super::document::Snapshot,
         environment: Entity<crate::app::environments::Environments>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -60,6 +61,7 @@ impl InputsInspector {
         let subscription = cx.observe(&environment, |_, _, cx| cx.notify());
         let mut this = Self {
             rows: Vec::new(),
+            v2: document.version() == 2,
             next_id: 0,
             definitions: false,
             scroll: std::array::from_fn(|_| ScrollHandle::new()),
@@ -68,7 +70,7 @@ impl InputsInspector {
             environment,
             _environment: subscription,
         };
-        for value in values {
+        for value in &document.flow().inputs {
             let row = this.row(Some(value.clone()), window, cx);
             this.rows.push(row);
         }
@@ -153,11 +155,15 @@ impl InputsInspector {
                 } else {
                     None
                 };
-                Ok(FlowInputSpec {
+                let mut spec = FlowInputSpec {
                     name,
                     default,
                     sensitive: r.sensitive,
-                })
+                };
+                if self.v2 {
+                    spec.sensitive = super::document::v2_sensitive(&spec);
+                }
+                Ok(spec)
             })
             .collect();
         let previous: Vec<_> = self.rows.iter().map(|r| r.applied.clone()).collect();

@@ -2,7 +2,6 @@ use super::super::tests::{add, click, create, press, replace, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
-use postman_flow::FlowDocument;
 use std::{fs, path::Path};
 
 mod acceptance;
@@ -54,8 +53,8 @@ fn source(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Option<PathB
             .and_then(|d| d.saved().map(|s| s.path.clone()))
     })
 }
-fn document(path: &Path) -> FlowDocument {
-    storage::open(path).unwrap().document.http
+fn document(path: &Path) -> Snapshot {
+    storage::open(path).unwrap().document
 }
 
 #[gpui_kit::test]
@@ -82,7 +81,7 @@ fn focused_save_export_save_as_and_restart_recent_reopen(cx: &mut TestAppContext
     replace(win, "flow-title", "Changed name");
     click(win, "flow-export");
     choose_save(win, &copy);
-    assert_eq!(document(&copy).flow.name, "Changed name");
+    assert_eq!(document(&copy).flow().name, "Changed name");
     assert_eq!(document(&path), first);
     assert!(dirty(&flows, win));
     save_as(win);
@@ -108,7 +107,7 @@ fn focused_save_export_save_as_and_restart_recent_reopen(cx: &mut TestAppContext
     );
     assert!(!dirty(&restored, win2));
     restored.read_with(win2, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &document(&renamed))
+        assert_eq!(v.library.active().unwrap().snapshot(), &document(&renamed))
     });
     // Reopening from Recent must leave app commands reachable without clicking an editor.
     press(win2, "secondary-o");
@@ -142,7 +141,7 @@ fn cancel_picker_close_and_edit_during_save_preserve_drafts(cx: &mut TestAppCont
     save_key(cx);
     replace(cx, "flow-title", "Edited while picking");
     choose_save(cx, &path);
-    assert_eq!(document(&path).flow.name, "Captured");
+    assert_eq!(document(&path).flow().name, "Captured");
     assert!(dirty(&flows, cx));
     press(cx, "secondary-w");
     assert!(cx.debug_bounds("flow-close-dialog").is_some());
@@ -153,14 +152,14 @@ fn cancel_picker_close_and_edit_during_save_preserve_drafts(cx: &mut TestAppCont
     press(cx, "secondary-w");
     click(cx, "flow-close-save");
     settle(cx);
-    assert_eq!(document(&path).flow.name, "Edited while picking");
+    assert_eq!(document(&path).flow().name, "Edited while picking");
     assert!(flows.read_with(cx, |v, _| v.library.active().is_none()));
     create(cx, "Discard this");
     press(cx, "secondary-w");
     click(cx, "flow-close-discard");
     settle(cx);
     assert!(flows.read_with(cx, |v, _| v.library.active().is_none()));
-    assert_eq!(document(&path).flow.name, "Edited while picking");
+    assert_eq!(document(&path).flow().name, "Edited while picking");
 }
 #[gpui_kit::test]
 fn save_identity_and_close_rechecks_survive_late_edits(cx: &mut TestAppContext) {
@@ -180,7 +179,7 @@ fn save_identity_and_close_rechecks_survive_late_edits(cx: &mut TestAppContext) 
     click(cx, "flow-row-2");
     replace(cx, "flow-title", "Other active document");
     choose_save(cx, &path);
-    assert_eq!(document(&path).flow.name, "First");
+    assert_eq!(document(&path).flow().name, "First");
     assert!(source(&flows, cx).is_none());
     assert!(dirty(&flows, cx));
     click(cx, "flow-row-1");
@@ -220,7 +219,7 @@ fn save_identity_and_close_rechecks_survive_late_edits(cx: &mut TestAppContext) 
         })
     });
     choose_save(cx, &second);
-    assert_eq!(document(&second).flow.name, "Other active document");
+    assert_eq!(document(&second).flow().name, "Other active document");
     assert!(cx.debug_bounds("flow-close-dialog").is_some());
     assert!(dirty(&flows, cx));
     click(cx, "flow-close-cancel");
@@ -276,14 +275,14 @@ fn external_conflict_and_failed_save_keep_last_baseline(cx: &mut TestAppContext)
     settle(cx);
     click(cx, "flow-conflict-replace");
     settle(cx);
-    assert_eq!(document(&path).flow.name, "Local edits");
+    assert_eq!(document(&path).flow().name, "Local edits");
     assert!(!dirty(&flows, cx));
     replace(cx, "flow-title", "Still open");
     save_as(cx);
     choose_save(cx, &dir.path().join("missing/flow.http.yml"));
     assert!(cx.debug_bounds("flow-file-error").is_some());
     assert!(dirty(&flows, cx));
-    assert_eq!(document(&path).flow.name, "Local edits");
+    assert_eq!(document(&path).flow().name, "Local edits");
     assert_ne!(fs::read(&path).unwrap(), original);
 }
 

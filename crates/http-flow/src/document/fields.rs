@@ -1,6 +1,6 @@
 //! JSON field editing uses exactly the document's wire types and domain conversions.
 use super::{wire, DocumentError, DocumentErrorCode, MAX_DOCUMENT_BYTES};
-use crate::{BodyTemplate, ConditionExpr, ResponseCheck, TextTemplate};
+use crate::{BodyTemplate, ConditionExpr, HttpStepDefinition, ResponseCheck, TextTemplate};
 use serde::{de::DeserializeOwned, Serialize};
 
 fn parse<T: DeserializeOwned>(source: &str) -> Result<T, DocumentError> {
@@ -36,6 +36,21 @@ fn write(value: impl Serialize) -> Result<String, DocumentError> {
     serde_json::to_string_pretty(&value).map_err(|error| {
         DocumentError::new(DocumentErrorCode::Serialization, "$", error.to_string())
     })
+}
+
+/// Decode one step in the HTTP field notation, without a surrounding document.
+/// Check variant-specific fields before conversion just as the document codec does.
+pub fn decode_http_step(value: serde_json::Value) -> Result<HttpStepDefinition, DocumentError> {
+    wire::validate_step_shape(&value, "step")?;
+    serde_json::from_value::<wire::Step>(value)
+        .map(Into::into)
+        .map_err(|e| DocumentError::new(DocumentErrorCode::Schema, "step", e.to_string()))
+}
+
+/// Encode a single step using the same expressions as the HTTP field editors.
+pub fn encode_http_step(step: &HttpStepDefinition) -> Result<serde_json::Value, DocumentError> {
+    serde_json::to_value(wire::Step::from(step))
+        .map_err(|e| DocumentError::new(DocumentErrorCode::Serialization, "step", e.to_string()))
 }
 
 /// Parse a native text expression, without resolving references or interpreting literal text.

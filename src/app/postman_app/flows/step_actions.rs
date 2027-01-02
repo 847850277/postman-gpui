@@ -31,8 +31,7 @@ impl FlowsView {
         };
         let flow = draft.id();
         let index = draft
-            .document()
-            .flow
+            .flow()
             .steps
             .iter()
             .position(|s| s.id == step.id)
@@ -75,7 +74,7 @@ impl FlowsView {
                             .small()
                             .accessibility_label("Move step down")
                             .tooltip("Move step down. References stay unchanged; check them after editing the order.")
-                            .disabled(index + 1 == draft.document().flow.steps.len())
+                            .disabled(index + 1 == draft.flow().steps.len())
                             .on_click(cx.listener(move |this, _, w, cx| {
                                 this.reorder_step(flow, &down, StepDirection::Down, w, cx)
                             })),
@@ -153,8 +152,7 @@ impl FlowsView {
             self.library
                 .active()
                 .unwrap()
-                .document()
-                .flow
+                .flow()
                 .steps
                 .iter()
                 .any(|s| s.id == step)
@@ -194,7 +192,7 @@ impl FlowsView {
             .library
             .active()
             .filter(|d| d.id() == flow)
-            .and_then(|d| d.document().flow.steps.iter().find(|s| s.id == id))
+            .and_then(|d| d.flow().steps.iter().find(|s| s.id == id))
         else {
             return;
         };

@@ -60,7 +60,7 @@ impl FlowsView {
         }
         // Use document order for deterministic diagnostics; retained, hidden inspectors count too.
         if let Some(draft) = self.library.drafts().iter().find(|d| d.id() == flow) {
-            for step in &draft.document().flow.steps {
+            for step in &draft.flow().steps {
                 if let Some(editor) = self.inspectors.get(&(flow, step.id.clone())) {
                     issues.extend(editor.read(cx).draft_issues());
                 }
@@ -86,7 +86,7 @@ impl FlowsView {
     ) -> Result<multi::CompiledFlow, Vec<Issue>> {
         let draft = self.library.get(flow).expect("open Flow");
         let mut issues = self.draft_issues(flow, cx);
-        let document = draft.document();
+        let definition = draft.flow();
         let compiled = draft.snapshot().compile(&multi::CompileOptions {
             catalog: self
                 .execution
@@ -108,8 +108,7 @@ impl FlowsView {
                     })
                     .or_else(|| {
                         let id = error.location.step_id.as_deref()?;
-                        let mut owners = document
-                            .flow
+                        let mut owners = definition
                             .steps
                             .iter()
                             .filter(|step| contains_step(step, id));

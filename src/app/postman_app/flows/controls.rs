@@ -73,7 +73,7 @@ impl FlowsView {
                                 .text_size(m::LABEL)
                                 .text_color(MUTED.resolve(cx))
                                 .child(
-                                "Save this Flow as a .http.yml file to reopen it after restarting.",
+                                "Save this Flow as a .flow.yml file to reopen it after restarting.",
                             ),
                         ),
                 )

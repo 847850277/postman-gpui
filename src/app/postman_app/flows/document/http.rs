@@ -1,5 +1,5 @@
-//! The v1 forms are an editing projection. Only the field explicitly edited is
-//! written back; unrepresentable v2 expressions use the readonly YAML inspector.
+//! Inline HTTP fields share a codec with the request inspector. Unsupported
+//! expressions stay in the original YAML, outside the editable projection.
 use super::*;
 use postman_flow::{HttpRequestSource, HttpStepDefinition};
 
@@ -8,7 +8,7 @@ fn expr(value: &Value) -> Option<Value> {
         return Some(json!({"literal":value}));
     }
     let object = value.as_object()?;
-    if object.contains_key("step") {
+    if object.len() == 2 && object.contains_key("step") {
         return Some(
             json!({"output":{"step":value["step"],"name":value.get("name").or_else(|| value.get("output"))?}}),
         );
@@ -49,7 +49,7 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
         if step["kind"] != "http" || step.get("api").is_some() {
             return None;
         }
-        let mut request = step.as_object_mut()?.clone();
+        let mut request = std::mem::take(step.as_object_mut()?);
         let method = request
             .get("method")?
             .as_str()?
@@ -57,7 +57,9 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
             .ok()?;
         request.insert("method".into(), json!(method.to_string()));
         for key in ["id", "name", "when", "checks", "exports"] {
-            request.remove(key);
+            if let Some(field) = request.remove(key) {
+                step[key] = field;
+            }
         }
         request.insert("url".into(), expr(request.get("url")?)?);
         if let Some(headers) = request.get_mut("headers") {
@@ -76,15 +78,11 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
                 *secret = expr(secret)?;
             }
         }
-        let mut projected = json!({"id":step["id"],"name":step.get("name").cloned().unwrap_or_else(|| step["id"].clone()),"request":request});
-        if let Some(when) = step.get("when") {
-            projected["when"] = condition(when)?;
+        step["request"] = Value::Object(request);
+        if let Some(when) = step.get_mut("when") {
+            *when = condition(when)?;
         }
-        if let Some(exports) = step.get("exports") {
-            projected["exports"] = exports.clone();
-        }
-        if let Some(checks) = step.get("checks") {
-            let mut checks = checks.clone();
+        if let Some(checks) = step.get_mut("checks") {
             for c in checks.as_array_mut()? {
                 if matches!(
                     c["kind"].as_str(),
@@ -93,17 +91,57 @@ pub(super) fn project(source: &str, version: u64) -> Option<HttpStepDefinition> 
                     c["equals"] = expr(&c["equals"])?;
                 }
             }
-            projected["checks"] = checks;
         }
-        step = projected;
     }
-    let mut doc = postman_flow::parse_flow_yaml(
-        &json!({"schema_version":1,"flow":{"name":"HTTP form","steps":[step]}}).to_string(),
-    )
-    .ok()?;
-    let step = doc.flow.steps.pop()?;
+    let step = postman_flow::decode_http_step(step).ok()?;
     matches!(step.request, HttpRequestSource::Inline(_)).then_some(step)
 }
+/// Serialize the complete native subset. Keep empty steps and unfinished
+/// fields in the draft. Only Check and Run require a compilable document.
+pub(super) fn yaml(flow: &FlowDefinition) -> Result<String, String> {
+    #[derive(serde::Serialize)]
+    struct Document<'a> {
+        schema_version: u8,
+        flow: Fields<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct Fields<'a> {
+        name: &'a str,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<Value>,
+        steps: Vec<Value>,
+    }
+    if !flow.outputs.is_empty() {
+        return Err("Flow outputs require source YAML.".into());
+    }
+    let mut steps = Vec::with_capacity(flow.steps.len());
+    for step in &flow.steps {
+        if !matches!(step.request, HttpRequestSource::Inline(_)) {
+            return Err("Expected an inline HTTP request.".into());
+        }
+        let Value::Object(mut fields) =
+            postman_flow::encode_http_step(step).map_err(|e| e.to_string())?
+        else {
+            return Err("Expected an HTTP step mapping.".into());
+        };
+        // v2 places the request fields alongside id, name, when, checks and exports.
+        let Some(Value::Object(request)) = fields.remove("request") else {
+            return Err("Expected an inline HTTP request.".into());
+        };
+        fields.extend(request);
+        steps.push(Value::Object(fields));
+    }
+    yaml_serde::to_string(&Document {
+        schema_version: 2,
+        flow: Fields {
+            name: &flow.name,
+            inputs: flow.inputs.iter().map(inputs::encode).collect(),
+            steps,
+        },
+    })
+    .map_err(|e| e.to_string())
+}
+
 pub(super) fn edit(edit: &StepEdit) -> Result<Option<(&'static str, Option<Value>)>, String> {
     let parse = |s: Result<String, postman_flow::DocumentError>| {
         s.map_err(|e| e.to_string())

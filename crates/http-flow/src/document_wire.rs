@@ -57,9 +57,13 @@ pub(super) fn validate_step_shapes(document: &Value) -> Result<(), DocumentError
     Ok(())
 }
 
-fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
+pub(super) fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
     let Some(fields) = step.as_object() else {
-        return Ok(()); // Typed deserialization reports non-object steps.
+        return Err(DocumentError::new(
+            DocumentErrorCode::Schema,
+            path,
+            "expected a step mapping",
+        ));
     };
     let (required, allowed): (&[&str], &[&str]) = match fields.get("kind") {
         None => (
@@ -133,10 +137,14 @@ fn validate_step_shape(step: &Value, path: &str) -> Result<(), DocumentError> {
             &["name", "path", "sensitive"]
         };
         for (index, export) in exports.iter().enumerate() {
-            let Some(export) = export.as_object() else {
-                continue;
-            };
             let export_path = format!("{path}.exports[{index}]");
+            let Some(export) = export.as_object() else {
+                return Err(DocumentError::new(
+                    DocumentErrorCode::Schema,
+                    export_path,
+                    "expected an export mapping",
+                ));
+            };
             if export.get(required).is_none_or(Value::is_null) {
                 return Err(DocumentError::new(
                     DocumentErrorCode::Schema,
@@ -195,7 +203,7 @@ fn present_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Step {
+pub(super) struct Step {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,

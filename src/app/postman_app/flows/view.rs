@@ -32,7 +32,7 @@ impl FlowsView {
         let stopping = active
             .and_then(|d| self.execution.runs.get(&d.id()))
             .is_some_and(|r| r.status == super::execution::Status::Stopping);
-        let invalid_name = active.and_then(|d| model::validate_name(&d.document().flow.name).err());
+        let invalid_name = active.and_then(|d| model::validate_name(&d.flow().name).err());
         div()
             .debug_selector(|| "flow-topbar".into())
             .flex_none()
@@ -286,7 +286,7 @@ impl FlowsView {
                     .ghost()
                     .label(format!(
                         "Inputs {}",
-                        active.map_or(0, |d| d.document().flow.inputs.len())
+                        active.map_or(0, |d| d.flow().inputs.len())
                     ))
                     .selected(self.inputs_open)
                     .disabled(active.is_none())
@@ -422,11 +422,7 @@ impl FlowsView {
         let content = if index == 0 {
             div()
                 .pt_6()
-                .child(chain_cap(
-                    "Flow inputs",
-                    draft.document().flow.inputs.len(),
-                    cx,
-                ))
+                .child(chain_cap("Flow inputs", draft.flow().inputs.len(), cx))
                 .child(connector(cx))
                 .into_any_element()
         } else if index <= steps.len() {

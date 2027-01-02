@@ -474,6 +474,6 @@ fn loops_remain_readonly_and_selection_keeps_their_nested_documents(cx: &mut Tes
     assert!(cx.debug_bounds("flow-body-source").is_none());
     assert!(cx.debug_bounds("flow-step-url").is_none());
     flows.read_with(cx, |v, _| {
-        assert_eq!(v.library.active().unwrap().document(), &document)
+        assert_eq!(v.library.active().unwrap().snapshot(), &document.into())
     });
 }
