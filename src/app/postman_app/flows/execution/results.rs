@@ -141,6 +141,8 @@ pub(in super::super) struct Node {
     pub wait: Duration,
     pub interval: Option<u64>,
     loop_kind: Option<LoopKind>,
+    executed_confirmed: bool,
+    wait_count_uncertain: bool,
     waits_expected: usize,
     waits_measured: usize,
     observed_iterations: usize,
@@ -191,7 +193,9 @@ impl Node {
         if self.interval.is_some() || self.waits_expected > 0 {
             let wait = match self.waits_measured {
                 0 => "unavailable".to_owned(),
-                n if n < self.waits_expected => format!("(partial) {} ms", self.wait.as_millis()),
+                n if self.wait_count_uncertain || n < self.waits_expected => {
+                    format!("(partial) {} ms", self.wait.as_millis())
+                }
                 _ => format!("{} ms", self.wait.as_millis()),
             };
             if let Some(interval) = self.interval {
@@ -219,7 +223,10 @@ impl Node {
                     self.limit = Some(*limit);
                     self.executed.get_or_insert(0);
                 }
-                Attribute::Executed(n) => self.executed = Some(*n),
+                Attribute::Executed(n) => {
+                    self.executed = Some(*n);
+                    self.executed_confirmed = true;
+                }
                 Attribute::DbSystemName(_)
                 | Attribute::DbOperationName(_)
                 | Attribute::SqlMode(_)
@@ -293,6 +300,9 @@ impl Node {
         }
     }
     fn infer_trace_waits(&mut self, detail_lost: bool) {
+        // Without a reported total, retained iterations are only a lower bound
+        // when the trace may also have lost iteration spans.
+        self.wait_count_uncertain = detail_lost && !self.executed_confirmed;
         // An interrupted repeat may have waited after its last iteration.
         // Omissions are counted across the trace, so assume that wait may
         // be missing only when we lost detail and the ending permits it.
@@ -480,6 +490,8 @@ impl Results {
             wait: Duration::ZERO,
             interval: None,
             loop_kind: template.loop_kind.filter(|_| iteration.is_none()),
+            executed_confirmed: false,
+            wait_count_uncertain: false,
             waits_expected: 0,
             waits_measured: 0,
             observed_iterations: 0,
@@ -705,6 +717,7 @@ impl Results {
                     }
                     Lifecycle::LoopFinished(count, reason) => {
                         n.executed = Some(count);
+                        n.executed_confirmed = true;
                         n.reason = Some(reason);
                     }
                     _ => {}

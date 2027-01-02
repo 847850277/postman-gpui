@@ -1619,15 +1619,21 @@ flow:
     .unwrap();
     // Each iteration emits a decision followed by a wait. With just three
     // slots the second wait (the final 5 ms of the deadline) is lost.
-    for (cap, expected) in [
-        (64, "Engine wait 15 ms"),
-        (3, "Engine wait (partial) 10 ms"),
-        (0, "Engine wait unavailable"),
+    for (cap, truncate_count, expected) in [
+        (64, false, "Engine wait 15 ms"),
+        (3, false, "Engine wait (partial) 10 ms"),
+        (3, true, "Engine wait (partial) 10 ms"),
+        (0, false, "Engine wait unavailable"),
     ] {
         let (sender, mut receiver) = mpsc::channel(64);
         let (_cancel, cancelled) = oneshot::channel();
         let mut options = TraceOptions::default();
         options.limits.max_events_per_span = cap;
+        if truncate_count {
+            // Drop both the second iteration span and the loop's Executed attribute.
+            options.limits.max_spans = 3;
+            options.limits.max_attributes = 3;
+        }
         let worker = tokio::spawn(super::super::multi::drive(
             plan(&doc),
             controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
@@ -1647,6 +1653,10 @@ flow:
                 Message::Event(RunEvent::LoopWaiting { .. }, _) => waits += 1,
                 Message::Finished(trace) => {
                     assert_eq!(trace.summary.omitted.events > 0, cap < 4);
+                    if truncate_count {
+                        assert!(trace.summary.omitted.spans > 0);
+                        assert!(trace.summary.omitted.attributes > 0);
+                    }
                     run.apply(Message::Finished(trace));
                 }
                 _ => {}
@@ -1655,7 +1665,7 @@ flow:
         worker.await.unwrap();
         assert_eq!(waits, 2);
         let poll = &run.results.nodes[0];
-        assert_eq!(poll.executed, Some(2));
+        assert_eq!(poll.executed, Some(if truncate_count { 1 } else { 2 }));
         assert_eq!(poll.reason, Some(LoopFinishReason::Timeout));
         assert!(
             poll.summary().contains(expected),

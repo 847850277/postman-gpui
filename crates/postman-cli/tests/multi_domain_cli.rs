@@ -1042,6 +1042,7 @@ fn invalid_trace_destinations_refuse_execution_before_sql_writes() {
         assert_eq!(count(), 0, "executed SQL for {path:?}");
     };
     reject(Path::new(""));
+    reject(directory.path());
     reject(&dest.join(""));
     reject(&dest.join("."));
     #[cfg(unix)]
