@@ -44,6 +44,9 @@ postman-g mcp --help
 ```
 
 Uninstalling removes both executables and only the `PATH` entry the installer added.
+Before upgrading or uninstalling, stop any MCP clients or other processes using the
+bundled `postman-g.exe`. If the file is busy, close it and retry. A separate CLI
+in another directory can keep running. Choose an installation path without semicolons.
 For the CLI alone, use the [PowerShell installer](#windows-powershell).
 
 ## Linux

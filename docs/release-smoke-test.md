@@ -166,6 +166,10 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
 
 ### Windows
 
+The Windows PR build and release job both run `scripts/validate_windows_installer.ps1`
+against the installer in `dist/`. Run it only on a disposable Windows account. It
+temporarily replaces the user `Path` and tests failed upgrades and registry rollback.
+
 - [ ] As a standard user, record the raw user `Path` value and its type under
   `HKCU\Environment` before installing. Run the NSIS installer with `/S`. Check the Start
   menu and executable icons. For signed installers verify `Get-AuthenticodeSignature` reports `Valid`.
@@ -176,9 +180,14 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
   exactly once in the user `PATH`. Verify the machine `PATH` is unchanged.
 - [ ] Run `uninstall.exe /S`. Verify the installation directory is gone and the original
   user `Path` value and type are restored, including any unexpanded `%VAR%` references.
-- [ ] Repeat with the directory already in the user `PATH`, varying its case and adding a
-  trailing backslash. Verify reinstall and uninstall preserve that entry. Restore the test
-  account's original `PATH`.
+- [ ] Repeat with a quoted, mixed-case directory ending in a backslash. Reinstall and
+  uninstall must preserve the original spelling. Test an absent value, an empty value
+  and a long expandable value with empty segments and entries added after installation.
+- [ ] Keep the bundled MCP server running. Silent reinstall and uninstall must fail while
+  keeping the files, registration and `PATH` intact. Stop the server and retry.
+- [ ] Move the installation with `/S /D=C:\Test Apps\Postman GPUI\` as the last argument.
+  Verify the new directory replaces the old owned entry and the old uninstaller leaves the
+  new entry intact. Uninstall and restore the test account's original `PATH`.
 
 ### Linux
 

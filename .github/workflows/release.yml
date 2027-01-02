@@ -155,7 +155,7 @@ jobs:
 
       - name: Install cargo-packager
         shell: bash
-        run: cargo install cargo-packager --version "$CARGO_PACKAGER_VERSION" --locked
+        run: cargo install cargo-packager --version "=$CARGO_PACKAGER_VERSION" --locked
 
       - name: Build and package universal macOS application
         if: runner.os == 'macOS'
@@ -238,113 +238,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist -Filter *x64-setup.exe | Select-Object -First 1
-          if (-not $installer) { throw "NSIS installer was not generated" }
-          $signed = "false"
-          if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
-            $signature = Get-AuthenticodeSignature $installer.FullName
-            if ($signature.Status -ne "Valid") {
-              throw "Installer signature is not valid: $($signature.Status)"
-            }
-            $signed = "true"
-          }
-          $dir = Join-Path $env:LOCALAPPDATA "Postman GPUI"
-          $installedApplication = Join-Path $dir "postman-gpui.exe"
-          $cli = Join-Path $dir "postman-g.exe"
-          $uninstaller = Join-Path $dir "uninstall.exe"
-          $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
-          function Get-UserPath {
-            $key.GetValue("Path", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-          }
-          function Test-Installer([switch]$PreExisting) {
-            $before = Get-UserPath
-            $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
-            if ($null -ne $before) { $kind = $key.GetValueKind("Path") }
-            $expected = $dir
-            if ($PreExisting) {
-              $expected = $before
-            } elseif ($before) {
-              $expected = $before.TrimEnd(';') + ";" + $dir
-            }
-            try {
-              foreach ($pass in 1..2) {
-                $installProcess = Start-Process $installer.FullName -ArgumentList "/S" -Wait -PassThru
-                if ($installProcess.ExitCode -ne 0) {
-                  throw "Silent install $pass failed with exit code $($installProcess.ExitCode)"
-                }
-                foreach ($file in $installedApplication, $cli, $uninstaller) {
-                  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
-                    throw "Installed executable was not found at $file"
-                  }
-                }
-                $persisted = Get-UserPath
-                $entries = @($persisted -split ';' | Where-Object { $_.TrimEnd('\') -ieq $dir })
-                if ($entries.Count -ne 1 -or $persisted -cne $expected -or $key.GetValueKind("Path") -ne $kind) {
-                  throw "Silent install $pass did not preserve user PATH and register the directory exactly once"
-                }
-              }
-              if ([Environment]::GetEnvironmentVariable("Path", "Machine") -cne $machinePath) {
-                throw "Silent install changed the machine PATH"
-              }
-              $env:Path = $machinePath + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
-              if ((Get-Command postman-g -ErrorAction Stop).Source -ne $cli) {
-                throw "postman-g did not resolve to $cli"
-              }
-              postman-g --help
-              if ($LASTEXITCODE -ne 0) { throw "postman-g --help failed" }
-              postman-g mcp --help
-              if ($LASTEXITCODE -ne 0) { throw "postman-g mcp --help failed" }
-              $assetCheck = Start-Process $installedApplication -ArgumentList "--verify-runtime-assets" -Wait -PassThru
-              if ($assetCheck.ExitCode -ne 0) {
-                throw "Installed application asset check failed with exit code $($assetCheck.ExitCode)"
-              }
-              $licenseFiles = Get-ChildItem (Join-Path $dir "licenses") -File
-              if ($licenseFiles.Count -ne 3) {
-                throw "Installed application did not contain all font license files"
-              }
-            } finally {
-              $env:Path = $processPath
-              if (Test-Path $uninstaller) {
-                $uninstallProcess = Start-Process $uninstaller -ArgumentList "/S" -Wait -PassThru
-                if ($uninstallProcess.ExitCode -ne 0) {
-                  throw "Silent uninstall failed with exit code $($uninstallProcess.ExitCode)"
-                }
-              }
-            }
-            for ($attempt = 0; $attempt -lt 10 -and (Test-Path $dir); $attempt++) {
-              Start-Sleep -Milliseconds 500
-            }
-            if (Test-Path $dir) {
-              throw "Silent uninstall left the application directory behind"
-            }
-            if ((Get-UserPath) -cne $before -or ($null -ne $before -and $key.GetValueKind("Path") -ne $kind)) {
-              throw "Silent uninstall did not restore the original user PATH and registry type"
-            }
-            if ([Environment]::GetEnvironmentVariable("Path", "Machine") -cne $machinePath) {
-              throw "Silent uninstall changed the machine PATH"
-            }
-          }
-
-          $processPath = $env:Path
-          $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
-          $originalPath = Get-UserPath
-          if ($null -ne $originalPath) { $originalKind = $key.GetValueKind("Path") }
-          try {
-            Test-Installer
-            # Exercise both registry types, a near match and entries beyond NSIS_MAX_STRLEN.
-            $longPath = ('%USERPROFILE%\工具\postman-path-test;' * 250) + "$dir-backup;"
-            $key.SetValue("Path", $longPath + ";", [Microsoft.Win32.RegistryValueKind]::ExpandString)
-            Test-Installer
-            $key.SetValue("Path", $longPath + $dir.ToUpperInvariant() + '\', [Microsoft.Win32.RegistryValueKind]::String)
-            Test-Installer -PreExisting
-          } finally {
-            if ($null -eq $originalPath) {
-              $key.DeleteValue("Path", $false)
-            } else {
-              $key.SetValue("Path", $originalPath, $originalKind)
-            }
-            $key.Dispose()
-          }
+          ./scripts/validate_windows_installer.ps1
+          $signed = if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) { "true" } else { "false" }
           @(
             "tag=${{ needs.validate.outputs.tag }}"
             "commit=${{ needs.validate.outputs.commit }}"

@@ -538,7 +538,12 @@ def package_release(args: argparse.Namespace) -> None:
         raise ReleaseError("AppImage packages must be created on a Linux host")
 
     if args.skip_build:
-        binaries_dir = release_binary_directory(target)
+        # Native Windows CI builds without --target. Keep explicit release
+        # targets isolated so a stale host binary cannot satisfy that build.
+        if platform_name == "windows" and not args.target and normalize_platform(None) == "windows":
+            binaries_dir = ROOT / "target/release"
+        else:
+            binaries_dir = release_binary_directory(target)
     else:
         binaries_dir = build_release(platform_name, target, universal_macos, build_cli=includes_cli)
 
@@ -684,6 +689,7 @@ def verify_release(tag: str) -> dict[str, str]:
 
     required_files = [
         NSIS_TEMPLATE,
+        ROOT / "scripts/validate_windows_installer.ps1",
         *ICON_PATHS,
         *FONT_ASSETS,
         *FONT_LICENSES,

@@ -15,6 +15,7 @@
 Unicode true
 
 !include MUI2.nsh
+!include WinMessages.nsh
 !include FileFunc.nsh
 !include x64.nsh
 !include WordFunc.nsh
@@ -476,37 +477,74 @@ SectionEnd
   app_check_done:
 !macroend
 
-!if "${INSTALLMODE}" == "currentUser"
-Var PathAdded
-Var PathTail ; Original trailing semicolon count, or -1 for an existing empty value
-Var PathChanged
+; Probe this installation only. A separately installed CLI may also be running.
+!macro CheckBundledCli
+  cli_retry:
+    StrCpy $0 "$INSTDIR\postman-g.exe"
+    ; GENERIC_WRITE | DELETE, no sharing, OPEN_EXISTING
+    System::Call 'kernel32::CreateFileW(w r0, i 0x40010000, i 0, p 0, i 3, i 128, p 0) p.r1 ?e'
+    Pop $2
+    ${If} $1 = -1
+      StrCmp $2 2 cli_ready ; ERROR_FILE_NOT_FOUND
+      StrCmp $2 3 cli_ready ; ERROR_PATH_NOT_FOUND
+      IfSilent cli_busy
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Close any CLI or MCP server using $0 and retry (Windows error $2)." IDRETRY cli_retry
+      cli_busy:
+        DetailPrint "Cannot replace or remove $0 (Windows error $2). Close the bundled CLI or MCP server."
+        SetErrorLevel 1
+        Abort "Cannot access $0. Close the bundled CLI or MCP server and retry."
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r1)'
+  cli_ready:
+!macroend
 
-; Generate the same registry and matching code for both NSIS programs.
+!if "${INSTALLMODE}" == "currentUser"
+; The v0.1.8 uninstaller deletes UNINSTKEY even after a move.
+!define PATHKEY "${MANUPRODUCTKEY}\UserPath"
+Var PathTransaction
+Var PathTarget
+Var PathAdded
+Var PathOrigin ; 0 = ordinary or missing, 1 = reused trailing separator, 2 = empty value
+Var PathChanged
+Var ActiveInstall
+
 !macro UserPathFunctions PREFIX
-; Find directory $8 in the UTF-16 buffer [$3, $4). Return the start in $5
-; (zero if absent) and the following semicolon or terminator in $6.
+; Find normalized directory $8 in the UTF-16 buffer [$3, $4). Return the start
+; in $5 (zero if absent) and the following semicolon or terminator in $6.
 Function ${PREFIX}FindPathEntry
   StrCpy $5 $3
   StrLen $R0 $8
-  StrCpy $7 $8 1 -1
-  ${If} $7 == '\'
-    IntOp $R0 $R0 - 1
-  ${EndIf}
+  IntOp $R0 $R0 * 2
   next_entry:
     System::Call 'shlwapi::StrChrW(p r5, i 59) p.r6'
     ${If} $6 == 0
       StrCpy $6 $4
     ${EndIf}
+    ; Compare a slice. Keep quotes, case and trailing slashes in the buffer.
+    StrCpy $R3 $5
     IntOp $7 $6 - $5
-    ${If} $7 > 0
-      ; Ignore one trailing backslash, without changing the stored spelling.
+    ${If} $7 >= 4
       IntOp $9 $6 - 2
-      System::Call '*$9(&i2 .r0)'
-      ${If} $0 == 92
-        IntOp $7 $7 - 2
+      System::Call '*$5(&i2 .r0)'
+      System::Call '*$9(&i2 .R4)'
+      ${If} $0 == 34
+      ${AndIf} $R4 == 34
+        IntOp $R3 $R3 + 2
+        IntOp $7 $7 - 4
       ${EndIf}
+    ${EndIf}
+    ${While} $7 > $R0
+      IntOp $9 $R3 + $7
+      IntOp $9 $9 - 2
+      System::Call '*$9(&i2 .r0)'
+      ${If} $0 != 92
+        ${Break}
+      ${EndIf}
+      IntOp $7 $7 - 2
+    ${EndWhile}
+    ${If} $7 == $R0
       IntOp $7 $7 / 2
-      System::Call 'kernel32::CompareStringOrdinal(p r5, i r7, w r8, i R0, i 1) i.r0'
+      System::Call 'kernel32::CompareStringOrdinal(p R3, i r7, w r8, i r7, i 1) i.r0'
       StrCmp $0 2 found_entry ; CSTR_EQUAL
     ${EndIf}
     ${If} $6 != $4
@@ -517,51 +555,90 @@ Function ${PREFIX}FindPathEntry
   found_entry:
 FunctionEnd
 
-; Back up the end pointer $4 over separators, counting them in $9.
-Function ${PREFIX}TrimPathEnd
-  StrCpy $9 0
-  ${While} $4 != $3
-    IntOp $7 $4 - 2
-    System::Call '*$7(&i2 .r0)'
-    ${If} $0 != 59
-      ${Break}
-    ${EndIf}
-    StrCpy $4 $7
-    IntOp $9 $9 + 1
-  ${EndWhile}
+Function ${PREFIX}RollbackUserPath
+  ${If} $PathTransaction != 0
+  ${AndIf} $PathTransaction != ""
+    System::Call 'ktmw32::RollbackTransaction(p $PathTransaction)'
+    System::Call 'kernel32::CloseHandle(p $PathTransaction)'
+    StrCpy $PathTransaction 0
+  ${EndIf}
 FunctionEnd
 
-Function ${PREFIX}UpdateUserPath
+; Validate and stage both registry changes before touching the payload. Windows
+; makes neither visible until CommitTransaction, and rolls back on process exit.
+Function ${PREFIX}PrepareUserPath
   System::Store "s"
   StrCpy $1 0
   StrCpy $3 0
+  StrCpy $R2 0
+  StrCpy $PathTransaction 0
   StrCpy $PathChanged 0
-  ReadRegDWORD $PathAdded HKCU "${UNINSTKEY}" "PathAdded"
-  ReadRegStr $8 HKCU "${UNINSTKEY}" "PathEntry"
-  ReadRegStr $PathTail HKCU "${UNINSTKEY}" "PathTail"
+  StrCpy $ActiveInstall 1
+  StrCmp $INSTDIR "" path_error
+  StrCpy $8 $INSTDIR
+  System::Call 'shlwapi::PathIsRelativeW(w r8) i.r0'
+  StrCmp $0 0 0 path_error
+  System::Call 'shlwapi::StrChrW(w r8, i 59) p.r0'
+  StrCmp $0 0 0 path_error
+  ; Resolve without requiring a fresh installation directory to exist yet.
+  System::Call 'kernel32::GetFullPathNameW(w r8, i ${NSIS_MAX_STRLEN}, w .r9, p 0) i.r0'
+  ${If} $0 = 0
+  ${OrIf} $0 >= ${NSIS_MAX_STRLEN}
+    Goto path_error
+  ${EndIf}
+  StrCpy $8 $9
+  StrLen $7 $8
+  ${While} $7 > 3
+    StrCpy $9 $8 1 -1
+    ${If} $9 != '\'
+      ${Break}
+    ${EndIf}
+    StrCpy $8 $8 -1
+    IntOp $7 $7 - 1
+  ${EndWhile}
+  StrCmp $8 "" path_error
+  System::Call 'kernel32::GetFileAttributesW(w r8) i.r0'
+  ${If} $0 <> -1
+    IntOp $0 $0 & 0x10 ; FILE_ATTRIBUTE_DIRECTORY
+    StrCmp $0 0 path_error
+  ${EndIf}
+  StrCpy $INSTDIR $8
+  StrCpy $PathTarget $8
+
+  ReadRegStr $8 HKCU "${PATHKEY}" "PathEntry"
+  ReadRegDWORD $PathAdded HKCU "${PATHKEY}" "PathAdded"
+  ReadRegDWORD $PathOrigin HKCU "${PATHKEY}" "PathOrigin"
+  StrCmp $PathOrigin "" 0 +2
+    StrCpy $PathOrigin 0
   !if "${PREFIX}" == "un."
-    StrCmp $PathAdded 1 0 path_done
-    StrCmp $8 $INSTDIR 0 path_done
-  !else
-    ; A semicolon in the destination would introduce multiple search paths.
-    System::Call 'shlwapi::StrChrW(w d, i 59) p.r0'
-    StrCmp $0 0 0 path_error
+    ${If} $8 != $PathTarget
+      StrCpy $ActiveInstall 0
+      Goto path_done
+    ${EndIf}
   !endif
 
-  ; HKEY_CURRENT_USER, KEY_QUERY_VALUE | KEY_SET_VALUE. The entire raw Path
-  ; stays outside NSIS registers, including unexpanded %VAR% references.
-  System::Call 'advapi32::RegOpenKeyExW(p 0x80000001, w "Environment", i 0, i 3, *p .r1) i.r0'
-  ${If} $0 == 2 ; ERROR_FILE_NOT_FOUND
+  System::Call 'ktmw32::CreateTransaction(p 0, p 0, i 0, i 0, i 0, i 0, p 0) p.R1'
+  IntCmp $R1 -1 path_error
+  StrCmp $R1 0 path_error
+  StrCpy $PathTransaction $R1
+  !if "${PREFIX}" == "un."
+    StrCmp $PathAdded 1 0 path_metadata
+  !endif
+
+  ; HKEY_CURRENT_USER, KEY_QUERY_VALUE | KEY_SET_VALUE. Keep the raw value in
+  ; native memory so NSIS_MAX_STRLEN and expansion of %VAR% cannot change it.
+  System::Call 'advapi32::RegOpenKeyTransactedW(p 0x80000001, w "Environment", i 0, i 3, *p .r1, p R1, p 0) i.r0'
+  ${If} $0 == 2
     !if "${PREFIX}" == "un."
-      Goto path_done
+      Goto path_metadata
     !else
-      System::Call 'advapi32::RegCreateKeyExW(p 0x80000001, w "Environment", i 0, p 0, i 0, i 3, p 0, *p .r1, p 0) i.r0'
+      System::Call 'advapi32::RegCreateKeyTransactedW(p 0x80000001, w "Environment", i 0, p 0, i 0, i 3, p 0, *p .r1, p 0, p R1, p 0) i.r0'
     !endif
   ${EndIf}
   StrCmp $0 0 0 path_error
 
-  ; Space for a full Windows environment variable and a safety terminator.
-  ; Reject ERROR_MORE_DATA and malformed values instead of writing a prefix.
+  ; Allow 32767 UTF-16 units, a NUL and a safety terminator. Reject truncated,
+  ; odd-sized, embedded-NUL and non-string values without committing anything.
   System::Alloc 65538
   Pop $3
   StrCmp $3 0 path_error
@@ -569,7 +646,7 @@ Function ${PREFIX}UpdateUserPath
   ${If} $0 == 2
     StrCpy $2 2 ; REG_EXPAND_SZ
     StrCpy $4 0
-    StrCpy $PathTail 0
+    StrCpy $PathOrigin 0
   ${Else}
     StrCmp $0 0 0 path_error
     ${If} $2 != 1 ; REG_SZ
@@ -589,74 +666,59 @@ Function ${PREFIX}UpdateUserPath
   ${EndIf}
   ${If} $7 == 0
   ${AndIf} $0 == 0
-    StrCpy $PathTail -1
+    StrCpy $PathOrigin 2
   ${EndIf}
   IntOp $4 $3 + $7
 
-  ; Remove an owned entry on uninstall or relocation. Do the latter in the
-  ; same buffer as the append so there is only one registry write.
+  ; Remove just the owned segment on uninstall or relocation. Never consume
+  ; a run of semicolons. A final separator borrowed at install belongs to the user.
   ${If} $PathAdded == 1
   ${AndIf} $8 != ""
     Call ${PREFIX}FindPathEntry
     ${If} $5 != 0
       !if "${PREFIX}" == ""
-        StrCmp $8 $INSTDIR path_done ; Reinstall retains ownership.
+        StrCmp $8 $PathTarget path_done ; Reinstall keeps ownership.
       !endif
-      ; Skip separators after the match, including any added later.
-      ${While} $6 != $4
+      ${If} $6 != $4
         IntOp $6 $6 + 2
-        System::Call '*$6(&i2 .r0)'
-        ${If} $0 != 59
-          ${Break}
-        ${EndIf}
-      ${EndWhile}
-      ${If} $6 == $4
-        ; Restore the original ending only if our entry is still last.
-        StrCpy $4 $5
-        Call ${PREFIX}TrimPathEnd
-        StrCpy $9 $PathTail
-        ${While} $9 > 0
-          IntOp $7 $4 - $3
-          ${If} $7 >= 65534
-            Goto path_error
-          ${EndIf}
-          System::Call '*$4(&i2 59)'
-          IntOp $4 $4 + 2
-          IntOp $9 $9 - 1
-        ${EndWhile}
-        System::Call '*$4(&i2 0)'
-      ${Else}
-        ; Preserve entries added after installation, including the terminator.
-        IntOp $7 $4 - $6
-        IntOp $4 $5 + $7
-        IntOp $7 $7 + 2
-        System::Call 'kernel32::RtlMoveMemory(p r5, p r6, i r7)'
+      ${ElseIf} $5 != $3
+      ${AndIf} $PathOrigin != 1
+        IntOp $5 $5 - 2
       ${EndIf}
+      IntOp $7 $4 - $6
+      IntOp $4 $5 + $7
+      IntOp $7 $7 + 2
+      System::Call 'kernel32::RtlMoveMemory(p r5, p r6, i r7)'
       StrCpy $PathChanged 1
     ${EndIf}
   ${EndIf}
 
   !if "${PREFIX}" == ""
     StrCpy $PathAdded 0
-    StrCpy $8 $INSTDIR
+    StrCpy $8 $PathTarget
     Call FindPathEntry
     ${If} $5 == 0
       ${If} $4 != $3
-        Call TrimPathEnd
-        StrCpy $PathTail $9
+        IntOp $7 $4 - 2
+        System::Call '*$7(&i2 .r0)'
+        ${If} $0 == 59
+          StrCpy $PathOrigin 1
+        ${Else}
+          StrCpy $PathOrigin 0
+          System::Call '*$4(&i2 59)'
+          IntOp $4 $4 + 2
+        ${EndIf}
       ${EndIf}
-      ${If} $4 != $3
-        System::Call '*$4(&i2 59)'
-        IntOp $4 $4 + 2
-      ${EndIf}
-      StrLen $7 $INSTDIR
+      ; Measure and copy the same normalized register, including its NUL.
+      StrLen $7 $8
+      IntOp $9 $7 + 1
       IntOp $7 $7 * 2
-      IntOp $9 $4 - $3
-      IntOp $9 $9 + $7
-      ${If} $9 > 65534
+      IntOp $0 $4 - $3
+      IntOp $0 $0 + $7
+      ${If} $0 > 65534
         Goto path_error
       ${EndIf}
-      System::Call 'kernel32::lstrcpyW(p r4, w d) p.r0'
+      System::Call 'kernel32::lstrcpynW(p r4, w r8, i r9) p.r0'
       StrCmp $0 0 path_error
       IntOp $4 $4 + $7
       StrCpy $PathAdded 1
@@ -666,25 +728,33 @@ Function ${PREFIX}UpdateUserPath
 
   ${If} $PathChanged == 1
     ${If} $4 == $3
-    ${AndIf} $PathTail != -1
+    ${AndIf} $PathOrigin != 2
       System::Call 'advapi32::RegDeleteValueW(p r1, w "Path") i.r0'
     ${Else}
       IntOp $7 $4 - $3
-      IntOp $7 $7 + 2
+      IntOp $7 $7 + 2 ; include the UTF-16 NUL
       System::Call 'advapi32::RegSetValueExW(p r1, w "Path", i 0, i r2, p r3, i r7) i.r0'
     ${EndIf}
     StrCmp $0 0 0 path_error
   ${EndIf}
+
   !if "${PREFIX}" == ""
-    ClearErrors
-    WriteRegStr HKCU "${UNINSTKEY}" "PathEntry" $INSTDIR
-    WriteRegStr HKCU "${UNINSTKEY}" "PathTail" $PathTail
-    WriteRegDWORD HKCU "${UNINSTKEY}" "PathAdded" $PathAdded
-    IfErrors path_error
+    ; Use the 64-bit view selected by SetContext for the x64 installer.
+    System::Call 'advapi32::RegCreateKeyTransactedW(p 0x80000001, w "${PATHKEY}", i 0, p 0, i 0, i 0x103, p 0, *p .R2, p 0, p R1, p 0) i.r0'
+    StrCmp $0 0 0 path_error
+    StrLen $7 $8
+    IntOp $7 $7 + 1
+    IntOp $7 $7 * 2
+    System::Call 'advapi32::RegSetValueExW(p R2, w "PathEntry", i 0, i 1, w r8, i r7) i.r0'
+    StrCmp $0 0 0 path_error
+    System::Call 'advapi32::RegSetValueExW(p R2, w "PathOrigin", i 0, i 4, *i $PathOrigin, i 4) i.r0'
+    StrCmp $0 0 0 path_error
+    System::Call 'advapi32::RegSetValueExW(p R2, w "PathAdded", i 0, i 4, *i $PathAdded, i 4) i.r0'
+  !else
+    path_metadata:
+    System::Call 'advapi32::RegDeleteKeyTransactedW(p 0x80000001, w "${PATHKEY}", i 0x100, i 0, p R1, p 0) i.r0'
   !endif
-  ${If} $PathChanged == 1
-    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
-  ${EndIf}
+  StrCmp $0 0 0 path_error
   Goto path_done
 
   path_error:
@@ -696,12 +766,36 @@ Function ${PREFIX}UpdateUserPath
     ${If} $1 != 0
       System::Call 'advapi32::RegCloseKey(p r1)'
     ${EndIf}
+    ${If} $R2 != 0
+      System::Call 'advapi32::RegCloseKey(p R2)'
+    ${EndIf}
     System::Store "l"
     ClearErrors
     ${If} $PathChanged == "error"
+      Call ${PREFIX}RollbackUserPath
       SetErrorLevel 1
-      Abort "Unable to safely update the current user's PATH."
+      Abort "Cannot prepare the user PATH. Check the destination, PATH length, registry type and permissions."
     ${EndIf}
+FunctionEnd
+
+Function ${PREFIX}CommitUserPath
+  StrCmp $PathTransaction 0 path_committed
+  System::Call 'ktmw32::CommitTransaction(p $PathTransaction) i.r0'
+  ${If} $0 = 0
+    Call ${PREFIX}RollbackUserPath
+    SetErrorLevel 1
+    Abort "Could not commit the user PATH and its ownership."
+  ${EndIf}
+  System::Call 'kernel32::CloseHandle(p $PathTransaction)'
+  StrCpy $PathTransaction 0
+  ${If} $PathChanged == 1
+    ClearErrors
+    SendMessage ${HWND_BROADCAST} ${WM_SETTINGCHANGE} 0 "STR:Environment" /TIMEOUT=5000
+    IfErrors 0 path_committed
+    DetailPrint "Warning: Could not notify all windows of the PATH change. Sign out and back in if needed."
+    ClearErrors
+  ${EndIf}
+  path_committed:
 FunctionEnd
 !macroend
 !insertmacro UserPathFunctions ""
@@ -709,12 +803,22 @@ FunctionEnd
 !endif
 
 Section Install
-  SetOutPath $INSTDIR
+  !insertmacro CheckBundledCli
+  !if "${INSTALLMODE}" == "currentUser"
+    Call PrepareUserPath
+  !endif
 
   !insertmacro CheckIfAppIsRunning
+  ClearErrors
+  SetOutPath $INSTDIR
+  IfErrors install_failed
 
-  ; Copy main executable
+  ; "try" reports a skipped overwrite through the error flag, even with /S.
+  SetOverwrite try
+  ClearErrors
   File "${MAINBINARYSRCPATH}"
+  IfErrors install_failed
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 install_failed
 
   ; Create resources directory structure
   {{#each resources_dirs}}
@@ -723,13 +827,19 @@ Section Install
 
   ; Copy resources
   {{#each resources}}
+    ClearErrors
     File /a "/oname={{this}}" "{{@key}}"
+    IfErrors install_failed
   {{/each}}
 
   ; Copy external binaries
   {{#each binaries}}
+    ClearErrors
     File /a "/oname={{this}}" "{{@key}}"
+    IfErrors install_failed
   {{/each}}
+  SetOverwrite on
+  IfFileExists "$INSTDIR\postman-g.exe" 0 install_failed
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -747,7 +857,13 @@ Section Install
   {{/each}}
 
   ; Create uninstaller
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors install_failed
+
+  !if "${INSTALLMODE}" == "currentUser"
+    Call CommitUserPath
+  !endif
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
@@ -769,10 +885,6 @@ Section Install
   WriteRegDWORD SHCTX "${UNINSTKEY}" "NoRepair" "1"
   WriteRegDWORD SHCTX "${UNINSTKEY}" "EstimatedSize" "${ESTIMATEDSIZE}"
 
-  !if "${INSTALLMODE}" == "currentUser"
-    Call UpdateUserPath
-  !endif
-
   ; Create start menu shortcut (GUI)
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
     Call CreateStartMenuShortcut
@@ -793,6 +905,14 @@ Section Install
 
   ; Auto close this page for passive mode
   ${IfThen} $PassiveMode == 1 ${|} SetAutoClose true ${|}
+  Goto install_done
+  install_failed:
+    !if "${INSTALLMODE}" == "currentUser"
+      Call RollbackUserPath
+    !endif
+    SetErrorLevel 1
+    Abort "Cannot install all files in $INSTDIR. Close Postman GPUI and the bundled CLI or MCP server and retry."
+  install_done:
 SectionEnd
 
 Function .onInstSuccess
@@ -819,23 +939,29 @@ Function un.onInit
 FunctionEnd
 
 Section Uninstall
+  !insertmacro CheckBundledCli
+  !if "${INSTALLMODE}" == "currentUser"
+    Call un.PrepareUserPath
+  !endif
   !insertmacro CheckIfAppIsRunning
 
-  !if "${INSTALLMODE}" == "currentUser"
-    Call un.UpdateUserPath
-  !endif
-
-  ; Delete the app directory and its content from disk
-  ; Copy main executable
+  ; Delete secondary binaries first and catch a new lock after the probe.
+  {{#each binaries}}
+    ClearErrors
+    Delete "$INSTDIR\\{{this}}"
+    IfErrors uninstall_failed
+  {{/each}}
+  IfFileExists "$INSTDIR\postman-g.exe" uninstall_failed
+  ClearErrors
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  IfErrors uninstall_failed
+  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" uninstall_failed
+  !if "${INSTALLMODE}" == "currentUser"
+    Call un.CommitUserPath
+  !endif
 
   ; Delete resources
   {{#each resources}}
-    Delete "$INSTDIR\\{{this}}"
-  {{/each}}
-
-  ; Delete external binaries
-  {{#each binaries}}
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
@@ -864,11 +990,7 @@ Section Uninstall
 
   ; An old uninstaller must not unregister a newer installation elsewhere.
   !if "${INSTALLMODE}" == "currentUser"
-    ReadRegStr $0 HKCU "${UNINSTKEY}" "PathEntry"
-    ${If} $0 != ""
-    ${AndIf} $0 != $INSTDIR
-      Goto unregister_done
-    ${EndIf}
+    StrCmp $ActiveInstall 1 0 unregister_done
   !endif
 
   ; Remove start menu shortcut
@@ -890,6 +1012,7 @@ Section Uninstall
 
   DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
   !if "${INSTALLMODE}" == "currentUser"
+    DeleteRegValue HKCU "${MANUPRODUCTKEY}" ""
     unregister_done:
   !endif
 
@@ -906,6 +1029,14 @@ Section Uninstall
   ${GetOptions} $CMDLINE "/P" $R0
   IfErrors +2 0
     SetAutoClose true
+  Goto uninstall_done
+  uninstall_failed:
+    !if "${INSTALLMODE}" == "currentUser"
+      Call un.RollbackUserPath
+    !endif
+    SetErrorLevel 1
+    Abort "Cannot remove the executables in $INSTDIR. Close Postman GPUI and the bundled CLI or MCP server and retry."
+  uninstall_done:
 SectionEnd
 
 Function RestorePreviousInstallLocation
