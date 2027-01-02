@@ -26,7 +26,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
         );
     }
     let mut trace = m::ExecutionTraceBuilder::new(&plan, trace_options);
-    match m::execute_document(plan.clone(), transport, session) {
+    let finished = match m::execute_document(plan.clone(), transport, session) {
         Err(_) => {
             let _ = sender.send(Message::Diagnostic {
                 target: DiagnosticTarget::Run, code: "RunStartFailed".into(),
@@ -34,19 +34,27 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                     "code":"RunStartFailed", "message":"Check runtime inputs and datasource configuration."
                 }), false),
             }).await;
+            trace.finish()
         }
         Ok(mut stream) => {
             trace.attach(&stream);
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut cursor = Cursor::default();
-            let mut revision = 0;
+            // The initial snapshot also covers configured datasource
+            // credentials, which predate the run-local registry.
+            let mut revision = None;
             let cancelled = loop {
                 let message = tokio::select! {
                     biased;
                     _ = &mut cancel => break true,
                     event = stream.next() => {
                         let Some(event) = event else { break false };
-                        if revision != stream.credential_revision() {
+                        // Account for every polled item, even if cancellation
+                        // wins while the mailbox is full. The primary update
+                        // follows any child timers closed by cancellation.
+                        let span = trace.observe_updates(&event, Some(&stream)).last().and_then(|u| u.span);
+                        let current = stream.credential_revision();
+                        if revision != Some(current) {
                             // Enqueue invalidation before the request that revealed
                             // the secret, even if its transport never completes.
                             tokio::select! {
@@ -55,9 +63,8 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                                 sent = sender.send(Message::Reclassify(stream.credential_filter())) =>
                                     if sent.is_err() { return; },
                             }
-                            revision = stream.credential_revision();
+                            revision = Some(current);
                         }
-                        let span = trace.observe(&event, Some(&stream)).and_then(|u| u.span);
                         match event {
                             Ok(m::MultiEvent::Http(event)) => {
                                 Message::Event(http(inspector.redact_event(event), &stream), cursor.steps.last().cloned())
@@ -90,19 +97,20 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                 // Drain cancellation without waiting on the UI mailbox. The
                 // kernel closes active timers and performs transaction cleanup.
                 while let Some(item) = stream.next().await {
-                    trace.observe(&item, Some(&stream));
+                    trace.observe_updates(&item, Some(&stream)).for_each(drop);
                 }
             }
-            if stream.credential_revision() != revision {
-                let _ = sender
-                    .send(Message::Reclassify(stream.credential_filter()))
-                    .await;
-            }
+            let mut finished = trace.finish();
+            finished.reclassify(&stream);
+            // Final outputs and their names may have arrived after the last
+            // revision change. Invalidate them before publishing completion.
+            let filter = stream.credential_filter();
+            drop(stream);
+            let _ = sender.send(Message::Reclassify(filter)).await;
+            finished
         }
-    }
-    let _ = sender
-        .send(Message::Finished(Box::new(trace.finish())))
-        .await;
+    };
+    let _ = sender.send(Message::Finished(Box::new(finished))).await;
 }
 
 fn http(event: HttpEvent, stream: &m::MultiRun<'_>) -> RunEvent {
@@ -167,6 +175,15 @@ fn inspect(
     let sensitive = value.is_sensitive() || stream.is_sensitive_output(name, &raw);
     i.inspect_value(name, &raw, sensitive)
 }
+
+fn display_name(stream: &m::MultiRun<'_>, name: &str) -> String {
+    if stream.is_sensitive_output("", &name.into()) {
+        "[REDACTED]".into()
+    } else {
+        name.to_owned()
+    }
+}
+
 fn project(
     event: k::FlowEvent,
     span: Option<&TraceSpan>,
@@ -187,7 +204,7 @@ fn project(
         },
         K::OutputExported { name, value, .. } => RunEvent::OutputExported {
             value: inspect(i, stream, &name, &value),
-            name,
+            name: display_name(stream, &name),
         },
         K::Log { value, .. } => RunEvent::OutputExported {
             name: "Log".into(),
@@ -299,7 +316,7 @@ fn project(
                 .iter()
                 .take(128)
                 .map(|(name, v)| NamedValue {
-                    name: name.clone(),
+                    name: display_name(stream, name),
                     value: inspect(i, stream, name, v),
                 })
                 .take_while(|v| {

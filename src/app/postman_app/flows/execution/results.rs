@@ -4,8 +4,15 @@ use super::{
     DiagnosticTarget, ExecutionTrace, InspectionValue, Invocation, Lifecycle, LoopFinishReason,
     RunEvent, SpanId, TraceSpan,
 };
-use postman_flow::multi::trace::{Attribute, SpanEvent, SpanStatus};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use postman_flow::{
+    kernel::LoopKind,
+    multi::trace::{Attribute, SpanEvent, SpanStatus},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 pub(in super::super) const MAX_ROWS: usize = 2000;
 const MAX_VALUES: usize = 128;
@@ -37,6 +44,7 @@ pub(in super::super) struct HttpTarget {
 #[derive(Clone)]
 struct Template {
     generic: bool,
+    loop_kind: Option<LoopKind>,
     id: String,
     name: String,
     children: Vec<Arc<Template>>,
@@ -47,6 +55,11 @@ impl Template {
     fn from_summary(step: &postman_flow::multi::StepSummary) -> Arc<Self> {
         Arc::new(Self {
             generic: !matches!(step.request_kind.as_str(), "http" | "api"),
+            loop_kind: match step.request_kind.as_str() {
+                "for_each" => Some(LoopKind::ForEach),
+                "repeat_until" => Some(LoopKind::RepeatUntil),
+                _ => None,
+            },
             id: step.id.clone(),
             name: step.name.chars().take(256).collect(),
             children: step.steps.iter().map(Self::from_summary).collect(),
@@ -127,6 +140,7 @@ pub(in super::super) struct Node {
     pub elapsed: Option<Duration>,
     pub wait: Duration,
     pub interval: Option<u64>,
+    loop_kind: Option<LoopKind>,
     waits_started: usize,
     waits_measured: usize,
     observed_iterations: usize,
@@ -174,13 +188,22 @@ impl Node {
         if let Some(elapsed) = self.elapsed {
             parts.push(format!("Engine {} ms", elapsed.as_millis()));
         }
-        if let Some(interval) = self.interval {
+        let expected = if self.loop_kind == Some(LoopKind::RepeatUntil) {
+            self.waits_started
+                .max(self.executed.unwrap_or_default().saturating_sub(1))
+        } else {
+            self.waits_started
+        };
+        if self.interval.is_some() || expected > 0 {
             let wait = match self.waits_measured {
                 0 => "unavailable".to_owned(),
-                n if n < self.waits_started => format!("(partial) {} ms", self.wait.as_millis()),
+                n if n < expected => format!("(partial) {} ms", self.wait.as_millis()),
                 _ => format!("{} ms", self.wait.as_millis()),
             };
-            parts.push(format!("Interval {interval} ms · Engine wait {wait}"));
+            if let Some(interval) = self.interval {
+                parts.push(format!("Interval {interval} ms"));
+            }
+            parts.push(format!("Engine wait {wait}"));
         }
         if let Some(reason) = self.reason.map(loop_reason).filter(|r| *r != self.detail) {
             parts.push(reason.into());
@@ -219,10 +242,8 @@ impl Node {
         if let Some(response) = code.zip(elapsed) {
             self.response = Some(response);
         }
-        self.reason = span.loop_finish_reason.or_else(|| {
-            (self.status == Status::Failed && span.name.starts_with("flow.loop."))
-                .then_some(LoopFinishReason::StepFailed)
-        });
+        self.reason = span.loop_finish_reason.or(self.reason);
+        self.infer_loop_failure();
         if span.skipped {
             self.detail = "Run condition was false; step not executed.".into();
         } else if let Some(reason) = self.reason {
@@ -272,6 +293,11 @@ impl Node {
         }
         self.events = event_details(&span.events);
     }
+    fn infer_loop_failure(&mut self) {
+        if self.loop_kind.is_some() && self.status == Status::Failed {
+            self.reason.get_or_insert(LoopFinishReason::StepFailed);
+        }
+    }
 }
 #[derive(Clone, Default)]
 pub(in super::super) struct Results {
@@ -286,6 +312,9 @@ pub(in super::super) struct Results {
     outputs_copy: Option<String>,
     // Sorted exactly like CompiledFlow::steps. Display order stays authored.
     templates: Arc<[Arc<Template>]>,
+    // Only authored labels need to outlive a credential snapshot. Structural
+    // IDs remain intact for lookup and navigation.
+    private_labels: Arc<HashSet<String>>,
     root_span: Option<SpanId>,
     rows: HashMap<SpanId, Option<usize>>,
     pub events: Arc<[EventDetail]>,
@@ -294,6 +323,16 @@ pub(in super::super) struct Results {
 }
 
 impl Results {
+    pub fn label_is_private(&self, label: &str) -> bool {
+        self.private_labels.contains(label)
+    }
+    fn display_label<'a>(&self, label: &'a str) -> &'a str {
+        if self.label_is_private(label) {
+            "[REDACTED]"
+        } else {
+            label
+        }
+    }
     pub fn from_summary(summary: &postman_flow::multi::FlowSummary) -> Self {
         fn collect(step: &Arc<Template>, templates: &mut Vec<Arc<Template>>) {
             templates.push(step.clone());
@@ -332,6 +371,7 @@ impl Results {
                 None,
                 Arc::new(Template {
                     generic: true,
+                    loop_kind: None,
                     id: "Run diagnostics".into(),
                     name: "Run diagnostics".into(),
                     children: Vec::new(),
@@ -378,15 +418,18 @@ impl Results {
             path: format!(
                 "{}{}",
                 parent.map_or(String::new(), |p| format!("{} / ", self.nodes[p].path)),
-                iteration.map_or_else(|| template.id.clone(), |i| format!("Iteration {}", i + 1))
+                iteration.map_or_else(
+                    || self.display_label(&template.id).to_owned(),
+                    |i| format!("Iteration {}", i + 1)
+                )
             ),
             step: template.id.clone(),
             name: iteration.map_or_else(
                 || {
                     if template.name.is_empty() {
-                        template.id.clone()
+                        self.display_label(&template.id).to_owned()
                     } else {
-                        template.name.clone()
+                        self.display_label(&template.name).to_owned()
                     }
                 },
                 |i| format!("Iteration {}", i + 1),
@@ -414,6 +457,7 @@ impl Results {
             elapsed: None,
             wait: Duration::ZERO,
             interval: None,
+            loop_kind: template.loop_kind.filter(|_| iteration.is_none()),
             waits_started: 0,
             waits_measured: 0,
             observed_iterations: 0,
@@ -622,7 +666,8 @@ impl Results {
                 let n = self.node(row)?;
                 match *state {
                     Lifecycle::Step(status) | Lifecycle::Iteration(_, status) if span.is_none() => {
-                        n.status = status
+                        n.status = status;
+                        n.infer_loop_failure();
                     }
                     Lifecycle::LoopStarted(limit) => {
                         n.limit = Some(limit);
@@ -673,8 +718,17 @@ impl Results {
         active
     }
     pub(super) fn reclassify(&mut self, inspector: &postman_flow::protocol::HttpInspector) {
+        let private = |text: &str| inspector.is_sensitive("", &text.into());
+        let labels = Arc::make_mut(&mut self.private_labels);
+        for template in self.templates.iter() {
+            for label in [&template.id, &template.name] {
+                if !labels.contains(label) && private(label) {
+                    labels.insert(label.clone());
+                }
+            }
+        }
         let mask = |text: &mut String| {
-            if inspector.is_sensitive("", &serde_json::Value::from(text.as_str())) {
+            if private(text) {
                 *text = "[REDACTED]".into();
             }
         };
@@ -692,15 +746,25 @@ impl Results {
         self.http_bytes = 0;
         self.value_bytes = 0;
         for node in &mut self.nodes {
+            let hide_name = labels.contains(&node.name);
+            let hide_path = !labels.is_empty() && private(&node.path);
             if node.values.is_empty()
                 && node.http.iter().all(Option::is_none)
                 && node.checks.is_empty()
                 && node.response.is_none()
                 && node.sql.is_empty()
+                && !hide_name
+                && !hide_path
             {
                 continue;
             }
             let node = Arc::make_mut(node);
+            if hide_name {
+                node.name = "[REDACTED]".into();
+            }
+            if hide_path {
+                node.path = "[REDACTED]".into();
+            }
             let public = |n: u64| !inspector.is_sensitive("", &n.into());
             node.response = node.response.filter(|&(status, ms)| {
                 public(u64::from(status)) && u64::try_from(ms).is_ok_and(public)

@@ -299,9 +299,9 @@ struct ProgressErrors {
 impl ProgressErrors {
     fn remember(&mut self, index: usize, message: &str) {
         if message != "[REDACTED]" {
-            // Amortize historical probes over newly recorded errors. On a
-            // credential-heavy run defer excess messages to the final pass.
-            self.probes_left += 2;
+            // Pay for bucket traversal, including the minimum allocation for
+            // a single entry. Defer excess messages to the final pass.
+            self.probes_left += 3;
             self.public
                 .entry(message.to_owned())
                 .or_default()
@@ -319,7 +319,8 @@ impl ProgressErrors {
             return;
         }
         self.revision = revision;
-        if self.probes_left < self.public.len() {
+        let cost = self.public.capacity();
+        if self.probes_left < cost {
             for positions in std::mem::take(&mut self.public).into_values() {
                 for index in positions {
                     if let Some(error) = iterations[index].error.replace("[REDACTED]".into()) {
@@ -329,7 +330,7 @@ impl ProgressErrors {
             }
             return;
         }
-        self.probes_left -= self.public.len();
+        self.probes_left -= cost;
         self.public.retain(|error, positions| {
             if !sensitive(error) {
                 return true;
@@ -339,6 +340,11 @@ impl ProgressErrors {
             }
             false
         });
+        // HashMap::retain walks empty buckets too. Compact after bulk
+        // redaction so later revisions only traverse the remaining history.
+        if self.public.len() < cost / 4 {
+            self.public.shrink_to_fit();
+        }
     }
 }
 
@@ -1045,6 +1051,40 @@ mod tests {
             true
         });
         assert!(history.public.is_empty());
+    }
+
+    #[test]
+    fn progress_bulk_redaction_compacts_and_charges_sparse_history() {
+        let mut history = ProgressErrors::default();
+        let mut iterations = Vec::new();
+        for index in 0..4096 {
+            let message = format!("failure {index}");
+            history.remember(index, &message);
+            iterations.push(IterationReport {
+                iteration: index + 1,
+                success: false,
+                elapsed_ms: 0,
+                error: Some(message),
+                wait_interval_ms: None,
+                wait_elapsed_ms: None,
+            });
+        }
+        let capacity = history.public.capacity();
+        let budget = history.probes_left;
+        history.refresh(1, &mut iterations, |text| text != "failure 0");
+        assert_eq!(history.probes_left, budget - capacity);
+        assert_eq!(history.public.len(), 1);
+        assert!(history.public.capacity() < 16);
+        assert_eq!(iterations[1].error.as_deref(), Some("[REDACTED]"));
+        let mut visited = capacity;
+        for revision in 2..4096 {
+            visited += history.public.capacity();
+            history.refresh(revision, &mut iterations, |_| false);
+        }
+        // At most one final traversal to withhold the remaining history.
+        assert!(visited <= budget + 16);
+        assert_eq!(iterations[0].error.as_deref(), Some("[REDACTED]"));
+        assert_eq!(history.withheld, [(0, "failure 0".to_owned())]);
     }
 
     #[test]

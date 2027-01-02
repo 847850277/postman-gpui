@@ -995,6 +995,58 @@ flow:
 }
 
 #[test]
+#[cfg(unix)]
+fn dangling_trace_symlink_refuses_execution_before_sql_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("audit.sqlite");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute("CREATE TABLE audit (id INTEGER)", [])
+        .unwrap();
+    let source = directory.path().join("write.flow.yml");
+    let policy = json!({"insert": true, "table_allowlist": ["audit"]});
+    fs::write(
+        &source,
+        json!({
+            "schema_version": 2,
+            "datasources": {"db": {"dialect": "sqlite", "write_policy": policy}},
+            "flow": {"name": "write", "steps": [{
+                "kind": "sql", "id": "insert", "dialect": "sqlite", "datasource": "db",
+                "mode": "write", "sql": "INSERT INTO audit VALUES (1)"
+            }]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dest = directory.path().join("trace.json");
+    let missing = directory.path().join("missing");
+    std::os::unix::fs::symlink(&missing, &dest).unwrap();
+    let mut run = command("run", &source);
+    run.arg("--datasource")
+        .arg(format!(
+            "db={}",
+            json!({"dialect":"sqlite","path":db,"write_policy":policy})
+        ))
+        .arg("--trace-out")
+        .arg(&dest);
+    let output = run.output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot create trace"));
+    assert_eq!(fs::read_link(&dest).unwrap(), missing);
+    assert!(!missing.exists());
+    let count = || {
+        connection
+            .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    // The same command really writes when the path is available.
+    fs::rename(&dest, directory.path().join("saved-link")).unwrap();
+    report(&run.output().unwrap(), 0);
+    assert_eq!(count(), 1);
+}
+
+#[test]
 fn sqlite_trace_file_contains_real_statement_assertion_and_transaction_evidence() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("test.db");

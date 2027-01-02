@@ -96,17 +96,11 @@ impl MultiRun<'_> {
             .credential_revision()
     }
 
-    /// Read-only classifier for a local inspector. It shares only the credential
-    /// registry, never execution state, the transport or inspection originals.
+    /// Snapshot the bounded credential registry for local inspection. Refresh
+    /// it when the revision changes. Traversing a snapshot never locks the run.
     #[cfg(feature = "http")]
     pub fn credential_filter(&self) -> http_flow::protocol::HttpInspector {
-        let registry = self.inspector.clone();
-        http_flow::protocol::HttpInspector::with_host_secrets(move |value| {
-            registry
-                .lock()
-                .expect("HTTP inspection")
-                .is_sensitive("", &value.to_json())
-        })
+        self.inspector.lock().expect("HTTP inspection").clone()
     }
 
     pub fn cancellation_token(&self) -> core::CancellationToken {

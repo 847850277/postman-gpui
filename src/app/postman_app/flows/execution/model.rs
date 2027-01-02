@@ -99,6 +99,25 @@ impl Run {
             self.elapsed = self.started.elapsed();
         }
     }
+
+    /// Each credential snapshot supersedes all previous snapshots in the same
+    /// mailbox drain. Complete the pass before publishing any rows or copies.
+    pub(super) fn apply_batch(&mut self, messages: Vec<Message>) -> (Vec<Feedback>, bool) {
+        let last = messages
+            .iter()
+            .rposition(|m| matches!(m, Message::Reclassify(_)));
+        let mut feedback = Vec::new();
+        for (index, message) in messages.into_iter().enumerate() {
+            if matches!(message, Message::Reclassify(_)) && Some(index) != last {
+                continue;
+            }
+            if let Some(event) = self.apply(message) {
+                feedback.push(event);
+            }
+        }
+        (feedback, last.is_some())
+    }
+
     pub(super) fn apply(&mut self, message: Message) -> Option<Feedback> {
         match message {
             Message::Tick => self.tick(),
@@ -183,11 +202,24 @@ impl Run {
         invocation: Option<Invocation>,
     ) -> Option<Feedback> {
         self.tick();
-        if let (RunEvent::Lifecycle(Lifecycle::Step(status), _), Some(at)) =
-            (&event, invocation.as_ref().filter(|at| at.path.is_empty()))
-        {
-            if let Some(step) = self.steps.iter_mut().find(|step| step.id == at.step_id) {
-                step.status = *status;
+        // The canvas follows the enclosing invocation even if its new
+        // iteration or a nested loop no longer has a retained result row.
+        if let Some(at) = &invocation {
+            let status = match &event {
+                RunEvent::Lifecycle(Lifecycle::Step(status), _) if at.path.is_empty() => {
+                    Some(*status)
+                }
+                RunEvent::Lifecycle(Lifecycle::Iteration(_, Status::Running), _) => {
+                    Some(Status::Running)
+                }
+                RunEvent::LoopWaiting { .. } => Some(Status::Waiting),
+                _ => None,
+            };
+            if let Some(status) = status {
+                let owner = at.path.first().map_or(&at.step_id, |frame| &frame.step_id);
+                if let Some(step) = self.steps.iter_mut().find(|step| &step.id == owner) {
+                    step.status = status;
+                }
             }
         }
         let row = self.results.event(&event, invocation.as_ref());

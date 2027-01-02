@@ -429,7 +429,7 @@ impl FlowConsole {
                                     )))
                                     .ghost()
                                     .small()
-                                    .label(step.clone())
+                                    .label(step.label().to_owned())
                                     .icon(IconName::ArrowRight)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.mode == ConsoleMode::Maximized {
@@ -438,7 +438,7 @@ impl FlowConsole {
                                         cx.emit(ConsoleEvent::LocateStep {
                                             flow,
                                             revision,
-                                            step: step.clone(),
+                                            step: step.id.clone(),
                                         });
                                     })),
                                 )

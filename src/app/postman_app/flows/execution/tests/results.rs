@@ -792,20 +792,21 @@ schema_version: 2
 flow:
   name: Late credential
   steps:
-    - id: issue
+    - id: issue_CANARY
       kind: http
       method: GET
       url: 'https://example.test/CRED-CANARY'
-      exports: [{name: ticket, path: '$.id'}]
+      exports: [{name: ticket_CANARY, path: '$.id'}]
     - id: use_ticket
       kind: http
       method: GET
       url: 'https://example.test'
       headers:
         - name: {literal: Authorization}
-          value: {concat: [{literal: 'Bearer '}, {output: {step: issue, name: ticket}}]}
+          value: {concat: [{literal: 'Bearer '}, {output: {step: issue_CANARY, name: ticket_CANARY}}]}
         - {name: Cookie, value: 'a=503; b=314159'}
-  outputs: [{name: alias, value: {output: {step: issue, name: ticket}}}]
+      exports: [{name: echo_CANARY, path: '$.id'}]
+  outputs: [{name: alias_CANARY, value: {output: {step: issue_CANARY, name: ticket_CANARY}}}]
 "#,
     )
     .unwrap()
@@ -823,7 +824,7 @@ async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copi
             Ok(HttpResponse::new(
                 200,
                 vec![],
-                r#"{"id":"CRED-CANARY","keep":"public"}"#.into(),
+                r#"{"id":"CANARY","keep":"public"}"#.into(),
             )),
             false,
         ),
@@ -837,12 +838,18 @@ async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copi
     let mut initially_public = false;
     while let Some(message) = receiver.recv().await {
         if let Message::Finished(trace) = &message {
-            assert!(!serde_json::to_string(trace)
-                .unwrap()
-                .contains("CRED-CANARY"));
+            assert!(!serde_json::to_string(trace).unwrap().contains("CANARY"));
         }
-        if let Message::Event(RunEvent::OutputExported { value, .. }, _) = &message {
-            initially_public |= value.json().unwrap().contains("CRED-CANARY");
+        if let Message::Event(RunEvent::OutputExported { name, value }, Some(at)) = &message {
+            if at.step_id == "issue_CANARY" {
+                initially_public =
+                    name == "ticket_CANARY" && value.json().unwrap().contains("CANARY");
+            } else {
+                assert_eq!(name, "[REDACTED]");
+            }
+        }
+        if let Message::Outputs(values, _) = &message {
+            assert_eq!(values[0].name, "[REDACTED]");
         }
         run.apply(message);
     }
@@ -855,9 +862,9 @@ async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copi
         row.http[1].as_ref().unwrap(),
         &row.values[0],
     ] {
-        assert!(entry.value.original_json().unwrap().contains("CRED-CANARY"));
-        assert!(!entry.value.json().unwrap().contains("CRED-CANARY"));
-        assert!(!format!("{:?}", entry.value).contains("CRED-CANARY"));
+        assert!(entry.value.original_json().unwrap().contains("CANARY"));
+        assert!(!entry.value.json().unwrap().contains("CANARY"));
+        assert!(!format!("{:?}", entry.value).contains("CANARY"));
         assert!(!entry.value.redacted_paths().is_empty());
     }
     assert!(row.http[1]
@@ -867,7 +874,18 @@ async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copi
         .json()
         .unwrap()
         .contains("public"));
-    assert!(!run.results.outputs_json().unwrap().contains("CRED-CANARY"));
+    assert_eq!(row.step, "issue_CANARY");
+    assert_eq!(row.owner, "issue_CANARY");
+    assert_eq!(row.name, "[REDACTED]");
+    assert!(!row.path.contains("CANARY"));
+    assert_eq!(row.values[0].name, "[REDACTED]");
+    assert_eq!(run.results.nodes[1].values[0].name, "[REDACTED]");
+    let copy = run.results.outputs_json().unwrap();
+    assert!(!copy.contains("CANARY"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&copy).unwrap(),
+        json!({"[REDACTED]":"[REDACTED]"})
+    );
 }
 
 #[tokio::test]
@@ -1193,15 +1211,24 @@ async fn omitted_loop_spans_keep_parent_exports_waits_and_finish_metadata() {
         sender,
     ));
     let mut waiting = false;
+    let mut resumed = false;
     while let Some(message) = receiver.recv().await {
+        let resume = matches!(&message, Message::Event(
+            RunEvent::Lifecycle(Lifecycle::Iteration(1, Status::Running), None), Some(at)
+        ) if at.step_id == "poll");
         if let Message::Finished(trace) = &message {
             assert!(trace.summary.omitted.spans > 0);
         }
         run.apply(message);
+        if resume {
+            assert!(waiting);
+            assert_eq!(run.steps[2].status, Status::Running);
+            resumed = true;
+        }
         waiting |= run.steps[2].status == Status::Waiting;
     }
     worker.await.unwrap();
-    assert!(waiting);
+    assert!(resumed);
     let parent = &run.results.nodes[1];
     assert_eq!(parent.executed, Some(2));
     assert_eq!(parent.reason, Some(LoopFinishReason::Completed));
@@ -1240,12 +1267,10 @@ fn in_flight_credentials_refresh_open_response_copy_extraction_and_logs(cx: &mut
     impl HttpTransport for HoldSecond {
         async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(HttpResponse::new(
-                    503,
-                    vec![],
-                    r#"{"id":"CRED-CANARY","keep":"visible"}"#.into(),
+                Ok(
+                    HttpResponse::new(503, vec![], r#"{"id":"CANARY","keep":"visible"}"#.into())
+                        .with_elapsed_ms(314159),
                 )
-                .with_elapsed_ms(314159))
             } else {
                 std::future::pending().await
             }
@@ -1322,7 +1347,7 @@ fn in_flight_credentials_refresh_open_response_copy_extraction_and_logs(cx: &mut
         press(cx, "secondary-c");
         cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
     };
-    assert!(editor_copy(cx).contains("CRED-CANARY"));
+    assert!(editor_copy(cx).contains("CANARY"));
     let second = receive_until(
         |m| matches!(m,Message::Event(RunEvent::Request(_),Some(at)) if at.step_id=="use_ticket"),
     );
@@ -1340,7 +1365,7 @@ fn in_flight_credentials_refresh_open_response_copy_extraction_and_logs(cx: &mut
             .value
             .original_json()
             .unwrap()
-            .contains("CRED-CANARY"));
+            .contains("CANARY"));
     });
     let text = editor_copy(cx);
     assert!(text.contains("visible"), "{text}");
@@ -1351,8 +1376,10 @@ fn in_flight_credentials_refresh_open_response_copy_extraction_and_logs(cx: &mut
     click(cx, "console-copy");
     let logs = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
     assert!(logs.contains("HTTP response"));
+    assert!(logs.contains("[[REDACTED]]"), "{logs}");
+    assert!(!logs.contains("issue_CANARY"), "{logs}");
     for value in [&copy, &logs] {
-        for private in ["CRED-CANARY", "HTTP 503", "314159"] {
+        for private in ["CANARY", "HTTP 503", "314159"] {
             assert!(!value.contains(private), "{value}");
         }
     }
@@ -1421,4 +1448,120 @@ flow:
     }
     worker.await.unwrap();
     assert!(!text.contains("503") && !text.contains("314159"), "{text}");
+}
+
+#[test]
+fn only_the_latest_invalidation_visits_history_before_a_batch_is_published() {
+    use postman_flow::protocol::HttpInspector;
+    let doc = late_bearer();
+    let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+    let mut inspector = HttpInspector::default();
+    let mut credentials = HttpInspector::default();
+    credentials.protect("CANARY");
+    let stale = HttpInspector::with_host_secrets(|_| panic!("superseded snapshot was traversed"));
+    let at = Invocation {
+        path: vec![],
+        step_id: "issue_CANARY".into(),
+        span_id: None,
+    };
+    run.event(
+        RunEvent::Request(inspector.inspect_value("", &json!({"id":"CANARY"}), false)),
+        Some(at.clone()),
+    );
+    let (_, invalidated) = run.apply_batch(vec![
+        Message::Reclassify(stale),
+        Message::Event(
+            RunEvent::OutputExported {
+                name: "copy_CANARY".into(),
+                value: inspector.inspect_value("", &json!("CANARY"), false),
+            },
+            Some(at),
+        ),
+        Message::Reclassify(credentials),
+    ]);
+    assert!(invalidated);
+    let node = &run.results.nodes[0];
+    assert!(!node.http[0]
+        .as_ref()
+        .unwrap()
+        .value
+        .json()
+        .unwrap()
+        .contains("CANARY"));
+    assert_eq!(node.values[0].name, "[REDACTED]");
+    assert_eq!(node.values[0].value.value(), Some(&json!("[REDACTED]")));
+    assert!(run.status.active());
+}
+
+#[tokio::test]
+async fn trace_only_repeat_waits_are_partial_after_event_saturation() {
+    let doc = Snapshot::parse(
+        &polling(1)
+            .yaml()
+            .unwrap()
+            .replace("max_iterations: 2", "max_iterations: 70"),
+    )
+    .unwrap();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+    while let Some(message) = receiver.recv().await {
+        if let Message::Finished(trace) = message {
+            assert!(trace.summary.omitted.events > 0);
+            run.apply(Message::Finished(trace));
+        }
+    }
+    worker.await.unwrap();
+    let row = &run.results.nodes[0];
+    assert_eq!(row.executed, Some(70));
+    assert!(
+        row.summary().contains("Engine wait (partial)"),
+        "{}",
+        row.summary()
+    );
+}
+
+#[tokio::test]
+async fn omitted_loop_failure_before_loop_started_keeps_step_failed() {
+    for doc in [nested(), polling(1)] {
+        let doc = Snapshot::parse(&doc.yaml().unwrap().replacen(
+            "      kind:",
+            "      when: {gt: [{literal: {}}, {literal: 1}]}\n      kind:",
+            1,
+        ))
+        .unwrap();
+        let mut options = TraceOptions::default();
+        options.limits.max_spans = 1;
+        let (sender, mut receiver) = mpsc::channel(32);
+        let (_cancel, cancelled) = oneshot::channel();
+        let worker = tokio::spawn(super::super::multi::drive(
+            plan(&doc),
+            controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
+            MultiSession::default(),
+            Default::default(),
+            options,
+            cancelled,
+            sender,
+        ));
+        let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+        while let Some(message) = receiver.recv().await {
+            if let Message::Finished(trace) = &message {
+                assert_eq!(trace.spans.len(), 1);
+                assert!(trace.summary.omitted.spans > 0);
+            }
+            run.apply(message);
+        }
+        worker.await.unwrap();
+        let row = &run.results.nodes[0];
+        assert_eq!(row.status, Status::Failed);
+        assert_eq!(row.detail, "ConditionFailed");
+        assert_eq!(row.reason, Some(LoopFinishReason::StepFailed));
+    }
 }

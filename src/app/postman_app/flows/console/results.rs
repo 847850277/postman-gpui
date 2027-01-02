@@ -204,16 +204,21 @@ impl FlowConsole {
         }
     }
 
-    pub(in super::super) fn sync_result_editors(
+    pub(in super::super) fn sync_result_views(
         &mut self,
         flow: FlowId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(session) = self.sessions.get_mut(&flow) {
-            if let (Some(i), Some(run)) = (&session.inspector, &session.run) {
-                i.sync_editors(&run.results, window, cx);
+            if let Some(run) = &session.run {
+                if let Some(i) = &session.inspector {
+                    i.sync_editors(&run.results, window, cx);
+                }
                 for entry in &mut session.logs {
+                    if let Some(step) = &mut entry.step {
+                        step.redacted |= run.results.label_is_private(&step.id);
+                    }
                     if let Some(target) = entry
                         .http
                         .filter(|h| h.run == run.id && h.part == HttpPart::Response)

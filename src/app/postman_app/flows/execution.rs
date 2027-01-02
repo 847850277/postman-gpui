@@ -335,19 +335,12 @@ impl FlowsView {
         else {
             return false;
         };
-        let mut feedback = Vec::new();
-        let mut finished = messages.is_empty();
-        if finished {
+        let finished =
+            messages.is_empty() || messages.iter().any(|m| matches!(m, Message::Finished(..)));
+        if messages.is_empty() {
             run.finish(Status::Failed);
         }
-        let mut reclassified = false;
-        for message in messages {
-            reclassified |= matches!(message, Message::Reclassify(_));
-            finished |= matches!(message, Message::Finished(..));
-            if let Some(event) = run.apply(message) {
-                feedback.push(event);
-            }
-        }
+        let (mut feedback, reclassified) = run.apply_batch(messages);
         if finished {
             feedback.push(Feedback {
                 status: run.status,
@@ -365,7 +358,7 @@ impl FlowsView {
         self.console.update(cx, |v, cx| {
             v.runtime_update(flow, projection, feedback, cx);
             if finished || reclassified {
-                v.sync_result_editors(flow, window, cx);
+                v.sync_result_views(flow, window, cx);
             }
         });
         cx.emit(FlowsEvent::CookiesChanged(

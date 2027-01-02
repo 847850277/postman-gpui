@@ -492,3 +492,95 @@ async fn sqlite_results_render_statement_metadata_assertions_and_transaction_out
         }
     }
 }
+
+#[tokio::test]
+async fn cancelling_a_full_mailbox_keeps_credentials_from_the_terminal_item() {
+    use m::trace::Attribute;
+    let (_dir, _, runtime) = database();
+    let doc = m::parse_document(
+        r#"
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Late credentials
+  steps:
+    - {id: read, kind: sql, datasource: db, dialect: sqlite, sql: 'SELECT 42 AS result'}
+    - {id: fetch, kind: http, method: GET, url: 'https://example.test'}
+  outputs:
+    - {name: password, value: {literal: ['503', '314159', '1']}}
+"#,
+    )
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let plan = doc
+        .compile(&m::CompileOptions {
+            catalog: Some(runtime.catalog()),
+            ..Default::default()
+        })
+        .unwrap();
+    // With a single slot, the last StepFinished fills the mailbox and the
+    // worker must wait to send the terminal item's credential invalidation.
+    let (sender, mut receiver) = mpsc::channel(1);
+    let (cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        controlled(
+            Ok(HttpResponse::new(503, vec![], "{}".into()).with_elapsed_ms(314159)),
+            false,
+        ),
+        MultiSession {
+            sql: Some(runtime),
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    loop {
+        let message = receiver.recv().await.unwrap();
+        let last = matches!(&message, Message::Event(
+            RunEvent::Lifecycle(Lifecycle::Step(Status::Succeeded), _), Some(at)
+        ) if at.step_id == "fetch");
+        run.apply(message);
+        if last {
+            assert_eq!(run.results.nodes[1].response, Some((503, 314159)));
+            assert!(run.results.nodes[0]
+                .summary()
+                .contains("flow.sql.row_count=1"));
+            run.status = Status::Stopping;
+            cancel.send(()).unwrap();
+            break;
+        }
+    }
+    let mut finished = false;
+    while let Some(message) = receiver.recv().await {
+        match &message {
+            Message::Outputs(..) => panic!("cancellation should win the blocked send"),
+            Message::Finished(trace) => {
+                finished = true;
+                assert_eq!(
+                    trace.summary.outcome,
+                    Some(postman_flow::kernel::RunOutcome::Succeeded)
+                );
+                assert!(!trace
+                    .spans
+                    .iter()
+                    .flat_map(|s| &s.attributes)
+                    .any(|a| matches!(
+                        a,
+                        Attribute::HttpStatus(503)
+                            | Attribute::HttpElapsedMs(314159)
+                            | Attribute::SqlRowCount(1)
+                    )));
+            }
+            _ => {}
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert!(finished);
+    assert_eq!(run.status, Status::Cancelled);
+    assert!(run.results.nodes[1].response.is_none());
+    assert!(!run.results.nodes[0]
+        .summary()
+        .contains("flow.sql.row_count=1"));
+}

@@ -87,8 +87,10 @@ impl<'a> TraceFile<'a> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let error = |e| format!("cannot create trace {}: {e}", destination.display());
-        if destination.try_exists().map_err(error)? {
-            return Err(error(std::io::ErrorKind::AlreadyExists.into()));
+        match fs::symlink_metadata(destination) {
+            Ok(_) => return Err(error(std::io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error(e)),
         }
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
