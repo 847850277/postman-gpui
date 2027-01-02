@@ -98,7 +98,7 @@ async fn run(plan: &CompiledFlow, options: TraceOptions) -> ExecutionTrace {
     let report = result.unwrap();
     let trace = builder.finish();
     assert_send(&trace);
-    assert!(trace.retained_bytes <= options.limits.max_bytes);
+    assert!(trace.retained_bytes <= options.limits.effective_max_bytes());
     assert!(trace.update_bytes <= options.limits.max_update_bytes);
     assert!(recorder.bytes <= trace.update_bytes);
     if options.enabled {
@@ -491,5 +491,117 @@ async fn byte_pressure_alone_drops_details_and_retains_the_terminal_summary() {
                 )));
             }
         }
+    }
+}
+
+#[test]
+fn ignored_observations_and_replayed_failures_never_consume_update_budget() {
+    let plan = nested(1);
+    let mut builder = ExecutionTraceBuilder::new(&plan, TraceOptions::default());
+    let stale = Ok(MultiEvent::Kernel(K::StepFailed {
+        failure: IterationFailure {
+            origin: FailureOrigin::Step,
+            iteration: vec![kernel::IterationLocation {
+                step_id: "outer".into(),
+                index: 0,
+            }],
+            failed_step: "inner".into(),
+            code: "ConditionFailed".into(),
+            message: "SYNTH".into(),
+        },
+    }));
+    assert!(builder.observe(&stale, None).is_none());
+    let fail = Ok(MultiEvent::Kernel(K::StepFailed {
+        failure: IterationFailure {
+            origin: FailureOrigin::Step,
+            iteration: vec![],
+            failed_step: "badSYNTH".into(),
+            code: "ConditionFailed".into(),
+            message: "SYNTH".into(),
+        },
+    }));
+    assert!(builder.observe(&fail, None).is_some());
+    let log = Ok(MultiEvent::Kernel(K::Log {
+        step_id: "badSYNTH".into(),
+        value: kernel::FlowValue::from("SYNTH"),
+    }));
+    assert!(builder.observe(&log, None).is_none());
+    assert!(builder.observe(&fail, None).is_none());
+    let trace = builder.finish();
+    assert_eq!(trace.summary.failure_count, 1);
+    assert_eq!(trace.spans[1].name, "flow.step.iteration_outcome");
+    assert_eq!(trace.summary.omitted.updates, 0);
+
+    for limits in [
+        TraceLimits {
+            max_spans: 0,
+            ..Default::default()
+        },
+        TraceLimits {
+            max_update_bytes: 0,
+            ..Default::default()
+        },
+    ] {
+        let mut builder = ExecutionTraceBuilder::new(
+            &plan,
+            TraceOptions {
+                limits,
+                ..Default::default()
+            },
+        );
+        for item in [&fail, &fail, &log] {
+            assert!(builder.observe(item, None).is_none());
+        }
+        assert_eq!(builder.finish().summary.omitted.updates, 1);
+    }
+}
+
+#[test]
+fn fixed_summary_is_fully_charged_even_for_tiny_byte_budgets() {
+    let plan = nested(1);
+    for max_bytes in [0, 1, 767, 768, 769, 1407, 1408] {
+        let limits = TraceLimits {
+            max_bytes,
+            ..Default::default()
+        };
+        let mut builder = ExecutionTraceBuilder::new(
+            &plan,
+            TraceOptions {
+                limits,
+                ..Default::default()
+            },
+        );
+        builder.observe(
+            &Ok(MultiEvent::Kernel(K::FlowFinished {
+                report: RunReport {
+                    outcome: RunOutcome::Failed,
+                    failures: vec![IterationFailure {
+                        origin: FailureOrigin::RunFinish,
+                        iteration: vec![],
+                        failed_step: "SYNTH".into(),
+                        code: "SqlUnclosedTransaction".into(),
+                        message: "SYNTH".into(),
+                    }],
+                    outputs: Default::default(),
+                    elapsed_ms: 42,
+                },
+            })),
+            None,
+        );
+        let trace = builder.finish();
+        assert!(assert_safe(&trace) <= trace.retained_bytes);
+        assert_eq!(limits.effective_max_bytes(), max_bytes.max(768));
+        assert!(trace.retained_bytes <= limits.effective_max_bytes());
+        if max_bytes < 1408 {
+            assert!(trace.spans.is_empty());
+            assert_eq!(trace.retained_bytes, 768);
+        } else {
+            assert_eq!(trace.spans.len(), 1);
+        }
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::Failed));
+        assert_eq!(
+            trace.summary.first_failure.unwrap().origin,
+            FailureOrigin::RunFinish
+        );
     }
 }

@@ -372,16 +372,20 @@ one child span per iteration. Resolve a numeric `flow.step.id` locally with
 `plan.steps().keys().nth(id)`. The ordinal stays the same across iterations.
 Trace records omit user labels, diagnostic text and execution values.
 `multi::trace::TraceInspection::OutputTypes` opts into small categorical
-previews. HTTP response elapsed time describes transport only. Missing
-engine timings stay absent.
+previews. HTTP method, status and transport elapsed time come from the
+redacted inspection. Missing or protected fields stay absent.
 
 `TraceLimits` budgets retained records and cumulative updates separately.
-Check `summary.omitted` for dropped detail. Even with zero detail capacity,
-the inline summary preserves the outcome, failure count and first failure
-location. An absent outcome means observation ended without a terminal
-event. Check `summary.stream_error` to distinguish an error from an
-incomplete stream. V1 reports success as a boolean, so cancellation uses
-the live token or a cancelled loop when available.
+`retained_bytes` includes a fixed 768-byte reserve for the outcome, failure
+count, first failure location and omission counters. Smaller requests use
+this minimum, exposed by `TraceLimits::effective_max_bytes()`. Check
+`summary.omitted` for detail lost to limits. Ignored events and repeated
+failure reports consume no update budget.
+
+An absent outcome means observation ended without a terminal event.
+Check `summary.stream_error` to distinguish an error from an incomplete
+stream. Pass the live run to `observe` for the v1 kernel outcome. Offline
+v1 events alone can identify cancellation only from a cancelled loop.
 
 ## HTTP v1 compatibility
 

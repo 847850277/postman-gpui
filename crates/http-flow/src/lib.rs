@@ -115,6 +115,6 @@ pub mod protocol {
     pub use crate::plan::CompiledCheck;
     pub use crate::runtime::{
         evaluate_check, evaluate_error_check, evaluate_json_check, execute_flow_with_host_secrets,
-        inspect_check, sign_request, CheckResult,
+        execute_flow_with_metadata, inspect_check, sign_request, CheckResult, RunMetadata,
     };
 }

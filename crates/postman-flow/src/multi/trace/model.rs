@@ -131,8 +131,8 @@ pub struct TraceSpan {
     pub span_id: SpanId,
     pub parent_span_id: Option<SpanId>,
     pub name: &'static str,
-    /// Absent when not supplied by the engine. HTTP transport elapsed time
-    /// is an attribute, not the duration of the entire step.
+    /// Absent when the engine supplies no timing. HTTP transport elapsed
+    /// time has its own attribute.
     pub start_offset_ms: Option<u64>,
     pub duration_ms: Option<u64>,
     pub status: SpanStatus,
@@ -174,6 +174,7 @@ fn serialize_iteration<S: Serializer>(path: &[Option<usize>; 3], s: S) -> Result
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct TraceOmissions {
     pub spans: usize,
     pub events: usize,
@@ -186,6 +187,7 @@ pub struct TraceOmissions {
 
 /// Fixed-size evidence survives even when no spans can be retained.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct TraceSummary {
     /// None for an incomplete stream or a stream error.
     pub outcome: Option<RunOutcome>,
@@ -201,7 +203,8 @@ pub struct ExecutionTrace {
     pub summary: TraceSummary,
     /// Preorder. Each retained non-root span has a retained parent.
     pub spans: Vec<TraceSpan>,
-    /// Conservative byte charges including space reserved for the summary.
+    /// Conservative upper bound on compact JSON bytes, including the full
+    /// summary charge. Bounded by [`super::TraceLimits::effective_max_bytes`].
     pub retained_bytes: usize,
     pub update_bytes: usize,
 }

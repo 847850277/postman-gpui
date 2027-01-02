@@ -1,6 +1,7 @@
 use super::model::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TraceInspection {
     /// Record export occurrences only.
     #[default]
@@ -28,8 +29,8 @@ impl Default for TraceOptions {
 
 #[derive(Clone, Copy, Debug)]
 pub struct TraceLimits {
-    /// Includes the fixed summary reserve. Below the reserve, no detail is
-    /// allocated and only the inline summary remains available.
+    /// Includes the fixed summary reserve. Values below [`Self::MIN_BYTES`]
+    /// retain only the summary and are rounded up to that minimum.
     pub max_bytes: usize,
     pub max_spans: usize,
     /// Number of levels including the root.
@@ -43,6 +44,15 @@ pub struct TraceLimits {
     pub max_preview_bytes: usize,
     /// Cumulative charges for all updates, including repeated span snapshots.
     pub max_update_bytes: usize,
+}
+
+impl TraceLimits {
+    /// Fixed charge for the trace ID, terminal evidence and omission counters.
+    pub const MIN_BYTES: usize = HEADER;
+
+    pub fn effective_max_bytes(&self) -> usize {
+        self.max_bytes.max(Self::MIN_BYTES)
+    }
 }
 
 impl Default for TraceLimits {
@@ -70,6 +80,18 @@ const EVENT: usize = 160;
 const ATTRIBUTE: usize = 96;
 const LINK: usize = 48;
 
+pub(super) enum Projection {
+    NoChange,
+    OmittedByBudget,
+    Update(SpanId),
+}
+
+impl Projection {
+    pub fn for_span(id: Option<SpanId>) -> Self {
+        id.map_or(Self::OmittedByBudget, Self::Update)
+    }
+}
+
 pub(super) struct Recorder {
     pub trace: ExecutionTrace,
     pub limits: TraceLimits,
@@ -82,7 +104,7 @@ impl Recorder {
                 trace_id: TraceId::generate(),
                 summary: TraceSummary::default(),
                 spans: Vec::new(),
-                retained_bytes: HEADER.min(limits.max_bytes),
+                retained_bytes: HEADER,
                 update_bytes: 0,
             },
             limits,
@@ -90,7 +112,7 @@ impl Recorder {
     }
 
     fn reserve(&mut self, bytes: usize) -> bool {
-        if bytes > self.limits.max_bytes - self.trace.retained_bytes {
+        if bytes > self.limits.effective_max_bytes() - self.trace.retained_bytes {
             return false;
         }
         self.trace.retained_bytes += bytes;
@@ -194,7 +216,12 @@ impl Recorder {
         true
     }
 
-    pub fn update(&mut self, id: Option<SpanId>, terminal: bool) -> Option<TraceUpdate<'_>> {
+    pub fn update(&mut self, change: Projection, terminal: bool) -> Option<TraceUpdate<'_>> {
+        let mut span = match change {
+            Projection::NoChange => return None,
+            Projection::OmittedByBudget => None,
+            Projection::Update(id) => Some(&self.trace.spans[id.index()]),
+        };
         let remaining = self.limits.max_update_bytes - self.trace.update_bytes;
         // Keep one header for the terminal outcome, even when every detail
         // update has been suppressed.
@@ -203,15 +230,14 @@ impl Recorder {
         } else {
             remaining.saturating_sub(HEADER)
         };
-        let mut span = id.map(|id| &self.trace.spans[id.index()]);
         let mut charge = HEADER + span.map_or(0, |s| s.bytes);
-        if charge > available || span.is_none() && !terminal {
-            self.trace.summary.omitted.updates += 1;
-            if !terminal || available < HEADER {
-                return None;
-            }
+        if terminal && charge > available {
             span = None;
             charge = HEADER;
+        }
+        if charge > available || span.is_none() && !terminal {
+            self.trace.summary.omitted.updates += 1;
+            return None;
         }
         self.trace.update_bytes += charge;
         Some(TraceUpdate {

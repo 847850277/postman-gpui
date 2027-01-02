@@ -102,6 +102,10 @@ pub struct StepInfo {
 pub struct CompiledFlow {
     plan: VersionedPlan,
     steps: BTreeMap<String, StepInfo>,
+    // V1 events omit the error policy needed to distinguish a recovered
+    // iteration from a failure propagated through the enclosing loop.
+    #[cfg(feature = "http")]
+    legacy_continue: std::collections::BTreeSet<String>,
 }
 #[derive(Clone)]
 enum VersionedPlan {

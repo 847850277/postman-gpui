@@ -1,10 +1,9 @@
 use super::{
-    super::{CompiledFlow, MultiEvent, MultiRun, StepInfo, StepKind},
-    limits::Recorder,
+    super::{CompiledFlow, MultiEvent, MultiRun, StepKind},
+    limits::{Projection, Recorder},
     *,
 };
 use common_flow::{FailureOrigin, FlowEvent as K, IterationFailure, LoopFinishReason, RunOutcome};
-use std::collections::BTreeMap;
 
 #[cfg(feature = "http")]
 mod http;
@@ -15,6 +14,14 @@ mod inspection;
 // untrusted events. Root + (loop, iteration) * 3 + leaf.
 const FRAME_COUNT: usize = 8;
 
+#[derive(Clone, Copy)]
+struct Step<'a> {
+    id: &'a str,
+    kind: StepKind,
+    #[cfg(feature = "http")]
+    continues: bool,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Frame<'a> {
     span: Option<SpanId>,
@@ -23,15 +30,14 @@ struct Frame<'a> {
     failures_at_start: usize,
     reported: bool,
     #[cfg(feature = "http")]
-    checks: usize,
-    #[cfg(feature = "http")]
-    check_failed: bool,
+    http: http::HttpFrame,
 }
 
 /// A single pass over one run. Borrows only the compiled step metadata. No
 /// execution context, credentials, transport or run resources are captured.
 pub struct ExecutionTraceBuilder<'a> {
-    steps: &'a BTreeMap<String, StepInfo>,
+    // Sorted once in compiled map order. The position is the public ordinal.
+    steps: Vec<Step<'a>>,
     options: TraceOptions,
     recorder: Recorder,
     frames: [Frame<'a>; FRAME_COUNT],
@@ -44,11 +50,18 @@ impl<'a> ExecutionTraceBuilder<'a> {
     pub fn new(flow: &'a CompiledFlow, options: TraceOptions) -> Self {
         let mut recorder = Recorder::new(options.limits);
         let mut frames = [Frame::default(); FRAME_COUNT];
+        let mut steps = Vec::new();
         if options.enabled {
             frames[0].span = recorder.span(0, None, "flow.run");
+            steps.extend(flow.steps().iter().map(|(id, info)| Step {
+                id,
+                kind: info.kind,
+                #[cfg(feature = "http")]
+                continues: flow.legacy_continue.contains(id),
+            }));
         }
         Self {
-            steps: flow.steps(),
+            steps,
             options,
             recorder,
             frames,
@@ -59,7 +72,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
     }
 
     /// Observe one item *after* polling. Supply its run for live inspection
-    /// and legacy cancellation evidence. Offline observers can pass None.
+    /// and the v1 kernel outcome. Offline observers can pass None.
     /// An error terminates observation without retaining the error string.
     pub fn observe(
         &mut self,
@@ -77,7 +90,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
                 self.recorder.trace.summary.stream_error = true;
                 let root = self.frames[0].span;
                 self.status(root, false);
-                root
+                Projection::for_span(root)
             }
         };
         self.recorder.update(changed, self.terminal())
@@ -90,7 +103,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
         if !self.options.enabled || self.terminal() || !self.recorder.link(id, producer) {
             return None;
         }
-        self.recorder.update(id, false)
+        self.recorder.update(Projection::for_span(id), false)
     }
 
     /// Unfinished spans remain unset. Ending observation does not cancel a run.
@@ -107,15 +120,20 @@ impl<'a> ExecutionTraceBuilder<'a> {
         self.frames.get(self.depth).copied().unwrap_or_default()
     }
 
+    fn ordinal(&self, id: &str) -> Option<usize> {
+        self.steps.binary_search_by_key(&id, |step| step.id).ok()
+    }
+
     fn push(&mut self, step_id: &str, iteration: Option<usize>) -> Option<SpanId> {
         let parent = self.active().span;
+        let ordinal = self.ordinal(step_id);
+        let step = ordinal.map(|index| self.steps[index]);
         self.depth += 1;
         let Some(frame) = self.frames.get_mut(self.depth) else {
             self.recorder.trace.summary.omitted.spans += 1;
             return None;
         };
-        let step = self.steps.get_key_value(step_id);
-        let kind = step.map(|(_, info)| info.kind);
+        let kind = step.map(|step| step.kind);
         let name = match (iteration, kind) {
             (Some(_), _) => "flow.iteration",
             (_, Some(StepKind::Http)) => "flow.step.http",
@@ -129,17 +147,17 @@ impl<'a> ExecutionTraceBuilder<'a> {
         let span = self.recorder.span(self.depth, parent, name);
         *frame = Frame {
             span,
-            step: step.map(|(key, _)| key.as_str()),
+            step: step.map(|step| step.id),
             iteration,
             failures_at_start: self.recorder.trace.summary.failure_count,
+            #[cfg(feature = "http")]
+            http: http::HttpFrame::new(step.is_some_and(|s| s.continues)),
             ..Default::default()
         };
         if let Some(index) = iteration {
             self.recorder.attribute(span, Attribute::Iteration(index));
-        } else if let (Some(_), Some(kind)) = (span, kind) {
-            if let Some(index) = self.steps.keys().position(|key| key == step_id) {
-                self.recorder.attribute(span, Attribute::StepId(index));
-            }
+        } else if let (Some(index), Some(kind)) = (ordinal, kind) {
+            self.recorder.attribute(span, Attribute::StepId(index));
             self.recorder.attribute(span, Attribute::StepKind(kind));
         }
         span
@@ -230,7 +248,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             };
             self.recorder.trace.summary.first_failure = Some(TraceFailure {
                 span_id: id,
-                step_id: step.and_then(|id| self.steps.keys().position(|key| key == id)),
+                step_id: step.and_then(|id| self.ordinal(id)),
                 iteration,
                 origin,
                 category,
@@ -248,32 +266,32 @@ impl<'a> ExecutionTraceBuilder<'a> {
         }
     }
 
-    fn step_failure(&mut self, failure: &IterationFailure) -> Option<SpanId> {
+    fn step_failure(&mut self, failure: &IterationFailure) -> Projection {
         // A condition can fail before StepStarted. A propagated child error
         // can also replay a loop's earlier failure. Check the full path.
-        if self.depth == 0 || self.active().iteration.is_some() {
-            self.push(&failure.failed_step, None);
-        }
-        let frame = self.active();
         let path = self
             .frames
             .iter()
-            .take(self.depth)
+            .take(self.depth + 1)
             .filter_map(|frame| Some((frame.step?, frame.iteration?)));
-        if frame.reported
+        if self.active().reported
             || !path.eq(failure
                 .iteration
                 .iter()
                 .map(|at| (at.step_id.as_str(), at.index)))
         {
-            return None;
+            return Projection::NoChange;
         }
+        if self.depth == 0 || self.active().iteration.is_some() {
+            self.push(&failure.failed_step, None);
+        }
+        let frame = self.active();
         if let Some(frame) = self.frames.get_mut(self.depth) {
             frame.reported = true;
         }
         self.status(frame.span, false);
         self.failure(frame.span, Some(failure), category(&failure.code));
-        frame.span
+        Projection::for_span(frame.span)
     }
 
     fn reconcile(&mut self, failures: &[IterationFailure], frame: Frame<'_>) {
@@ -307,12 +325,12 @@ impl<'a> ExecutionTraceBuilder<'a> {
         root
     }
 
-    fn kernel(&mut self, event: &K, run: Option<&MultiRun<'_>>) -> Option<SpanId> {
-        match event {
+    fn kernel(&mut self, event: &K, run: Option<&MultiRun<'_>>) -> Projection {
+        let span = match event {
             K::FlowStarted { .. } => self.frames[0].span,
             K::StepStarted { step_id } => self.push(step_id, None),
             K::StepSkipped { step_id } => self.skip(step_id),
-            K::StepFailed { failure } => self.step_failure(failure),
+            K::StepFailed { failure } => return self.step_failure(failure),
             K::StepFinished { success, .. } => self.pop(*success),
             K::LoopStarted { limit, .. } => self.loop_start(*limit),
             K::IterationStarted { step_id, index } => self.push(step_id, Some(*index)),
@@ -329,7 +347,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
                 ..
             } => self.loop_end(*reason, *total_executed),
             K::OutputExported { name, value, .. } => self.kernel_output(name, value, run),
-            K::Log { .. } => None,
+            K::Log { .. } => return Projection::NoChange,
             K::FlowFinished { report } => {
                 self.reconcile(&report.failures, self.frames[0]);
                 self.complete(
@@ -338,7 +356,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
                     report.outputs.len(),
                 )
             }
-        }
+        };
+        Projection::for_span(span)
     }
 }
 

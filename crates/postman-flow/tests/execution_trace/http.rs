@@ -212,3 +212,239 @@ async fn observing_a_prepared_request_neither_polls_nor_outlives_the_stream() {
         }
     }
 }
+
+#[tokio::test]
+async fn numeric_credentials_are_omitted_from_http_updates_and_exports_in_both_versions() {
+    struct CheckProjection;
+    impl TraceExporter for CheckProjection {
+        type Error = ();
+        fn export(&mut self, trace: &ExecutionTrace) -> Result<(), ()> {
+            check_projection(trace);
+            Ok(())
+        }
+    }
+    impl TraceSink for CheckProjection {
+        type Error = ();
+        fn on_update(&mut self, update: &TraceUpdate<'_>) -> Result<(), ()> {
+            check_projection(update);
+            Ok(())
+        }
+    }
+    fn check_projection(value: &(impl serde::Serialize + std::fmt::Debug)) {
+        let json = serde_json::to_string(value).unwrap();
+        let debug = format!("{value:?}");
+        assert!(!json.contains(r#""http.response.status_code":503"#));
+        assert!(!json.contains(r#""flow.http.elapsed_ms":314159"#));
+        assert!(!debug.contains("HttpStatus(503)"));
+        assert!(!debug.contains("HttpElapsedMs(314159)"));
+    }
+
+    for version in [1, 2] {
+        let plan = http_plan(version, json!([]), json!([]));
+        // The HTTP-only build discovers the same credentials in the body.
+        #[cfg(feature = "sql")]
+        let body = "{}";
+        #[cfg(not(feature = "sql"))]
+        let body = r#"{"password":503,"token":314159}"#;
+        let transport = FakeTransport::new([503, 201].map(|status| {
+            Ok(HttpResponse::new(status, vec![], body.into()).with_elapsed_ms(314159))
+        }));
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        let mut run = multi::execute_document(
+            plan.clone(),
+            transport,
+            MultiSession {
+                retain_local_http_originals: true,
+                #[cfg(feature = "sql")]
+                sql: Some(multi::DatasourceConfig::load(&[], &[
+                    "a={dialect: postgres, url: 'postgres://reader:503@host.invalid/db'}".into(),
+                    "b={dialect: postgres, url: 'postgres://reader:314159@host.invalid/db'}".into(),
+                ]).unwrap().runtime()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut responses = 0;
+        while let Some(item) = run.next().await {
+            let update = builder.observe(&item, Some(&run));
+            if let Ok(MultiEvent::Http(H::ResponseReceived {
+                inspection, status, ..
+            })) = &item
+            {
+                responses += 1;
+                let safe = inspection.value().unwrap();
+                assert_eq!(safe["elapsed_ms"], "[REDACTED]");
+                if *status == 503 {
+                    assert_eq!(safe["status"], "[REDACTED]");
+                    assert!(update.is_none());
+                } else {
+                    assert_eq!(safe["status"], 201);
+                    assert!(update
+                        .unwrap()
+                        .span
+                        .unwrap()
+                        .attributes
+                        .contains(&Attribute::HttpStatus(201)));
+                }
+            }
+            if let Some(update) = update {
+                CheckProjection.on_update(&update).unwrap();
+            }
+        }
+        assert_eq!(responses, 2);
+        let trace = builder.finish();
+        CheckProjection.export(&trace).unwrap();
+        assert_eq!(trace.summary.omitted.updates, 0);
+    }
+}
+
+#[test]
+fn missing_or_truncated_inspections_do_not_fall_back_to_raw_response_fields() {
+    let plan = http_plan(2, json!([]), json!([]));
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    let start = Ok(MultiEvent::Kernel(K::StepStarted {
+        step_id: "dbSYNTH".into(),
+    }));
+    builder.observe(&start, None);
+    let mut inspector = postman_flow::protocol::HttpInspector::default();
+    let empty = inspector.inspect_value("", &json!({}), false);
+    let huge = inspector.inspect_value("", &json!("x".repeat(32 * 1024)), false);
+    assert!(huge.is_truncated());
+    for inspection in [empty, huge] {
+        let item = Ok(MultiEvent::Http(H::ResponseReceived {
+            step_id: "dbSYNTH".into(),
+            status: 503,
+            elapsed_ms: 314159,
+            inspection,
+        }));
+        assert!(builder.observe(&item, None).is_none());
+    }
+    let trace = builder.finish();
+    assert_eq!(trace.summary.omitted.updates, 0);
+    assert!(!trace.spans[1]
+        .attributes
+        .iter()
+        .any(|attr| matches!(attr, Attribute::HttpStatus(_) | Attribute::HttpElapsedMs(_))));
+}
+
+fn fetch() -> Value {
+    json!({"id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":"https://fixture.test/"}}})
+}
+
+fn each(id: &str, policy: &str, child: Value) -> Value {
+    json!({"id":id,"kind":"for_each","items":{"literal":[1,2]},"as":format!("{id}_item"),
+           "max_iterations":1,"on_error":policy,"steps":[child]})
+}
+
+async fn legacy(
+    step: Value,
+    response: Result<HttpResponse, HttpError>,
+    max_spans: usize,
+) -> ExecutionTrace {
+    let doc = json!({"schema_version":1, "flow":{"name":"legacy", "steps":[step]}});
+    let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+    let mut builder = ExecutionTraceBuilder::new(
+        &plan,
+        TraceOptions {
+            limits: TraceLimits {
+                max_spans,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let mut run = multi::execute_document(
+        plan.clone(),
+        FakeTransport::new([response]),
+        Default::default(),
+    )
+    .unwrap();
+    let mut terminal = None;
+    while let Some(item) = run.next().await {
+        if let Some(update) = builder.observe(&item, Some(&run)) {
+            terminal = update.summary.outcome;
+            if terminal.is_some() {
+                assert!(!run.cancellation_token().unwrap().is_cancelled());
+            }
+        }
+    }
+    let trace = builder.finish();
+    assert_eq!(trace.summary.outcome, terminal);
+    trace
+}
+
+#[tokio::test]
+async fn top_level_legacy_transport_cancellation_preserves_the_kernel_outcome() {
+    let trace = legacy(fetch(), Err(HttpError::Cancelled), 10).await;
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::Cancelled));
+    assert_eq!(trace.spans[0].status, SpanStatus::Unset);
+    let trace = legacy(fetch(), Err(HttpError::invalid_request("cancelled")), 10).await;
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::Failed));
+}
+
+#[tokio::test]
+async fn legacy_loop_limit_is_independent_of_a_recovered_child_failure() {
+    for max_spans in [0, 10] {
+        let trace = legacy(
+            each("outer", "continue", fetch()),
+            Err(HttpError::Timeout { timeout_ms: 5 }),
+            max_spans,
+        )
+        .await;
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::Failed));
+        assert_eq!(trace.summary.failure_count, 2);
+        if max_spans > 0 {
+            assert_eq!(
+                trace.spans[1].loop_finish_reason,
+                Some(LoopFinishReason::MaxIterations)
+            );
+            assert_eq!(
+                trace.spans[1].events[0].attributes[1],
+                Attribute::ErrorCategory("max_iterations")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_nested_loop_failures_propagate_only_when_the_parent_stops_on_the_child() {
+    for (policy, failures) in [("fail_fast", 1), ("continue", 2)] {
+        // The child and parent both report MaxIterations in either case.
+        let step = each("outer", policy, each("inner", "fail_fast", fetch()));
+        let trace = legacy(step, support::response(json!({})), 10).await;
+        assert_eq!(trace.summary.failure_count, failures, "{policy}");
+        assert_eq!(
+            trace.spans[1].loop_finish_reason,
+            Some(LoopFinishReason::MaxIterations)
+        );
+        assert_eq!(
+            trace.spans[3].loop_finish_reason,
+            Some(LoopFinishReason::MaxIterations)
+        );
+    }
+    let step = each("outer", "fail_fast", each("inner", "fail_fast", fetch()));
+    let trace = legacy(step, Err(HttpError::Timeout { timeout_ms: 5 }), 10).await;
+    assert_eq!(trace.summary.failure_count, 1);
+    assert_eq!(
+        trace.summary.first_failure.unwrap().span_id,
+        Some(trace.spans[5].span_id)
+    );
+}
+
+#[tokio::test]
+async fn legacy_repeat_timeout_after_nested_recovery_is_a_second_failure() {
+    let mut inner = each("inner", "continue", fetch());
+    inner["items"]["literal"] = json!([1]);
+    let step = json!({"id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":200,
+        "timeout_ms":100,"until":{"eq":[{"literal":false},{"literal":true}]},"steps":[inner]});
+    let trace = legacy(step, Err(HttpError::invalid_request("fixture")), 10).await;
+    assert_eq!(
+        trace.spans[1].loop_finish_reason,
+        Some(LoopFinishReason::Timeout)
+    );
+    assert_eq!(trace.summary.failure_count, 2);
+    assert_eq!(
+        trace.spans[1].events.last().unwrap().attributes[1],
+        Attribute::ErrorCategory("timeout")
+    );
+}

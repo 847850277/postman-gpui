@@ -69,6 +69,42 @@ flow:
     .unwrap()
 }
 #[tokio::test]
+async fn optional_run_metadata_is_published_with_the_terminal_event_only() {
+    for cancel in [false, true] {
+        let metadata = protocol::RunMetadata::default();
+        let (token, events) = protocol::execute_flow_with_metadata(
+            poll_plan(),
+            Pending {
+                polled: Default::default(),
+                dropped: Default::default(),
+            },
+            FlowSessionEnvironment::default(),
+            |_| false,
+            Some(metadata.clone()),
+        )
+        .unwrap();
+        let mut events = Box::pin(events);
+        assert!(matches!(
+            events.next().await,
+            Some(Ok(FlowEvent::FlowStarted { .. }))
+        ));
+        assert_eq!(metadata.outcome(), None);
+        if cancel {
+            token.cancel();
+            assert!(matches!(
+                events.next().await,
+                Some(Ok(FlowEvent::FlowFinished { success: false, .. }))
+            ));
+        }
+        drop(events);
+        assert_eq!(
+            metadata.outcome(),
+            cancel.then_some(common_flow::RunOutcome::Cancelled)
+        );
+    }
+}
+
+#[tokio::test]
 async fn kernel_deadline_drops_a_transport_that_ignores_timeout_options() {
     let polled = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicBool::new(false));

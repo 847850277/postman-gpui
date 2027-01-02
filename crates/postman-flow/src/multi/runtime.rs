@@ -62,8 +62,15 @@ pub struct MultiRun<'a> {
     token: Option<core::CancellationToken>,
     #[cfg(feature = "http")]
     inspector: Option<Arc<Mutex<http_flow::protocol::HttpInspector>>>,
+    #[cfg(feature = "http")]
+    legacy_metadata: Option<http_flow::protocol::RunMetadata>,
 }
 impl MultiRun<'_> {
+    #[cfg(feature = "http")]
+    pub(super) fn legacy_outcome(&self) -> Option<core::RunOutcome> {
+        self.legacy_metadata.as_ref()?.outcome()
+    }
+
     /// Classify kernel outputs against credentials observed in HTTP exchanges during this run.
     #[cfg(feature = "http")]
     pub fn is_sensitive_output(&self, name: &str, value: &serde_json::Value) -> bool {
@@ -260,16 +267,19 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             }
             let env = http_flow::FlowSessionEnvironment::new(inputs)
                 .with_request_options(session.request_options);
-            let (token, events) = http_flow::protocol::execute_flow_with_host_secrets(
+            let metadata = http_flow::protocol::RunMetadata::default();
+            let (token, events) = http_flow::protocol::execute_flow_with_metadata(
                 plan,
                 transport,
                 env,
                 host_secret,
+                Some(metadata.clone()),
             )
             .map_err(|e| e.to_string())?;
             Ok(MultiRun {
                 token: Some(token),
                 inspector: None,
+                legacy_metadata: Some(metadata),
                 events: Box::pin(
                     events.map(|r| r.map(MultiEvent::Http).map_err(|e| e.to_string())),
                 ),
@@ -336,6 +346,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 events: Box::pin(events),
                 token,
                 inspector,
+                legacy_metadata: None,
             })
         }
     }
