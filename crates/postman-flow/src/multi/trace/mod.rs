@@ -1,11 +1,20 @@
 //! Caller-driven, in-memory traces for both versions of the Flow event stream.
 //!
 //! Call [`ExecutionTraceBuilder::attach`] before the first poll to include
-//! live decisions, dependency links and engine timing.
+//! live decisions, dependency links, SQL observations and engine timing.
 //! Pass each stream item to [`ExecutionTraceBuilder::observe_updates`] after polling.
 //! The builder never polls the stream or invokes user code. An update is a
 //! replacement snapshot of one span, keyed by ID, not another invocation.
 //! The finalized trace is authoritative even if updates were omitted.
+//!
+//! Attached SQL steps include the validated database operation and bound
+//! position count. Public results include counts even if an assertion fails.
+//! Each `flow.sql.assertion` identifies the zero-based declaration index.
+//! Transaction events name the actual action on success. Compare
+//! `flow.sql.transaction.requested` with `flow.sql.transaction.outcome`
+//! and check `flow.sql.dry_run` and `flow.sql.transaction.prior_failure`.
+//! Cleanup events belong to the root. The adapter stages up to 256 SQL
+//! observations independently of the kernel's detail limit.
 //!
 //! No input text is trusted, including labels that might only be recognized as
 //! credentials *later* in the run. Step identifiers are zero-based positions in

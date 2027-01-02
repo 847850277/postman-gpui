@@ -63,6 +63,13 @@ struct Scope {
     inputs: BTreeMap<String, bool>,
     outputs: BTreeMap<(String, String), bool>,
 }
+impl Scope {
+    fn bind_loop_input(&mut self, name: &str, sensitive: bool) -> bool {
+        let sensitive = sensitive || sensitive_name(name);
+        self.inputs.insert(name.to_owned(), sensitive);
+        sensitive
+    }
+}
 #[derive(Default)]
 struct Compiler {
     errors: Vec<Diagnostic>,
@@ -368,13 +375,13 @@ impl Compiler {
                             "rename the loop binding",
                         );
                     }
-                    child.inputs.insert(l.item_name.clone(), taint);
+                    taint = child.bind_loop_input(&l.item_name, taint);
                     if let Some(name) = &l.index_name {
                         self.name(name, &at.child("index_as"));
                         if name == &l.item_name || is_builtin_variable(name) {
                             self.duplicate(&at.child("index_as"));
                         }
-                        child.inputs.insert(name.clone(), taint);
+                        taint = child.bind_loop_input(name, taint);
                     }
                     let steps =
                         self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
@@ -432,8 +439,7 @@ impl Compiler {
                     for carry in &l.carry {
                         self.binding(&carry.name, &child, &at.child("carry"));
                         let initial = self.value(&carry.initial, scope, &at.child("carry.initial"));
-                        taint |= initial;
-                        child.inputs.insert(carry.name.clone(), initial);
+                        taint |= child.bind_loop_input(&carry.name, initial);
                     }
                     let steps =
                         self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
@@ -466,6 +472,7 @@ impl Compiler {
                         timeout_ms: l.timeout_ms,
                         until: l.until.clone(),
                         fail_when: l.fail_when.clone(),
+                        continuation_sensitive: false,
                         carry: l.carry.clone(),
                         steps,
                     }
@@ -510,14 +517,18 @@ fn value_sensitive(value: &ValueReference, scope: &Scope) -> bool {
     let _ = analysis.value(value, 0);
     analyzed_sensitive(analysis, scope)
 }
+fn condition_sensitive(condition: &ConditionExpr, scope: &Scope) -> bool {
+    let mut analysis = Analysis::default();
+    let _ = analysis.condition(condition, 0);
+    analyzed_sensitive(analysis, scope)
+}
+
 fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
     for step in steps {
         let step = Arc::make_mut(step);
         let mut taint = parent || step.sensitive;
         if let Some(condition) = &step.when {
-            let mut analysis = Analysis::default();
-            let _ = analysis.condition(condition, 0);
-            taint |= analyzed_sensitive(analysis, scope);
+            taint |= condition_sensitive(condition, scope);
         }
         match &mut step.action {
             ActionPlan::Domain { reads, writes, .. } => {
@@ -540,9 +551,9 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
             } => {
                 taint |= value_sensitive(items, scope);
                 let mut child = scope.clone();
-                child.inputs.insert(item_name.clone(), taint);
+                taint = child.bind_loop_input(item_name, taint);
                 if let Some(name) = index_name {
-                    child.inputs.insert(name.clone(), taint);
+                    taint = child.bind_loop_input(name, taint);
                 }
                 refresh_steps(steps, &mut child, taint);
                 for c in collect {
@@ -555,12 +566,18 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                         .insert((step.id.clone(), c.name.clone()), sensitive);
                 }
             }
-            ActionPlan::RepeatUntil { carry, steps, .. } => {
+            ActionPlan::RepeatUntil {
+                carry,
+                steps,
+                until,
+                fail_when,
+                continuation_sensitive,
+                ..
+            } => {
                 let mut child = scope.clone();
                 for c in carry.iter() {
-                    child
-                        .inputs
-                        .insert(c.name.clone(), value_sensitive(&c.initial, scope));
+                    let initial = value_sensitive(&c.initial, scope);
+                    taint |= child.bind_loop_input(&c.name, initial);
                 }
                 loop {
                     refresh_steps(steps, &mut child, taint);
@@ -577,6 +594,12 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
                         break;
                     }
                 }
+                // Predicates may reference a body output or a carry that only
+                // became sensitive during the fixed-point pass.
+                *continuation_sensitive = condition_sensitive(until, &child)
+                    || fail_when
+                        .as_ref()
+                        .is_some_and(|c| condition_sensitive(c, &child));
             }
         }
         step.sensitive = taint;

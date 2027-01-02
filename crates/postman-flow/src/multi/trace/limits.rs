@@ -92,9 +92,20 @@ impl Projection {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum EventPriority {
+    Detail,
+    PassedAssertion,
+    Other,
+    Failure,
+}
+
 pub(super) struct Recorder {
     pub trace: ExecutionTrace,
     pub limits: TraceLimits,
+    // Parallel to spans and their events. Classify before attribute limits
+    // can remove the outcome and keep this bookkeeping out of the trace.
+    event_priorities: Vec<Vec<EventPriority>>,
 }
 
 impl Recorder {
@@ -108,6 +119,7 @@ impl Recorder {
                 update_bytes: 0,
             },
             limits,
+            event_priorities: Vec::new(),
         }
     }
 
@@ -149,12 +161,24 @@ impl Recorder {
             events: Vec::new(),
             links: Vec::new(),
         });
+        self.event_priorities.push(Vec::new());
         Some(span_id)
     }
 
     fn allow_attribute(&mut self, count: usize, attr: Attribute) -> bool {
         let text_len = match attr {
             Attribute::HttpMethod(s)
+            | Attribute::DbSystemName(s)
+            | Attribute::DbOperationName(s)
+            | Attribute::SqlMode(s)
+            | Attribute::AssertionProjection(s)
+            | Attribute::AssertionPredicate(s)
+            | Attribute::AssertionOutcome(s)
+            | Attribute::AssertionExpectedType(s)
+            | Attribute::AssertionActualType(s)
+            | Attribute::SqlTransactionRequested(s)
+            | Attribute::SqlTransactionOutcome(s)
+            | Attribute::SqlTransactionScope(s)
             | Attribute::OutputPreview(s)
             | Attribute::DecisionRole(s)
             | Attribute::DecisionOperator(s)
@@ -196,6 +220,43 @@ impl Recorder {
         attrs: &[Attribute],
         offset_ms: Option<u64>,
     ) -> bool {
+        let priority = match name {
+            "flow.read" | "flow.decision" => EventPriority::Detail,
+            "flow.failure" => EventPriority::Failure,
+            "flow.sql.assertion" if attrs.contains(&Attribute::AssertionOutcome("failed")) => {
+                EventPriority::Failure
+            }
+            "flow.sql.assertion" if attrs.contains(&Attribute::AssertionOutcome("passed")) => {
+                EventPriority::PassedAssertion
+            }
+            _ => EventPriority::Other,
+        };
+        // Evict the latest event in the lowest priority class first.
+        if let Some(id) = id {
+            let span = &mut self.trace.spans[id.index()];
+            if span.events.len() == self.limits.max_events_per_span
+                && span.name == "flow.step.sql"
+                && priority == EventPriority::Failure
+            {
+                let priorities = &mut self.event_priorities[id.index()];
+                if let Some(index) = priorities
+                    .iter()
+                    .rposition(|p| *p == EventPriority::Detail)
+                    .or_else(|| {
+                        priorities
+                            .iter()
+                            .rposition(|p| *p == EventPriority::PassedAssertion)
+                    })
+                {
+                    priorities.remove(index);
+                    let removed = span.events.remove(index);
+                    let charge = EVENT + ATTRIBUTE * removed.attributes.len();
+                    span.bytes -= charge;
+                    self.trace.retained_bytes -= charge;
+                    self.trace.summary.omitted.events += 1;
+                }
+            }
+        }
         let Some(id) = id.filter(|id| {
             self.trace.spans[id.index()].events.len() < self.limits.max_events_per_span
                 && self.reserve(EVENT)
@@ -217,6 +278,7 @@ impl Recorder {
             attributes,
             offset_ms,
         });
+        self.event_priorities[id.index()].push(priority);
         complete
     }
 

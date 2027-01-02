@@ -1,5 +1,6 @@
 use crate::{
     model::*,
+    observation::{AssertionFailure, Observers, SqlObservation},
     runtime::{error, type_error},
 };
 use bigdecimal::BigDecimal;
@@ -92,7 +93,7 @@ impl SqlStep {
                 rows,
                 affected_rows,
             }
-            .outputs(&self.definition, &inputs)
+            .outputs(&self.definition, &inputs, &Observers::default(), true)
         };
         let result = project();
         // A failure belongs to the whole step. On success, keep unrelated
@@ -133,7 +134,7 @@ impl QueryData {
             )
         })
     }
-    fn project(&self, projection: &Projection) -> Result<FlowValue, StepError> {
+    pub(crate) fn project(&self, projection: &Projection) -> Result<FlowValue, StepError> {
         Ok(match projection {
             Projection::Rows => FlowValue::new(FlowValueKind::Array(
                 (0..self.rows.len()).map(|i| self.row(i)).collect(),
@@ -167,12 +168,34 @@ impl QueryData {
         &self,
         definition: &SqlStepDefinition,
         inputs: &FlowInputs,
+        observers: &Observers,
+        private: bool,
     ) -> Result<FlowOutputs, StepError> {
+        if !private {
+            observers.emit(SqlObservation::Result {
+                row_count: self.rows.len() as u64,
+                affected_rows: self.affected_rows,
+                column_count: self.columns.len() as u64,
+            });
+        }
         for (index, assertion) in definition.assertions.iter().enumerate() {
-            let actual = self.project(&assertion.actual)?;
-            let expected = inputs
-                .get(&format!("assert_{index}"))
-                .ok_or_else(type_error)?;
+            let expected = inputs.get(&format!("assert_{index}"));
+            let observe = |actual: Option<&FlowValue>, failure| {
+                observers.assertion(
+                    index,
+                    assertion,
+                    expected.filter(|_| !private),
+                    actual.filter(|_| !private),
+                    failure,
+                );
+            };
+            let actual = self.project(&assertion.actual).inspect_err(|_| {
+                observe(None, Some(AssertionFailure::SqlProjection));
+            })?;
+            let expected = expected.ok_or_else(|| {
+                observe(Some(&actual), Some(AssertionFailure::SqlType));
+                type_error()
+            })?;
             let order = compare(actual.value(), expected.value());
             let equal = actual.value() == expected.value() || order == Some(Ordering::Equal);
             let pass = match assertion.predicate {
@@ -183,6 +206,10 @@ impl QueryData {
                 Predicate::Lt => order == Some(Ordering::Less),
                 Predicate::Lte => matches!(order, Some(Ordering::Less | Ordering::Equal)),
             };
+            observe(
+                Some(&actual),
+                (!pass).then_some(AssertionFailure::SqlAssertion),
+            );
             if !pass {
                 return Err(error("SqlAssertion", "SQL result assertion failed; inspect redacted step inputs and the assertion definition"));
             }

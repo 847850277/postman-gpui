@@ -402,6 +402,10 @@ fn links_previews_waits_and_incomplete_streams_are_bounded() {
 mod http;
 
 #[cfg(feature = "sql")]
+#[path = "execution_trace/sql.rs"]
+mod sql;
+
+#[cfg(feature = "sql")]
 #[tokio::test]
 async fn sql_failures_are_categorical_and_queries_rows_and_parameters_are_private() {
     let dir = tempfile::tempdir().unwrap();

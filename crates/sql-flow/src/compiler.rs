@@ -1,5 +1,6 @@
 use crate::{
     model::*,
+    observation::SqlOperation,
     runtime::{CompiledQuery, CompiledTransaction},
 };
 use common_flow::{
@@ -68,13 +69,18 @@ impl SqlStep {
             return Err("SqlTransaction");
         }
         let binding = bind_sql(&d.sql, &d.params, d.dialect)?;
-        validate_sql(&binding.sql, d.mode, d.dialect, &spec.write_policy)?;
+        let operation = validate_sql(&binding.sql, d.mode, d.dialect, &spec.write_policy)?;
         if let Some(policy) = &d.write_policy {
             validate_sql(&binding.sql, d.mode, d.dialect, policy)?;
         }
         let mut reads = binding.reads;
+        // Keep contract order (including assert_10 before assert_2) and the
+        // source position separately. A read can fail before we execute SQL.
+        let mut read_names: BTreeMap<_, _> = reads.keys().cloned().map(|key| (key, None)).collect();
         for (i, assertion) in d.assertions.iter().enumerate() {
-            reads.insert(format!("assert_{i}"), assertion.expected.reference(0)?);
+            let name = format!("assert_{i}");
+            reads.insert(name.clone(), assertion.expected.reference(0)?);
+            read_names.insert(name, Some(i));
         }
         let mut writes = BUILTINS
             .into_iter()
@@ -98,13 +104,13 @@ impl SqlStep {
                 },
             );
         }
-        let read_names = reads.keys().cloned().collect();
         Ok(StepContract {
             reads,
             writes,
             executor: Arc::new(CompiledQuery {
                 definition: d.clone(),
                 sql: binding.sql,
+                operation,
                 order: binding.order,
                 read_names,
                 spec: spec.clone(),
@@ -366,7 +372,7 @@ pub(crate) fn validate_sql(
     mode: ExecutionMode,
     dialect: SqlDialect,
     policy: &WritePolicy,
-) -> Result<bool, &'static str> {
+) -> Result<SqlOperation, &'static str> {
     reject_interpolation(sql)?;
     let parser_dialect: &dyn Dialect = match dialect {
         SqlDialect::Sqlite => &SQLiteDialect {},
@@ -413,12 +419,20 @@ pub(crate) fn validate_sql(
         return Err("SqlStatementCount");
     }
     let statement = &statements[0];
-    let is_query = matches!(statement, Statement::Query(_));
-    if !is_query && mode == ExecutionMode::ReadOnly {
+    if !matches!(statement, Statement::Query(_)) && mode == ExecutionMode::ReadOnly {
         return Err("SqlReadOnly");
     }
-    match statement {
-        Statement::Query(_) => {}
+    let operation = match statement {
+        Statement::Query(query) => {
+            let mut body = query.body.as_ref();
+            while let SetExpr::Query(inner) = body {
+                body = inner.body.as_ref();
+            }
+            match body {
+                SetExpr::Values(_) => SqlOperation::Values,
+                _ => SqlOperation::Select,
+            }
+        }
         Statement::Insert(insert) => {
             if !policy.insert
                 || insert.overwrite
@@ -445,6 +459,7 @@ pub(crate) fn validate_sql(
             if overwrites && !(policy.upsert && policy.update) {
                 return Err("SqlWriteDenied");
             }
+            SqlOperation::Insert
         }
         Statement::Update {
             table,
@@ -463,6 +478,7 @@ pub(crate) fn validate_sql(
                 return Err("SqlUnsafeSyntax");
             }
             target_allowed(table, dialect, policy)?;
+            SqlOperation::Update
         }
         Statement::Delete(delete) => {
             if delete.selection.is_none() {
@@ -480,16 +496,17 @@ pub(crate) fn validate_sql(
                 return Err("SqlUnsafeSyntax");
             }
             target_allowed(&tables[0], dialect, policy)?;
+            SqlOperation::Delete
         }
         _ => return Err("SqlUnsafeSyntax"),
-    }
+    };
     if let ControlFlow::Break(code) = statement.visit(&mut SafetyVisitor {
         statements: 0,
         dialect,
     }) {
         return Err(code);
     }
-    Ok(is_query)
+    Ok(operation)
 }
 fn postgres_relation_allowed(table: &ObjectName) -> bool {
     // PostgreSQL implicitly searches pg_catalog, even when it isn't listed in
@@ -682,6 +699,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn classify_the_inner_operation_of_parenthesized_queries() {
+        for (statement, operation) in [
+            ("(VALUES (1))", SqlOperation::Values),
+            ("((VALUES (1)))", SqlOperation::Values),
+            ("((SELECT 1))", SqlOperation::Select),
+        ] {
+            assert_eq!(
+                validate_sql(
+                    statement,
+                    ExecutionMode::ReadOnly,
+                    SqlDialect::Postgres,
+                    &WritePolicy::default()
+                ),
+                Ok(operation)
+            );
+        }
+    }
+
+    #[test]
     fn write_targets_respect_the_dialects_identifier_case() {
         let policy = WritePolicy {
             update: true,
@@ -696,7 +732,8 @@ mod tests {
             "DELETE FROM Items WHERE id = 1",
         ] {
             assert_eq!(
-                validate_sql(sql, ExecutionMode::Write, SqlDialect::MySql, &policy),
+                validate_sql(sql, ExecutionMode::Write, SqlDialect::MySql, &policy)
+                    .map(SqlOperation::is_query),
                 Ok(false),
                 "{sql}"
             );
@@ -714,7 +751,8 @@ mod tests {
                 "{sql}"
             );
             assert_eq!(
-                validate_sql(sql, ExecutionMode::Write, SqlDialect::Sqlite, &policy),
+                validate_sql(sql, ExecutionMode::Write, SqlDialect::Sqlite, &policy)
+                    .map(SqlOperation::is_query),
                 Ok(false),
                 "{sql}"
             );
@@ -794,7 +832,7 @@ mod tests {
         assert_eq!(b.order, ["param_0", "param_0"]);
         assert_eq!(
             validate_sql(&b.sql, ExecutionMode::ReadOnly, d, &WritePolicy::default()),
-            Ok(true)
+            Ok(SqlOperation::Select)
         );
         for sql in [
             "SELECT :id, $1",
@@ -909,7 +947,7 @@ mod tests {
         let check =
             |sql: &str, policy: &WritePolicy| validate_sql(sql, ExecutionMode::Write, d, policy);
         let ignore = "INSERT INTO App.Items VALUES (1) ON CONFLICT DO NOTHING";
-        assert_eq!(check(ignore, &insert), Ok(false));
+        assert_eq!(check(ignore, &insert), Ok(SqlOperation::Insert));
         assert_eq!(
             validate_sql(ignore, ExecutionMode::ReadOnly, d, &insert),
             Err("SqlReadOnly")
@@ -925,7 +963,7 @@ mod tests {
                 r#"INSERT INTO app."Items" VALUES(1)"#,
                 &WritePolicy::insert_only(["app.Items"])
             ),
-            Ok(false)
+            Ok(SqlOperation::Insert)
         );
         for flags in 0..8 {
             let policy = WritePolicy {

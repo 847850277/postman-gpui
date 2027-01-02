@@ -113,6 +113,18 @@ pub trait RunHooks: Send + Sync {
     ) -> BoxFuture<'a, Result<(), StepError>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// Finish with the number of recorded failures before cleanup, using
+    /// the same counter as [StepContext::run_failure_count]. Existing hooks
+    /// receive the usual finish callback by default.
+    fn on_run_finish_with_failures<'a>(
+        &'a self,
+        outcome: RunOutcome,
+        _run_failure_count: usize,
+        resources: &'a mut ResourceBag,
+    ) -> BoxFuture<'a, Result<(), StepError>> {
+        self.on_run_finish(outcome, resources)
+    }
 }
 struct NoHooks;
 impl RunHooks for NoHooks {}
@@ -642,7 +654,7 @@ async fn drive(
     }
     if let Err(error) = environment
         .hooks
-        .on_run_finish(outcome, &mut runner.resources)
+        .on_run_finish_with_failures(outcome, runner.failures.len(), &mut runner.resources)
         .await
     {
         runner.failure(FailureOrigin::RunFinish, "$run_finish", error, true);
@@ -671,6 +683,14 @@ async fn drive(
     report
 }
 impl Runner {
+    fn bind_loop_input(&mut self, name: &str, mut value: FlowValue) {
+        if sensitive_name(name) {
+            value = value.sensitive();
+            self.redactor.remember(&value);
+        }
+        self.context.inputs.insert(name.to_owned(), value);
+    }
+
     fn check_cancelled(&self) -> Result<(), ExecutionError> {
         if self.cancellation.is_cancelled() {
             Err(ExecutionError {
@@ -891,12 +911,16 @@ impl Runner {
                             crate::expression::at_expression(&format!("reads.{name}"), message)
                         })
                 };
+                let declared_sensitive = writes.values().any(|w| w.sensitive);
+                let contains_secret = |text: &str| self.redactor.contains(text);
                 let redact = |text: &str| self.redactor.text(text);
                 let mut logs = Vec::new();
                 self.refresh_inspection_context();
                 let future = executor.execute(StepContext {
                     inputs: &bindings,
                     resolve: &resolve,
+                    sensitive: taint || declared_sensitive,
+                    contains_secret: &contains_secret,
                     redact: &redact,
                     remaining_ms: deadline
                         .map(|d| d.saturating_sub(self.context.clock.monotonic_ms())),
@@ -931,7 +955,6 @@ impl Runner {
                     future.await
                 };
                 self.observations.finish(invocation);
-                let declared_sensitive = writes.values().any(|w| w.sensitive);
                 let error_sensitive = result
                     .as_ref()
                     .err()
@@ -1066,12 +1089,10 @@ impl Runner {
                     self.context = outer.clone();
                     self.context.failures.clear();
                     self.context.control_sensitive |= sensitive || items.is_sensitive();
-                    self.context
-                        .inputs
-                        .insert(item_name.clone(), item.clone().taint(items.is_sensitive()));
+                    self.bind_loop_input(item_name, item.clone().taint(items.is_sensitive()));
                     if let Some(name) = index_name {
-                        self.context.inputs.insert(
-                            name.clone(),
+                        self.bind_loop_input(
+                            name,
                             FlowValue::from(index as i128).taint(items.is_sensitive()),
                         );
                     }
@@ -1227,6 +1248,7 @@ impl Runner {
                 timeout_ms,
                 until,
                 fail_when,
+                continuation_sensitive,
                 carry,
                 steps,
             } => {
@@ -1277,6 +1299,7 @@ impl Runner {
                 ));
                 let mut executed = 0;
                 let mut site = invocation;
+                let mut private_control = sensitive;
                 for index in 0..*max_iterations {
                     if self.context.clock.monotonic_ms() >= deadline {
                         result = Err(ExecutionError::timeout());
@@ -1305,8 +1328,10 @@ impl Runner {
                     }
                     self.context = next;
                     self.context.failures.clear();
-                    self.context.control_sensitive |= sensitive;
-                    self.context.inputs.extend(locals.clone());
+                    self.context.control_sensitive |= private_control;
+                    for (name, value) in &locals {
+                        self.bind_loop_input(name, value.clone());
+                    }
                     let iteration = self
                         .observations
                         .start(invocation, Operation::Iteration(index));
@@ -1389,6 +1414,13 @@ impl Runner {
                             .termination(site, LoopFinishReason::MaxIterations);
                         break;
                     }
+                    // Reaching another iteration reveals that both predicates
+                    // were false. Carry this dependency over the scope reset.
+                    private_control |= *continuation_sensitive
+                        || self.context.condition_sensitive(until)
+                        || fail_when
+                            .as_ref()
+                            .is_some_and(|c| self.context.condition_sensitive(c));
                     for (ordinal, c) in carry.iter().enumerate() {
                         let value = self
                             .context

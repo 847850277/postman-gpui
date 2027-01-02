@@ -49,11 +49,26 @@ pub struct StepContext<'a> {
     pub run_failure_count: usize,
     /// Remaining enclosing-loop deadline, independent of any domain timeout.
     pub remaining_ms: Option<u64>,
+    pub(crate) sensitive: bool,
+    pub(crate) contains_secret: &'a (dyn Fn(&str) -> bool + Sync),
     pub(crate) redact: &'a (dyn Fn(&str) -> String + Sync),
     pub(crate) resolve: &'a (dyn Fn(&str) -> Result<FlowValue, String> + Sync),
     pub(crate) logs: &'a mut Vec<FlowValue>,
 }
 impl StepContext<'_> {
+    /// Whether this invocation depends on sensitive data or control flow,
+    /// or declares a sensitive write. Includes compiled dependencies even
+    /// when a lazy read returns a public value.
+    pub fn is_sensitive(&self) -> bool {
+        self.sensitive
+    }
+
+    /// Test for a remembered secret without allocating a redacted copy.
+    /// Returns true if the run's secret tracking budget was exhausted.
+    pub fn contains_secret(&self, text: &str) -> bool {
+        (self.contains_secret)(text)
+    }
+
     /// Sanitize a diagnostic with the active execution scope.
     pub fn redact(&self, message: &str) -> String {
         (self.redact)(message)

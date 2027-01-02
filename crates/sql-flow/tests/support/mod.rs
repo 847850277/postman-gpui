@@ -40,15 +40,15 @@ pub fn flow(steps: Vec<StepDefinition>) -> FlowDefinition {
     flow
 }
 pub fn stream(flow: &FlowDefinition, runtime: &SqlRuntime) -> RunStream {
-    execute_flow(
-        compile_flow(flow, &CompileEnvironment::default()).unwrap(),
-        FlowSessionEnvironment {
-            hooks: Arc::new(runtime.clone()),
-            normalize_durations: true,
-            ..Default::default()
-        },
-    )
-    .unwrap()
+    runtime
+        .execute_flow(
+            compile_flow(flow, &CompileEnvironment::default()).unwrap(),
+            FlowSessionEnvironment {
+                normalize_durations: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
 }
 pub async fn run(flow: &FlowDefinition, runtime: &SqlRuntime) -> (Vec<FlowEvent>, RunReport) {
     let mut stream = stream(flow, runtime);

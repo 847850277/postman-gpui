@@ -119,6 +119,13 @@ pub(crate) struct QueryRequest {
     pub column_types: BTreeMap<String, ColumnType>,
     pub is_query: bool,
 }
+/// Only an acknowledged command permits the runtime to report completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinishStatus {
+    Acknowledged,
+    Discarded,
+}
+
 pub(crate) enum Lease {
     Sqlite(sqlite::SqliteLease),
     MySql(mysql::MySqlLease),
@@ -136,9 +143,9 @@ impl Lease {
             Self::Postgres(v) => v.begin(mode, isolation).await,
         }
     }
-    pub async fn finish(&mut self, commit: bool) -> Result<(), StepError> {
+    pub async fn finish(&mut self, commit: bool) -> Result<FinishStatus, StepError> {
         match self {
-            Self::Sqlite(v) => v.finish(commit).await,
+            Self::Sqlite(v) => v.finish(commit).await.map(|()| FinishStatus::Acknowledged),
             Self::MySql(v) => v.finish(commit).await,
             Self::Postgres(v) => v.finish(commit).await,
         }

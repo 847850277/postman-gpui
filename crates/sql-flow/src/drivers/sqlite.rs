@@ -445,15 +445,30 @@ mod tests {
     #[tokio::test]
     async fn stream_cancel_interrupts_an_enlisted_statement_inside_sqlite() {
         use crate::{
-            drivers::DriverPool, DatasourceProfile, SqlDialect, SqlRuntime, SqlStep,
-            SqlStepDefinition, TransactionAction, TransactionStep, TransactionStepDefinition,
-            WritePolicy,
+            drivers::DriverPool, DatasourceProfile, SqlDialect, SqlObservation, SqlObserver,
+            SqlRuntime, SqlStep, SqlStepDefinition, TransactionAction, TransactionScope,
+            TransactionStep, TransactionStepDefinition, WritePolicy,
         };
         use common_flow::{
             compile_flow, execute_flow, FlowDefinition, FlowEvent, FlowSessionEnvironment,
             RunOutcome, StepAction, StepDefinition,
         };
         use futures::{FutureExt, StreamExt};
+
+        #[derive(Default)]
+        struct Cleanup(Mutex<Vec<bool>>);
+        impl SqlObserver for Cleanup {
+            fn observe(&self, record: SqlObservation) {
+                if let SqlObservation::Transaction {
+                    scope: TransactionScope::Cleanup,
+                    prior_failure,
+                    ..
+                } = record
+                {
+                    lock(&self.0).push(prior_failure);
+                }
+            }
+        }
 
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut connection = Connection::open(file.path()).unwrap();
@@ -476,7 +491,11 @@ mod tests {
             unreachable!()
         };
         lock(&pool.state).idle.push(connection);
-        let runtime = Arc::new(SqlRuntime::new([("main".into(), profile.clone())].into()));
+        let cleanup = Arc::new(Cleanup::default());
+        let runtime = Arc::new(
+            SqlRuntime::new([("main".into(), profile.clone())].into())
+                .with_observer(cleanup.clone()),
+        );
         let catalog = runtime.catalog();
         let mut flow = FlowDefinition::new("cancel_in_sqlite");
         let begin = TransactionStepDefinition {
@@ -529,6 +548,7 @@ mod tests {
             .expect("cancel waited for the recursive query");
         assert_eq!(report.outcome, RunOutcome::Cancelled);
         assert!(report.failures.is_empty());
+        assert_eq!(*lock(&cleanup.0), [false]);
         assert_eq!(
             profile.pool_snapshot(),
             PoolSnapshot {

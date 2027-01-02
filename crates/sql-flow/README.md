@@ -14,9 +14,10 @@ connection or credential lookup.
    `DatasourceProfileSpec` metadata) to `SqlStep::new` / `TransactionStep::new`.
 3. Embed those domain steps in `common_flow::StepDefinition`, then `compile_flow`.
 4. Install `Arc::new(runtime)` as `FlowSessionEnvironment::hooks`, then execute.
-   A multi-domain host can delegate both lifecycle methods from its composite
-   hooks. The current kernel calls this trait `RunHooks`; its timestamp variant
-   is `FlowValueKind::Timestamp { value, timezone }`.
+   A multi-domain host should delegate `on_run_start` and
+   `on_run_finish_with_failures` from its composite `RunHooks` implementation
+   so cleanup receives the exact failure count. The kernel's timestamp
+   variant is `FlowValueKind::Timestamp { value, timezone }`.
 
 ```rust
 use common_flow::{DomainStep, DiagnosticLocation};
@@ -59,6 +60,34 @@ object, text, coalesce and calc expressions. The SQL executor asks the kernel to
 resolve each declared parameter and assertion expectation once per step, after
 checking enlistment. Assertions accept compound values. Driver parameters accept
 scalar values.
+
+## Execution observations
+
+For standalone runs, use `runtime.with_observer(Arc::new(observer))` and call
+`runtime.execute_flow(plan, session)`. This installs the runtime as the session
+hooks and attaches a fresh `SqlControl` to the kernel stream. No trace is needed.
+Each callback receives a `SqlObservation` in the polling task. Return promptly
+and bound any retained records.
+
+Composite hosts can pass a fresh `Arc<SqlControl>` to `runtime.with_control`
+and forward kernel observations to it before polling resumes. Without this
+control evidence, observers still receive statement, assertion and transaction
+records, with result counts and assertion types withheld.
+
+Statement metadata comes from validation. Parameter counts include repeated
+bind positions. Public result counts precede assertion evaluation, so a
+failed assertion still has result metadata. A binding failure identifies its
+expectation without reporting any predicates as passed. Assertion indices
+start at zero. Sensitive bindings, profiles and exports suppress result
+counts and both assertion types for the whole statement. The same applies
+to sensitive control flow, compiled dependencies, credential echoes
+and results exceeding the bounded inspection budget.
+
+Transaction observations distinguish the requested action from the confirmed
+outcome. A dry run or a prior failure can turn a commit into a rollback.
+Run-finish cleanup includes explicit cancellation. Direct stream drop discards
+dirty resources synchronously without claiming a confirmed rollback.
+A poisoned session discarded without an acknowledgement reports `Discarded`.
 
 ## YAML model
 

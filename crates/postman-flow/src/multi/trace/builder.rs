@@ -9,6 +9,8 @@ use common_flow::{FailureOrigin, FlowEvent as K, IterationFailure, LoopFinishRea
 mod http;
 mod inspection;
 mod observations;
+#[cfg(feature = "sql")]
+mod sql;
 
 // The compiler permits three nested loops. Keep correlation independent of
 // retention, even when whole subtrees are omitted. Never grow a stack from
@@ -28,6 +30,8 @@ struct Frame<'a> {
     iteration: Option<usize>,
     failures_at_start: usize,
     reported: bool,
+    // SQL output types require positive evidence from the SQL observer.
+    suppress_previews: bool,
     #[cfg(feature = "http")]
     checks: usize,
 }
@@ -195,6 +199,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             step: step.map(|step| step.id),
             iteration,
             failures_at_start: self.recorder.trace.summary.failure_count,
+            suppress_previews: kind == Some(StepKind::Sql),
             #[cfg(feature = "http")]
             checks: 0,
             ..Default::default()
@@ -387,6 +392,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
 fn category(code: &str) -> &'static str {
     match code {
         "SqlAssertion" => "sql_assertion",
+        "SqlProjection" => "sql_projection",
         "SqlDriver" => "sql_driver",
         "SqlType" => "sql_type",
         "SqlTransaction" | "SqlTransactionFailed" | "SqlUnclosedTransaction" => "sql_transaction",
