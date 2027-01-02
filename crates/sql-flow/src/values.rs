@@ -507,6 +507,79 @@ mod tests {
         }
     }
 
+    fn preview_with_row_count() -> (SqlStep, FlowInputs) {
+        let mut step = preview();
+        step.definition.assertions.push(SqlAssertion {
+            actual: Projection::RowCount,
+            predicate: Predicate::Eq,
+            expected: SqlValueRef::literal(1_i64),
+        });
+        let reads = FlowInputs::from([
+            ("param_0".into(), FlowValue::from("ok")),
+            ("assert_0".into(), FlowValue::from("ok")),
+            ("assert_1".into(), FlowValue::from(1_i64)),
+        ]);
+        (step, reads)
+    }
+
+    fn project_items(
+        step: &SqlStep,
+        reads: &FlowInputs,
+        items: &[&str],
+    ) -> Result<FlowOutputs, StepError> {
+        let rows = items
+            .iter()
+            .map(|item| vec![FlowValue::from(*item)])
+            .collect();
+        step.project_result(reads, vec!["item".into()], rows, 0)
+    }
+
+    #[test]
+    fn projection_passes_multiple_assertions() {
+        let (step, reads) = preview_with_row_count();
+        let outputs = project_items(&step, &reads, &["ok"]).unwrap();
+        assert_eq!(outputs["scalar"].inspection(), "ok");
+        assert_eq!(outputs["row_count"].inspection(), 1);
+    }
+
+    #[test]
+    fn projection_fails_on_first_assertion() {
+        let (step, reads) = preview_with_row_count();
+        let error = project_items(&step, &reads, &["different"]).unwrap_err();
+        assert_eq!(error.code, "SqlAssertion");
+    }
+
+    #[test]
+    fn projection_fails_on_second_assertion() {
+        let (step, reads) = preview_with_row_count();
+        let error = project_items(&step, &reads, &["ok", "extra"]).unwrap_err();
+        assert_eq!(error.code, "SqlAssertion");
+        assert!(!error.message.is_sensitive());
+    }
+
+    #[test]
+    fn projection_redacts_sensitive_second_assertion_failure() {
+        let (step, mut reads) = preview_with_row_count();
+        reads.insert("assert_1".into(), FlowValue::from(1_i64).sensitive());
+        let error = project_items(&step, &reads, &["ok", "extra"]).unwrap_err();
+        assert_eq!(error.code, "SqlAssertion");
+        assert!(error.message.is_sensitive());
+        assert_eq!(error.message.inspection(), "[REDACTED]");
+    }
+
+    #[test]
+    fn projection_stops_before_projecting_a_later_assertion() {
+        let (mut step, reads) = preview_with_row_count();
+        step.definition.assertions[1].actual = Projection::Cell {
+            row: 0,
+            column: "missing".into(),
+        };
+        let mismatch = project_items(&step, &reads, &["different"]).unwrap_err();
+        assert_eq!(mismatch.code, "SqlAssertion");
+        let missing = project_items(&step, &reads, &["ok"]).unwrap_err();
+        assert_eq!(missing.code, "SqlProjection");
+    }
+
     #[test]
     fn projection_protects_counts_and_errors_after_sensitive_reads() {
         let step = preview();
