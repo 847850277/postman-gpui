@@ -1,0 +1,82 @@
+schema_version: 2
+flow:
+  name: UUID and JSON echo
+  inputs:
+    - name: base_url
+      default: https://httpbingo.org
+    - name: user_name
+      default: Maya Chen
+  steps:
+    - id: generate-id
+      name: Generate UUID
+      kind: http
+      method: GET
+      url:
+        concat: [{input: base_url}, /uuid]
+      headers:
+        - name: Accept
+          value: application/json
+      checks:
+        - kind: status
+          equals: 200
+      exports:
+        - name: request_id
+          path: $.uuid
+
+    - id: echo-json
+      name: Echo JSON
+      kind: http
+      method: POST
+      url:
+        concat: [{input: base_url}, /post]
+      headers:
+        - name: Accept
+          value: application/json
+        - name: Content-Type
+          value: application/json
+      body:
+        kind: json
+        value:
+          object:
+            id: {step: generate-id, output: request_id}
+            name: {input: user_name}
+      checks:
+        - kind: status
+          equals: 200
+      exports:
+        - name: request_id
+          path: $.json.id
+        - name: name
+          path: $.json.name
+
+    - id: echo-status
+      name: Echo status
+      kind: http
+      when:
+        ne: [{step: echo-json, output: name}, ""]
+      method: PATCH
+      url:
+        concat: [{input: base_url}, /patch]
+      headers:
+        - name: Accept
+          value: application/json
+        - name: Content-Type
+          value: application/json
+      body:
+        kind: json
+        value:
+          object:
+            id: {step: echo-json, output: request_id}
+            status: active
+      checks:
+        - kind: status
+          equals: 200
+      exports:
+        - name: status
+          path: $.json.status
+  outputs:
+    - name: request_id
+      value: {step: generate-id, output: request_id}
+    - name: status
+      value:
+        coalesce: [{step: echo-status, output: status}, "not echoed"]

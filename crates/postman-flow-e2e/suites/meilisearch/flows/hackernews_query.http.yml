@@ -1,30 +1,30 @@
-schema_version: 1
+schema_version: 2
 flow:
   name: meilisearch-hackernews-query-e2e
   inputs:
   - name: host
     default: http://127.0.0.1:7700
   - name: master_key
+    sensitive: true
     default: masterKey12345678901234567890
 
   steps:
   # 1. Query index stats to ensure documents are loaded
   - id: step-1-get-stats
     name: 1. Get HackerNews Index Stats
-    request:
-      kind: http
-      method: GET
-      url:
+    kind: http
+    method: GET
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews/stats
+    headers:
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews/stats
-      headers:
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
+        - literal: 'Bearer '
+        - input: master_key
     checks:
     - kind: status
       equals: 200
@@ -36,32 +36,31 @@ flow:
   # 2. Search exact item '10,000,001' from HackerNews milestone story
   - id: step-2-search-milestone
     name: 2. Search Milestone Story '10,000,001'
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews/search
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews/search
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "q": "10,000,001",
-              "attributesToHighlight": ["title"]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "q": "10,000,001",
+            "attributesToHighlight": ["title"]
+          }
     checks:
     - kind: status
       equals: 200
@@ -77,32 +76,31 @@ flow:
   # 3. Filtered Search: Find comments by specific author
   - id: step-3-search-author-comments
     name: 3. Search Comments by Author 'jdmichal'
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews/search
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews/search
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "q": "productivity",
-              "filter": "by = 'jdmichal' AND type = 'comment'"
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "q": "productivity",
+            "filter": "by = 'jdmichal' AND type = 'comment'"
+          }
     checks:
     - kind: status
       equals: 200

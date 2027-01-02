@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 apis:
   get-task:
     parameters: [host, master_key, task_uid]
@@ -15,6 +15,7 @@ flow:
   - name: host
     default: http://127.0.0.1:7700
   - name: master_key
+    sensitive: true
     default: masterKey12345678901234567890
   - name: dataset_path
     default: crates/postman-flow-e2e/suites/meilisearch/data/hackernews_sample.ndjson
@@ -23,20 +24,19 @@ flow:
   # 1. Clean / Delete existing 'hackernews' index if present
   - id: step-1-clean-index
     name: 1. Clean 'hackernews' Index
-    request:
-      kind: http
-      method: DELETE
-      url:
+    kind: http
+    method: DELETE
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews
+    headers:
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews
-      headers:
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
+        - literal: 'Bearer '
+        - input: master_key
     checks:
     - kind: status
       equals: 202
@@ -55,13 +55,12 @@ flow:
       eq: [{output: {step: query-step-1-clean-index, name: status}}, {literal: canceled}]
     steps:
     - id: query-step-1-clean-index
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-1-clean-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-1-clean-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -72,13 +71,12 @@ flow:
     - id: allow-missing-index
       when:
         eq: [{output: {step: query-step-1-clean-index, name: status}}, {literal: failed}]
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-1-clean-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-1-clean-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -89,32 +87,31 @@ flow:
   # 2. Create 'hackernews' index with 'id' primary key
   - id: step-2-create-index
     name: 2. Create 'hackernews' Search Index
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "uid": "hackernews",
-              "primaryKey": "id"
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "uid": "hackernews",
+            "primaryKey": "id"
+          }
     checks:
     - kind: status
       equals: 202
@@ -137,13 +134,12 @@ flow:
       in: [{output: {step: query-step-2-create-index, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-2-create-index
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-2-create-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-2-create-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -154,28 +150,27 @@ flow:
   # 3. Stream NDJSON Dataset into 'hackernews' index via File Body
   - id: step-3-stream-hackernews-dataset
     name: 3. Stream HackerNews NDJSON Dataset via File Body
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews/documents
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/x-ndjson
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews/documents
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/x-ndjson
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: file
-        value:
-          input: dataset_path
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: file
+      value:
+        input: dataset_path
     checks:
     - kind: status
       equals: 202
@@ -202,13 +197,12 @@ flow:
       in: [{output: {step: query-step-3-stream-hackernews-dataset, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-3-stream-hackernews-dataset
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-3-stream-hackernews-dataset, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-3-stream-hackernews-dataset, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -219,32 +213,31 @@ flow:
   # 4. Configure Filterable and Searchable Settings
   - id: step-4-update-settings
     name: 4. Configure Filterable and Searchable Settings
-    request:
-      kind: http
-      method: PATCH
-      url:
+    kind: http
+    method: PATCH
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews/settings
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews/settings
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "filterableAttributes": ["by", "type"],
-              "searchableAttributes": ["title", "text", "by"]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "filterableAttributes": ["by", "type"],
+            "searchableAttributes": ["title", "text", "by"]
+          }
     checks:
     - kind: status
       equals: 202
@@ -267,13 +260,12 @@ flow:
       in: [{output: {step: query-step-4-update-settings, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-4-update-settings
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-4-update-settings, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-4-update-settings, name: task_uid}}
       checks:
       - kind: status
         equals: 200

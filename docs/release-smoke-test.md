@@ -57,9 +57,14 @@ python3 scripts/release_smoke.py cli --archive dist/postman-g-linux-aarch64.tar.
 ```
 
 Use your platform's [CLI archive](installation.md#download-prebuilt-binary) and matching build record
-to verify release identity. For local Windows builds use `postman-g.exe`. Expect `"success": true`,
-no requests during Check, 35 method/body cases and both Flow fixtures. Malformed CLI output or
-cleanup errors must replace any prior success with `"success": false`, report the error and exit nonzero.
+to verify release identity. For local Windows builds use `postman-g.exe`. All three smoke flows
+use DSL v2. Expect `"success": true`, zero requests during each Check and a passing HTTP 200
+assertion for each of the 40 requests during Run. The matrix pairs seven methods with no body,
+empty raw text, Unicode raw text, a binary file and an empty file. The echo chain adds three
+requests and polling adds two.
+
+Malformed CLI output or cleanup errors must replace any prior success with `"success": false`,
+report the error and exit nonzero.
 Set `POSTMAN_SMOKE_TEST_CLI` to the built executable when running `scripts/tests` to exercise
 the proxy-isolation test. All 40 requests must reach the fixtures directly.
 
@@ -132,7 +137,8 @@ body on both hops. Keep `--follow` where required by the [cURL redirect rules](c
   A hidden invalid definition also blocks Check, Copy YAML and writes. Fix it and check again.
 - [ ] Use **Locate** from a diagnostic. Edit or reorder a step and confirm stale links stop
   navigating. Verify read-only YAML and copied source retain explicit defaults and omit overrides.
-- [ ] Open [echo-chain](../tests/fixtures/flows/echo-chain.http.yml) and [poll-status](../tests/fixtures/flows/poll-status.http.yml).
+- [ ] Open the v2 [echo-chain](../tests/fixtures/flows/v2/echo-chain.http.yml) and
+  [poll-status](../tests/fixtures/flows/v2/poll-status.http.yml) fixtures.
   Override `base_url` with the loopback URL for each. Check sends nothing. Run must propagate
   the UUID through GET → POST → PATCH and stop polling on the second response.
 - [ ] Try Console `check`, `run` and `stop`. Cancel during a request and a polling wait.

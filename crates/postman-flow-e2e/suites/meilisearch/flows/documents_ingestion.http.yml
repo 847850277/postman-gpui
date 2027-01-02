@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 apis:
   get-task:
     parameters: [host, master_key, task_uid]
@@ -15,50 +15,49 @@ flow:
   - name: host
     default: http://127.0.0.1:7700
   - name: master_key
+    sensitive: true
     default: masterKey12345678901234567890
 
   steps:
   - id: step-1-health
     name: 1. Health Check
-    request:
-      kind: http
-      method: GET
-      url:
-        concat:
-        - input: host
-        - literal: /health
+    kind: http
+    method: GET
+    url:
+      concat:
+      - input: host
+      - literal: /health
     checks:
     - kind: status
       equals: 200
 
   - id: step-2-create-index
     name: 2. Create 'movies' Search Index
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "uid": "movies",
-              "primaryKey": "id"
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "uid": "movies",
+            "primaryKey": "id"
+          }
     checks:
     - kind: status
       equals: 202
@@ -77,13 +76,12 @@ flow:
       in: [{output: {step: query-step-2-create-index, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-2-create-index
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-2-create-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-2-create-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -93,58 +91,57 @@ flow:
 
   - id: step-3-add-documents
     name: 3. Ingest Documents into 'movies'
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/movies/documents
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/movies/documents
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            [
-              {
-                "id": 1,
-                "title": "Inception",
-                "director": "Christopher Nolan",
-                "genre": ["Sci-Fi", "Action"],
-                "release_year": 2010
-              },
-              {
-                "id": 2,
-                "title": "Interstellar",
-                "director": "Christopher Nolan",
-                "genre": ["Sci-Fi", "Drama"],
-                "release_year": 2014
-              },
-              {
-                "id": 3,
-                "title": "The Dark Knight",
-                "director": "Christopher Nolan",
-                "genre": ["Action", "Crime"],
-                "release_year": 2008
-              },
-              {
-                "id": 4,
-                "title": "Pulp Fiction",
-                "director": "Quentin Tarantino",
-                "genre": ["Crime", "Drama"],
-                "release_year": 1994
-              }
-            ]
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          [
+            {
+              "id": 1,
+              "title": "Inception",
+              "director": "Christopher Nolan",
+              "genre": ["Sci-Fi", "Action"],
+              "release_year": 2010
+            },
+            {
+              "id": 2,
+              "title": "Interstellar",
+              "director": "Christopher Nolan",
+              "genre": ["Sci-Fi", "Drama"],
+              "release_year": 2014
+            },
+            {
+              "id": 3,
+              "title": "The Dark Knight",
+              "director": "Christopher Nolan",
+              "genre": ["Action", "Crime"],
+              "release_year": 2008
+            },
+            {
+              "id": 4,
+              "title": "Pulp Fiction",
+              "director": "Quentin Tarantino",
+              "genre": ["Crime", "Drama"],
+              "release_year": 1994
+            }
+          ]
     checks:
     - kind: status
       equals: 202
@@ -163,13 +160,12 @@ flow:
       in: [{output: {step: query-step-3-add-documents, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-3-add-documents
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-3-add-documents, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-3-add-documents, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -179,32 +175,31 @@ flow:
 
   - id: step-4-update-settings
     name: 4. Configure Filterable and Sortable Attributes
-    request:
-      kind: http
-      method: PATCH
-      url:
+    kind: http
+    method: PATCH
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/movies/settings
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/movies/settings
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "filterableAttributes": ["director", "genre", "release_year"],
-              "sortableAttributes": ["release_year"]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "filterableAttributes": ["director", "genre", "release_year"],
+            "sortableAttributes": ["release_year"]
+          }
     checks:
     - kind: status
       equals: 202
@@ -223,13 +218,12 @@ flow:
       in: [{output: {step: query-step-4-update-settings, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-4-update-settings
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-4-update-settings, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-4-update-settings, name: task_uid}}
       checks:
       - kind: status
         equals: 200

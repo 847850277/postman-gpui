@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "tests/fixtures/flows"
+FIXTURES = ROOT / "tests/fixtures/flows/v2"
 UUID = "26100000-0000-4000-8000-000000000001"
 MAX_BODY = 2 * 1024 * 1024
 RELEASE_CLI_IDENTITIES = {
@@ -270,9 +270,6 @@ def run_cli(binary: Path, fixture: Path, server: FixtureServer, check: bool = Fa
     result = subprocess.run(command, capture_output=True, encoding="utf-8", timeout=45, env=environment)
     if result.returncode:
         raise SmokeError(f"CLI failed ({fixture.name}, check={check}): {result.stderr or result.stdout}")
-    if check:
-        # Check reports diagnostics as text even when --json is present.
-        return {"success": True, "diagnostic": result.stdout.strip()}
     try:
         report = json.loads(result.stdout)
     except ValueError as error:
@@ -299,12 +296,19 @@ def body_matrix(directory: Path) -> tuple[Path, list[tuple[str, str, bytes]]]:
     for method in ("DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH"):
         for kind, body, sent in cases:
             path = f"/echo?case={method.lower()}-{kind}"
-            request = {"kind": "http", "method": method, "url": {"concat": [{"input": "base_url"}, {"literal": path}]}}
+            step = {
+                "id": f"{method.lower()}-{kind}", "kind": "http", "method": method,
+                "url": {"concat": [{"input": "base_url"}, path]},
+                "checks": [{"kind": "status", "equals": 200}],
+            }
             if body is not None:
-                request["body"] = body
-            steps.append({"id": f"{method.lower()}-{kind}", "request": request, "checks": [{"kind": "status", "equals": 200}]})
+                step["body"] = body
+            steps.append(step)
             expected.append((method, path, sent))
-    document = {"schema_version": 1, "flow": {"name": "Release body matrix", "inputs": [{"name": "base_url"}], "steps": steps, "outputs": []}}
+    document = {
+        "schema_version": 2,
+        "flow": {"name": "Release body matrix", "inputs": [{"name": "base_url"}], "steps": steps, "outputs": []},
+    }
     fixture = directory / "body-matrix.http.yml"
     fixture.write_text(json.dumps(document), encoding="utf-8")
     return fixture, expected
@@ -312,6 +316,23 @@ def body_matrix(directory: Path) -> tuple[Path, list[tuple[str, str, bytes]]]:
 
 def observed(records: list[dict]) -> list[tuple[str, str, bytes]]:
     return [(r["method"], r["path"], base64.b64decode(r["body_base64"])) for r in records]
+
+
+def verify_flow_report(fixture: Path, report: dict, count: int) -> None:
+    """Each captured request must also have a successful status check in the CLI report."""
+    try:
+        (file,) = report["files"]
+        run = file["report"]
+        requests = run["requests"]
+        if run["success"] is not True or not isinstance(requests, list) or len(requests) != count:
+            raise SmokeError(f"Expected {count} successful requests for {fixture.name}")
+        for request in requests:
+            checks = request["assertions"]
+            if (request["success"] is not True or request["status"] != 200
+                    or not checks or not all(check["success"] is True for check in checks)):
+                raise SmokeError(f"Missing or failed HTTP assertion for {fixture.name}")
+    except (KeyError, TypeError, ValueError) as error:
+        raise SmokeError(f"Malformed flow report for {fixture.name}") from error
 
 
 def check_mcp(binary: Path, directory: Path) -> list[str]:
@@ -373,15 +394,23 @@ def check_cli(binary: Path, directory: Path) -> dict:
     """Compare actual request bytes and Flow hops, and prove Check sends no requests."""
     matrix, expected = body_matrix(directory)
     with running_server() as server:
-        fixtures = [matrix, FIXTURES / "echo-chain.http.yml", FIXTURES / "poll-status.http.yml"]
+        fixtures = [
+            (matrix, len(expected)),
+            (FIXTURES / "echo-chain.http.yml", 3),
+            (FIXTURES / "poll-status.http.yml", 2),
+        ]
         reports = []
-        for fixture in fixtures:
+        for fixture, count in fixtures:
             before = len(server.records)
             run_cli(binary, fixture, server, check=True)
             if len(server.records) != before:
                 raise SmokeError(f"Check sent network traffic: {fixture.name}")
+            result = run_cli(binary, fixture, server)
+            if len(server.records) - before != count:
+                raise SmokeError(f"Expected {count} requests at the fixture server for {fixture.name}")
+            verify_flow_report(fixture, result, count)
             reports.append({"fixture": fixture.name, "sha256": sha256(fixture), "check_no_requests": True,
-                            "result": run_cli(binary, fixture, server)})
+                            "result": result})
         records = server.records
         if observed(records[:len(expected)]) != expected:
             raise SmokeError("Body matrix received different methods, paths, or bytes")
