@@ -299,23 +299,30 @@ class ReleaseConfigurationTests(unittest.TestCase):
                 run.assert_not_called()
                 self.assertFalse((root / "dist").exists())
 
-    def test_native_windows_skip_build_uses_host_cargo_output(self) -> None:
+    def test_windows_skip_build_reuses_resolved_target_unless_overridden(self) -> None:
         target = "x86_64-pc-windows-msvc"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            binaries = root / "target/release"
-            binaries.mkdir(parents=True)
-            for name in ("postman-gpui.exe", "postman-g.exe"):
-                (binaries / name).touch()
-            args = release.create_parser().parse_args([
+            resolved = root / "target" / target / "release"
+            native = root / "target/release"
+            for binaries in (native, resolved):
+                binaries.mkdir(parents=True)
+                for name in ("postman-gpui.exe", "postman-g.exe"):
+                    (binaries / name).touch()
+            parser = release.create_parser()
+            package = [
                 "package", "--platform", "windows", "--formats", "nsis",
-                "--skip-build", "--out-dir", str(root / "dist"),
-            ])
+                "--out-dir", str(root / "dist"),
+            ]
+            packaged = []
 
             def check_packager(command, **kwargs):
+                if command[:2] == ["cargo", "build"]:
+                    self.assertEqual(command[-2:], ["--target", target])
+                    return
                 self.assertEqual(command[:3], ["cargo", "packager", "--config"])
                 config = json.loads(Path(command[3]).read_text(encoding="utf-8"))
-                self.assertEqual(config["binariesDir"], str(binaries))
+                packaged.append(Path(config["binariesDir"]))
                 self.assertEqual(config["targetTriple"], target)
 
             with (
@@ -325,26 +332,58 @@ class ReleaseConfigurationTests(unittest.TestCase):
                 mock.patch.object(release.shutil, "which", return_value="cargo-packager.exe"),
                 mock.patch.object(release, "run", side_effect=check_packager) as run,
             ):
-                release.package_release(args)
-                run.assert_called_once()
-                args.target = target
+                release.package_release(parser.parse_args(package))
+                run.reset_mock()
+                release.package_release(parser.parse_args([*package, "--skip-build"]))
+                release.package_release(parser.parse_args([
+                    *package, "--skip-build", "--binaries-dir", str(native),
+                ]))
+                self.assertEqual(packaged, [resolved, resolved, native])
+                self.assertEqual(run.call_count, 2)
+
+                (resolved / "postman-g.exe").unlink()
                 with self.assertRaisesRegex(release.ReleaseError, re.escape(target)):
-                    release.package_release(args)
-                run.assert_called_once()
+                    release.package_release(parser.parse_args([*package, "--skip-build"]))
+                with self.assertRaisesRegex(release.ReleaseError, "--binaries-dir requires --skip-build"):
+                    release.package_release(parser.parse_args([*package, "--binaries-dir", str(native)]))
+                self.assertEqual(run.call_count, 2)
+
+    def test_nsis_upgrade_preflights_before_removing_the_old_version(self) -> None:
+        template = release.NSIS_TEMPLATE.read_text(encoding="utf-8")
+        install = template.split("Section Install\n", 1)[1].split("SectionEnd", 1)[0]
+        maintenance = template.split("Function PageLeaveReinstall\n", 1)[1].split("FunctionEnd", 1)[0]
+        self.assertNotIn("ExecWait", maintenance)
+        removal = "Call RemovePreviousInstallation"
+        self.assertLess(maintenance.index("StrCmp $R5 2 0 reinst_done"), maintenance.index(removal))
+        self.assertLess(install.index("Call PrepareUserPath"), install.index(removal))
+        self.assertLess(install.index("Call CommitUserPath"), install.rindex(removal))
 
     def test_nsis_template_keeps_secondary_binaries_and_updater(self) -> None:
         template = release.NSIS_TEMPLATE.read_text(encoding="utf-8")
         install = template.split("Section Install\n", 1)[1].split("SectionEnd", 1)[0]
         uninstall = template.split("Section Uninstall\n", 1)[1].split("SectionEnd", 1)[0]
+        payload = template.split("!macro PayloadFiles ", 1)[1].split("!macroend", 1)[0]
         self.assertIn('{{#each binaries}}', install)
-        self.assertIn('{{#each binaries}}', uninstall)
-        self.assertLess(install.index('CheckBundledCli'), install.index('SetOutPath'))
+        self.assertIn('{{#each binaries}}', payload)
+        self.assertIn('"${MAINBINARYNAME}.exe"', payload)
+        for section, prefix, failed in [
+            (install, "", "install_failed"),
+            (uninstall, "un.", "uninstall_failed"),
+        ]:
+            stage = section.index(f"Call {prefix}StagePayload")
+            commit = section.index(f"Call {prefix}CommitUserPath")
+            self.assertLess(section.index('CheckBundledCli'), stage)
+            self.assertLess(stage, commit)
+            self.assertLess(commit, section.index(f"Call {prefix}DiscardPayload"))
+            self.assertIn(f"IfErrors {failed}", section[stage:commit])
+            self.assertIn(f"IfErrors {failed}", section[commit:])
+            failure = section.split(f"{failed}:", 1)[1]
+            self.assertIn(f"Call {prefix}RollbackUserPath", failure)
+            self.assertIn(f"Call {prefix}RestorePayload", failure)
         self.assertLess(install.index('Call PrepareUserPath'), install.index('SetOutPath'))
+        self.assertLess(install.index('Call StagePayload'), install.index('File "${MAINBINARYSRCPATH}"'))
         self.assertLess(install.index('WriteUninstaller'), install.index('Call CommitUserPath'))
         self.assertLess(install.index('Call CommitUserPath'), install.index('WriteRegStr SHCTX "${MANUPRODUCTKEY}"'))
-        self.assertLess(uninstall.index('CheckBundledCli'), uninstall.index('Delete "'))
-        self.assertLess(uninstall.index(r'IfFileExists "$INSTDIR\postman-g.exe"'),
-                        uninstall.index('Call un.CommitUserPath'))
         self.assertLess(uninstall.index('Call un.CommitUserPath'), uninstall.index('DeleteRegKey'))
         self.assertIn(r'!define PATHKEY "${MANUPRODUCTKEY}\UserPath"', template)
         self.assertIn('ktmw32::RollbackTransaction', template)
@@ -362,7 +401,10 @@ class ReleaseConfigurationTests(unittest.TestCase):
         workflows = release.ROOT / ".github/workflows"
         ci = (workflows / "ci.yml").read_text(encoding="utf-8")
         job = ci.split("  cross-platform-release-build:\n", 1)[1].split("  release-configuration:", 1)[0]
-        package = "python scripts/release.py package --platform windows --formats nsis --skip-build"
+        package = (
+            "python scripts/release.py package --platform windows --formats nsis "
+            "--skip-build --binaries-dir target/release"
+        )
         validator = "./scripts/validate_windows_installer.ps1"
         self.assertIn("windows-latest", job)
         self.assertLess(job.index("--bin postman-g"), job.index(package))

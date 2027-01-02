@@ -137,8 +137,14 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installtion was detected
 Var ReinstallPageCheck
+Var PreviousKind
+Var PreviousDirectory
+Var PreviousCommand
 Page custom PageReinstall PageLeaveReinstall
 Function PageReinstall
+  ; Going back to this page invalidates any previous maintenance choice.
+  StrCpy $PreviousKind ""
+  StrCpy $R7 ""
   ; Uninstall previous WiX installation if exists.
   ;
   ; A WiX installer stores the isntallation info in registry
@@ -257,49 +263,53 @@ Function PageReinstallUpdateSelection
 FunctionEnd
 Function PageLeaveReinstall
   ${NSD_GetState} $R2 $R1
-
-  ; $R5 holds whether we are reinstalling the same version or not
-  ; $R5 == "1" -> different versions
-  ; $R5 == "2" -> same version
-  ;
-  ; $R1 holds the radio buttons state. its meaning is dependant on the context
-  StrCmp $R5 "1" 0 +2 ; Existing install is not the same version?
-    StrCmp $R1 "1" reinst_uninstall reinst_done ; $R1 == "1", then user chose to uninstall existing version, otherwise skip uninstalling
-  StrCmp $R1 "1" reinst_done ; Same version? skip uninstalling
-
-  reinst_uninstall:
-    HideWindow
-    ClearErrors
-
-    ${If} $R7 == "wix"
-      ReadRegStr $R1 HKLM "$R6" "UninstallString"
-      ExecWait '$R1' $0
-    ${Else}
-      ReadRegStr $4 SHCTX "${MANUPRODUCTKEY}" ""
-      ReadRegStr $R1 SHCTX "${UNINSTKEY}" "UninstallString"
-      ExecWait '$R1 /P _?=$4' $0
-    ${EndIf}
-
-    BringToFront
-
-    ${IfThen} ${Errors} ${|} StrCpy $0 2 ${|} ; ExecWait failed, set fake exit code
-
-    ${If} $0 <> 0
-    ${OrIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${If} $0 = 1 ; User aborted uninstaller?
-        StrCmp $R5 "2" 0 +2 ; Is the existing install the same version?
-          Quit ; ...yes, already installed, we are done
-        Abort
-      ${EndIf}
-      MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
-      Abort
-    ${Else}
-      StrCpy $0 $R1 1
-      ${IfThen} $0 == '"' ${|} StrCpy $R1 $R1 -1 1 ${|} ; Strip quotes from UninstallString
-      Delete $R1
-      RMDir $INSTDIR
-    ${EndIf}
+  ; During an upgrade only remember the choice. The destination page is next.
+  ${If} $R5 == 1
+    StrCmp $R1 1 0 reinst_done
+  ${Else}
+    StrCmp $R1 1 reinst_done
+  ${EndIf}
+  ${If} $R7 == "wix"
+    StrCpy $PreviousKind "wix"
+    ReadRegStr $PreviousCommand HKLM "$R6" "UninstallString"
+  ${Else}
+    StrCpy $PreviousKind "nsis"
+    ReadRegStr $PreviousDirectory SHCTX "${MANUPRODUCTKEY}" ""
+    StrCmp $PreviousDirectory "" reinst_error
+    IfFileExists "$PreviousDirectory\uninstall.exe" 0 reinst_error
+  ${EndIf}
+  ; The same-version "Uninstall" button requests a standalone removal.
+  StrCmp $R5 2 0 reinst_done
+  Call RemovePreviousInstallation
+  IfErrors reinst_error
+  Quit
+  reinst_error:
+    StrCpy $PreviousKind ""
+    MessageBox MB_ICONEXCLAMATION "$(unableToUninstall)"
+    Abort
   reinst_done:
+FunctionEnd
+
+Function RemovePreviousInstallation
+  HideWindow
+  ClearErrors
+  ${If} $PreviousKind == "wix"
+    ExecWait '$PreviousCommand' $0
+  ${Else}
+    ExecWait '"$PreviousDirectory\uninstall.exe" /P _?=$PreviousDirectory' $0
+  ${EndIf}
+  BringToFront
+  IfErrors previous_failed
+  StrCmp $0 0 0 previous_failed
+  ${If} $PreviousKind == "nsis"
+    IfFileExists "$PreviousDirectory\${MAINBINARYNAME}.exe" previous_failed
+    Delete "$PreviousDirectory\uninstall.exe"
+    RMDir "$PreviousDirectory"
+  ${EndIf}
+  ClearErrors
+  Return
+  previous_failed:
+    SetErrors
 FunctionEnd
 
 ; 5. Choose install directoy page
@@ -605,16 +615,45 @@ Function ${PREFIX}PrepareUserPath
   StrCpy $INSTDIR $8
   StrCpy $PathTarget $8
 
+  ClearErrors
   ReadRegStr $8 HKCU "${PATHKEY}" "PathEntry"
+  IfErrors 0 +2
+    StrCpy $8 ""
   ReadRegDWORD $PathAdded HKCU "${PATHKEY}" "PathAdded"
   ReadRegDWORD $PathOrigin HKCU "${PATHKEY}" "PathOrigin"
   StrCmp $PathOrigin "" 0 +2
     StrCpy $PathOrigin 0
   !if "${PREFIX}" == "un."
-    ${If} $8 != $PathTarget
+    ; InstallLocation is quoted by NSIS. Only a known different location
+    ; protects shared shortcuts and registration from an old uninstaller.
+    ClearErrors
+    ReadRegStr $9 HKCU "${UNINSTKEY}" "InstallLocation"
+    IfErrors 0 +2
+      StrCpy $9 ""
+    StrCpy $0 $9 1
+    StrCpy $7 $9 1 -1
+    ${If} $0 == '"'
+    ${AndIf} $7 == '"'
+      StrCpy $9 $9 -1 1
+    ${EndIf}
+    StrCmp $9 "" 0 +2
+      StrCpy $9 $8
+    StrLen $7 $9
+    ${While} $7 > 3
+      StrCpy $0 $9 1 -1
+      ${If} $0 != '\'
+        ${Break}
+      ${EndIf}
+      StrCpy $9 $9 -1
+      IntOp $7 $7 - 1
+    ${EndWhile}
+    ${If} $9 != ""
+    ${AndIf} $9 != $PathTarget
       StrCpy $ActiveInstall 0
       Goto path_done
     ${EndIf}
+    ; Missing or unrelated ownership never authorizes editing the user's PATH.
+    StrCmp $8 $PathTarget 0 path_done
   !endif
 
   System::Call 'ktmw32::CreateTransaction(p 0, p 0, i 0, i 0, i 0, i 0, p 0) p.R1'
@@ -782,9 +821,9 @@ Function ${PREFIX}CommitUserPath
   StrCmp $PathTransaction 0 path_committed
   System::Call 'ktmw32::CommitTransaction(p $PathTransaction) i.r0'
   ${If} $0 = 0
-    Call ${PREFIX}RollbackUserPath
-    SetErrorLevel 1
-    Abort "Could not commit the user PATH and its ownership."
+    DetailPrint "Could not commit the user PATH and its ownership."
+    SetErrors
+    Return
   ${EndIf}
   System::Call 'kernel32::CloseHandle(p $PathTransaction)'
   StrCpy $PathTransaction 0
@@ -796,11 +835,129 @@ Function ${PREFIX}CommitUserPath
     ClearErrors
   ${EndIf}
   path_committed:
+    ClearErrors
 FunctionEnd
 !macroend
 !insertmacro UserPathFunctions ""
 !insertmacro UserPathFunctions "un."
 !endif
+
+; A private directory on the same volume lets us rename each file back if
+; another executable is locked or the registry transaction cannot commit.
+Var BackupDir
+Var Extracting
+Var RestoreFailed
+
+!macro PayloadFiles ACTION MODE
+  ; Stage the CLI first so a later GUI lock exercises partial rollback.
+  {{#each binaries}}
+    !insertmacro ${ACTION} "{{this}}"
+  {{/each}}
+  !insertmacro ${ACTION} "${MAINBINARYNAME}.exe"
+  !if "${MODE}" == ""
+    ; An upgrade can also overwrite the uninstaller and license files.
+    !insertmacro ${ACTION} "uninstall.exe"
+    {{#each resources}}
+      !insertmacro ${ACTION} "{{this}}"
+    {{/each}}
+  !endif
+!macroend
+
+!macro StageFile ITEM
+  ${If} ${FileExists} "$INSTDIR\${ITEM}"
+    ClearErrors
+    Rename "$INSTDIR\${ITEM}" "$BackupDir\${ITEM}"
+    IfErrors stage_failed
+  ${EndIf}
+!macroend
+
+!macro RestoreFile ITEM
+  ; During partial staging the original may still be in place. Only remove
+  ; newly extracted files after all originals have been moved successfully.
+  ${If} $Extracting == 1
+    Delete "$INSTDIR\${ITEM}"
+    IfFileExists "$INSTDIR\${ITEM}" 0 +2
+      StrCpy $RestoreFailed 1
+  ${EndIf}
+  ${If} ${FileExists} "$BackupDir\${ITEM}"
+    ClearErrors
+    Rename "$BackupDir\${ITEM}" "$INSTDIR\${ITEM}"
+    IfErrors 0 +2
+      StrCpy $RestoreFailed 1
+  ${EndIf}
+!macroend
+
+!macro DiscardFile ITEM
+  Delete "$BackupDir\${ITEM}"
+!macroend
+
+!macro PayloadFunctions PREFIX
+Function ${PREFIX}StagePayload
+  StrCpy $BackupDir ""
+  StrCpy $Extracting 0
+  System::Call 'kernel32::GetCurrentProcessId() i.r0'
+  StrCpy $0 "$INSTDIR\.postman-gpui-backup-$0"
+  ; CreateDirectoryW fails on a collision. Never reuse someone else's backup.
+  System::Call 'kernel32::CreateDirectoryW(w r0, p 0) i.r1'
+  StrCmp $1 0 stage_failed
+  StrCpy $BackupDir $0
+  !if "${PREFIX}" == ""
+    {{#each resources_dirs}}
+      ClearErrors
+      CreateDirectory "$BackupDir\\{{this}}"
+      IfErrors stage_failed
+    {{/each}}
+  !endif
+  !insertmacro PayloadFiles StageFile "${PREFIX}"
+  ClearErrors
+  Return
+  stage_failed:
+    SetErrors
+FunctionEnd
+
+Function ${PREFIX}RemoveBackupDir
+  !if "${PREFIX}" == ""
+    {{#each resources_dirs}}
+      RMDir "$BackupDir\\{{this}}"
+    {{/each}}
+  !endif
+  RMDir "$BackupDir"
+  StrCpy $BackupDir ""
+FunctionEnd
+
+Function ${PREFIX}RestorePayload
+  StrCmp $BackupDir "" restore_done
+  StrCpy $RestoreFailed 0
+  !insertmacro PayloadFiles RestoreFile "${PREFIX}"
+  ${If} $RestoreFailed == 1
+    DetailPrint "Could not restore every file. Remaining originals are in $BackupDir."
+    MessageBox MB_OK|MB_ICONSTOP "Some files could not be restored. Check $BackupDir." /SD IDOK
+    StrCpy $BackupDir ""
+  ${Else}
+    Call ${PREFIX}RemoveBackupDir
+  ${EndIf}
+  restore_done:
+FunctionEnd
+
+Function ${PREFIX}DiscardPayload
+  !insertmacro PayloadFiles DiscardFile "${PREFIX}"
+  Call ${PREFIX}RemoveBackupDir
+  ClearErrors
+FunctionEnd
+!macroend
+!insertmacro PayloadFunctions ""
+!insertmacro PayloadFunctions "un."
+
+; Decompression and disk write errors can stop File before IfErrors executes.
+; Normal failures have already restored the backup and cleared BackupDir.
+Function .onInstFailed
+  StrCmp $BackupDir "" done
+  !if "${INSTALLMODE}" == "currentUser"
+    Call RollbackUserPath
+  !endif
+  Call RestorePayload
+  done:
+FunctionEnd
 
 Section Install
   !insertmacro CheckBundledCli
@@ -808,10 +965,26 @@ Section Install
     Call PrepareUserPath
   !endif
 
+  ; MSI owns its files at fixed locations. Run its removal after preflight
+  ; while retaining the validated PATH transaction for this installation.
+  ${If} $PreviousKind == "wix"
+    Call RemovePreviousInstallation
+    IfErrors install_failed
+  ${EndIf}
+
   !insertmacro CheckIfAppIsRunning
   ClearErrors
   SetOutPath $INSTDIR
   IfErrors install_failed
+  Call StagePayload
+  IfErrors install_failed
+  ; Resolve the old uninstaller before writing the new one, including when
+  ; the user chose an alias of the existing directory.
+  ${If} $PreviousKind == "nsis"
+    IfFileExists "$PreviousDirectory\uninstall.exe" +2
+      StrCpy $PreviousDirectory $BackupDir
+  ${EndIf}
+  StrCpy $Extracting 1
 
   ; "try" reports a skipped overwrite through the error flag, even with /S.
   SetOverwrite try
@@ -822,7 +995,9 @@ Section Install
 
   ; Create resources directory structure
   {{#each resources_dirs}}
+    ClearErrors
     CreateDirectory "$INSTDIR\\{{this}}"
+    IfErrors install_failed
   {{/each}}
 
   ; Copy resources
@@ -841,6 +1016,27 @@ Section Install
   SetOverwrite on
   IfFileExists "$INSTDIR\postman-g.exe" 0 install_failed
 
+  ; Create uninstaller
+  ClearErrors
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  IfErrors install_failed
+
+  !if "${INSTALLMODE}" == "currentUser"
+    Call CommitUserPath
+    IfErrors install_failed
+  !endif
+
+  ; NSIS can uninstall from a relocated directory via _?=. Keep the old
+  ; payload intact through commit, then run its cleanup before registering
+  ; the new app. An in-place upgrade must only uninstall the staged copy.
+  ${If} $PreviousKind == "nsis"
+    Call RemovePreviousInstallation
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION|MB_OK "$(unableToUninstall)" /SD IDOK
+    ${EndIf}
+  ${EndIf}
+  Call DiscardPayload
+
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.extensions as |ext| ~}}
@@ -855,15 +1051,6 @@ Section Install
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\DefaultIcon" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0"
     WriteRegStr SHCTX "Software\Classes\\{{protocol}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
   {{/each}}
-
-  ; Create uninstaller
-  ClearErrors
-  WriteUninstaller "$INSTDIR\uninstall.exe"
-  IfErrors install_failed
-
-  !if "${INSTALLMODE}" == "currentUser"
-    Call CommitUserPath
-  !endif
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
@@ -910,6 +1097,7 @@ Section Install
     !if "${INSTALLMODE}" == "currentUser"
       Call RollbackUserPath
     !endif
+    Call RestorePayload
     SetErrorLevel 1
     Abort "Cannot install all files in $INSTDIR. Close Postman GPUI and the bundled CLI or MCP server and retry."
   install_done:
@@ -945,20 +1133,13 @@ Section Uninstall
   !endif
   !insertmacro CheckIfAppIsRunning
 
-  ; Delete secondary binaries first and catch a new lock after the probe.
-  {{#each binaries}}
-    ClearErrors
-    Delete "$INSTDIR\\{{this}}"
-    IfErrors uninstall_failed
-  {{/each}}
-  IfFileExists "$INSTDIR\postman-g.exe" uninstall_failed
-  ClearErrors
-  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  Call un.StagePayload
   IfErrors uninstall_failed
-  IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" uninstall_failed
   !if "${INSTALLMODE}" == "currentUser"
     Call un.CommitUserPath
+    IfErrors uninstall_failed
   !endif
+  Call un.DiscardPayload
 
   ; Delete resources
   {{#each resources}}
@@ -1034,6 +1215,7 @@ Section Uninstall
     !if "${INSTALLMODE}" == "currentUser"
       Call un.RollbackUserPath
     !endif
+    Call un.RestorePayload
     SetErrorLevel 1
     Abort "Cannot remove the executables in $INSTDIR. Close Postman GPUI and the bundled CLI or MCP server and retry."
   uninstall_done:

@@ -537,13 +537,12 @@ def package_release(args: argparse.Namespace) -> None:
     if includes_appimage and normalize_platform(None) != "linux":
         raise ReleaseError("AppImage packages must be created on a Linux host")
 
+    if args.binaries_dir and not args.skip_build:
+        raise ReleaseError("--binaries-dir requires --skip-build")
     if args.skip_build:
-        # Native Windows CI builds without --target. Keep explicit release
-        # targets isolated so a stale host binary cannot satisfy that build.
-        if platform_name == "windows" and not args.target and normalize_platform(None) == "windows":
-            binaries_dir = ROOT / "target/release"
-        else:
-            binaries_dir = release_binary_directory(target)
+        binaries_dir = (
+            Path(args.binaries_dir).resolve() if args.binaries_dir else release_binary_directory(target)
+        )
     else:
         binaries_dir = build_release(platform_name, target, universal_macos, build_cli=includes_cli)
 
@@ -766,6 +765,9 @@ def create_parser() -> argparse.ArgumentParser:
     package_parser.add_argument("--formats", help="comma-separated native package formats")
     package_parser.add_argument("--out-dir", default=str(ROOT / "dist"))
     package_parser.add_argument("--skip-build", action="store_true")
+    package_parser.add_argument(
+        "--binaries-dir", help="directory containing prebuilt executables (requires --skip-build)"
+    )
     package_parser.add_argument("--universal-macos", action="store_true")
 
     verify_parser = subparsers.add_parser("verify", help="validate release metadata and tag")

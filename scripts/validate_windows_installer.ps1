@@ -12,8 +12,13 @@ if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
 
 $dir = Join-Path $env:LOCALAPPDATA 'Postman GPUI'
 $custom = Join-Path $env:TEMP "Postman GPUI relocation $PID"
-$owner = 'HKCU:\Software\847850277\Postman GPUI\UserPath'
+$product = 'Software\847850277\Postman GPUI'
+$owner = "HKCU:\$product\UserPath"
 $registration = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Postman GPUI'
+$savedLocation = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$product", '', $null)
+if (-not [string]::IsNullOrEmpty($savedLocation)) {
+    throw "Use a clean Windows account. Found saved install location $savedLocation"
+}
 foreach ($location in $dir, $custom, $owner, $registration) {
     if (Test-Path -LiteralPath $location) { throw "Use a clean Windows account. Found $location" }
 }
@@ -78,6 +83,9 @@ function Assert-Installation($Directory, $Expected, $Kind, [int]$Added = 1) {
             throw "Missing installed file $Directory\$name"
         }
     }
+    if (Get-ChildItem -LiteralPath $Directory -Force -Directory -Filter '.postman-gpui-backup-*') {
+        throw "Unexpected installer backup left in $Directory"
+    }
     Assert-UserPath $Expected $Kind
     $entries = @((Get-UserPath) -split ';' | Where-Object {
         $entry = $_
@@ -92,6 +100,66 @@ function Assert-Installation($Directory, $Expected, $Kind, [int]$Added = 1) {
     if ($state.PathEntry -ne $Directory -or $state.PathAdded -ne $Added -or $location.Trim('"') -ne $Directory) {
         throw "Wrong PATH ownership or registered install location for $Directory"
     }
+}
+
+function Get-PayloadHashes {
+    foreach ($file in 'postman-gpui.exe', 'postman-g.exe', 'uninstall.exe') {
+        (Get-FileHash -LiteralPath "$dir\$file" -Algorithm SHA256).Hash
+    }
+}
+
+function Test-CommitRollback {
+    # Build a throwaway, unsigned installer with distinct payload bytes. Abort
+    # its actual KTM transaction just before CommitTransaction. No test hook
+    # or test binaries are included in the release artifact.
+    $work = [IO.Directory]::CreateTempSubdirectory('postman-nsis-rollback-').FullName
+    try {
+        New-Item -ItemType Directory -Path "$work\dist" | Out-Null
+        foreach ($name in 'postman-gpui.exe', 'postman-g.exe') {
+            Copy-Item -LiteralPath "$dir\uninstall.exe" -Destination "$work\$name"
+        }
+        $json = python "$PSScriptRoot/release.py" config --platform windows --binaries-dir $work --out-dir "$work\dist"
+        if ($LASTEXITCODE -ne 0) { throw 'Could not configure the rollback fixture' }
+        $config = $json | ConvertFrom-Json
+        if ($config.windows.certificateThumbprint) {
+            $config.windows.PSObject.Properties.Remove('certificateThumbprint')
+        }
+        $source = Get-Content -LiteralPath $config.nsis.template -Raw
+        $commit = 'System::Call ''ktmw32::CommitTransaction(p $PathTransaction) i.r0'''
+        $inject = @'
+FileOpen $9 "$EXEDIR\commit-attempted" w
+  FileClose $9
+  System::Call 'ktmw32::RollbackTransaction(p $PathTransaction)'
+'@
+        if (-not $source.Contains($commit)) { throw 'Could not locate the registry commit' }
+        $config.nsis.template = "$work\rollback.nsi"
+        $source.Replace($commit, $inject + [Environment]::NewLine + $commit) |
+            Set-Content -LiteralPath $config.nsis.template -Encoding utf8
+        $config | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath "$work\packager.json" -Encoding utf8
+        cargo packager --config "$work\packager.json" --formats nsis
+        if ($LASTEXITCODE -ne 0) { throw 'Could not build the rollback fixture' }
+        $fixture = @(Get-ChildItem "$work\dist" -File -Filter '*x64-setup.exe')
+        if ($fixture.Count -ne 1) { throw 'Expected one rollback test installer' }
+
+        # Force the upgrade to stage a PATH write even on the same version.
+        $priorOrigin = Get-ItemPropertyValue -LiteralPath $owner -Name PathOrigin
+        $edited = if ($priorOrigin -eq 1) { 'C:\BeforeRollback' } else { 'C:\BeforeRollback;' }
+        $environmentKey.SetValue('Path', $edited, $stringKind)
+        $before = Get-PayloadHashes
+        Invoke-Setup $fixture[0].FullName '/S' -ExpectFailure
+        if (-not (Test-Path -LiteralPath "$work\dist\commit-attempted")) {
+            throw 'Upgrade failed before reaching the registry commit'
+        }
+        Assert-UserPath $edited $stringKind
+        if (($before -join ',') -ne ((Get-PayloadHashes) -join ',') -or
+            (Get-ItemPropertyValue -LiteralPath $owner -Name PathOrigin) -ne $priorOrigin) {
+            throw 'Failed upgrade did not restore the old payload and PATH ownership'
+        }
+    } finally {
+        $environmentKey.SetValue('Path', $installed, $originalKind)
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }
+    Assert-Installation $dir $installed $originalKind
 }
 
 function Uninstall-Application($Directory) {
@@ -138,17 +206,41 @@ try {
     }
     $env:Path = $processPath
 
-    Write-Host 'In-use CLI blocks upgrade and uninstall without losing ownership'
+    Write-Host 'Reject an unsupported PATH before replacing an existing install'
+    $dword = [Microsoft.Win32.RegistryValueKind]::DWord
+    $hashes = Get-PayloadHashes
+    try {
+        $environmentKey.SetValue('Path', 42, $dword)
+        Invoke-Setup $installer '/S' -ExpectFailure
+        Assert-UserPath 42 $dword
+        if (($hashes -join ',') -ne ((Get-PayloadHashes) -join ',')) {
+            throw 'Failed preflight changed the installed payload'
+        }
+    } finally {
+        $environmentKey.SetValue('Path', $installed, $originalKind)
+    }
+    Assert-Installation $dir $installed $originalKind
+
+    Write-Host 'A failed registry commit restores the previous installation'
+    Test-CommitRollback
+
+    Write-Host 'An in-use CLI or GUI blocks upgrade and uninstall without losing ownership'
     # _?= runs the uninstaller in place so we observe the worker's exit code,
     # instead of the temporary-copy launcher's. Successful removals use plain /S.
-    $lock = [IO.File]::Open("$dir\postman-g.exe", 'Open', 'Read', 'Read')
-    try {
-        Invoke-Setup $installer '/S' -ExpectFailure
-        Assert-Installation $dir $installed $originalKind
-        Invoke-Setup "$dir\uninstall.exe" "/S _?=$dir" -ExpectFailure
-        Assert-Installation $dir $installed $originalKind
-    } finally {
-        $lock.Dispose()
+    $hashes = Get-PayloadHashes
+    foreach ($exe in 'postman-g.exe', 'postman-gpui.exe') {
+        $lock = [IO.File]::Open("$dir\$exe", 'Open', 'Read', 'Read')
+        try {
+            Invoke-Setup $installer '/S' -ExpectFailure
+            Assert-Installation $dir $installed $originalKind
+            Invoke-Setup "$dir\uninstall.exe" "/S _?=$dir" -ExpectFailure
+            Assert-Installation $dir $installed $originalKind
+        } finally {
+            $lock.Dispose()
+        }
+        if (($hashes -join ',') -ne ((Get-PayloadHashes) -join ',')) {
+            throw "A lock on $exe changed the installed payload"
+        }
     }
 
     Write-Host 'Failure to delete ownership rolls back the pending PATH removal'
@@ -165,7 +257,6 @@ try {
     Assert-Uninstalled $originalPath $originalKind
 
     Write-Host 'Reject unsupported registry types and insufficient PATH capacity before extraction'
-    $dword = [Microsoft.Win32.RegistryValueKind]::DWord
     $environmentKey.SetValue('Path', 42, $dword)
     Invoke-Setup $installer '/S' -ExpectFailure
     Assert-Uninstalled 42 $dword
@@ -227,6 +318,21 @@ try {
     Assert-Installation $dir $dir $stringKind
     Uninstall-Application $dir
     Assert-Uninstalled '' $stringKind
+
+    Write-Host 'Missing ownership leaves PATH alone but removes registration and shortcuts'
+    Invoke-Setup $installer '/S'
+    Assert-Installation $dir $dir $stringKind
+    $desktop = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Postman GPUI.lnk'
+    $startMenu = @(Get-ChildItem ([Environment]::GetFolderPath('Programs')) -Recurse -File -Filter 'Postman GPUI.lnk')
+    if (-not (Test-Path -LiteralPath $desktop) -or $startMenu.Count -eq 0) {
+        throw 'Expected desktop and Start menu shortcuts before uninstall'
+    }
+    Remove-Item -LiteralPath $owner
+    Uninstall-Application $dir
+    Assert-Uninstalled $dir $stringKind
+    foreach ($shortcut in (@($desktop) + @($startMenu.FullName))) {
+        if (Test-Path -LiteralPath $shortcut) { throw "Uninstall left $shortcut behind" }
+    }
 } finally {
     $env:Path = $processPath
     try {

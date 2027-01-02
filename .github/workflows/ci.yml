@@ -244,7 +244,7 @@ jobs:
 
     - name: Package Windows installer from the tested release binaries
       if: runner.os == 'Windows'
-      run: python scripts/release.py package --platform windows --formats nsis --skip-build
+      run: python scripts/release.py package --platform windows --formats nsis --skip-build --binaries-dir target/release
 
     - name: Validate Windows installer
       if: runner.os == 'Windows'
