@@ -146,7 +146,7 @@ async fn scoped_nested_invocations_and_continue_keep_failed_iterations() {
     let doc = nested();
     let run = projected(&doc, Ok(HttpResponse::new(503, vec![], "{}".into()))).await;
     assert_eq!(run.status, Status::CompletedWithErrors);
-    assert_eq!(run.results.failure_count, 4);
+    assert_eq!(run.results.failure_count, Some(4));
     assert_eq!(run.steps[0].status, Status::Succeeded);
     let nodes = &run.results.nodes;
     let requests: Vec<_> = nodes.iter().filter(|n| n.step == "fetch").collect();
@@ -615,11 +615,11 @@ fn final_trace_alone_projects_nested_rows_durations_and_domain_events() {
     });
     assert!(!serde_json::to_string(&trace).unwrap().contains("CANARY"));
     let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
-    run.apply(Message::Finished(Box::new(trace)));
+    run.apply(Message::Finished(Box::new(trace), None));
     assert_eq!(run.elapsed, Duration::from_millis(90));
     assert_eq!(run.status, Status::Failed);
     assert_eq!(run.steps[0].status, Status::Failed);
-    assert_eq!(run.results.failure_count, 1);
+    assert_eq!(run.results.failure_count, Some(1));
     assert_eq!(run.results.events[0].name, "flow.sql.transaction.rollback");
     let nodes = &run.results.nodes;
     assert_eq!(nodes.len(), 3);
@@ -704,7 +704,7 @@ async fn failed_checks_keep_local_reveal_out_of_the_shared_trace() {
     ));
     let mut checked_trace = false;
     while let Some(message) = receiver.recv().await {
-        if let Message::Finished(trace) = &message {
+        if let Message::Finished(trace, _) = &message {
             let shared = serde_json::to_string(trace).unwrap();
             assert!(!shared.contains("CANARY"));
             assert!(!shared.contains("original_json"));
@@ -779,4 +779,276 @@ flow:
             assert!(label.contains(field), "{label}");
         }
     });
+}
+
+#[tokio::test]
+async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copies() {
+    let doc = Snapshot::parse(
+        r#"
+schema_version: 2
+flow:
+  name: Late credential
+  steps:
+    - id: issue
+      kind: http
+      method: GET
+      url: 'https://example.test/CRED-CANARY'
+      exports: [{name: ticket, path: '$.id'}]
+    - id: use_ticket
+      kind: http
+      method: GET
+      url: 'https://example.test'
+      headers:
+        - name: {literal: Authorization}
+          value: {concat: [{literal: 'Bearer '}, {output: {step: issue, name: ticket}}]}
+  outputs: [{name: alias, value: {output: {step: issue, name: ticket}}}]
+"#,
+    )
+    .unwrap();
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(4);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(
+                200,
+                vec![],
+                r#"{"id":"CRED-CANARY","keep":"public"}"#.into(),
+            )),
+            false,
+        ),
+        MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    let mut initially_public = false;
+    while let Some(message) = receiver.recv().await {
+        if let Message::Finished(trace, _) = &message {
+            assert!(!serde_json::to_string(trace)
+                .unwrap()
+                .contains("CRED-CANARY"));
+        }
+        if let Message::Event(RunEvent::OutputExported { value, .. }, _) = &message {
+            initially_public |= value.json().unwrap().contains("CRED-CANARY");
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert!(initially_public);
+    assert_eq!(run.status, Status::Succeeded);
+    let row = &run.results.nodes[0];
+    for entry in [
+        row.http[0].as_ref().unwrap(),
+        row.http[1].as_ref().unwrap(),
+        &row.values[0],
+    ] {
+        assert!(entry.value.original_json().unwrap().contains("CRED-CANARY"));
+        assert!(!entry.value.json().unwrap().contains("CRED-CANARY"));
+        assert!(!format!("{:?}", entry.value).contains("CRED-CANARY"));
+        assert!(!entry.value.redacted_paths().is_empty());
+    }
+    assert!(row.http[1]
+        .as_ref()
+        .unwrap()
+        .value
+        .json()
+        .unwrap()
+        .contains("public"));
+    assert!(!run.results.outputs_json().unwrap().contains("CRED-CANARY"));
+}
+
+#[tokio::test]
+async fn missing_live_snapshots_keep_http_inspection_and_diagnostics_on_the_retained_span() {
+    let source = json!({"schema_version":2,"flow":{"name":"many updates","steps":[
+        {"id":"loop","kind":"for_each","as":"item","max_iterations":900,
+         "items":{"literal":vec![1;900]},"steps":[{"id":"state","kind":"iteration_outcome"}]},
+        {"id":"again","kind":"for_each","as":"value","max_iterations":2,"on_error":"continue",
+         "items":{"literal":[1,2]},"steps":[
+             {"id":"nested","kind":"http","method":"GET","url":"https://example.test",
+              "checks":[{"kind":"status","equals":200}]}]},
+        {"id":"last","kind":"http","method":"GET","url":"https://example.test",
+         "headers":[{"name":"Authorization","value":"Bearer response"}],
+         "checks":[{"kind":"status","equals":200}]}
+    ]}});
+    let doc = Snapshot::parse(&source.to_string()).unwrap();
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(
+                503,
+                vec![],
+                r#"{"password":"LOCAL-CANARY"}"#.into(),
+            )),
+            false,
+        ),
+        MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    let mut missing = false;
+    while let Some(message) = receiver.recv().await {
+        if let Message::Event(RunEvent::Http(_), None) = &message {
+            missing = true;
+        }
+        if let Message::Finished(trace, _) = &message {
+            assert!(trace.summary.omitted.updates > 0);
+            assert_eq!(trace.summary.omitted.spans, 0);
+            assert!(!serde_json::to_string(trace)
+                .unwrap()
+                .contains("LOCAL-CANARY"));
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert!(missing);
+    assert_eq!(run.results.roots.len(), 3);
+    let nested: Vec<_> = run
+        .results
+        .nodes
+        .iter()
+        .filter(|n| n.step == "nested")
+        .collect();
+    assert_eq!(nested.len(), 2);
+    for (index, node) in nested.iter().enumerate() {
+        assert_eq!(
+            node.path,
+            format!("again / Iteration {} / nested", index + 1)
+        );
+        assert!(node.http.iter().all(Option::is_some));
+        assert_eq!(node.detail, "HttpCheck");
+        assert_eq!(node.check_count, 1);
+        // The later Bearer credential occurs in the earlier check's message.
+        let error = &node.values[0].value;
+        assert!(error
+            .original_json()
+            .unwrap()
+            .contains("HTTP response check failed"));
+        assert!(!error.json().unwrap().contains("response"));
+    }
+    let node = &run.results.nodes[2];
+    assert_eq!(node.step, "last");
+    assert_eq!(node.status, Status::Failed);
+    assert_eq!(node.detail, "HttpCheck");
+    assert!(node.elapsed.is_some());
+    assert_eq!(node.check_count, 1);
+    assert!(!node.checks[0].success);
+    assert!(!node.checks[0].detail.is_empty());
+    assert_eq!(node.values[0].name, "Error");
+    assert!(node.http[0].is_some());
+    let response = &node.http[1].as_ref().unwrap().value;
+    assert!(response.original_json().unwrap().contains("LOCAL-CANARY"));
+    assert!(!response.json().unwrap().contains("LOCAL-CANARY"));
+}
+
+#[tokio::test]
+async fn replayed_invalid_items_stays_on_the_first_inner_invocation() {
+    let source = json!({"schema_version":2,"flow":{"name":"replay","steps":[{
+        "id":"outer","kind":"for_each","items":{"literal":[42,[1]]},"as":"batch",
+        "max_iterations":2,"on_error":"continue","steps":[{
+            "id":"inner","kind":"for_each","items":{"input":"batch"},"as":"entry",
+            "max_iterations":2,"steps":[{"id":"bad","kind":"iteration_outcome",
+                "when":{"gt":[{"literal":{}},{"literal":1}]}}]
+        }]
+    }]}});
+    let doc = Snapshot::parse(&source.to_string()).unwrap();
+    let run = projected(&doc, Ok(HttpResponse::new(200, vec![], String::new()))).await;
+    assert_eq!(run.status, Status::CompletedWithErrors);
+    assert_eq!(run.results.failure_count, Some(2));
+    assert_eq!(run.results.roots.len(), 1);
+    let inner: Vec<_> = run
+        .results
+        .nodes
+        .iter()
+        .filter(|n| n.step == "inner" && n.iteration.is_none())
+        .collect();
+    assert_eq!(inner.len(), 2);
+    assert_eq!(inner[0].detail, "InvalidItems");
+    assert_eq!(inner[0].values.len(), 1);
+    assert_eq!(inner[1].status, Status::Failed);
+    assert!(inner[1].values.is_empty());
+    assert_ne!(inner[1].detail, "InvalidItems");
+    let child = run.results.nodes.iter().find(|n| n.step == "bad").unwrap();
+    assert_eq!(child.detail, "ConditionFailed");
+    assert_eq!(child.values.len(), 1);
+}
+
+#[test]
+fn canvas_status_survives_the_row_cap_for_both_omitted_and_retained_spans() {
+    use super::super::results::MAX_ROWS;
+    use postman_flow::multi::trace::Attribute;
+    let doc = inspected_document("https://example.test");
+    let mut summary = doc.summary().unwrap();
+    let template = summary.steps[0].clone();
+    summary.steps = (0..MAX_ROWS + 2)
+        .map(|index| {
+            let mut step = template.clone();
+            step.id = format!("step{index:04}");
+            step
+        })
+        .collect();
+    summary.step_count = summary.steps.len();
+    let mut run = Run::from_summary(7, 3, &summary);
+    assert_eq!(run.results.nodes.len(), MAX_ROWS);
+    for status in [Status::Running, Status::Failed] {
+        run.event(
+            RunEvent::OmittedStep {
+                invocation: Invocation {
+                    path: vec![],
+                    step_id: summary.steps[MAX_ROWS].id.clone(),
+                },
+                status,
+            },
+            None,
+        );
+        assert_eq!(run.steps[MAX_ROWS].status, status);
+    }
+    let plan = plan(&doc);
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    observe(
+        &mut builder,
+        K::StepSkipped {
+            step_id: "fetch".into(),
+        },
+    );
+    let mut trace = builder.finish();
+    trace.spans[1].attributes = vec![Attribute::StepId(MAX_ROWS + 1)];
+    run.apply(Message::Finished(Box::new(trace), None));
+    assert_eq!(run.steps[MAX_ROWS].status, Status::Failed);
+    assert_eq!(run.steps[MAX_ROWS + 1].status, Status::Skipped);
+}
+
+#[tokio::test]
+async fn live_failure_count_is_deferred_until_the_trace_summary_arrives() {
+    let doc = inspected_document("https://example.test");
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(4);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(Ok(HttpResponse::new(503, vec![], "{}".into())), false),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    let mut live_failure = false;
+    while let Some(message) = receiver.recv().await {
+        run.apply(message);
+        if run.status.active() && run.results.nodes[0].status == Status::Failed {
+            live_failure = true;
+            assert_eq!(run.results.failure_count, None);
+        }
+    }
+    worker.await.unwrap();
+    assert!(live_failure);
+    assert_eq!(run.results.failure_count, Some(1));
 }

@@ -140,7 +140,8 @@ code `1`, and invalid CLI/file/compile input exits with code `2`.
 Use `postman-g run example.flow.yml --json --trace-out trace.json` to write a separate
 trace while keeping the usual report on stdout. Choose a new file. The option also works
 with plain `.http` files and human-readable reports. Check mode does not execute a flow
-and rejects this option.
+and rejects this option. If a startup or suite error interrupts trace writing, the CLI
+removes the incomplete file so you can retry with the same path.
 
 One input file produces a compact JSON `ExecutionTrace`. A suite produces an array of
 traces in report order. Each trace includes engine timings, decisions, failure categories
@@ -301,7 +302,9 @@ PASS LOOP wait-task [2/3] — condition_met (1035 ms)
 ```
 
 The final stdout report includes each loop's iteration outcomes, body times, actual waiting
-times, configured wait intervals, total elapsed time, and termination reason. Requests inside
+times, configured wait intervals, total elapsed time, and termination reason. When trace limits
+omit a wait measurement, the report displays `WAIT unavailable` and JSON omits
+`wait_elapsed_ms`. A measured zero remains `0`. Requests inside
 nested loops carry a path such as `outer[2/3] > wait-task[1/5] > query`. Loop invocations and HTTP
 requests have separate counts; loops skipped by `when` are counted as skipped loops.
 

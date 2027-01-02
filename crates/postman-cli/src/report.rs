@@ -8,7 +8,7 @@ use postman_flow::{
     kernel::{self, LoopFinishReason, LoopKind},
     multi::{
         trace::{Attribute, SpanId, SpanStatus, TraceSpan, TraceUpdate},
-        CompiledFlow, ExecutionTrace, MultiEvent, MultiRun, StepInfo, StepKind,
+        CompiledFlow, ExecutionTrace, MultiEvent, MultiRun, MultiSession, StepInfo, StepKind,
     },
     HttpEvent,
 };
@@ -129,13 +129,17 @@ impl LoopReport {
         for name in &mut self.captures {
             mask(run, name);
         }
+        if let Some(error) = &mut self.error {
+            mask(run, error);
+        }
+    }
+
+    fn mask_all(&mut self, run: &MultiRun<'_>) {
+        self.mask_labels(run);
         for iteration in &mut self.iterations {
             if let Some(error) = &mut iteration.error {
                 mask(run, error);
             }
-        }
-        if let Some(error) = &mut self.error {
-            mask(run, error);
         }
     }
 
@@ -282,27 +286,73 @@ struct Invocation {
     error: Option<String>,
 }
 
+// Track only still-public errors of open loops. Repeated failures share a
+// single lookup, even if each iteration handles sensitive input.
+#[derive(Default)]
+struct ProgressErrors {
+    epoch: usize,
+    public: HashMap<String, Vec<usize>>,
+}
+
+impl ProgressErrors {
+    fn remember(&mut self, index: usize, message: &str) {
+        if message != "[REDACTED]" {
+            self.public
+                .entry(message.to_owned())
+                .or_default()
+                .push(index);
+        }
+    }
+
+    fn refresh(
+        &mut self,
+        epoch: usize,
+        iterations: &mut [IterationReport],
+        mut sensitive: impl FnMut(&str) -> bool,
+    ) {
+        if self.epoch == epoch {
+            return;
+        }
+        self.epoch = epoch;
+        self.public.retain(|error, positions| {
+            if !sensitive(error) {
+                return true;
+            }
+            for &index in positions.iter() {
+                iterations[index].error = Some("[REDACTED]".into());
+            }
+            false
+        });
+    }
+}
+
 pub(crate) struct ReportBuilder<'a> {
     sql: Option<postman_flow::sql::SqlRuntime>,
     kind: FileKind,
     steps: &'a BTreeMap<String, StepInfo>,
     open: Vec<Invocation>,
+    path: Vec<kernel::IterationLocation>,
+    clock: std::sync::Arc<dyn kernel::Clock>,
+    wait_start: Option<u64>,
+    credential_epoch: usize,
+    progress_errors: Vec<ProgressErrors>,
     completed: Vec<Invocation>,
     failure_slots: HashMap<SpanId, usize>,
     report: RunReport,
 }
 
 impl<'a> ReportBuilder<'a> {
-    pub(crate) fn new(
-        plan: &'a CompiledFlow,
-        kind: FileKind,
-        sql: Option<postman_flow::sql::SqlRuntime>,
-    ) -> Self {
+    pub(crate) fn new(plan: &'a CompiledFlow, kind: FileKind, session: &MultiSession) -> Self {
         Self {
             steps: plan.steps(),
             kind,
-            sql,
+            sql: session.sql.clone(),
             open: Vec::new(),
+            path: Vec::new(),
+            clock: session.clock.clone(),
+            wait_start: None,
+            credential_epoch: 0,
+            progress_errors: Vec::new(),
             completed: Vec::new(),
             failure_slots: HashMap::new(),
             report: RunReport::default(),
@@ -381,6 +431,7 @@ impl<'a> ReportBuilder<'a> {
         };
         match info.kind {
             StepKind::ForEach | StepKind::RepeatUntil => {
+                self.progress_errors.push(ProgressErrors::default());
                 invocation.loop_index = Some(self.report.loops.len());
                 self.report.loops.push(LoopReport {
                     step_id: self.redact(invocation.id.clone()),
@@ -430,6 +481,13 @@ impl<'a> ReportBuilder<'a> {
     ) {
         let mut step = self.open.pop().expect("step invocation");
         step.status = span.map_or(fallback, step_status);
+        // MultiRun exposes classification but no registry version. Even an
+        // unmarked preview may have registered credentials (URL user info is
+        // stripped). Coalesce HTTP exchanges and sensitive exports until the
+        // next live callback, then probe each distinct public message once.
+        if step.request_index.is_some() && step.status != StepStatus::Skipped {
+            self.credential_epoch += 1;
+        }
         match step.status {
             StepStatus::Skipped => {
                 step.error = Some("Skipped: condition evaluated to false".into())
@@ -448,10 +506,22 @@ impl<'a> ReportBuilder<'a> {
             if !report.success && report.reason.is_none() {
                 report.reason = Some(LoopFinishReason::StepFailed);
             }
-            report.mask_labels(run);
-            progress(LoopProgress::Finished(report));
+            self.wait_start = None;
+            progress(LoopProgress::Finished(self.progress_report(i, run)));
+            self.progress_errors.pop();
         }
         self.completed.push(step);
+    }
+
+    fn progress_report(&mut self, i: usize, run: &MultiRun<'_>) -> &mut LoopReport {
+        let report = &mut self.report.loops[i];
+        report.mask_labels(run);
+        self.progress_errors.last_mut().unwrap().refresh(
+            self.credential_epoch,
+            &mut report.iterations,
+            |error| private_label(run, error),
+        );
+        report
     }
 
     pub(crate) fn record(
@@ -474,6 +544,19 @@ impl<'a> ReportBuilder<'a> {
                 self.close_step(StepStatus::Skipped, span, run, progress);
             }
             E::StepFailed { failure } => {
+                // Propagation can replay a failure from a previous invocation of
+                // this step. A missing snapshot alone also occurs at the update cap.
+                if failure.iteration != self.path {
+                    return;
+                }
+                if self.open.len() == self.path.len() {
+                    // A guard can fail before StepStarted.
+                    self.open_step(failure.failed_step.clone());
+                }
+                let Some(step) = self.open.last() else { return };
+                if step.id != failure.failed_step || step.error.is_some() {
+                    return;
+                }
                 // The summary counts each distinct failure once, in the same
                 // order as the kernel's final list of exact codes and messages.
                 if let Some(TraceUpdate {
@@ -484,14 +567,6 @@ impl<'a> ReportBuilder<'a> {
                 {
                     self.failure_slots
                         .insert(span.span_id, summary.failure_count - 1);
-                }
-                // A guard can fail before StepStarted.
-                if self
-                    .open
-                    .last()
-                    .is_none_or(|step| step.id != failure.failed_step)
-                {
-                    self.open_step(failure.failed_step);
                 }
                 let message = self.redact(failure.message);
                 self.open.last_mut().unwrap().error = Some(message);
@@ -508,9 +583,19 @@ impl<'a> ReportBuilder<'a> {
                     progress,
                 );
             }
-            E::IterationStarted { index, .. } => {
-                let i = self.active_loop().expect("loop iteration");
-                let report = &mut self.report.loops[i];
+            E::IterationStarted { step_id, index } => {
+                self.path.push(kernel::IterationLocation { step_id, index });
+                // The live update here is the new iteration, not its parent.
+                // Use the session clock until the loop's measured events arrive.
+                let elapsed = self
+                    .wait_start
+                    .take()
+                    .map(|start| self.clock.monotonic_ms().saturating_sub(start));
+                let i = self.active_loop().expect("active loop");
+                let report = self.progress_report(i, run);
+                if let Some(previous) = report.iterations.last_mut() {
+                    previous.wait_elapsed_ms = elapsed.map(u128::from);
+                }
                 let iteration = span.and_then(iteration_index).unwrap_or(index) + 1;
                 report.iterations.push(IterationReport {
                     iteration,
@@ -520,12 +605,20 @@ impl<'a> ReportBuilder<'a> {
                     wait_interval_ms: None,
                     wait_elapsed_ms: None,
                 });
-                report.mask_labels(run);
                 progress(LoopProgress::IterationStarted { report, iteration });
             }
             E::IterationFinished { failures, .. } => {
+                self.path.pop();
                 let i = self.active_loop().expect("loop iteration");
-                let error = failures.first().map(|f| self.redact(f.message.clone()));
+                let error = failures.first().map(|f| {
+                    let mut message = self.redact(f.message.clone());
+                    mask(run, &mut message);
+                    self.progress_errors
+                        .last_mut()
+                        .unwrap()
+                        .remember(self.report.loops[i].iterations.len() - 1, &message);
+                    message
+                });
                 let iteration = self.report.loops[i].iterations.last_mut().unwrap();
                 iteration.success = error.is_none();
                 iteration.error = error;
@@ -536,15 +629,20 @@ impl<'a> ReportBuilder<'a> {
             E::LoopWaiting {
                 index, interval_ms, ..
             } => {
-                let i = self.active_loop().expect("polling loop");
-                let report = &mut self.report.loops[i];
+                let i = self.active_loop().expect("active loop");
+                let report = self.progress_report(i, run);
                 report.iterations[index].wait_interval_ms = Some(interval_ms);
-                report.mask_labels(run);
                 progress(LoopProgress::Waiting {
                     report,
                     iteration: index + 1,
                     interval_ms,
                 });
+                self.wait_start = span
+                    .filter(|s| {
+                        s.events.len()
+                            < postman_flow::multi::TraceLimits::default().max_events_per_span
+                    })
+                    .map(|_| self.clock.monotonic_ms());
             }
             E::LoopFinished {
                 total_executed,
@@ -556,7 +654,10 @@ impl<'a> ReportBuilder<'a> {
                 report.total_executed = total_executed;
                 report.reason = Some(reason);
             }
-            E::OutputExported { name, .. } => {
+            E::OutputExported { name, value, .. } => {
+                if value.is_sensitive() {
+                    self.credential_epoch += 1;
+                }
                 if let Some(i) = self.active_loop() {
                     let name = self.redact(name);
                     self.report.loops[i].captures.push(name);
@@ -785,7 +886,7 @@ impl<'a> ReportBuilder<'a> {
             }
         }
         for report in &mut self.report.loops {
-            report.mask_labels(run);
+            report.mask_all(run);
         }
         for failure in &mut self.report.failures {
             mask(&mut failure.failed_step);
@@ -847,6 +948,10 @@ impl LoopReport {
                 _ => {}
             }
         }
+        // Only retained engine measurements belong in a completed report.
+        for iteration in &mut self.iterations {
+            iteration.wait_elapsed_ms = None;
+        }
         for event in &span.events {
             if event.name == "flow.loop.wait" {
                 let mut index = None;
@@ -898,6 +1003,45 @@ mod tests {
     use super::*;
     use kernel::{FlowEvent as E, RunOutcome};
     use postman_flow::multi::{compile_flow, trace::SpanEvent, ExecutionTraceBuilder};
+
+    #[test]
+    fn progress_rechecks_distinct_errors_only_on_credential_changes() {
+        let mut history = ProgressErrors::default();
+        let mut iterations = Vec::new();
+        let mut probes = 0;
+        for index in 0..1000 {
+            let error = format!("failure {}", index % 2);
+            history.remember(index, &error);
+            iterations.push(IterationReport {
+                iteration: index + 1,
+                success: false,
+                elapsed_ms: 0,
+                error: Some(error),
+                wait_interval_ms: None,
+                wait_elapsed_ms: None,
+            });
+            history.refresh(0, &mut iterations, |_| {
+                probes += 1;
+                false
+            });
+        }
+        assert_eq!(probes, 0);
+        history.refresh(1, &mut iterations, |text| {
+            probes += 1;
+            text == "failure 1"
+        });
+        assert_eq!(probes, 2);
+        for pair in iterations.as_chunks::<2>().0 {
+            assert_eq!(pair[0].error.as_deref(), Some("failure 0"));
+            assert_eq!(pair[1].error.as_deref(), Some("[REDACTED]"));
+        }
+        history.refresh(1, &mut iterations, |_| panic!("registry unchanged"));
+        history.refresh(2, &mut iterations, |text| {
+            assert_eq!(text, "failure 0");
+            true
+        });
+        assert!(history.public.is_empty());
+    }
 
     #[test]
     fn final_trace_projects_timing_and_status_without_live_updates() {
@@ -985,7 +1129,7 @@ mod tests {
         });
 
         // Local evidence has only the presentation slots, no timing or outcome.
-        let mut builder = ReportBuilder::new(&plan, FileKind::Flow, None);
+        let mut builder = ReportBuilder::new(&plan, FileKind::Flow, &MultiSession::default());
         builder.open_step(owner);
         builder.open_step("query".into());
         builder.report.loops[0].iterations.push(IterationReport {
@@ -1013,5 +1157,20 @@ mod tests {
         assert_eq!(iteration.elapsed_ms, 41);
         assert_eq!(iteration.wait_elapsed_ms, Some(7));
         assert!(!serde_json::to_string(&report).unwrap().contains("flow."));
+
+        let mut live = loop_report.clone();
+        let span = &mut trace.spans[1];
+        let wait = span
+            .events
+            .iter_mut()
+            .find(|e| e.name == "flow.loop.wait")
+            .unwrap();
+        wait.attributes[2] = Attribute::WaitMs(0);
+        live.apply_span(span);
+        assert_eq!(live.iterations[0].wait_elapsed_ms, Some(0));
+        span.events.retain(|e| e.name != "flow.loop.wait");
+        live.apply_span(span);
+        assert_eq!(live.iterations[0].wait_interval_ms, Some(5));
+        assert_eq!(live.iterations[0].wait_elapsed_ms, None);
     }
 }

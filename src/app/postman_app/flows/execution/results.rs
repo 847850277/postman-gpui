@@ -1,7 +1,8 @@
 //! Session-only inspection. IDs are row indices within a run, never unscoped DSL IDs.
 use super::model::{loop_reason, Status};
 use super::{
-    ExecutionTrace, HttpEvent, InspectionValue, LoopFinishReason, RunEvent, SpanId, TraceSpan,
+    DiagnosticTarget, ExecutionTrace, HttpEvent, InspectionValue, Invocation, LoopFinishReason,
+    RunEvent, SpanId, TraceSpan,
 };
 use postman_flow::multi::trace::{Attribute, SpanEvent, SpanStatus};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -133,6 +134,17 @@ pub(in super::super) struct Node {
     pub iteration: Option<usize>,
     pub events: Arc<[EventDetail]>,
 }
+impl Status {
+    pub(super) fn from_span(span: &TraceSpan) -> Self {
+        match span.status {
+            _ if span.skipped => Status::Skipped,
+            SpanStatus::Ok => Status::Succeeded,
+            SpanStatus::Error => Status::Failed,
+            SpanStatus::Unset => Status::Running,
+        }
+    }
+}
+
 impl Node {
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
@@ -175,12 +187,7 @@ impl Node {
         parts.join(" · ")
     }
     fn apply(&mut self, span: &TraceSpan) {
-        self.status = match span.status {
-            _ if span.skipped => Status::Skipped,
-            SpanStatus::Ok => Status::Succeeded,
-            SpanStatus::Error => Status::Failed,
-            SpanStatus::Unset => Status::Running,
-        };
+        self.status = Status::from_span(span);
         self.elapsed = span.duration_ms.map(Duration::from_millis);
         let mut code = None;
         let mut elapsed = None;
@@ -270,7 +277,8 @@ pub(in super::super) struct Results {
     rows: HashMap<SpanId, Option<usize>>,
     pub events: Arc<[EventDetail]>,
     pub omitted: bool,
-    pub failure_count: usize,
+    pub failure_count: Option<usize>,
+    omitted_leaf: Option<usize>,
 }
 
 impl Results {
@@ -298,13 +306,14 @@ impl Results {
     }
     pub(super) fn diagnostic(
         &mut self,
-        span: Option<&TraceSpan>,
+        target: &DiagnosticTarget,
         code: &str,
         value: InspectionValue,
     ) -> Option<usize> {
-        let active = match span {
-            Some(span) => self.span(span),
-            None => self.insert(
+        let active = match target {
+            DiagnosticTarget::Span(span) => self.span(span),
+            DiagnosticTarget::Invocation(at) => self.invocation(at),
+            DiagnosticTarget::Run => self.insert(
                 None,
                 Arc::new(Template {
                     generic: true,
@@ -404,6 +413,60 @@ impl Results {
         }
         Some(id)
     }
+    pub(super) fn step_id(&self, span: &TraceSpan) -> Option<&str> {
+        span.attributes.iter().find_map(|a| match a {
+            Attribute::StepId(index) => self.templates.get(*index).map(|t| t.id.as_str()),
+            _ => None,
+        })
+    }
+
+    fn child(&self, parent: Option<usize>, step: &str) -> Option<usize> {
+        let siblings = parent.map_or(&self.roots, |id| &self.nodes[id].children);
+        siblings
+            .iter()
+            .copied()
+            .find(|&id| self.nodes[id].step == step)
+    }
+
+    // When live updates run out, materialize the same bounded rows the final
+    // trace will resolve. A repeated step id alone cannot identify a child.
+    fn invocation(&mut self, at: &Invocation) -> Option<usize> {
+        let mut parent = None;
+        for frame in &at.path {
+            let owner = self.child(parent, &frame.step_id)?;
+            parent = Some(self.iteration(owner, frame.index)?);
+        }
+        self.child(parent, &at.step_id)
+    }
+
+    fn iteration(&mut self, owner: usize, index: usize) -> Option<usize> {
+        let children = &self.nodes[owner].children;
+        let position =
+            match children.binary_search_by_key(&Some(index), |&id| self.nodes[id].iteration) {
+                Ok(position) => return Some(children[position]),
+                Err(position) => position,
+            };
+        let step = &self.nodes[owner].step;
+        let template = self.templates.binary_search_by(|t| t.id.cmp(step)).ok()?;
+        let template = self.templates[template].clone();
+        let node = Arc::make_mut(&mut self.nodes[owner]);
+        node.executed = Some(node.executed.unwrap_or_default().max(index + 1));
+        if node.status == Status::Waiting {
+            node.status = Status::Running;
+        }
+        let id = self.insert(Some(owner), template.clone(), Some(index));
+        if let Some(id) = id {
+            // The final trace may fill a gap left by a suppressed update.
+            Arc::make_mut(&mut self.nodes[owner]).children[position..].rotate_right(1);
+            for child in &template.children {
+                self.insert(Some(id), child.clone(), None);
+            }
+        } else {
+            self.total_rows = self.total_rows.saturating_add(template.children.len());
+        }
+        id
+    }
+
     fn locate(&mut self, span: &TraceSpan) -> Option<usize> {
         if let Some(&row) = self.rows.get(&span.span_id) {
             return row;
@@ -415,37 +478,15 @@ impl Results {
                 _ => None,
             })?;
             let owner = self.rows.get(&parent).copied().flatten()?;
-            let step = &self.nodes[owner].step;
-            let template = self.templates.binary_search_by(|t| t.id.cmp(step)).ok()?;
-            let template = self.templates[template].clone();
-            let node = Arc::make_mut(&mut self.nodes[owner]);
-            node.executed = Some(node.executed.unwrap_or_default().max(index + 1));
-            if node.status == Status::Waiting {
-                node.status = Status::Running;
-            }
-            let id = self.insert(Some(owner), template.clone(), Some(index));
-            if let Some(id) = id {
-                for child in &template.children {
-                    self.insert(Some(id), child.clone(), None);
-                }
-            } else {
-                self.total_rows = self.total_rows.saturating_add(template.children.len());
-            }
-            id
+            self.iteration(owner, index)
         } else {
-            let template = span.attributes.iter().find_map(|a| match a {
-                Attribute::StepId(index) => self.templates.get(*index),
-                _ => None,
-            })?;
-            let siblings = if Some(parent) == self.root_span {
-                &self.roots
+            let step = self.step_id(span)?;
+            let parent = if Some(parent) == self.root_span {
+                None
             } else {
-                &self.nodes[self.rows.get(&parent).copied().flatten()?].children
+                Some(self.rows.get(&parent).copied().flatten()?)
             };
-            siblings
-                .iter()
-                .copied()
-                .find(|&id| self.nodes[id].step == template.id)
+            self.child(parent, step)
         };
         self.rows.insert(span.span_id, row);
         row
@@ -469,7 +510,7 @@ impl Results {
         let lost = trace.summary.omitted;
         self.omitted |=
             lost.spans > 0 || lost.events > 0 || lost.attributes > 0 || lost.observations > 0;
-        self.failure_count = trace.summary.failure_count;
+        self.failure_count = Some(trace.summary.failure_count);
         // Every non-root span is a row. Preallocated not-executed siblings
         // can make the visible tree larger than that lower bound.
         self.total_rows = self.total_rows.max(
@@ -513,19 +554,18 @@ impl Results {
         }
     }
     pub(super) fn event(&mut self, event: &RunEvent, id: Option<SpanId>) -> Option<usize> {
-        let active = id.and_then(|id| self.rows.get(&id).copied().flatten());
+        let active = id
+            .and_then(|id| self.rows.get(&id).copied())
+            .unwrap_or(self.omitted_leaf);
         match event {
             RunEvent::Started { .. } => self.root_span = id,
             RunEvent::Span(span) => return self.span(span),
-            RunEvent::OmittedStep { step_id, status } => {
+            RunEvent::OmittedStep { invocation, status } => {
                 self.omitted = true;
-                let row = self
-                    .roots
-                    .iter()
-                    .copied()
-                    .find(|&i| &self.nodes[i].step == step_id)?;
-                Arc::make_mut(&mut self.nodes[row]).status = *status;
-                return Some(row);
+                let row = self.invocation(invocation);
+                self.omitted_leaf = row.filter(|_| *status == Status::Running);
+                self.node(row)?.status = *status;
+                return row;
             }
             RunEvent::Http(HttpEvent::RequestPrepared { inspection, .. }) => {
                 self.retain_http(active, HttpPart::Request, inspection);
@@ -568,6 +608,62 @@ impl Results {
         }
         active
     }
+    pub(super) fn reclassify(&mut self, inspector: &postman_flow::protocol::HttpInspector) {
+        let mask = |text: &mut String| {
+            if inspector.is_sensitive("", &serde_json::Value::from(text.as_str())) {
+                *text = "[REDACTED]".into();
+            }
+        };
+        let recheck = |entry: &mut NamedValue, bytes: &mut usize, limit: usize| {
+            mask(&mut entry.name);
+            // redact_event is the public inspection adapter that preserves
+            // redaction paths and the separate, opt-in local original. It only
+            // visits the existing sanitized preview, never original_json.
+            let event = HttpEvent::RequestPrepared {
+                step_id: String::new(),
+                inspection: entry.value.clone(),
+            };
+            if let HttpEvent::RequestPrepared { inspection, .. } = inspector.redact_event(event) {
+                entry.value = inspection;
+            }
+            // A short credential can grow when replaced by a marker.
+            let next = bytes.saturating_add(entry.value.retained_byte_len());
+            if next > limit {
+                return false;
+            }
+            *bytes = next;
+            true
+        };
+        self.http_bytes = 0;
+        self.value_bytes = 0;
+        for node in &mut self.nodes {
+            if node.values.is_empty()
+                && node.http.iter().all(Option::is_none)
+                && node.checks.is_empty()
+            {
+                continue;
+            }
+            let node = Arc::make_mut(node);
+            for part in &mut node.http {
+                if part
+                    .take_if(|v| !recheck(v, &mut self.http_bytes, MAX_HTTP_BYTES))
+                    .is_some()
+                {
+                    node.http_omitted = true;
+                }
+            }
+            node.values
+                .retain_mut(|v| recheck(v, &mut self.value_bytes, MAX_VALUE_BYTES));
+            for check in &mut node.checks {
+                mask(&mut check.detail);
+            }
+            mask(&mut node.detail);
+        }
+        let mut output_bytes = 0;
+        self.outputs
+            .retain_mut(|v| recheck(v, &mut output_bytes, MAX_VALUE_BYTES));
+    }
+
     pub fn finish(&mut self, status: Status) {
         for node in &mut self.nodes {
             if node.status.active() {
@@ -604,6 +700,10 @@ impl Results {
             .iter()
             .map(|v| Some((v.name.clone(), v.value.value()?.clone())))
             .collect::<Option<serde_json::Map<_, _>>>()?;
+        // Redacted labels can collide. A copy must not silently drop entries.
+        if values.len() != self.output_count {
+            return None;
+        }
         serde_json::to_string_pretty(&values).ok()
     }
 }

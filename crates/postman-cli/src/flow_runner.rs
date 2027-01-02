@@ -105,7 +105,7 @@ async fn run_with_inputs<T: HttpTransport>(
     mut progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<(RunReport, ExecutionTrace), String> {
     let mut trace = ExecutionTraceBuilder::new(&plan, Default::default());
-    let mut report = ReportBuilder::new(&plan, kind, session.sql.clone());
+    let mut report = ReportBuilder::new(&plan, kind, &session);
     let mut events = start_compiled_flow(transport, plan.clone(), inputs, session)?;
     trace.attach(&events);
     while let Some(event) = events.next().await {

@@ -106,17 +106,31 @@ impl Run {
                 self.output_count = count;
                 self.results.outputs(values, count);
             }
-            Message::Diagnostic { span, code, value } => {
-                let row = self.results.diagnostic(span.as_deref(), &code, value);
+            Message::Reclassify(reply) => {
+                let _ = reply.send(self.results.clone());
+            }
+            Message::Diagnostic {
+                target,
+                code,
+                value,
+            } => {
+                let row = self.results.diagnostic(&target, &code, value);
                 return Some(Feedback {
                     status: Status::Failed,
-                    step: span.and(row).map(|id| self.results.nodes[id].owner.clone()),
+                    step: row
+                        .filter(|_| !matches!(target, super::DiagnosticTarget::Run))
+                        .map(|id| self.results.nodes[id].owner.clone()),
                     http: None,
                     message: format!("{code} · inspect Error in Steps for details."),
                 });
             }
             Message::Event(event, span) => return self.event(event, span),
-            Message::Finished(trace) => self.project(&trace),
+            Message::Finished(trace, retained) => {
+                if let Some(results) = retained {
+                    self.results = *results;
+                }
+                self.project(&trace);
+            }
         }
         None
     }
@@ -130,6 +144,19 @@ impl Run {
             Some(RunOutcome::Cancelled) => Status::Cancelled,
             Some(RunOutcome::Failed) | None => Status::Failed,
         };
+        // A retained span need not have a retained row. Resolve canvas
+        // identities using the plan's step table, independently of row limits.
+        if let Some(root) = trace.spans.first() {
+            for span in &trace.spans {
+                if span.parent_span_id == Some(root.span_id) {
+                    if let Some(id) = self.results.step_id(span) {
+                        if let Some(step) = self.steps.iter_mut().find(|step| step.id == id) {
+                            step.status = Status::from_span(span);
+                        }
+                    }
+                }
+            }
+        }
         self.finish(status);
         if let Some(ms) = trace.spans.first().and_then(|root| root.duration_ms) {
             self.elapsed = Duration::from_millis(ms);
@@ -143,8 +170,14 @@ impl Run {
             status
         };
         self.results.finish(self.status);
-        for (step, &root) in self.steps.iter_mut().zip(&self.results.roots) {
-            step.status = self.results.nodes[root].status;
+        for step in &mut self.steps {
+            if step.status.active() {
+                step.status = if self.status == Status::Cancelled {
+                    Status::Cancelled
+                } else {
+                    Status::Failed
+                };
+            }
         }
         if !self.status.completed() {
             self.output_count = 0;
@@ -153,6 +186,17 @@ impl Run {
 
     pub(super) fn event(&mut self, event: RunEvent, span: Option<SpanId>) -> Option<Feedback> {
         self.tick();
+        if let RunEvent::OmittedStep { invocation, status } = &event {
+            if invocation.path.is_empty() {
+                if let Some(step) = self
+                    .steps
+                    .iter_mut()
+                    .find(|step| step.id == invocation.step_id)
+                {
+                    step.status = *status;
+                }
+            }
+        }
         let row = self.results.event(&event, span);
         let http = self.results.http_target(&event, self.id, row);
         let node = row.map(|id| &self.results.nodes[id]);

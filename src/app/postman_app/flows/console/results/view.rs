@@ -161,10 +161,14 @@ impl FlowConsole {
             }
         } else {
             format!(
-                "{} of {} observed result rows retained · {} failures{}",
+                "{} of {} observed result rows retained{}{}",
                 results.nodes.len(),
                 results.total_rows,
-                results.failure_count,
+                match results.failure_count {
+                    None => String::new(),
+                    Some(1) => " · 1 failure".into(),
+                    Some(count) => format!(" · {count} failures"),
+                },
                 if results.omitted || results.total_rows > results.nodes.len() {
                     " · Retention limit; later details omitted"
                 } else {

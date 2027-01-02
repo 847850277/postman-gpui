@@ -120,6 +120,11 @@ async fn reports_poll_iterations_timing_waits_and_live_progress() {
         &BTreeMap::new(),
         RequestOptions::default(),
         |event| {
+            if let LoopProgress::IterationStarted { report, iteration } = &event {
+                if *iteration > 1 {
+                    assert!(report.iterations[*iteration - 2].wait_elapsed_ms.is_some());
+                }
+            }
             trace.lock().unwrap().push(event.to_string());
         },
     )
@@ -581,4 +586,105 @@ async fn trace_omissions_do_not_truncate_reports_or_progress() {
     assert_eq!(report.steps.len(), started + 1);
     assert_eq!(report.steps[1099].loop_path[0].iteration, 1100);
     assert_eq!(report.loops[0].reason, Some(LoopFinishReason::Completed));
+}
+
+#[tokio::test]
+async fn propagated_inner_failure_does_not_reuse_an_earlier_invocations_error() {
+    let source = json!({"schema_version":2,"flow":{"name":"replay","steps":[{
+        "id":"outer","kind":"for_each","items":{"literal":[42,[1]]},"as":"batch",
+        "max_iterations":2,"on_error":"continue","steps":[{
+            "id":"inner","kind":"for_each","items":{"input":"batch"},"as":"entry",
+            "max_iterations":2,"steps":[{"id":"bad","kind":"iteration_outcome",
+                "when":{"gt":[{"literal":{}},{"literal":1}]}}]
+        }]
+    }]}})
+    .to_string();
+    let report = run_flow(
+        FakeTransport::new([]),
+        Path::new("offline.flow.yml"),
+        &source,
+        &BTreeMap::new(),
+        RequestOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outcome, Some(RunOutcome::CompletedWithErrors));
+    assert_eq!(report.failures.len(), 2);
+    assert_eq!(report.failures[0].code, "InvalidItems");
+    assert_eq!(report.failures[1].code, "ConditionFailed");
+    let inner = &report.loops[1..];
+    assert_eq!(inner.len(), 2);
+    assert_eq!(
+        inner[0].error.as_deref(),
+        Some(report.failures[0].message.as_str())
+    );
+    assert_eq!(inner[1].error.as_deref(), Some("step failed"));
+    assert_eq!(
+        inner[1].iterations[0].error.as_deref(),
+        Some(report.failures[1].message.as_str())
+    );
+}
+
+#[tokio::test]
+async fn progress_reclassifies_an_earlier_error_when_a_later_request_registers_a_credential() {
+    let source = r#"
+schema_version: 2
+flow:
+  name: Progress
+  steps:
+    - id: outer
+      kind: for_each
+      items: {literal: [1, 2, 3]}
+      as: item
+      max_iterations: 3
+      on_error: continue
+      steps:
+        - id: fail
+          kind: http
+          when: {eq: [{input: item}, {literal: 1}]}
+          method: GET
+          url: 'https://example.test'
+          checks: [{kind: status, equals: 200}]
+        - id: authenticate
+          kind: http
+          when: {eq: [{input: item}, {literal: 2}]}
+          method: GET
+          url: 'https://example.test'
+          headers: [{name: Authorization, value: 'Bearer response'}]
+"#;
+    // User info is stripped from the URL before the inspection is produced.
+    let userinfo = source.replace(
+        "url: 'https://example.test'\n          headers: [{name: Authorization, value: 'Bearer response'}]",
+        "url: 'https://user:response@example.test'",
+    );
+    for source in [source, &userinfo] {
+        let transport = FakeTransport::new([
+            Ok(HttpResponse::new(503, vec![], "{}".into())),
+            response(json!({})),
+        ]);
+        let mut errors = Vec::new();
+        let report = run_flow_with_progress(
+            transport,
+            Path::new("progress.flow.yml"),
+            source,
+            &BTreeMap::new(),
+            RequestOptions::default(),
+            |event| {
+                if let LoopProgress::IterationStarted {
+                    report,
+                    iteration: 2 | 3,
+                } = event
+                {
+                    errors.push(report.iterations[0].error.clone().unwrap());
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(errors, ["HTTP response check failed", "[REDACTED]"]);
+        assert_eq!(
+            report.loops[0].iterations[0].error.as_deref(),
+            Some("[REDACTED]")
+        );
+    }
 }

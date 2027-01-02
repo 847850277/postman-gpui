@@ -187,6 +187,19 @@ impl Inspector {
     }
 }
 impl FlowConsole {
+    pub(in super::super) fn sync_result_editors(
+        &self,
+        flow: FlowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.sessions.get(&flow) {
+            if let (Some(i), Some(run)) = (&session.inspector, &session.run) {
+                i.sync_editors(&run.results, window, cx);
+            }
+        }
+    }
+
     fn set_sensitive_visible(
         &mut self,
         visible: bool,

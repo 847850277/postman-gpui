@@ -236,3 +236,72 @@ fn suite_traces_follow_report_order_and_preserve_failure_exit_code() {
     );
     assert_eq!(traces[1]["summary"]["outcome"], "succeeded");
 }
+
+#[test]
+fn missing_runtime_input_allows_retry_with_the_same_trace_path() {
+    for suite in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let trace = directory.path().join("run.json");
+        if suite {
+            std::fs::write(directory.path().join("a.flow.yml"),
+                "schema_version: 2\nflow:\n  name: first\n  steps: [{id: ready, kind: iteration_outcome}]\n").unwrap();
+        }
+        std::fs::write(directory.path().join("b.flow.yml"),
+            "schema_version: 2\nflow:\n  name: second\n  inputs: [{name: required}]\n  steps: [{id: state, kind: iteration_outcome}]\n").unwrap();
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-g"));
+            cmd.arg("run")
+                .arg(directory.path())
+                .arg("--trace-out")
+                .arg(&trace);
+            cmd
+        };
+        let missing = command().output().unwrap();
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        assert!(!trace.exists());
+        let retry = command()
+            .args(["--input", "required=provided"])
+            .output()
+            .unwrap();
+        assert!(retry.status.success(), "{retry:?}");
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+        if suite {
+            assert_eq!(json.as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(json["summary"]["outcome"], "succeeded");
+        }
+    }
+}
+
+#[test]
+fn saturated_loop_reports_unavailable_waits_without_inventing_zeroes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("poll.flow.yml");
+    std::fs::write(
+        &source,
+        r#"
+schema_version: 2
+flow:
+  name: saturated
+  steps:
+    - id: poll
+      kind: repeat_until
+      max_iterations: 70
+      interval_ms: 1
+      timeout_ms: 10000
+      until: {eq: [{literal: false}, {literal: true}]}
+      steps: [{id: state, kind: iteration_outcome}]
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("WAIT unavailable (interval 1 ms)"), "{text}");
+    assert_eq!(text.matches("    WAIT ").count(), 69);
+}

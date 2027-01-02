@@ -41,7 +41,7 @@ flow:
 fn plan(document: &Snapshot) -> CompiledFlow {
     document.compile(&Default::default()).unwrap()
 }
-async fn drive<T: HttpTransport>(
+async fn drive<T: HttpTransport + 'static>(
     plan: CompiledFlow,
     transport: T,
     session: MultiSession,
@@ -88,7 +88,7 @@ async fn finish(receiver: &mut mpsc::Receiver<Message>, run: &mut Run) -> Vec<St
             .await
             .unwrap()
             .unwrap();
-        let done = matches!(message, Message::Finished(_));
+        let done = matches!(message, Message::Finished(..));
         if let Some(event) = run.apply(message) {
             text.push(event.message);
         }
@@ -331,7 +331,13 @@ fn cancel_then_switch_modes_and_rerun_rejects_late_events(cx: &mut TestAppContex
             let old = plan(&document("https://example.test"));
             let trace =
                 postman_flow::multi::ExecutionTraceBuilder::new(&old, Default::default()).finish();
-            assert!(!v.apply_run_batch(id, 1, vec![Message::Finished(Box::new(trace))], w, cx));
+            assert!(!v.apply_run_batch(
+                id,
+                1,
+                vec![Message::Finished(Box::new(trace), None)],
+                w,
+                cx
+            ));
         })
     });
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));

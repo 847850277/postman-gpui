@@ -74,6 +74,48 @@ async fn main() -> ExitCode {
     }
 }
 
+// Own only files reserved by this invocation. On an early return, close the
+// handle before unlinking the incomplete document (including on Windows).
+struct TraceFile<'a> {
+    path: &'a Path,
+    writer: Option<BufWriter<fs::File>>,
+}
+
+impl<'a> TraceFile<'a> {
+    fn create(path: &'a Path) -> Result<Self, String> {
+        let file = fs::File::create_new(path)
+            .map_err(|e| format!("cannot create trace {}: {e}", path.display()))?;
+        Ok(Self {
+            path,
+            writer: Some(BufWriter::new(file)),
+        })
+    }
+
+    fn writer(&mut self) -> &mut BufWriter<fs::File> {
+        self.writer.as_mut().expect("trace is still being written")
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.writer().flush()?;
+        self.writer.take();
+        Ok(())
+    }
+}
+
+impl Drop for TraceFile<'_> {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            drop(writer);
+            if let Err(error) = fs::remove_file(self.path) {
+                eprintln!(
+                    "cannot remove incomplete trace {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
+
 async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     if arguments
         .iter()
@@ -199,12 +241,8 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
     let suite = prepared.len() > 1;
     let mut traces = arguments
         .trace_out
-        .as_ref()
-        .map(|path| {
-            fs::File::create_new(path)
-                .map(BufWriter::new)
-                .map_err(|e| format!("cannot create trace {}: {e}", path.display()))
-        })
+        .as_deref()
+        .map(TraceFile::create)
         .transpose()?;
     let trace_error = |e| format!("cannot write trace: {e}");
     let mut reports = Vec::new();
@@ -245,7 +283,8 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             }
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
-        if let Some(writer) = &mut traces {
+        if let Some(file) = &mut traces {
+            let writer = file.writer();
             if suite {
                 writer
                     .write_all(if reports.is_empty() { b"[" } else { b"," })
@@ -266,11 +305,11 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             report,
         });
     }
-    if let Some(mut writer) = traces {
+    if let Some(mut file) = traces {
         if suite {
-            writer.write_all(b"]").map_err(trace_error)?;
+            file.writer().write_all(b"]").map_err(trace_error)?;
         }
-        writer.flush().map_err(trace_error)?;
+        file.finish().map_err(trace_error)?;
     }
     let report = SuiteReport {
         schema_version: 1,
@@ -615,10 +654,10 @@ fn print_human_report(report: &SuiteReport) {
                     iteration.iteration, iteration.elapsed_ms
                 );
                 if let Some(interval_ms) = iteration.wait_interval_ms {
-                    println!(
-                        "    WAIT {} ms (interval {interval_ms} ms)",
-                        iteration.wait_elapsed_ms.unwrap_or(0)
-                    );
+                    let measured = iteration
+                        .wait_elapsed_ms
+                        .map_or_else(|| "unavailable".into(), |ms| format!("{ms} ms"));
+                    println!("    WAIT {measured} (interval {interval_ms} ms)");
                 }
                 if let Some(error) = &iteration.error {
                     println!("    {error}");

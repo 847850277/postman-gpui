@@ -20,6 +20,18 @@ use postman_flow::{
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
+#[derive(Debug)]
+struct Invocation {
+    path: Vec<postman_flow::kernel::IterationLocation>,
+    step_id: String,
+}
+
+enum DiagnosticTarget {
+    Run,
+    Span(Box<TraceSpan>),
+    Invocation(Invocation),
+}
+
 /// Trace snapshots drive the result tree. Local inspections travel separately
 /// and are only ever joined to a row in this run.
 #[derive(Debug)]
@@ -30,7 +42,7 @@ enum RunEvent {
     Span(Box<TraceSpan>),
     // Preserve canvas status for top-level steps beyond the detail budget.
     OmittedStep {
-        step_id: String,
+        invocation: Invocation,
         status: Status,
     },
     Http(HttpEvent),
@@ -76,10 +88,13 @@ impl Drop for RunningTask {
 enum Message {
     Event(RunEvent, Option<SpanId>),
     Tick,
-    Finished(Box<ExecutionTrace>),
+    // Return the bounded local snapshot to the worker for one final pass.
+    // The credential registry never enters the UI or the shared trace.
+    Reclassify(oneshot::Sender<results::Results>),
+    Finished(Box<ExecutionTrace>, Option<Box<results::Results>>),
     Outputs(Vec<results::NamedValue>, usize),
     Diagnostic {
-        span: Option<Box<TraceSpan>>,
+        target: DiagnosticTarget,
         code: String,
         value: postman_flow::InspectionValue,
     },
@@ -276,7 +291,7 @@ impl FlowsView {
                 .await;
             receiver = batch.0;
             let done =
-                batch.1.is_empty() || batch.1.iter().any(|m| matches!(m, Message::Finished(_)));
+                batch.1.is_empty() || batch.1.iter().any(|m| matches!(m, Message::Finished(..)));
             let applied = this
                 .update_in(cx, |this, window, cx| {
                     this.apply_run_batch(flow, id, batch.1, window, cx)
@@ -311,7 +326,7 @@ impl FlowsView {
             run.finish(Status::Failed);
         }
         for message in messages {
-            finished |= matches!(message, Message::Finished(_));
+            finished |= matches!(message, Message::Finished(..));
             if let Some(event) = run.apply(message) {
                 feedback.push(event);
             }
@@ -330,8 +345,12 @@ impl FlowsView {
             self.execution.tasks.remove(&flow);
         }
         let projection = run.clone();
-        self.console
-            .update(cx, |v, cx| v.runtime_update(flow, projection, feedback, cx));
+        self.console.update(cx, |v, cx| {
+            v.runtime_update(flow, projection, feedback, cx);
+            if finished {
+                v.sync_result_editors(flow, window, cx);
+            }
+        });
         cx.emit(FlowsEvent::CookiesChanged(
             self.execution.executor.cookie_snapshot(),
         ));
