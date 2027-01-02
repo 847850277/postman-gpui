@@ -350,6 +350,39 @@ while :; do
 done
 ```
 
+## Observing a run in Rust
+
+The [in-memory recording example](examples/execution_trace.rs) implements both
+`multi::TraceSink` and `multi::TraceExporter`. Run it without external services.
+
+```sh
+cargo run --locked -p postman-flow --example execution_trace
+```
+
+Create one `multi::ExecutionTraceBuilder` from the compiled plan and
+`TraceOptions`. After each poll, call `builder.observe(&item, Some(&run))`.
+Each returned update replaces the snapshot for that span ID. Call a sink
+explicitly and keep it fast. Handle sink errors independently and continue
+driving the stream through cleanup. Call `builder.finish()` for the retained
+trace, including any observations missed by the sink. Dropping the builder
+has no effect on the run.
+
+The trace uses one root, one span per step invocation (including loops), and
+one child span per iteration. Resolve a numeric `flow.step.id` locally with
+`plan.steps().keys().nth(id)`. The ordinal stays the same across iterations.
+Trace records omit user labels, diagnostic text and execution values.
+`multi::trace::TraceInspection::OutputTypes` opts into small categorical
+previews. HTTP response elapsed time describes transport only. Missing
+engine timings stay absent.
+
+`TraceLimits` budgets retained records and cumulative updates separately.
+Check `summary.omitted` for dropped detail. Even with zero detail capacity,
+the inline summary preserves the outcome, failure count and first failure
+location. An absent outcome means observation ended without a terminal
+event. Check `summary.stream_error` to distinguish an error from an
+incomplete stream. V1 reports success as a boolean, so cancellation uses
+the live token or a cancelled loop when available.
+
 ## HTTP v1 compatibility
 
 The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)

@@ -9,6 +9,7 @@ mod runtime;
 mod schema;
 #[cfg(feature = "sql")]
 mod sql;
+pub mod trace;
 pub(crate) mod yaml;
 
 pub use diagnostic::{FlowDiagnostic, FlowDiagnosticLocation, FlowProblem};
@@ -21,6 +22,11 @@ pub use runtime::{execute_document, MultiEvent, MultiRun, MultiSession};
 pub use schema::multi_flow_schema_json;
 #[cfg(feature = "sql")]
 pub use sql::{validate_datasource_catalog, DatasourceConfig, DatasourceProfiles};
+
+pub use trace::{
+    ExecutionTrace, ExecutionTraceBuilder, TraceExporter, TraceLimits, TraceOptions, TraceSink,
+    TraceUpdate,
+};
 
 use common_flow as core;
 use serde::Serialize;

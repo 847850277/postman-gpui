@@ -426,6 +426,15 @@ impl HttpTransport for Pending<'_> {
 
 #[tokio::test]
 async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
+    struct FailingExporter;
+    impl multi::TraceExporter for FailingExporter {
+        type Error = &'static str;
+        fn export(&mut self, trace: &multi::ExecutionTrace) -> Result<(), Self::Error> {
+            assert!(!serde_json::to_string(trace).unwrap().contains("INSERT"));
+            Err("offline")
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tx.db");
     let db = rusqlite::Connection::open(&path).unwrap();
@@ -446,8 +455,9 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
         let p = compile(&doc, DomainSet::ALL).unwrap();
         let polled = AtomicBool::new(false);
         let before = profile.pool_snapshot();
+        let mut builder = multi::ExecutionTraceBuilder::new(&p, Default::default());
         let mut run = multi::execute_document(
-            p,
+            p.clone(),
             Pending(&polled),
             MultiSession {
                 sql: Some(runtime.clone()),
@@ -457,10 +467,16 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
         .unwrap();
         assert_eq!(profile.pool_snapshot(), before);
         if termination != "finish" {
-            while !matches!(
-                run.next().await.unwrap().unwrap(),
-                MultiEvent::Http(postman_flow::FlowEvent::RequestPrepared { .. })
-            ) {}
+            loop {
+                let item = run.next().await.unwrap();
+                builder.observe(&item, Some(&run));
+                if matches!(
+                    item.unwrap(),
+                    MultiEvent::Http(postman_flow::FlowEvent::RequestPrepared { .. })
+                ) {
+                    break;
+                }
+            }
             assert!(run.next().now_or_never().is_none());
             assert!(polled.load(Ordering::SeqCst));
             assert_eq!(profile.pool_snapshot().active, 1);
@@ -468,9 +484,10 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
                 run.cancellation_token().unwrap().cancel();
             }
         }
+        let mut outcome = None;
         if termination != "drop" {
-            let mut outcome = None;
             while let Some(event) = run.next().await {
+                builder.observe(&event, Some(&run));
                 if let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) =
                     event.unwrap()
                 {
@@ -490,6 +507,21 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
             );
         }
         drop(run);
+        let trace = builder.finish();
+        assert_eq!(trace.summary.outcome, outcome);
+        assert_eq!(trace.spans[1].name, "flow.step.sql_transaction");
+        assert_eq!(trace.spans[2].name, "flow.step.sql");
+        if termination == "finish" {
+            assert_eq!(
+                trace.summary.first_failure.unwrap().origin,
+                kernel::FailureOrigin::RunFinish
+            );
+        }
+        assert_eq!(
+            multi::TraceExporter::export(&mut FailingExporter, &trace),
+            Err("offline")
+        );
+        assert_eq!(trace.summary.outcome, outcome);
         assert_eq!(profile.pool_snapshot().active, 0);
         if termination == "drop" {
             assert_eq!(profile.pool_snapshot().discarded, before.discarded + 1);
