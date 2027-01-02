@@ -119,6 +119,9 @@ impl LocalResolver<'_> {
     }
 }
 impl Resolver for LocalResolver<'_> {
+    fn fallback(&self, operator: super::Operator, result: super::DecisionResult) {
+        self.parent.fallback(operator, result);
+    }
     fn budget(&self) -> Option<&std::rc::Rc<Budget>> {
         self.parent.budget()
     }

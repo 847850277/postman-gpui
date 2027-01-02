@@ -43,9 +43,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         NoHttp,
         Default::default(),
     )?;
+    assert!(builder.attach(&run));
     futures::executor::block_on(async {
         while let Some(item) = run.next().await {
-            if let Some(update) = builder.observe(&item, Some(&run)) {
+            for update in builder.observe_updates(&item, Some(&run)) {
                 recording.on_update(&update).unwrap();
             }
         }

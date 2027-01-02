@@ -295,6 +295,48 @@ falls back to synchronous discard. The kernel never opens a transaction: ordinar
 single-step writes retain domain autocommit behavior. An explicit multi-step
 transaction is domain policy using the bag, not a flow-wide implicit transaction.
 
+## Optional execution observations
+
+Before the first poll, call `stream.observer_handle().attach(observer)` with
+an `Arc<dyn observation::RunObserver>`. The handle accepts one observer per
+run and returns false after execution has started. Leaving it unattached
+skips observation timing and provenance tracking. The public event stream,
+domain access checks and resource lifecycle are identical in either mode.
+
+The observer receives only closed categories, numeric positions, monotonic
+measurements and opaque run-local invocation IDs. It runs synchronously in
+the polling task and should return promptly. Inspection hooks have a separate
+trust boundary. Their borrowed lexical bindings never enter observations.
+
+- Starts name the parent invocation. Step positions follow definition order
+  in depth-first traversal. Each iteration gets its own invocation. Decisions
+  for repeat predicates, carry updates and waits keep the completed iteration's
+  ID and index even after its body has finished.
+- Reads occur at resolution, including lazy domain reads, scoped parameters,
+  calculations and attempted reads of missing outputs. An input position is
+  its declaration index. Built-ins use the order `$timestamp`, `$timestamp_ms`,
+  `$uuid`, `$guid`, `$randomInt`. Neither needs a producer. A carry first comes
+  from its loop and subsequently from the previous body's producing step.
+- Conservative analysis still covers all branches. A protected expression
+  suppresses branch-specific reads and fallback choices. Its outer control
+  decision can report `Redacted`. No operands or error strings are recorded.
+- Per run, the kernel admits up to 16,384 invocations, 65,536 reads and
+  65,536 decisions. One expression can contribute up to 128 nested choices
+  and reads combined. Lexical tracking covers up to 4,096 inputs and 4,096
+  producers with keys up to 256 bytes. Lost detail is reported on completion.
+  These limits are independent of expression evaluation budgets.
+
+Timing starts on the first poll. Steps include guard evaluation and domain
+execution up to the return of the executor. Loops include body processing,
+polling and collection. Iteration timing stops at body completion, before
+collection or repeat predicates. The configured interval stays separate from
+the measured sleep, which starts on resumption after `LoopWaiting` and can be
+shortened by an enclosing deadline. All offsets are relative to run start.
+A caller that delays the next poll adds elapsed time to operations still
+in progress. A completed measurement is fixed before delivery. Normalizing
+durations zeros offsets and elapsed times while keeping real deadlines and
+configured intervals.
+
 ## Deterministic execution
 
 `Clock` injects wall time, monotonic time, and asynchronous sleep. `RandomProvider`

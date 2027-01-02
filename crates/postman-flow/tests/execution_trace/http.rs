@@ -187,8 +187,12 @@ async fn observing_a_prepared_request_neither_polls_nor_outlives_the_stream() {
             let mut run =
                 multi::execute_document(plan.clone(), transport.clone(), Default::default())
                     .unwrap();
+            assert!(builder.attach(&run));
+            let mut sink = Recording::default();
             while let Some(item) = run.next().await {
-                builder.observe(&item, Some(&run));
+                for update in builder.observe_updates(&item, Some(&run)) {
+                    sink.on_update(&update).unwrap();
+                }
                 if let MultiEvent::Http(H::RequestPrepared { .. }) = item.unwrap() {
                     break;
                 }
@@ -197,11 +201,23 @@ async fn observing_a_prepared_request_neither_polls_nor_outlives_the_stream() {
             if cancel {
                 run.cancellation_token().unwrap().cancel();
                 while let Some(item) = run.next().await {
-                    builder.observe(&item, Some(&run));
+                    for update in builder.observe_updates(&item, Some(&run)) {
+                        sink.on_update(&update).unwrap();
+                    }
                 }
             }
             drop(run);
             let trace = builder.finish();
+            if cancel {
+                let child = &trace.spans[3];
+                assert_eq!(
+                    sink.timed.first(),
+                    Some(&(child.span_id, child.duration_ms.unwrap(), None))
+                );
+                assert_eq!(sink.outcome, Some(RunOutcome::Cancelled));
+            } else {
+                assert!(sink.timed.is_empty());
+            }
             assert_eq!(
                 trace.summary.outcome,
                 cancel.then_some(RunOutcome::Cancelled)
@@ -264,6 +280,7 @@ async fn numeric_credentials_are_omitted_from_http_updates_and_exports_in_both_v
             },
         )
         .unwrap();
+        assert!(builder.attach(&run));
         let mut responses = 0;
         while let Some(item) = run.next().await {
             let update = builder.observe(&item, Some(&run));
@@ -405,6 +422,7 @@ async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
             FakeTransport::new(recovered.then(|| Err(HttpError::invalid_request("SYNTH"))));
         let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
         let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(builder.attach(&run));
         loop {
             let item = run.next().await.unwrap();
             let update = builder.observe(&item, Some(&run)).unwrap();
@@ -419,8 +437,17 @@ async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
         assert!(run.next().await.is_none());
         let trace = builder.finish();
         assert_safe(&trace);
-        assert!(trace.spans.last().unwrap().skipped);
+        let skipped = trace.spans.last().unwrap();
+        assert!(skipped.skipped);
+        assert!(skipped.duration_ms.is_some());
+        assert!(decisions(skipped, "when")
+            .any(|e| e.attributes.contains(&Attribute::DecisionResult("false"))));
         let root = &trace.spans[0];
+        assert!(root.duration_ms.is_some());
+        assert_eq!(root.links[0].span_id, skipped.span_id);
+        assert!(root.links[0]
+            .attributes
+            .contains(&Attribute::BindingAvailable(false)));
         assert_eq!(root.status, SpanStatus::Error);
         assert!(root.attributes.contains(&Attribute::OutputCount(0)));
         assert_eq!(root.events.len(), 1);
@@ -528,4 +555,51 @@ async fn legacy_repeat_timeout_after_nested_recovery_is_a_second_failure() {
         trace.spans[1].events.last().unwrap().attributes[1],
         Attribute::ErrorCategory("timeout")
     );
+}
+
+#[tokio::test]
+async fn legacy_sibling_credential_alias_protects_comparison_and_short_circuit_reads() {
+    for guess in ["sibling-SYNTH", "different-SYNTH"] {
+        let request =
+            json!({"kind":"http","method":"GET","url":{"literal":"https://example.test"}});
+        let echo = json!({"output":{"step":"fetch","name":"echo"}});
+        let doc = json!({"schema_version":1,"flow":{"name":"siblings",
+            "inputs":[{"name":"public","default":true}],
+            "steps":[{"id":"fetch","request":request,"exports":[
+                {"name":"echo","path":"$.a"},{"name":"protected","path":"$.b","sensitive":true}
+            ]},{"id":"guarded","request":request,"when":{"or":[
+                {"eq":[echo,{"literal":guess}]},{"eq":[{"input":"public"},{"literal":true}]}
+            ]}}],
+            "outputs":[{"name":"result","value":echo}]
+        }});
+        let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+        let transport = FakeTransport::new([
+            support::response(json!({"a":"sibling-SYNTH","b":"sibling-SYNTH"})),
+            support::response(json!({})),
+        ]);
+        let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(builder.attach(&run));
+        while let Some(item) = run.next().await {
+            for update in builder.observe_updates(&item, Some(&run)) {
+                assert_safe(&update);
+            }
+            if let MultiEvent::Http(H::FlowFinished { success, outputs }) = item.unwrap() {
+                assert!(success);
+                assert_eq!(outputs["result"].value(), "sibling-SYNTH");
+                assert!(!outputs["result"].is_sensitive());
+                assert_eq!(outputs["result"].inspection().kind(), "redacted");
+            }
+        }
+        let trace = builder.finish();
+        assert_safe(&trace);
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
+        let guarded = &trace.spans[2];
+        assert!(guarded.links.is_empty());
+        assert!(!guarded.events.iter().any(|e| e.name == "flow.read"));
+        let when = decisions(guarded, "when").next().unwrap();
+        assert!(when
+            .attributes
+            .contains(&Attribute::DecisionResult("redacted")));
+    }
 }

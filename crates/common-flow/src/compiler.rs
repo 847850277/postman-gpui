@@ -327,6 +327,7 @@ impl Compiler {
                 field: format!("{}[{index}]", at.field),
                 step_id: Some(step.id.clone()),
             };
+            let ordinal = self.count;
             self.count += 1;
             if self.max_steps.is_some_and(|n| self.count > n) {
                 self.error(
@@ -497,6 +498,7 @@ impl Compiler {
                 }
             };
             plans.push(Arc::new(StepPlan {
+                ordinal,
                 id: step.id.clone(),
                 when: step.when.clone(),
                 sensitive: taint,

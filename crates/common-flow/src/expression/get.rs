@@ -1,4 +1,4 @@
-use super::{FlowValue, FlowValueKind, Resolver, ValueReference};
+use super::{DecisionResult, FlowValue, FlowValueKind, Operator, Resolver, ValueReference};
 
 /// A static, typed path segment. Keys are never interpreted as path syntax;
 /// numeric strings remain keys, while indices address arrays only.
@@ -46,15 +46,21 @@ pub(super) fn evaluate(
             Some(value) => value,
             None => {
                 return match default {
-                    Some(default) => default
-                        .evaluate(context)
-                        .map(|value| value.taint(sensitive))
-                        .map_err(|e| format!("get.default (path {location}): {e}")),
+                    Some(default) => {
+                        context.fallback(Operator::Get, DecisionResult::Default);
+                        default
+                            .evaluate(context)
+                            .map(|value| value.taint(sensitive))
+                            .map_err(|e| format!("get.default (path {location}): {e}"))
+                    }
                     None => Err(format!("get.path[{ix}] ({location}): {missing}")),
                 };
             }
         };
         sensitive |= current.is_sensitive();
+    }
+    if default.is_some() {
+        context.fallback(Operator::Get, DecisionResult::Found);
     }
     Ok(current.clone().taint(sensitive))
 }

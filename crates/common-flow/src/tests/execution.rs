@@ -389,3 +389,428 @@ async fn ordinary_writes_have_no_implicit_transaction_and_share_run_resources() 
         RunOutcome::Succeeded
     );
 }
+
+#[tokio::test]
+async fn repeat_evidence_keeps_the_completed_iteration_and_previous_carry_producer() {
+    use ValueReference as V;
+    let mut polling = repeat(
+        vec![echo(
+            "increment",
+            V::Calc(calc::Expression::parse("counter + 1").unwrap()),
+        )],
+        ConditionExpr::Eq(V::step_output("increment", "value"), V::literal(2_i64)),
+        3,
+    );
+    let StepAction::RepeatUntil(config) = &mut polling.action else {
+        unreachable!()
+    };
+    config.fail_when = Some(ConditionExpr::Lt(V::input("counter"), V::literal(0_i64)));
+    config.carry.push(LoopCarry {
+        name: "counter".into(),
+        initial: V::literal(0_i64),
+        step_id: "increment".into(),
+        output: "value".into(),
+    });
+    let flow = definition(vec![polling]);
+    let (result, records) = observed(&flow, environment()).await;
+    assert_eq!(result, run(&flow, environment()).await);
+    let starts: Vec<_> = records
+        .iter()
+        .filter_map(|o| match o {
+            Observation::Started { site, .. } => Some(site.invocation),
+            _ => None,
+        })
+        .collect();
+    let [root, poll, first, increment, second, increment2] = starts[..] else {
+        panic!("{records:?}")
+    };
+    assert_ne!(increment, increment2);
+    for (index, iteration, body, producer) in [
+        (0, first, increment, poll),
+        (1, second, increment2, increment),
+    ] {
+        let end = records
+            .iter()
+            .position(
+                |o| matches!(o, Observation::Finished {invocation, ..} if *invocation == iteration),
+            )
+            .unwrap();
+        let site = Site {
+            invocation: poll,
+            iteration: Some(Iteration {
+                id: iteration,
+                index,
+            }),
+        };
+        let after = &records[end + 1..];
+        for (field, matched) in [(Field::FailWhen, false), (Field::Until, index == 1)] {
+            assert!(after.iter().any(|o| matches!(o, Observation::Decision {
+                site: actual, field: f, result: DecisionResult::Boolean(b), offset_ms, ..
+            } if *actual == site && *f == field && *b == matched && *offset_ms == index as u64 * 10)));
+        }
+        assert!(records.iter().any(|o| matches!(o, Observation::Read {
+            site, source: Binding {kind: BindingKind::Carry, producer: Some(p), ..}, field: Field::Read(0), ..
+        } if site.invocation == body && *p == producer)));
+    }
+    assert!(records.contains(&Observation::Finished {
+        invocation: root,
+        duration_ms: 10
+    }));
+    assert!(records.contains(&Observation::Finished {
+        invocation: poll,
+        duration_ms: 10
+    }));
+    assert!(records.iter().any(|o| matches!(
+        o,
+        Observation::Decision {
+            field: Field::CarryInitial(0),
+            ..
+        }
+    )));
+    assert_eq!(
+        records
+            .iter()
+            .filter(|o| matches!(
+                o,
+                Observation::Decision {
+                    field: Field::CarryUpdate(0),
+                    ..
+                }
+            ))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn polling_termination_and_shortened_wait_have_distinct_evidence() {
+    use ValueReference as V;
+    for reason in [
+        LoopFinishReason::Timeout,
+        LoopFinishReason::MaxIterations,
+        LoopFinishReason::FailureCondition,
+    ] {
+        let mut polling = repeat(
+            vec![echo("body", V::literal(true))],
+            ConditionExpr::Eq(V::literal(false), V::literal(true)),
+            2,
+        );
+        let StepAction::RepeatUntil(config) = &mut polling.action else {
+            unreachable!()
+        };
+        config.timeout_ms = if reason == LoopFinishReason::Timeout {
+            4
+        } else {
+            100
+        };
+        config.fail_when = Some(ConditionExpr::Eq(
+            V::literal(reason == LoopFinishReason::FailureCondition),
+            V::literal(true),
+        ));
+        let flow = definition(vec![polling]);
+        let ((events, _), records) = observed(&flow, environment()).await;
+        assert!(events.iter().any(
+            |e| matches!(e, FlowEvent::LoopFinished { reason: actual, .. } if *actual == reason)
+        ));
+        if reason == LoopFinishReason::FailureCondition {
+            assert!(!records.iter().any(|o| matches!(
+                o,
+                Observation::Decision {
+                    field: Field::Until,
+                    ..
+                } | Observation::Wait { .. }
+            )));
+            continue;
+        }
+        let (ms, error) = if reason == LoopFinishReason::Timeout {
+            (4, DecisionError::Timeout)
+        } else {
+            (10, DecisionError::MaxIterations)
+        };
+        assert!(records.iter().any(|o| matches!(o, Observation::Wait {interval_ms: 10, offset_ms: 0, elapsed_ms, ..} if *elapsed_ms == ms)));
+        assert!(records.iter().any(|o| matches!(o, Observation::Decision {
+            field: Field::Termination, result: DecisionResult::Error(e), offset_ms, ..
+        } if *e == error && *offset_ms == ms)));
+        let mut env = environment();
+        env.normalize_durations = true;
+        let ((_, report), normalized) = observed(&flow, env).await;
+        assert_eq!(report.elapsed_ms, 0);
+        assert!(normalized.iter().all(|o| match o {
+            Observation::Started { offset_ms, .. } | Observation::Decision { offset_ms, .. } =>
+                *offset_ms == 0,
+            Observation::Finished { duration_ms, .. } => *duration_ms == 0,
+            Observation::Wait {
+                offset_ms,
+                elapsed_ms,
+                ..
+            } => *offset_ms == 0 && *elapsed_ms == 0,
+            _ => true,
+        }));
+    }
+}
+
+#[tokio::test]
+async fn lazy_resolve_observes_only_declared_and_actually_used_bindings() {
+    struct Lazy;
+    impl DomainStep for Lazy {
+        fn compile(&self, _: &DiagnosticLocation) -> Result<StepContract, Vec<Diagnostic>> {
+            Ok(StepContract {
+                reads: [
+                    (
+                        "one".into(),
+                        ValueReference::step_output("producer", "value"),
+                    ),
+                    ("unused".into(), ValueReference::input("$randomInt")),
+                ]
+                .into(),
+                writes: Default::default(),
+                executor: Arc::new(Lazy),
+            })
+        }
+    }
+    impl StepExecutor for Lazy {
+        fn lazy_reads(&self) -> bool {
+            true
+        }
+        fn execute<'a>(
+            &'a self,
+            cx: StepContext<'a>,
+        ) -> BoxFuture<'a, Result<FlowOutputs, StepError>> {
+            Box::pin(async move {
+                assert!(cx.inputs.is_empty());
+                assert!(cx.resolve("producer.value").is_err());
+                assert_eq!(cx.resolve("one").unwrap(), true.into());
+                Ok(Default::default())
+            })
+        }
+    }
+    let flow = definition(vec![
+        echo("producer", ValueReference::literal(true)),
+        StepDefinition::new("lazy", StepAction::Domain(Arc::new(Lazy))),
+    ]);
+    let ((_, report), records) = observed(&flow, environment()).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    let reads: Vec<_> = records
+        .iter()
+        .filter(|o| matches!(o, Observation::Read { .. }))
+        .collect();
+    assert!(matches!(
+        &reads[..],
+        [Observation::Read {
+            source: Binding {
+                kind: BindingKind::Output,
+                producer: Some(_),
+                ..
+            },
+            field: Field::Read(0),
+            available: Some(true),
+            ..
+        }]
+    ));
+}
+
+#[tokio::test]
+async fn observation_never_resolves_an_extra_builtin_or_a_short_circuited_branch() {
+    use ValueReference as V;
+    struct CountingClock(AtomicU64);
+    impl Clock for CountingClock {
+        fn unix_time_ms(&self) -> u64 {
+            self.0.fetch_add(1, Ordering::SeqCst)
+        }
+        fn monotonic_ms(&self) -> u64 {
+            21
+        }
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            unreachable!()
+        }
+    }
+    let flow = definition(vec![echo(
+        "read",
+        V::array([
+            V::input("$timestamp_ms"),
+            V::input("$uuid"),
+            V::input("$randomInt"),
+        ]),
+    )
+    .when(ConditionExpr::Or(vec![
+        ConditionExpr::Eq(V::input("$timestamp"), V::literal(0_i64)),
+        ConditionExpr::Eq(V::input("$guid"), V::input("$timestamp_ms")),
+    ]))]);
+    let clock = Arc::new(CountingClock(AtomicU64::new(0)));
+    let random = Arc::new(TestRandom::default());
+    let env = FlowSessionEnvironment {
+        clock: clock.clone(),
+        random: random.clone(),
+        ..Default::default()
+    };
+    let ((_, report), observations) = observed(&flow, env).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert_eq!(clock.0.load(Ordering::SeqCst), 2);
+    assert_eq!(random.next.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        observations
+            .iter()
+            .filter(|o| matches!(
+                o,
+                Observation::Read {
+                    source: Binding {
+                        kind: BindingKind::Builtin,
+                        producer: None,
+                        ..
+                    },
+                    ..
+                }
+            ))
+            .count(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn only_the_responsible_repeat_reports_a_limit_or_timeout() {
+    use ValueReference as V;
+    for (limit, pending, reason) in [
+        (1, false, DecisionError::MaxIterations),
+        (2, false, DecisionError::Timeout),
+        (2, true, DecisionError::Timeout),
+    ] {
+        let body = if pending {
+            mock("body", Reads::new(), &[], |_| {
+                Box::pin(futures::future::pending())
+            })
+        } else {
+            echo("body", V::literal(true))
+        };
+        let never = ConditionExpr::Eq(V::literal(false), V::literal(true));
+        let mut inner = repeat(vec![body], never.clone(), limit);
+        inner.id = "inner".into();
+        let StepAction::RepeatUntil(config) = &mut inner.action else {
+            unreachable!()
+        };
+        config.timeout_ms = 4;
+        let flow = definition(vec![repeat(vec![inner], never, 3)]);
+        let ((_, report), records) = observed(&flow, environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        let inner = records
+            .iter()
+            .find_map(|o| match o {
+                Observation::Started {
+                    site,
+                    operation: Operation::Loop(_, _),
+                    ..
+                } if site.iteration.is_some() => Some(site.invocation),
+                _ => None,
+            })
+            .unwrap();
+        let terminations: Vec<_> = records
+            .iter()
+            .filter_map(|o| match o {
+                Observation::Decision {
+                    site,
+                    field: Field::Termination,
+                    result,
+                    ..
+                } => Some((site.invocation, *result)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(terminations, [(inner, DecisionResult::Error(reason))]);
+    }
+}
+
+#[tokio::test]
+async fn carry_availability_respects_declared_privacy_even_when_skipped() {
+    use ValueReference as V;
+    for private in [false, true] {
+        let never = ConditionExpr::Eq(V::literal(false), V::literal(true));
+        let source = mock(
+            "source",
+            Reads::new(),
+            &[("value", private)],
+            |_| unreachable!(),
+        )
+        .when(never.clone());
+        let mut poll = repeat(vec![source], never, 2);
+        let StepAction::RepeatUntil(config) = &mut poll.action else {
+            unreachable!()
+        };
+        config.carry.push(LoopCarry {
+            name: "previous".into(),
+            initial: V::literal(0_i64),
+            step_id: "source".into(),
+            output: "value".into(),
+        });
+        let ((_, report), records) = observed(&definition(vec![poll]), environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Failed);
+        assert!(records.iter().any(|o| matches!(o, Observation::Read {
+            field: Field::CarryUpdate(0), source: Binding { producer: Some(_), .. }, available, ..
+        } if *available == (!private).then_some(false))));
+        let expected = if private {
+            DecisionResult::Redacted
+        } else {
+            DecisionResult::Error(DecisionError::Unavailable)
+        };
+        assert!(records.iter().any(|o| matches!(o, Observation::Decision {
+            field: Field::CarryUpdate(0), result, ..
+        } if *result == expected)));
+    }
+}
+
+#[tokio::test]
+async fn collection_availability_is_private_for_runtime_sensitive_sources() {
+    use ValueReference as V;
+    for present in [false, true] {
+        // Only runtime sensitivity of the declared read protects the skipped
+        // producer. Both the guard and the output declaration are public.
+        let source = echo("source", V::input("payload"))
+            .when(ConditionExpr::Eq(V::literal(present), V::literal(true)));
+        let mut group = each(vec![source], LoopErrorPolicy::FailFast, 2);
+        let StepAction::ForEach(config) = &mut group.action else {
+            unreachable!()
+        };
+        config.collect.push(LoopCollection {
+            name: "values".into(),
+            step_id: "source".into(),
+            output: "value".into(),
+        });
+        let mut flow = definition(vec![group]);
+        flow.inputs.push(FlowInputSpec::required("payload"));
+        let mut env = environment();
+        env.inputs
+            .insert("payload".into(), FlowValue::from(true).sensitive());
+        let ((_, report), records) = observed(&flow, env).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|o| matches!(
+                    o,
+                    Observation::Read {
+                        field: Field::Collect(0),
+                        source: Binding {
+                            producer: Some(_),
+                            ..
+                        },
+                        available: None,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        assert_eq!(
+            records
+                .iter()
+                .filter(|o| matches!(
+                    o,
+                    Observation::Decision {
+                        field: Field::Collect(0),
+                        result: DecisionResult::Redacted,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+    }
+}

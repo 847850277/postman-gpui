@@ -93,6 +93,26 @@ pub enum Attribute {
     Executed(usize),
     #[serde(rename = "flow.loop.interval_ms")]
     IntervalMs(u64),
+    #[serde(rename = "flow.loop.wait_ms")]
+    WaitMs(u64),
+    #[serde(rename = "flow.decision.role")]
+    DecisionRole(&'static str),
+    #[serde(rename = "flow.decision.operator")]
+    DecisionOperator(&'static str),
+    #[serde(rename = "flow.decision.result")]
+    DecisionResult(&'static str),
+    #[serde(rename = "flow.decision.candidate")]
+    Candidate(usize),
+    #[serde(rename = "flow.binding.kind")]
+    BindingKind(&'static str),
+    #[serde(rename = "flow.binding.output")]
+    BindingOutput(usize),
+    #[serde(rename = "flow.binding.target")]
+    BindingTarget(&'static str),
+    #[serde(rename = "flow.binding.target_index")]
+    BindingTargetIndex(usize),
+    #[serde(rename = "flow.binding.available")]
+    BindingAvailable(bool),
     #[serde(rename = "http.request.method")]
     HttpMethod(&'static str),
     #[serde(rename = "http.response.status_code")]
@@ -117,13 +137,16 @@ pub enum Attribute {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SpanEvent {
+    /// Monotonic offset from execution start, when observed by the engine.
+    pub offset_ms: Option<u64>,
     pub name: &'static str,
     pub attributes: Vec<Attribute>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SpanLink {
     pub span_id: SpanId,
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -179,6 +202,7 @@ pub struct TraceOmissions {
     pub spans: usize,
     pub events: usize,
     pub links: usize,
+    pub observations: usize,
     pub attributes: usize,
     pub truncated_previews: usize,
     pub failures: usize,

@@ -58,6 +58,7 @@ pub enum MultiEvent {
     Http(http_flow::FlowEvent),
 }
 pub struct MultiRun<'a> {
+    pub(super) observer: core::observation::ObserverHandle,
     events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
     token: Option<core::CancellationToken>,
     #[cfg(feature = "http")]
@@ -192,6 +193,7 @@ pub fn execute_document(
         &datasources,
     )?;
     Ok(MultiRun {
+        observer: kernel.observer_handle(),
         token: Some(kernel.cancellation_token()),
         events: Box::pin(kernel.map(|e| Ok(MultiEvent::Kernel(e)))),
     })
@@ -277,6 +279,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
             )
             .map_err(|e| e.to_string())?;
             Ok(MultiRun {
+                observer: metadata.observer_handle().expect("constructed kernel"),
                 token: Some(token),
                 inspector: None,
                 legacy_metadata: Some(metadata),
@@ -307,6 +310,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 &datasources,
                 http,
             )?;
+            let observer = kernel.observer_handle();
             let token = Some(kernel.cancellation_token());
             let events = stream::unfold(
                 (kernel, rx, transport),
@@ -343,6 +347,7 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
                 },
             );
             Ok(MultiRun {
+                observer,
                 events: Box::pin(events),
                 token,
                 inspector,

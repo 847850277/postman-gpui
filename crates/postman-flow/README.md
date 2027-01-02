@@ -360,7 +360,12 @@ cargo run --locked -p postman-flow --example execution_trace
 ```
 
 Create one `multi::ExecutionTraceBuilder` from the compiled plan and
-`TraceOptions`. After each poll, call `builder.observe(&item, Some(&run))`.
+`TraceOptions`. For live kernel evidence, call `builder.attach(&run)` before
+the first poll. It returns false for a disabled builder, a second attachment
+or a run that has started. Event-only observation remains available offline.
+After each poll, iterate over `builder.observe_updates(&item, Some(&run))`.
+Cancellation can close several child timers before the final root update.
+Use `builder.observe` if you only need the primary update for each item.
 Each returned update replaces the snapshot for that span ID. Call a sink
 explicitly and keep it fast. Handle sink errors independently and continue
 driving the stream through cleanup. Call `builder.finish()` for the retained
@@ -375,12 +380,30 @@ Trace records omit user labels, diagnostic text and execution values.
 previews. HTTP method, status and transport elapsed time come from the
 redacted inspection. Missing or protected fields stay absent.
 
+With attachment, v1 and v2 spans include engine start offsets and elapsed
+milliseconds. Decision and wait offsets are relative to run start. Pausing
+between polls adds elapsed time to open operations. A `flow.loop.wait` event
+records the configured `flow.loop.interval_ms` and measured `flow.loop.wait_ms`
+when the wait ends. A deadline can shorten the wait.
+
+A `flow.decision` event identifies the field role, operator and result.
+Repeat predicates and collection decisions on the loop span carry the
+responsible iteration index. Parent IDs describe execution nesting. Links
+on a consumer point to actual producer invocations, including skipped or
+failed producers for missing collections. A loop or root can consume a
+descendant. Binding metadata uses numeric positions in declarations or
+ordered contracts. Input and built-in reads use `flow.read` without a
+producer. Protected expressions omit private branch detail.
+
 `TraceLimits` budgets retained records and cumulative updates separately.
 `retained_bytes` includes a fixed 768-byte reserve for the outcome, failure
 count, first failure location and omission counters. Smaller requests use
 this minimum, exposed by `TraceLimits::effective_max_bytes()`. Check
 `summary.omitted` for detail lost to limits. Ignored events and repeated
-failure reports consume no update budget.
+failure reports consume no update budget. The live adapter stages up to
+256 detail records between observations with 16 additional slots for
+operation boundaries. `summary.omitted.observations` also includes detail
+lost to the kernel's independent [observation limits](../common-flow/README.md#optional-execution-observations).
 
 An absent outcome means observation ended without a terminal event.
 Check `summary.stream_error` to distinguish an error from an incomplete

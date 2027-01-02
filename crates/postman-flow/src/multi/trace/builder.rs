@@ -8,6 +8,7 @@ use common_flow::{FailureOrigin, FlowEvent as K, IterationFailure, LoopFinishRea
 #[cfg(feature = "http")]
 mod http;
 mod inspection;
+mod observations;
 
 // The compiler permits three nested loops. Keep correlation independent of
 // retention, even when whole subtrees are omitted. Never grow a stack from
@@ -40,6 +41,7 @@ pub struct ExecutionTraceBuilder<'a> {
     steps: Vec<Step<'a>>,
     options: TraceOptions,
     recorder: Recorder,
+    engine: Option<observations::Engine>,
     frames: [Frame<'a>; FRAME_COUNT],
     depth: usize,
     #[cfg(feature = "http")]
@@ -64,6 +66,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             steps,
             options,
             recorder,
+            engine: None,
             frames,
             depth: 0,
             #[cfg(feature = "http")]
@@ -74,13 +77,69 @@ impl<'a> ExecutionTraceBuilder<'a> {
     /// Observe one item *after* polling. Supply its run for live inspection
     /// and the v1 kernel outcome. Offline observers can pass None.
     /// An error terminates observation without retaining the error string.
+    /// Returns the primary update only. Use [Self::observe_updates] for a live sink.
     pub fn observe(
         &mut self,
         item: &Result<MultiEvent, String>,
         run: Option<&MultiRun<'_>>,
     ) -> Option<TraceUpdate<'_>> {
+        self.observe_inner(item, run, None)
+    }
+
+    /// Like [Self::observe], including child timers closed by cancellation.
+    /// Deliver these replacement snapshots in order, ending with the terminal
+    /// update. The same cumulative byte budget covers all snapshots.
+    pub fn observe_updates(
+        &mut self,
+        item: &Result<MultiEvent, String>,
+        run: Option<&MultiRun<'_>>,
+    ) -> impl Iterator<Item = TraceUpdate<'_>> {
+        let mut closing = Vec::new();
+        let primary = self
+            .observe_inner(item, run, Some(&mut closing))
+            .map(|update| update.span.map(|span| span.span_id));
+        let trace = &self.recorder.trace;
+        let before_finish = self.engine.as_ref().map(|e| &e.before_finish);
+        closing
+            .into_iter()
+            .map(move |id| TraceUpdate {
+                trace_id: trace.trace_id,
+                span: Some(&trace.spans[id.index()]),
+                summary: before_finish.expect("attached observations"),
+            })
+            .chain(primary.map(|id| TraceUpdate {
+                trace_id: trace.trace_id,
+                span: id.map(|id| &trace.spans[id.index()]),
+                summary: &trace.summary,
+            }))
+    }
+
+    fn observe_inner(
+        &mut self,
+        item: &Result<MultiEvent, String>,
+        run: Option<&MultiRun<'_>>,
+        closing: Option<&mut Vec<SpanId>>,
+    ) -> Option<TraceUpdate<'_>> {
         if !self.options.enabled || self.terminal() {
             return None;
+        }
+        // Cancellation closes all active timers (innermost first) without
+        // individual StepFinished or IterationFinished lifecycle events.
+        let finishing = match item {
+            Ok(MultiEvent::Kernel(K::FlowFinished { .. })) => true,
+            #[cfg(feature = "http")]
+            Ok(MultiEvent::Http(crate::FlowEvent::FlowFinished { .. })) => true,
+            _ => false,
+        };
+        let mut closing = closing.filter(|_| finishing);
+        self.drain(false, self.frames[0].span, closing.as_deref_mut());
+        if let (Some(ids), Some(engine)) = (closing, &mut self.engine) {
+            ids.retain(|id| {
+                self.recorder
+                    .update(Projection::Update(*id), false)
+                    .is_some()
+            });
+            engine.before_finish = self.recorder.trace.summary;
         }
         let changed = match item {
             Ok(MultiEvent::Kernel(event)) => self.kernel(event, run),
@@ -172,6 +231,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             self.recorder.attribute(span, Attribute::StepId(index));
             self.recorder.attribute(span, Attribute::StepKind(kind));
         }
+        self.drain(true, span, None);
         span
     }
 
@@ -213,6 +273,10 @@ impl<'a> ExecutionTraceBuilder<'a> {
 
     fn wait(&mut self, index: usize, interval: u64) -> Option<SpanId> {
         let id = self.active().span;
+        if self.engine.is_some() {
+            // The measured wait arrives on resumption of the kernel.
+            return id;
+        }
         self.recorder.event(
             id,
             "flow.loop.wait",
@@ -330,8 +394,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
     ) -> Option<SpanId> {
         self.recorder.trace.summary.outcome = Some(outcome);
         let root = self.frames[0].span;
-        if let Some(id) = root {
-            self.recorder.trace.spans[id.index()].duration_ms = duration;
+        if let (Some(id), Some(ms)) = (root, duration) {
+            self.recorder.trace.spans[id.index()].duration_ms = Some(ms);
         }
         if outcome != RunOutcome::Cancelled {
             self.status(root, outcome != RunOutcome::Failed);

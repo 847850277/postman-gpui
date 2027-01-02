@@ -621,3 +621,26 @@ async fn object_results_stay_sensitive_when_the_source_is_sensitive() {
     };
     assert!(entry["value"].is_sensitive());
 }
+
+#[tokio::test]
+async fn transform_observations_are_bounded_and_do_not_consume_expression_budget_or_random_values()
+{
+    for items in [
+        json!(vec![1; 600]),
+        serde_json::Value::Object(
+            (0..600)
+                .map(|i| (format!("privateKey{i}"), json!(i)))
+                .collect(),
+        ),
+    ] {
+        let body = V::coalesce([V::input("$randomInt"), V::input("$uuid")]);
+        let flow = definition(vec![echo("mapper", map(literal(items), body))]);
+        let expected = run(&flow, environment()).await;
+        let (result, observations) = observed(&flow, environment()).await;
+        assert_eq!(result, expected);
+        assert_eq!(result.1.outcome, RunOutcome::Succeeded);
+        assert!(observations.len() < 150);
+        assert!(observations.iter().any(|o| matches!(o, Observation::Omitted {decisions, reads, ..} if *decisions > 0 && *reads > 0)));
+        assert!(!format!("{observations:?}").contains("privateKey"));
+    }
+}

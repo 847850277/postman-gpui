@@ -177,3 +177,34 @@ fn repeat(steps: Vec<StepDefinition>, until: ConditionExpr, limit: usize) -> Ste
 }
 
 mod compatibility;
+
+use crate::observation::*;
+
+#[derive(Default)]
+struct Recording(Mutex<Vec<Observation>>);
+impl RunObserver for Recording {
+    fn observe(&self, observation: Observation) {
+        self.0.lock().unwrap().push(observation);
+    }
+}
+
+async fn observed(
+    flow: &FlowDefinition,
+    environment: FlowSessionEnvironment,
+) -> ((Vec<FlowEvent>, RunReport), Vec<Observation>) {
+    observed_plan(plan(flow), environment).await
+}
+
+async fn observed_plan(
+    plan: FlowPlan,
+    environment: FlowSessionEnvironment,
+) -> ((Vec<FlowEvent>, RunReport), Vec<Observation>) {
+    let mut stream = execute_flow(plan, environment).unwrap();
+    let records = Arc::new(Recording::default());
+    assert!(stream.observer_handle().attach(records.clone()));
+    assert!(records.0.lock().unwrap().is_empty());
+    let events = stream.by_ref().collect().await;
+    let report = stream.report().unwrap().clone();
+    let records = std::mem::take(&mut *records.0.lock().unwrap());
+    ((events, report), records)
+}

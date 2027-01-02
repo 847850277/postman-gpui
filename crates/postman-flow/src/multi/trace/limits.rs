@@ -37,7 +37,7 @@ pub struct TraceLimits {
     pub max_depth: usize,
     pub max_events_per_span: usize,
     pub max_links_per_span: usize,
-    /// Applied separately to each span and event.
+    /// Applied separately to each span, event and link.
     pub max_attributes: usize,
     /// Text attribute values. Schema keys, enum tags and operation names are fixed.
     pub max_string_bytes: usize,
@@ -78,7 +78,7 @@ const HEADER: usize = 768;
 const SPAN: usize = 640;
 const EVENT: usize = 160;
 const ATTRIBUTE: usize = 96;
-const LINK: usize = 48;
+const LINK: usize = 128;
 
 pub(super) enum Projection {
     NoChange,
@@ -156,6 +156,11 @@ impl Recorder {
         let text_len = match attr {
             Attribute::HttpMethod(s)
             | Attribute::OutputPreview(s)
+            | Attribute::DecisionRole(s)
+            | Attribute::DecisionOperator(s)
+            | Attribute::DecisionResult(s)
+            | Attribute::BindingKind(s)
+            | Attribute::BindingTarget(s)
             | Attribute::ErrorCategory(s) => s.len(),
             _ => 0,
         };
@@ -181,6 +186,16 @@ impl Recorder {
     }
 
     pub fn event(&mut self, id: Option<SpanId>, name: &'static str, attrs: &[Attribute]) -> bool {
+        self.event_at(id, name, attrs, None)
+    }
+
+    pub fn event_at(
+        &mut self,
+        id: Option<SpanId>,
+        name: &'static str,
+        attrs: &[Attribute],
+        offset_ms: Option<u64>,
+    ) -> bool {
         let Some(id) = id.filter(|id| {
             self.trace.spans[id.index()].events.len() < self.limits.max_events_per_span
                 && self.reserve(EVENT)
@@ -197,22 +212,61 @@ impl Recorder {
         let complete = attributes.len() == attrs.len();
         let span = &mut self.trace.spans[id.index()];
         span.bytes += EVENT + ATTRIBUTE * attributes.len();
-        span.events.push(SpanEvent { name, attributes });
+        span.events.push(SpanEvent {
+            name,
+            attributes,
+            offset_ms,
+        });
         complete
     }
 
     pub fn link(&mut self, id: Option<SpanId>, producer: SpanId) -> bool {
-        let Some(id) = id.filter(|id| {
-            producer.index() < id.index()
-                && self.trace.spans[id.index()].links.len() < self.limits.max_links_per_span
-                && self.reserve(LINK)
-        }) else {
+        if id.is_none_or(|id| {
+            producer.index() >= id.index()
+                || self.trace.spans[id.index()].links.len() >= self.limits.max_links_per_span
+        }) {
+            self.trace.summary.omitted.links += 1;
+            return false;
+        }
+        self.dependency(id, Some(producer), &[])
+    }
+
+    // A loop or flow can consume its own descendants. Both endpoints must
+    // already exist, but their order in the span vector is immaterial.
+    pub fn dependency(
+        &mut self,
+        id: Option<SpanId>,
+        producer: Option<SpanId>,
+        attrs: &[Attribute],
+    ) -> bool {
+        let Some((id, producer)) = id.zip(producer).filter(|(a, b)| a != b) else {
             self.trace.summary.omitted.links += 1;
             return false;
         };
+        let span = &self.trace.spans[id.index()];
+        if span
+            .links
+            .iter()
+            .any(|l| l.span_id == producer && l.attributes == attrs)
+        {
+            return false;
+        }
+        let charge = LINK + ATTRIBUTE * attrs.len();
+        // Retain metadata atomically so truncated links cannot alias distinct fields.
+        if span.links.len() >= self.limits.max_links_per_span
+            || attrs.len() > self.limits.max_attributes
+            || attrs.iter().any(|a| matches!(a, Attribute::BindingKind(s) | Attribute::BindingTarget(s) if s.len() > self.limits.max_string_bytes))
+            || !self.reserve(charge)
+        {
+            self.trace.summary.omitted.links += 1;
+            return false;
+        }
         let span = &mut self.trace.spans[id.index()];
-        span.bytes += LINK;
-        span.links.push(SpanLink { span_id: producer });
+        span.bytes += charge;
+        span.links.push(SpanLink {
+            span_id: producer,
+            attributes: attrs.to_vec(),
+        });
         true
     }
 

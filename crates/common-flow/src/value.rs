@@ -78,7 +78,9 @@ impl FlowValue {
         }
         self
     }
-    pub(crate) fn taint_inspection(mut self, sensitive: bool) -> Self {
+    /// Protect an adapter-classified credential or alias in inspection and
+    /// observations while preserving v1's explicit execution sensitivity.
+    pub fn taint_inspection(mut self, sensitive: bool) -> Self {
         self.legacy_sensitive.get_or_insert(self.sensitive);
         self.sensitive |= sensitive;
         self
