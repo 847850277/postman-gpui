@@ -683,6 +683,14 @@ async fn drive(
     report
 }
 impl Runner {
+    fn bind_loop_input(&mut self, name: &str, mut value: FlowValue) {
+        if sensitive_name(name) {
+            value = value.sensitive();
+            self.redactor.remember(&value);
+        }
+        self.context.inputs.insert(name.to_owned(), value);
+    }
+
     fn check_cancelled(&self) -> Result<(), ExecutionError> {
         if self.cancellation.is_cancelled() {
             Err(ExecutionError {
@@ -1081,12 +1089,10 @@ impl Runner {
                     self.context = outer.clone();
                     self.context.failures.clear();
                     self.context.control_sensitive |= sensitive || items.is_sensitive();
-                    self.context
-                        .inputs
-                        .insert(item_name.clone(), item.clone().taint(items.is_sensitive()));
+                    self.bind_loop_input(item_name, item.clone().taint(items.is_sensitive()));
                     if let Some(name) = index_name {
-                        self.context.inputs.insert(
-                            name.clone(),
+                        self.bind_loop_input(
+                            name,
                             FlowValue::from(index as i128).taint(items.is_sensitive()),
                         );
                     }
@@ -1323,7 +1329,9 @@ impl Runner {
                     self.context = next;
                     self.context.failures.clear();
                     self.context.control_sensitive |= private_control;
-                    self.context.inputs.extend(locals.clone());
+                    for (name, value) in &locals {
+                        self.bind_loop_input(name, value.clone());
+                    }
                     let iteration = self
                         .observations
                         .start(invocation, Operation::Iteration(index));

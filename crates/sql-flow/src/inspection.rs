@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 const MAX_NODES: usize = 1024;
 const MAX_BYTES: usize = 32 * 1024;
 const MAX_DEPTH: usize = 32;
+// Each decimal digit needs fewer than four bits. Reject larger coefficients
+// before counting digits, which can itself require big integer arithmetic.
+const MAX_DECIMAL_BITS: u64 = 4 * MAX_BYTES as u64;
 
 struct Inspection<'a> {
     host: &'a dyn Fn(&FlowValue) -> bool,
@@ -29,6 +32,11 @@ impl Inspection<'_> {
     fn candidate(&mut self, text: &str) -> Option<()> {
         self.append(text)?;
         (!(self.host)(&FlowValue::from(text))).then_some(())
+    }
+
+    fn projected(&mut self, value: &FlowValue) -> Option<()> {
+        self.candidate(&value.as_text())?;
+        (!(self.host)(value)).then_some(())
     }
 
     fn append(&mut self, text: &str) -> Option<()> {
@@ -75,11 +83,14 @@ impl Inspection<'_> {
                 timezone: Some(zone),
                 ..
             } => self.append(zone)?,
-            FlowValueKind::Decimal(n)
-                if n.digits() > MAX_BYTES as u64
-                    || n.fractional_digit_count().unsigned_abs() > MAX_BYTES as u64 =>
-            {
-                return None
+            FlowValueKind::Decimal(n) => {
+                let (coefficient, scale) = n.as_bigint_and_scale();
+                if scale.unsigned_abs() > MAX_BYTES as u64
+                    || coefficient.bits() > MAX_DECIMAL_BITS
+                    || n.digits() > MAX_BYTES as u64
+                {
+                    return None;
+                }
             }
             _ => {}
         }
@@ -160,9 +171,14 @@ impl QueryData {
         if key_bytes.saturating_mul(self.rows.len()) > MAX_BYTES - inspection.text.len() {
             return None;
         }
+        inspection.projected(&self.project(&Projection::Rows).ok()?)?;
+        // Scalar is always exported and can be null even for a nonempty
+        // result when the first row has no columns.
+        inspection.charge(1)?;
+        inspection.projected(&self.project(&Projection::Scalar).ok()?)?;
         let mut rows = BTreeSet::new();
         let mut columns = BTreeSet::new();
-        inspection.candidate(&self.project(&Projection::Rows).ok()?.as_text())?;
+        let mut cells = BTreeSet::new();
         for projection in std::iter::once(&Projection::FirstRow)
             .chain(definition.exports.values().map(|export| &export.projection))
             .chain(
@@ -172,21 +188,20 @@ impl QueryData {
                     .map(|assertion| &assertion.actual),
             )
         {
-            // Existing cells, counts and expectations were visited above.
-            // Missing cells can synthesize null. Inspect those and each
-            // distinct compound projection before evaluating the assertions.
+            // Check each distinct projection in both its typed and text forms.
+            // Counts and expectations were visited above.
             match projection {
                 Projection::FirstRow if rows.insert(0) => {}
                 Projection::Row { index } if rows.insert(*index) => {}
                 Projection::Column { column } if columns.insert(column) => {}
-                Projection::Cell { row, .. } if *row >= self.rows.len() => {}
+                Projection::Cell { row, column } if cells.insert((*row, column)) => {}
                 _ => continue,
             }
             inspection.charge(1)?;
             // An absent column has no value to inspect. Leave error ordering
             // and attribution to the normal assertion/export pass.
             if let Ok(value) = self.project(projection) {
-                inspection.candidate(&value.as_text())?;
+                inspection.projected(&value)?;
             }
         }
         Some(())
@@ -273,6 +288,41 @@ mod tests {
                     |_| false
                 )
             );
+        }
+    }
+
+    #[test]
+    fn zero_column_rows_still_expose_a_typed_null_scalar_to_the_matcher() {
+        let result = QueryData {
+            columns: vec![],
+            rows: vec![vec![]],
+            affected_rows: 0,
+        };
+        assert!(result.public_result(&definition(), &FlowInputs::new(), |_| false, |_| false));
+        assert!(!result.public_result(
+            &definition(),
+            &FlowInputs::new(),
+            |value| matches!(value.value(), FlowValueKind::Null),
+            |_| false
+        ));
+    }
+
+    #[test]
+    fn oversized_decimal_coefficients_and_scales_fail_closed_before_matching() {
+        use bigdecimal::{num_bigint::BigInt, BigDecimal};
+        for decimal in [
+            BigDecimal::new(BigInt::from(1_u8) << 1_000_000_usize, 0),
+            BigDecimal::new(BigInt::from(1_u8), i64::MIN),
+        ] {
+            assert!(!data(decimal.into()).public_result(
+                &definition(),
+                &FlowInputs::new(),
+                |value| {
+                    assert!(!matches!(value.value(), FlowValueKind::Decimal(_)));
+                    false
+                },
+                |_| panic!("oversized decimal reached kernel matcher")
+            ));
         }
     }
 

@@ -42,7 +42,7 @@ impl MySqlPool {
                     if common_flow::sensitive_name(&key)
                         || matches!(
                             key.to_ascii_lowercase().as_str(),
-                            "user" | "username" | "uid" | "pass" | "pwd" | "passwd"
+                            "user" | "username" | "uid" | "pass" | "password" | "pwd" | "passwd"
                         )
                     {
                         if let Some((_, raw)) = pair.split_once('=') {
@@ -580,6 +580,9 @@ mod tests {
     fn query_credentials_are_remembered_in_raw_and_decoded_forms() {
         for key in [
             "password",
+            "passWord",
+            "pass%57ord",
+            "%70assWord",
             "p%61ss",
             "pwd",
             "Passwd",

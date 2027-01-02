@@ -207,9 +207,8 @@ impl Recorder {
         attrs: &[Attribute],
         offset_ms: Option<u64>,
     ) -> bool {
-        // A failed assertion and its terminal failure are actionable even
-        // when a large binding set filled the span. Displace detail only
-        // when a failure actually arrives, preserving order and byte charges.
+        // Keep failure evidence ahead of binding detail and passing checks.
+        // Evict the latest event in the lowest priority class first.
         if let Some(id) = id {
             let span = &mut self.trace.spans[id.index()];
             if span.events.len() == self.limits.max_events_per_span
@@ -222,6 +221,14 @@ impl Recorder {
                     .events
                     .iter()
                     .rposition(|event| matches!(event.name, "flow.read" | "flow.decision"))
+                    .or_else(|| {
+                        span.events.iter().rposition(|event| {
+                            event.name == "flow.sql.assertion"
+                                && event
+                                    .attributes
+                                    .contains(&Attribute::AssertionOutcome("passed"))
+                        })
+                    })
                 {
                     let removed = span.events.remove(index);
                     let charge = EVENT + ATTRIBUTE * removed.attributes.len();

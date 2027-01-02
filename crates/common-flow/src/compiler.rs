@@ -63,6 +63,13 @@ struct Scope {
     inputs: BTreeMap<String, bool>,
     outputs: BTreeMap<(String, String), bool>,
 }
+impl Scope {
+    fn bind_loop_input(&mut self, name: &str, sensitive: bool) -> bool {
+        let sensitive = sensitive || sensitive_name(name);
+        self.inputs.insert(name.to_owned(), sensitive);
+        sensitive
+    }
+}
 #[derive(Default)]
 struct Compiler {
     errors: Vec<Diagnostic>,
@@ -368,13 +375,13 @@ impl Compiler {
                             "rename the loop binding",
                         );
                     }
-                    child.inputs.insert(l.item_name.clone(), taint);
+                    taint = child.bind_loop_input(&l.item_name, taint);
                     if let Some(name) = &l.index_name {
                         self.name(name, &at.child("index_as"));
                         if name == &l.item_name || is_builtin_variable(name) {
                             self.duplicate(&at.child("index_as"));
                         }
-                        child.inputs.insert(name.clone(), taint);
+                        taint = child.bind_loop_input(name, taint);
                     }
                     let steps =
                         self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
@@ -432,8 +439,7 @@ impl Compiler {
                     for carry in &l.carry {
                         self.binding(&carry.name, &child, &at.child("carry"));
                         let initial = self.value(&carry.initial, scope, &at.child("carry.initial"));
-                        taint |= initial;
-                        child.inputs.insert(carry.name.clone(), initial);
+                        taint |= child.bind_loop_input(&carry.name, initial);
                     }
                     let steps =
                         self.steps(&l.steps, &mut child, &at.child("steps"), depth + 1, taint);
@@ -545,9 +551,9 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
             } => {
                 taint |= value_sensitive(items, scope);
                 let mut child = scope.clone();
-                child.inputs.insert(item_name.clone(), taint);
+                taint = child.bind_loop_input(item_name, taint);
                 if let Some(name) = index_name {
-                    child.inputs.insert(name.clone(), taint);
+                    taint = child.bind_loop_input(name, taint);
                 }
                 refresh_steps(steps, &mut child, taint);
                 for c in collect {
@@ -570,9 +576,8 @@ fn refresh_steps(steps: &mut [Arc<StepPlan>], scope: &mut Scope, parent: bool) {
             } => {
                 let mut child = scope.clone();
                 for c in carry.iter() {
-                    child
-                        .inputs
-                        .insert(c.name.clone(), value_sensitive(&c.initial, scope));
+                    let initial = value_sensitive(&c.initial, scope);
+                    taint |= child.bind_loop_input(&c.name, initial);
                 }
                 loop {
                     refresh_steps(steps, &mut child, taint);

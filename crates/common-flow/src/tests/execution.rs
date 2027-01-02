@@ -162,6 +162,66 @@ async fn bounded_for_each_fail_fast_and_no_stale_iteration_outputs() {
         .any(|e| matches!(e,FlowEvent::StepStarted{step_id} if step_id=="unreached")));
 }
 #[tokio::test]
+async fn credential_named_loop_bindings_protect_the_scope_and_runtime_value() {
+    for binding in ["item", "index", "carry"] {
+        let check = mock(
+            "check",
+            [("bound".into(), ValueReference::input("password"))].into(),
+            &[],
+            |cx| {
+                Box::pin(async move {
+                    let value = &cx.inputs["bound"];
+                    assert!(value.is_sensitive());
+                    assert!(cx.contains_secret(&value.as_text()));
+                    Ok(FlowOutputs::new())
+                })
+            },
+        );
+        let body = vec![check, echo("independent", ValueReference::literal(8_i64))];
+        let step = if binding == "carry" {
+            let mut step = repeat(
+                body,
+                ConditionExpr::Eq(
+                    ValueReference::input("password"),
+                    ValueReference::literal(8_i64),
+                ),
+                2,
+            );
+            let StepAction::RepeatUntil(config) = &mut step.action else {
+                unreachable!()
+            };
+            config.carry.push(LoopCarry {
+                name: "password".into(),
+                initial: ValueReference::literal(503_i64),
+                step_id: "independent".into(),
+                output: "value".into(),
+            });
+            step
+        } else {
+            let mut step = each(body, LoopErrorPolicy::FailFast, 2);
+            let StepAction::ForEach(config) = &mut step.action else {
+                unreachable!()
+            };
+            config.items = ValueReference::array([ValueReference::literal(503_i64)]);
+            if binding == "item" {
+                config.item_name = "password".into();
+            } else {
+                config.index_name = Some("password".into());
+            }
+            step
+        };
+        let flow = definition(vec![step]);
+        assert!(plan(&flow).steps[0].sensitive, "{binding}");
+        let (events, report) = run(&flow, environment()).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert!(events.iter().any(|event| matches!(event,
+            FlowEvent::OutputExported { step_id, value, .. }
+                if step_id == "independent" && value.is_sensitive()
+        )));
+    }
+}
+
+#[tokio::test]
 async fn repeat_carry_success_limits_failure_condition_and_virtual_timeout() {
     let mut loop_step = repeat(
         vec![echo(

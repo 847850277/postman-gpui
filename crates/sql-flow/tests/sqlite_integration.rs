@@ -1868,13 +1868,7 @@ async fn public_override_does_not_declassify_a_sensitive_default() {
     assert_private_assertion(&recording.take());
 }
 
-#[tokio::test]
-async fn sensitive_carry_update_protects_consumer_even_on_first_iteration() {
-    let fixture = Fixture::new();
-    let recording = std::sync::Arc::new(Recording::default());
-    let runtime = fixture.runtime.clone().with_observer(recording.clone());
-    let mut read = checked_read("SELECT ? AS n");
-    read.params = SqlParams::Positional(vec![ValueReference::input("n").into()]);
+fn sensitive_update() -> SqlStepDefinition {
     let mut update = query("SELECT 13 AS next", SqlDialect::Sqlite);
     update.exports.insert(
         "next".into(),
@@ -1883,8 +1877,21 @@ async fn sensitive_carry_update_protects_consumer_even_on_first_iteration() {
             sensitive: true,
         },
     );
+    update
+}
+
+#[tokio::test]
+async fn sensitive_carry_update_protects_consumer_even_on_first_iteration() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let mut read = checked_read("SELECT ? AS n");
+    read.params = SqlParams::Positional(vec![ValueReference::input("n").into()]);
     let mut poll = polling(
-        vec![sql("read", read, &runtime), sql("update", update, &runtime)],
+        vec![
+            sql("read", read, &runtime),
+            sql("update", sensitive_update(), &runtime),
+        ],
         ConditionExpr::Eq(ValueReference::literal(true), ValueReference::literal(true)),
     );
     poll.carry.push(LoopCarry {
@@ -1903,6 +1910,45 @@ async fn sensitive_carry_update_protects_consumer_even_on_first_iteration() {
     .await;
     assert_eq!(report.outcome, RunOutcome::Succeeded);
     assert_eq!(exported(&events, "read", "scalar").as_text(), "7");
+    assert!(exported(&events, "read", "row_count").is_sensitive());
+    assert_private_assertion(&recording.take());
+}
+
+#[tokio::test]
+async fn nested_carry_initialization_protects_independent_first_iteration_observations() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let done = ConditionExpr::Eq(ValueReference::literal(true), ValueReference::literal(true));
+    let mut inner = polling(
+        vec![sql("read", checked_read("SELECT 1 AS n"), &runtime)],
+        done.clone(),
+    );
+    inner.carry.push(LoopCarry {
+        name: "b".into(),
+        initial: ValueReference::input("a"),
+        step_id: "read".into(),
+        output: "scalar".into(),
+    });
+    let mut outer = polling(
+        vec![
+            StepDefinition::new("inner", StepAction::RepeatUntil(inner)),
+            sql("update", sensitive_update(), &runtime),
+        ],
+        done,
+    );
+    outer.carry.push(LoopCarry {
+        name: "a".into(),
+        initial: ValueReference::literal(7_i64),
+        step_id: "update".into(),
+        output: "next".into(),
+    });
+    let plan = flow(vec![StepDefinition::new(
+        "outer",
+        StepAction::RepeatUntil(outer),
+    )]);
+    let (events, report) = run(&plan, &runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
     assert!(exported(&events, "read", "row_count").is_sensitive());
     assert_private_assertion(&recording.take());
 }
@@ -1939,6 +1985,47 @@ async fn derived_projection_secrets_are_private_even_before_assertions() {
         plan.inputs
             .push(FlowInputSpec::with_default("protected", secret).sensitive());
         let (_, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::Succeeded);
+        assert_private_assertion(&recording.take());
+    }
+}
+
+#[tokio::test]
+async fn typed_host_matcher_protects_reconstructed_projections_and_synthesized_nulls() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    for (actual, secret) in [
+        (Projection::FirstRow, json!({"n":7})),
+        (Projection::Rows, json!([{"n":7}])),
+        (Projection::Column { column: "n".into() }, json!([7])),
+        (
+            Projection::Cell {
+                row: 1,
+                column: "n".into(),
+            },
+            json!(null),
+        ),
+        (Projection::Scalar, json!(null)),
+    ] {
+        let secret = FlowValue::from_json(secret);
+        let runtime = fixture
+            .runtime
+            .clone()
+            .with_observer(recording.clone())
+            .with_observation_secret_matcher(move |v| v.value() == secret.value());
+        let statement = if actual == Projection::Scalar {
+            "SELECT 7 AS n WHERE 0"
+        } else {
+            "SELECT 7 AS n"
+        };
+        let mut read = query(statement, SqlDialect::Sqlite);
+        read.assertions.push(SqlAssertion {
+            actual,
+            predicate: Predicate::Ne,
+            expected: SqlValueRef::literal(1_i64),
+        });
+        let (_, report) = run(&flow(vec![sql("read", read, &runtime)]), &runtime).await;
         assert_eq!(report.outcome, RunOutcome::Succeeded);
         assert_private_assertion(&recording.take());
     }

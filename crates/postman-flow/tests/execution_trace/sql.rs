@@ -93,6 +93,12 @@ fn start_observed(
                         "query_password" => {
                             "mysql://reader@host.invalid/db?password=503&unsupported=1"
                         }
+                        "mixed_password" => {
+                            "mysql://reader@host.invalid/db?passWord=%35%30%33&unsupported=1"
+                        }
+                        "encoded_password" => {
+                            "mysql://reader@host.invalid/db?pass%57ord=%35%30%33&unsupported=1"
+                        }
                         _ => "mysql://userSYNTH:opaqueSYNTH@host.invalid/dbSYNTH",
                     }),
                     Default::default(),
@@ -515,11 +521,50 @@ fn counted_query() -> Value {
 async fn unsupported_mysql_options_cannot_disable_numeric_password_masking() {
     let public = trace(json!([counted_query()]), "", Default::default()).await;
     assert!(public.spans[1].attributes.contains(&A::SqlRowCount(503)));
-    for profile in ["unsupported", "query_password"] {
+    for profile in [
+        "unsupported",
+        "query_password",
+        "mixed_password",
+        "encoded_password",
+    ] {
         let masked = trace(json!([counted_query()]), profile, Default::default()).await;
         assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
         assert_eq!(assertions(&masked.spans[1]).len(), 1);
     }
+}
+
+#[tokio::test]
+async fn credential_named_item_protects_unrelated_query_counts() {
+    let steps = json!([{
+        "id":"loop","kind":"for_each","as":"password","max_iterations":1,
+        "items":{"literal":[503]},"steps":[counted_query()]
+    }]);
+    let trace = trace(steps, "item", Default::default()).await;
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
+    assert_eq!(trace.spans.iter().flat_map(assertions).count(), 1);
+}
+
+#[tokio::test]
+async fn nested_carry_initialization_protects_the_first_query_before_any_updates() {
+    let mut read = counted_query();
+    read["sql"] = json!("SELECT 1 AS n");
+    let steps = json!([{
+        "id":"outer","kind":"repeat_until","max_iterations":2,"interval_ms":1,"timeout_ms":5000,
+        "carry":[{"name":"a","initial":{"literal":7},"from":{"step":"update","name":"next"}}],
+        "steps":[{
+            "id":"inner","kind":"repeat_until","max_iterations":2,"interval_ms":1,"timeout_ms":5000,
+            "carry":[{"name":"b","initial":{"input":"a"},"from":{"step":"countSYNTH","name":"scalar"}}],
+            "steps":[read],"until":{"eq":[{"literal":true},{"literal":true}]}
+        },{
+            "id":"update","kind":"sql","datasource":"sourceSYNTH","dialect":"sqlite",
+            "sql":"SELECT 13 AS next",
+            "exports":{"next":{"projection":{"kind":"scalar"},"sensitive":true}}
+        }],
+        "until":{"eq":[{"literal":true},{"literal":true}]}
+    }]);
+    let trace = trace(steps, "nested", Default::default()).await;
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
+    assert_eq!(trace.spans.iter().flat_map(assertions).count(), 1);
 }
 
 #[cfg(feature = "http")]
@@ -846,6 +891,51 @@ async fn replayed_step_failure_before_begin_does_not_taint_cleanup() {
             && event
                 .attributes
                 .contains(&A::SqlTransactionPriorFailure(false))));
+}
+
+#[tokio::test]
+async fn failed_assertions_survive_full_span_and_staging_limits() {
+    for failed_index in [63, 300] {
+        let mut step = counted_query();
+        step["sql"] = json!("SELECT 1 AS n");
+        let check =
+            json!({"actual":{"kind":"row_count"},"predicate":"eq","expected":{"literal":1}});
+        step["assertions"] = json!(vec![check; failed_index + 1]);
+        step["assertions"][failed_index]["expected"] = json!({"literal":2});
+        let (_dir, plan, run) = start(json!([step]), "");
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(builder.attach(&run));
+        // Buffer the whole invocation before replaying any lifecycle events.
+        let items = run.collect::<Vec<_>>().await;
+        for item in &items {
+            builder.observe(item, None);
+        }
+        let trace = builder.finish();
+        Boundary { private: false }.export(&trace).unwrap();
+        let span = &trace.spans[1];
+        assert_eq!(span.events.len(), 64);
+        assert_eq!(span.events.last().unwrap().name, "flow.failure");
+        let checks = assertions(span);
+        let (failure, passed) = checks.split_last().unwrap();
+        assert!(failure
+            .attributes
+            .contains(&A::AssertionIndex(failed_index as u64)));
+        assert!(failure.attributes.contains(&A::AssertionOutcome("failed")));
+        for (index, event) in passed.iter().enumerate() {
+            assert!(event.attributes.contains(&A::AssertionIndex(index as u64)));
+            assert!(event.attributes.contains(&A::AssertionOutcome("passed")));
+        }
+        assert_eq!(trace.summary.omitted.failures, 0);
+        // Staging covers statement, begin, result, assertions and rollback.
+        // Only the transaction events and assertions become span events,
+        // alongside the terminal failure.
+        let staged_out = (failed_index + 5).saturating_sub(256);
+        assert_eq!(trace.summary.omitted.observations, staged_out);
+        assert_eq!(
+            trace.summary.omitted.events,
+            failed_index + 4 - staged_out - 64
+        );
+    }
 }
 
 #[tokio::test]

@@ -106,6 +106,7 @@ impl RunObserver for Buffer {
 #[cfg(feature = "sql")]
 impl sql_flow::SqlObserver for Buffer {
     fn observe(&self, record: sql_flow::SqlObservation) {
+        use sql_flow::SqlObservation::Assertion;
         let mut batch = self.batch.lock().expect("observation buffer");
         let owned = batch.in_step
             || matches!(
@@ -115,12 +116,33 @@ impl sql_flow::SqlObserver for Buffer {
                     ..
                 }
             );
-        let (used, limit) = batch.sql_budget(record);
-        if !owned || *used >= limit {
+        if !owned {
             batch.lost += 1;
             return;
         }
-        *used += 1;
+        let (used, limit) = batch.sql_budget(record);
+        if *used < limit {
+            *used += 1;
+        } else {
+            batch.lost += 1;
+            // A failure can reuse a passing assertion's ordinary slot.
+            // Append at the current lifecycle position to preserve ownership.
+            if !matches!(
+                record,
+                Assertion {
+                    failure: Some(_),
+                    ..
+                }
+            ) {
+                return;
+            }
+            let Some(index) = batch.records.iter().rposition(|(_, staged)| {
+                matches!(staged, Record::Sql(Assertion { failure: None, .. }))
+            }) else {
+                return;
+            };
+            batch.records.remove(index);
+        }
         batch.push(Record::Sql(record));
     }
 }

@@ -287,13 +287,7 @@ impl RunHooks for SqlRuntime {
         outcome: RunOutcome,
         bag: &'a mut ResourceBag,
     ) -> BoxFuture<'a, Result<(), StepError>> {
-        // Older composite hosts only forward the outcome. They can still
-        // release leases, with the minimum number of failures it proves.
-        let minimum = usize::from(matches!(
-            outcome,
-            RunOutcome::Failed | RunOutcome::CompletedWithErrors
-        ));
-        self.on_run_finish_with_failures(outcome, minimum, bag)
+        Box::pin(finish_run(outcome, None, bag))
     }
 
     fn on_run_finish_with_failures<'a>(
@@ -302,38 +296,59 @@ impl RunHooks for SqlRuntime {
         run_failure_count: usize,
         bag: &'a mut ResourceBag,
     ) -> BoxFuture<'a, Result<(), StepError>> {
-        Box::pin(async move {
-            let Some(state) = bag.get_mut::<RunState>() else {
-                return Ok(());
-            };
-            let unclosed = !state.transactions.is_empty();
-            let mut failure = None;
-            // Moving the guard out of the bag retains Drop safety across awaits.
-            while let Some((_, mut transaction)) = state.transactions.pop_first() {
-                let result = finish(&mut transaction.lease, false).await;
-                state.runtime.observers.emit(SqlObservation::Transaction {
-                    dialect: state.runtime.profiles[&transaction.datasource].spec.dialect,
-                    mode: transaction.mode,
-                    dry_run: transaction.dry_run,
-                    scope: TransactionScope::Cleanup,
-                    requested: TransactionAction::Rollback,
-                    outcome: confirmed(&result),
-                    prior_failure: run_failure_count > transaction.failures_at_begin
-                        || transaction.failed,
-                });
-                if let Err(e) = result {
-                    failure = Some(e);
-                }
-            }
-            if let Some(e) = failure {
-                return Err(e);
-            }
-            if unclosed && outcome == RunOutcome::Succeeded {
-                return Err(error("SqlUnclosedTransaction", "unclosed SQL transactions were rolled back; add explicit commit or rollback steps"));
-            }
-            Ok(())
-        })
+        Box::pin(finish_run(outcome, Some(run_failure_count), bag))
     }
+}
+
+async fn finish_run(
+    outcome: RunOutcome,
+    run_failure_count: Option<usize>,
+    bag: &mut ResourceBag,
+) -> Result<(), StepError> {
+    let Some(state) = bag.get_mut::<RunState>() else {
+        return Ok(());
+    };
+    let unclosed = !state.transactions.is_empty();
+    let mut failure = None;
+    // Moving the guard out of the bag retains Drop safety across awaits.
+    while let Some((_, mut transaction)) = state.transactions.pop_first() {
+        let result = finish(&mut transaction.lease, false).await;
+        // arm_query also sets failed while a statement is in flight. Only
+        // legacy hosts without a failure count need that conservative signal.
+        let prior_failure = match run_failure_count {
+            Some(count) => count > transaction.failures_at_begin,
+            None => {
+                transaction.failed
+                    || (transaction.failures_at_begin == 0
+                        && matches!(
+                            outcome,
+                            RunOutcome::Failed | RunOutcome::CompletedWithErrors
+                        ))
+            }
+        };
+        state.runtime.observers.emit(SqlObservation::Transaction {
+            dialect: state.runtime.profiles[&transaction.datasource].spec.dialect,
+            mode: transaction.mode,
+            dry_run: transaction.dry_run,
+            scope: TransactionScope::Cleanup,
+            requested: TransactionAction::Rollback,
+            outcome: confirmed(&result),
+            prior_failure,
+        });
+        if let Err(e) = result {
+            failure = Some(e);
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    if unclosed && outcome == RunOutcome::Succeeded {
+        return Err(error(
+            "SqlUnclosedTransaction",
+            "unclosed SQL transactions were rolled back; add explicit commit or rollback steps",
+        ));
+    }
+    Ok(())
 }
 fn state(bag: &mut ResourceBag) -> Result<&mut RunState, StepError> {
     bag.get_mut::<RunState>().ok_or_else(|| {
