@@ -113,9 +113,8 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
     let _ = sender.send(Message::Finished(Box::new(finished))).await;
 }
 
-// Own the stream so its resource guards drop before any terminal mailbox send.
 pub(super) async fn finish_run(
-    mut stream: m::MultiRun<'_>,
+    mut stream: m::MultiRun<'static>,
     mut trace: m::ExecutionTraceBuilder<'_>,
     inspector: &HttpInspector,
     drain_timeout: Option<Duration>,
@@ -133,14 +132,19 @@ pub(super) async fn finish_run(
         .is_err();
     }
     let mut finished = trace.finish();
+    finished.reclassify(&stream);
+    let filter = credential_filter(&stream, inspector);
     if timed_out {
         finished
             .summary
             .outcome
             .get_or_insert(k::RunOutcome::Cancelled);
+        // SQLite lease cleanup can wait for a worker's connection lock. Let
+        // the guards run on a detached thread so neither Finished nor Tokio
+        // shutdown waits for that lock.
+        std::thread::spawn(move || drop(stream));
     }
-    finished.reclassify(&stream);
-    (finished, credential_filter(&stream, inspector))
+    (finished, filter)
 }
 
 fn http(event: HttpEvent, stream: &m::MultiRun<'_>) -> RunEvent {

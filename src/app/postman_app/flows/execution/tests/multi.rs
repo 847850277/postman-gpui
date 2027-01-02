@@ -134,29 +134,57 @@ async fn sql_failures_in_continue_loops_keep_scoped_structured_evidence() {
     assert!(logs.iter().any(|s| s.contains("Sql")));
 }
 
-#[tokio::test]
-async fn stalled_cancellation_drain_drops_resources_and_finishes_cancelled() {
+#[test]
+fn stalled_cancellation_acknowledges_before_blocking_drop_and_releases_afterward() {
+    use std::sync::{mpsc, Mutex};
+
+    struct Stalled {
+        gate: Mutex<mpsc::Receiver<()>>,
+        dropped: mpsc::Sender<()>,
+    }
+    impl HttpTransport for Stalled {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            std::future::pending().await
+        }
+    }
+    impl Drop for Stalled {
+        fn drop(&mut self) {
+            // Model a dirty lease waiting for its worker's connection mutex.
+            let _ = self.gate.get_mut().unwrap().recv();
+            let _ = self.dropped.send(());
+        }
+    }
+
     let doc = document("https://example.test");
     let plan = plan(&doc);
-    // Model a non-cooperative finish hook with a transport that stays pending
-    // throughout the drain, even though Studio has already requested a stop.
-    let transport = controlled(Ok(HttpResponse::new(200, vec![], String::new())), true);
-    let dropped = transport.dropped.clone();
-    let stream = m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
-    let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
-    assert!(trace.attach(&stream));
-    let (finished, _) = tokio::time::timeout(
-        Duration::from_secs(1),
-        super::super::multi::finish_run(
+    let (release, gate) = mpsc::channel();
+    let (dropped, done) = mpsc::channel();
+    let (ack, terminal) = mpsc::channel();
+    // A timeout on the worker runtime itself cannot detect a synchronous Drop.
+    let worker = std::thread::spawn(move || {
+        let transport = Stalled {
+            gate: Mutex::new(gate),
+            dropped,
+        };
+        let stream = m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
+        let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(trace.attach(&stream));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (finished, _) = runtime.block_on(super::super::multi::finish_run(
             stream,
             trace,
             &Default::default(),
             Some(Duration::from_millis(10)),
-        ),
-    )
-    .await
-    .expect("a stalled drain must not block Studio shutdown");
-    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        ));
+        drop(runtime);
+        let _ = ack.send(finished);
+    });
+    let finished = terminal
+        .recv_timeout(Duration::from_secs(1))
+        .expect("neither cancellation nor runtime shutdown may wait for the lease");
     assert_eq!(
         finished.summary.outcome,
         Some(postman_flow::kernel::RunOutcome::Cancelled)
@@ -166,6 +194,10 @@ async fn stalled_cancellation_drain_drops_resources_and_finishes_cancelled() {
     assert_eq!(run.status, Status::Cancelled);
     assert_eq!(run.steps[0].status, Status::Cancelled);
     assert_eq!(run.steps[1].status, Status::NotExecuted);
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(1)).unwrap();
+    worker.join().unwrap();
 }
 
 #[tokio::test]
