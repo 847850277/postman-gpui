@@ -1,8 +1,8 @@
 use super::*;
-use crate::app::postman_app::flows::document::Snapshot;
-use postman_flow::{parse_flow_yaml, write_flow_yaml, FlowDocument, ResponseCheck, ResponseExport};
+use crate::app::postman_app::flows::document::{HttpDraft, Snapshot};
+use postman_flow::{ResponseCheck, ResponseExport};
 
-fn install(flows: &Entity<FlowsView>, document: FlowDocument, cx: &mut VisualTestContext) {
+fn install(flows: &Entity<FlowsView>, document: impl Into<Snapshot>, cx: &mut VisualTestContext) {
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             v.library.insert(document);
@@ -16,12 +16,9 @@ fn install(flows: &Entity<FlowsView>, document: FlowDocument, cx: &mut VisualTes
 fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Snapshot {
     flows.read_with(cx, |v, _| v.library.active().unwrap().snapshot().clone())
 }
-fn fixture() -> FlowDocument {
-    let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
-    ))
-    .unwrap();
-    doc.flow.steps.insert(
+fn fixture() -> HttpDraft {
+    let mut doc = HttpDraft::new("Definitions");
+    doc.steps.insert(
         0,
         HttpStepDefinition::new(
             "seed",
@@ -32,7 +29,7 @@ fn fixture() -> FlowDocument {
             ),
         ),
     );
-    let first = &mut doc.flow.steps[0];
+    let first = &mut doc.steps[0];
     first.checks = vec![
         ResponseCheck::StatusEquals(200),
         ResponseCheck::HeaderExists {
@@ -108,7 +105,7 @@ fn checks_keep_mixed_order_and_blank_invalid_and_independent_rows(cx: &mut TestA
         row_replace(cx, "flow-check-status", 0, invalid);
         assert_eq!(
             document(&flows, cx).flow().steps[0].checks,
-            original.flow.steps[0].checks
+            original.steps[0].checks
         );
     }
     assert!(revision(&flows, cx) > before);
@@ -129,12 +126,15 @@ fn checks_keep_mixed_order_and_blank_invalid_and_independent_rows(cx: &mut TestA
     );
     row_replace(cx, "flow-check-status", 2, "");
     let mut expected = original;
-    expected.flow.steps[0]
+    expected.steps[0]
         .checks
         .retain(|c| !matches!(c, ResponseCheck::StatusEquals(_)));
-    assert_eq!(document(&flows, cx), Snapshot::Legacy(expected.clone()));
+    assert_eq!(document(&flows, cx), Snapshot::HttpV2(expected.clone()));
     assert_eq!(
-        parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
+        Snapshot::parse(&Snapshot::HttpV2(expected.clone()).yaml().unwrap())
+            .unwrap()
+            .flow()
+            .clone(),
         expected
     );
 }
@@ -316,31 +316,21 @@ fn readonly_api_and_loops_keep_checks_exports_and_conditions(cx: &mut TestAppCon
     let flows = app.read_with(cx, |a, _| a.flows.clone());
     click(cx, "nav-flows");
     settle(cx);
-    let mut api = fixture();
-    api.flow.steps[0].request = postman_flow::ApiCall::new("unresolved-api").into();
-    api.flow.steps[0].when =
-        parse_condition_expression(r#"{"eq":[{"literal":1},{"literal":1}]}"#).unwrap();
-    install(&flows, api.clone(), cx);
-    let before = revision(&flows, cx);
-    click(cx, "flow-checks-tab");
-    cx.update(|w, _| assert!(w.try_find(("flow-check-status", 0u64)).is_none()));
-    click(cx, "flow-exports-tab");
-    let id = inspector(&flows, cx).read_with(cx, |v, _| v.exports[0].id);
-    row_replace(cx, "flow-export-name", id, "must not change");
-    row_click(cx, "flow-export-sensitive", id);
-    cx.update(|w, _| assert!(w.try_find("flow-add-export").is_none()));
-    assert_eq!(revision(&flows, cx), before);
-    assert_eq!(document(&flows, cx), Snapshot::Legacy(api.clone()));
-    let loop_doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
-    ))
-    .unwrap();
-    install(&flows, loop_doc.clone(), cx);
-    click(cx, "flow-checks-tab");
-    click(cx, "flow-exports-tab");
-    click(cx, "flow-request-tab");
-    assert!(cx.debug_bounds("flow-condition-source").is_none());
-    assert_eq!(document(&flows, cx), Snapshot::Legacy(loop_doc.clone()));
+    for source in [
+        include_str!(
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+        ),
+        include_str!(
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        ),
+    ] {
+        let doc = Snapshot::parse(source).unwrap();
+        install(&flows, doc.clone(), cx);
+        assert!(cx.debug_bounds("flow-yaml-editor").is_some());
+        assert!(cx.debug_bounds("flow-condition-source").is_none());
+        assert!(cx.debug_bounds("flow-add-export").is_none());
+        assert_eq!(document(&flows, cx), doc);
+    }
 }
 
 #[gpui_kit::test]
@@ -350,7 +340,7 @@ fn definition_panes_scroll_at_all_sizes_without_moving_console_or_tabs(cx: &mut 
     click(cx, "nav-flows");
     settle(cx);
     let mut doc = fixture();
-    doc.flow.steps[0].exports = (0..12)
+    doc.steps[0].exports = (0..12)
         .map(|i| ResponseExport::json(format!("export_{i}"), format!("$.{}", "long".repeat(80))))
         .collect();
     install(&flows, doc, cx);

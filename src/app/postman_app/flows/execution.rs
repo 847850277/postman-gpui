@@ -12,7 +12,59 @@ use super::{document::Snapshot, FlowId, FlowsEvent, FlowsView};
 use crate::http::executor::RequestExecutor;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
-use postman_flow::FlowEvent;
+use postman_flow::{
+    kernel::{LoopFinishReason, LoopKind},
+    HttpEvent, InspectionValue,
+};
+
+/// Only bounded inspection values may cross the UI mailbox.
+#[derive(Debug)]
+enum RunEvent {
+    Started {
+        total_steps: usize,
+    },
+    StepStarted {
+        step_id: String,
+    },
+    StepSkipped {
+        step_id: String,
+    },
+    Http(HttpEvent),
+    OutputExported {
+        step_id: String,
+        name: String,
+        value: InspectionValue,
+    },
+    StepFinished {
+        step_id: String,
+        success: bool,
+    },
+    LoopStarted {
+        step_id: String,
+        kind: LoopKind,
+        limit: usize,
+    },
+    IterationStarted {
+        step_id: String,
+        index: usize,
+    },
+    IterationFinished {
+        step_id: String,
+        index: usize,
+        success: bool,
+    },
+    LoopWaiting {
+        step_id: String,
+        index: usize,
+        interval_ms: u64,
+    },
+    LoopFinished {
+        step_id: String,
+        total_executed: usize,
+        reason: LoopFinishReason,
+    },
+}
+
 use std::{collections::HashMap, time::Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -46,7 +98,7 @@ impl Drop for RunningTask {
     }
 }
 enum Message {
-    Event(FlowEvent, Instant),
+    Event(RunEvent, Instant),
     Tick,
     Finished(Status),
     Outputs(Vec<results::NamedValue>, usize),
@@ -58,21 +110,17 @@ enum Message {
 }
 
 /// Bind only declared parameters. Runtime overrides never change the saved defaults.
-fn bind_inputs(
+pub(super) fn bind_inputs(
     document: &Snapshot,
-    values: &postman_flow::FlowInputs,
+    values: &super::inputs::PreparedInputs,
 ) -> Result<postman_flow::kernel::FlowInputs, String> {
     let mut inputs = postman_flow::kernel::FlowInputs::new();
     for spec in &document.flow().inputs {
         let Some(value) = values.get(&spec.name) else {
             continue;
         };
-        let value = if document.version() == 1 {
-            postman_flow::kernel::FlowValue::from_legacy_json(value.clone())
-        } else {
-            postman_flow::multi::input_value(value.clone())
-                .map_err(|_| format!("Invalid typed value for input {}.", spec.name))?
-        };
+        let value = postman_flow::multi::input_value(value.clone())
+            .map_err(|_| format!("Invalid typed value for input {}.", spec.name))?;
         inputs.insert(
             spec.name.clone(),
             if spec.sensitive {
@@ -203,15 +251,11 @@ impl FlowsView {
         };
         self.execution.next_id += 1;
         let id = self.execution.next_id;
-        let run = if let Snapshot::Legacy(doc) = draft.snapshot() {
-            Run::new(id, revision, doc)
-        } else {
-            Run::from_summary(
-                id,
-                revision,
-                &draft.snapshot().summary().expect("compiled document"),
-            )
-        };
+        let run = Run::from_summary(
+            id,
+            revision,
+            &draft.snapshot().summary().expect("compiled document"),
+        );
         self.execution.runs.insert(flow, run.clone());
         self.console
             .update(cx, |v, cx| v.begin_run(flow, run, window, cx));

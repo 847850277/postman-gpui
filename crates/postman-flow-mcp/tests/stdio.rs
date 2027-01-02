@@ -141,7 +141,7 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
             let input = &input_schema["properties"];
             let version = &input["schema_version"]["anyOf"];
             assert_eq!(version[0]["type"], "integer");
-            assert_eq!(version[0]["enum"], json!([1, 2]));
+            assert_eq!(version[0]["enum"], json!([2]));
             assert_eq!(version[1]["type"], "null");
             let domains = &input["domains"]["anyOf"];
             assert_eq!(domains[0]["type"], "array");

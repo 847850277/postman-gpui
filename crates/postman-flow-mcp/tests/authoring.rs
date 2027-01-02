@@ -52,7 +52,7 @@ fn schemas_respect_the_host_scope() {
             domains.http
         );
         assert_eq!(default.rules.iter().any(|s| s.contains("SQL")), domains.sql);
-        assert_eq!(schema(Some(1), None).is_ok(), domains.http);
+        assert!(schema(Some(1), None).is_err());
         assert!(schema(Some(1), Some(vec!["sql"])).is_err());
         assert!(schema(Some(3), None).is_err());
         assert!(schema(None, Some(vec!["unknown"])).is_err());
@@ -69,7 +69,11 @@ fn schemas_respect_the_host_scope() {
         assert!(nullable.schema_version.is_none() && nullable.domains.is_none());
         assert_eq!(
             schema(Some(3), None).err().as_deref(),
-            Some("unsupported schema_version (expected 1 or 2)")
+            Some(
+                multi::FlowDiagnostic::unsupported_version()
+                    .to_string()
+                    .as_str()
+            )
         );
         assert_eq!(
             schema(None, Some(vec!["unknown"])).err().as_deref(),
@@ -79,10 +83,6 @@ fn schemas_respect_the_host_scope() {
             schema(None, Some(vec!["none", "http"])).err().as_deref(),
             Some("none must be the only domain")
         );
-        assert_eq!(
-            schema(Some(1), Some(vec![])).err().as_deref(),
-            Some("schema_version 1 requires the HTTP domain alone")
-        );
         for (name, enabled) in [("http", domains.http), ("sql", domains.sql)] {
             if !enabled {
                 assert_eq!(
@@ -91,26 +91,33 @@ fn schemas_respect_the_host_scope() {
                 );
             }
         }
-        if domains == DomainSet::ALL {
-            assert_eq!(
-                schema(Some(1), Some(vec!["http", "sql"])).err().as_deref(),
-                Some("schema_version 1 requires the HTTP domain alone")
-            );
-        }
         assert_eq!(schema(Some(2), Some(vec!["sql"])).is_ok(), domains.sql);
         assert_eq!(schema(None, Some(vec!["http"])).is_ok(), domains.http);
         assert_eq!(
             schema(None, Some(vec![])).unwrap().0.schema,
             multi::multi_flow_schema_json(DomainSet::NONE)
         );
-        if domains.http {
-            let v1 = schema(Some(1), None).unwrap().0;
-            assert!(!v1.schema.to_string().contains("postgres"));
-            assert_eq!(
-                v1.schema,
-                serde_json::from_str::<Value>(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap()
-            );
-        }
+    }
+}
+
+#[test]
+fn unsupported_versions_are_located_even_without_domains() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(dir.path(), DomainSet::NONE);
+    for version in [1, 3] {
+        let result = server
+            .check(Parameters(FlowSource {
+                yaml: Some(format!("flow: {{}}\nschema_version: {version}")),
+                ..Default::default()
+            }))
+            .unwrap()
+            .0;
+        assert!(!result.valid);
+        let d = &result.diagnostics[0];
+        assert_eq!(d.code, "UnsupportedVersion");
+        assert_eq!(d.location.field, "schema_version");
+        assert_eq!((d.location.line, d.location.column), (Some(2), Some(1)));
+        assert!(d.hint.contains("schema_version: 2"));
     }
 }
 

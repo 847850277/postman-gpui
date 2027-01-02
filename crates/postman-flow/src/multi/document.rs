@@ -23,11 +23,8 @@ pub struct Position {
     pub y: f64,
 }
 
-pub enum Document {
-    #[cfg(feature = "http")]
-    V1(http_flow::FlowDocument),
-    V2(MultiDocument),
-}
+/// A Flow v2 document with optional editor layout.
+pub type Document = MultiDocument;
 
 /// Parse a draft. Cross-step validation occurs when the caller selects domains and compiles.
 pub fn parse_document(source: &str) -> Result<Document, FlowProblem> {
@@ -41,65 +38,50 @@ pub fn parse_versioned_document(source: &str) -> (Option<u64>, Result<Document, 
         Err(e) => return (None, Err(e)),
     };
     let version = tree.get("schema_version").and_then(Value::as_u64);
-    let result = match version {
-        #[cfg(feature = "http")]
-        Some(1) => http_flow::parse_flow_yaml(source)
-            .map(Document::V1)
-            .map_err(FlowProblem::LegacyDocument),
-        #[cfg(not(feature = "http"))]
-        Some(1) => Err(disabled("HTTP domain", &Location::at("schema_version"))),
-        Some(2) => MultiDocument::parse(&mut tree).map(Document::V2),
-        _ => Err(diagnostic("UnsupportedVersion", &Location::at("schema_version")).into()),
-    };
+    let result =
+        yaml::validate_version(&tree, source).and_then(|_| MultiDocument::parse(&mut tree));
     (version, result)
 }
 
-pub fn write_document_yaml(document: &Document) -> Result<String, FlowProblem> {
-    match document {
-        #[cfg(feature = "http")]
-        Document::V1(doc) => http_flow::write_flow_yaml(doc).map_err(FlowProblem::LegacyDocument),
-        Document::V2(doc) => {
-            let at = Location::at("$");
-            if doc
-                .editor
-                .nodes
-                .values()
-                .any(|p| !p.x.is_finite() || !p.y.is_finite())
-            {
-                return Err(diagnostic("Serialization", &at.child("editor.nodes")).into());
-            }
-            // Serialize through JSON so enum variants are maps, never YAML tags.
-            let mut wire =
-                serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
-            yaml::check_output_depth(&wire, 0)?;
-            wire.sort_all_objects();
-            #[derive(Serialize)]
-            struct Canonical {
-                schema_version: u8,
-                #[serde(flatten)]
-                fields: serde_json::Map<String, Value>,
-            }
-            let Value::Object(mut fields) = wire else {
-                return Err(diagnostic("Serialization", &at).into());
-            };
-            fields.remove("schema_version");
-            let source = yaml_serde::to_string(&Canonical {
-                schema_version: 2,
-                fields,
-            })
-            .map_err(|_| diagnostic("Serialization", &at))?;
-            if source.len() > yaml::LIMIT {
-                return Err(at
-                    .error(
-                        "DocumentTooLarge",
-                        "Canonical YAML exceeds 2 MiB",
-                        "Reduce the document size.",
-                    )
-                    .into());
-            }
-            Ok(source)
-        }
+pub fn write_document_yaml(doc: &Document) -> Result<String, FlowProblem> {
+    let at = Location::at("$");
+    if doc
+        .editor
+        .nodes
+        .values()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return Err(diagnostic("Serialization", &at.child("editor.nodes")).into());
     }
+    // Serialize through JSON so enum variants are maps, never YAML tags.
+    let mut wire = serde_json::to_value(doc).map_err(|_| diagnostic("Serialization", &at))?;
+    yaml::check_output_depth(&wire, 0)?;
+    wire.sort_all_objects();
+    #[derive(Serialize)]
+    struct Canonical {
+        schema_version: u8,
+        #[serde(flatten)]
+        fields: serde_json::Map<String, Value>,
+    }
+    let Value::Object(mut fields) = wire else {
+        return Err(diagnostic("Serialization", &at).into());
+    };
+    fields.remove("schema_version");
+    let source = yaml_serde::to_string(&Canonical {
+        schema_version: 2,
+        fields,
+    })
+    .map_err(|_| diagnostic("Serialization", &at))?;
+    if source.len() > yaml::LIMIT {
+        return Err(at
+            .error(
+                "DocumentTooLarge",
+                "Canonical YAML exceeds 2 MiB",
+                "Reduce the document size.",
+            )
+            .into());
+    }
+    Ok(source)
 }
 
 #[derive(Serialize)]
@@ -128,8 +110,8 @@ impl<'de> Deserialize<'de> for MultiDocument {
                 let raw = Box::<serde_json::value::RawValue>::deserialize(
                     serde::de::value::MapAccessDeserializer::new(map),
                 )?;
-                let tree = yaml::read_json(raw.get(), 2).map_err(A::Error::custom)?;
-                Self::parse(tree)
+                let tree = yaml::read_json(raw.get()).map_err(A::Error::custom)?;
+                Self::parse(tree, raw.get())
             }
 
             fn visit_newtype_struct<D: Deserializer<'de>>(
@@ -138,14 +120,15 @@ impl<'de> Deserialize<'de> for MultiDocument {
             ) -> Result<Self::Value, D::Error> {
                 // Other Serde formats unwrap newtypes normally. Retain support
                 // for callers deserializing already materialized YAML values.
-                Self::parse(yaml::read_value(d)?)
+                Self::parse(yaml::read_value(d)?, "")
             }
         }
         impl Visitor {
-            fn parse<E: serde::de::Error>(mut tree: Value) -> Result<MultiDocument, E> {
-                if tree.get("schema_version").and_then(Value::as_u64) != Some(2) {
-                    return Err(E::custom("expected schema_version 2"));
-                }
+            fn parse<E: serde::de::Error>(
+                mut tree: Value,
+                source: &str,
+            ) -> Result<MultiDocument, E> {
+                yaml::validate_version(&tree, source).map_err(E::custom)?;
                 MultiDocument::parse(&mut tree).map_err(E::custom)
             }
         }

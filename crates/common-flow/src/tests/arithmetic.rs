@@ -1,6 +1,6 @@
 use super::*;
 use bigdecimal::{BigDecimal, RoundingMode};
-use calc::{evaluate_calc, DecimalContext, Expression};
+use calc::{DecimalContext, Expression};
 fn decimal(source: &str) -> BigDecimal {
     Expression::parse_decimal(source, DecimalContext::default())
         .unwrap()
@@ -8,46 +8,9 @@ fn decimal(source: &str) -> BigDecimal {
         .unwrap()
 }
 #[test]
-fn legacy_f64_is_preserved_and_never_silently_becomes_decimal() {
-    assert_eq!(
-        evaluate_calc("0.1 + 0.2", |_| unreachable!())
-            .unwrap()
-            .to_bits(),
-        (0.1_f64 + 0.2).to_bits()
-    );
+fn decimal_arithmetic_is_exact_with_even_rounding() {
     assert_eq!(decimal("0.1 + 0.2"), "0.3".parse::<BigDecimal>().unwrap());
-    assert_eq!(
-        evaluate_calc("round(-2.5)", |_| unreachable!()).unwrap(),
-        -3.0
-    );
     assert_eq!(decimal("round(-2.5)"), BigDecimal::from(-2));
-    assert!(Expression::parse("round(1.234, 2)").is_err());
-    assert!(Expression::parse("1")
-        .unwrap()
-        .evaluate_decimal(|_| unreachable!())
-        .is_err());
-    assert!(Expression::parse_decimal("1", DecimalContext::default())
-        .unwrap()
-        .evaluate(|_| unreachable!())
-        .is_err());
-    for (source, expected) in [
-        ("balance-1", 99.0),
-        ("step-1.usdt-1", 49.0),
-        ("`risk-factor`-1", 1.0),
-        ("abs(-2)+ceil(1.1)+round(2.6)", 7.0),
-        ("1e2 + .5 - 2.5e-1", 100.25),
-    ] {
-        let value = evaluate_calc(source, |name| {
-            Ok(match name {
-                "balance" => 100.0,
-                "step-1.usdt" => 50.0,
-                "risk-factor" => 2.0,
-                _ => unreachable!(),
-            })
-        })
-        .unwrap();
-        assert_eq!(value, expected);
-    }
 }
 #[test]
 fn decimal_division_precision_and_round_scale_contract() {
@@ -134,7 +97,7 @@ fn decimal_division_precision_and_round_scale_contract() {
 }
 
 #[tokio::test]
-async fn legacy_text_formatting_and_dotted_input_precedence_are_preserved() {
+async fn decimal_text_formatting_and_dotted_input_precedence_are_preserved() {
     let mut flow = definition(vec![
         echo(
             "text",
@@ -148,7 +111,7 @@ async fn legacy_text_formatting_and_dotted_input_precedence_are_preserved() {
         ),
     ]);
     flow.inputs
-        .push(FlowInputSpec::with_default("a.b", " 2.5 "));
+        .push(FlowInputSpec::with_default("a.b", decimal("2.5")));
     output(
         &mut flow,
         "text",
@@ -160,7 +123,7 @@ async fn legacy_text_formatting_and_dotted_input_precedence_are_preserved() {
         ValueReference::step_output("number", "value"),
     );
     let (_, report) = run(&flow, environment()).await;
-    assert_eq!(report.outputs["text"].to_json(), json!("0.00000001"));
+    assert_eq!(report.outputs["text"].to_json(), json!("1E-8"));
     assert_eq!(
         report.outputs["number"].value(),
         FlowValue::from("3.5".parse::<BigDecimal>().unwrap()).value()
@@ -177,19 +140,4 @@ async fn legacy_text_formatting_and_dotted_input_precedence_are_preserved() {
         run(&flow, environment()).await.1.outcome,
         RunOutcome::Failed
     );
-}
-
-#[test]
-fn legacy_json_projection_is_explicit_and_does_not_use_decimal_tags() {
-    for source in ["1", "0.1 + 0.2", "1e-8", "1e20", "9007199254740993"] {
-        let expr = Expression::parse(source).unwrap();
-        let f = expr.evaluate(|_| unreachable!()).unwrap();
-        let projected = expr.evaluate_legacy_json(|_| unreachable!()).unwrap();
-        assert!(projected.is_number());
-        assert_eq!(projected.as_f64().unwrap().to_bits(), f.to_bits());
-    }
-    assert!(Expression::parse_decimal("1", DecimalContext::default())
-        .unwrap()
-        .evaluate_legacy_json(|_| unreachable!())
-        .is_err());
 }

@@ -3,19 +3,35 @@
 mod tests;
 mod value;
 mod view;
+use super::document::InputDraft;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollHandle,
     Subscription, Window,
 };
-use postman_flow::{validate_definition_name, FlowInputSpec, FlowInputs};
+use postman_flow::validate_definition_name;
+/// Prepared runtime values are never included in debug logs.
+#[derive(Default)]
+pub(super) struct PreparedInputs(pub(super) std::collections::BTreeMap<String, Value>);
+impl PreparedInputs {
+    pub(super) fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name)
+    }
+}
+impl std::fmt::Debug for PreparedInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedInputs")
+            .field("count", &self.0.len())
+            .finish_non_exhaustive()
+    }
+}
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashMap};
 use value::ValueEditor;
 
 pub(super) enum InputsEvent {
     Definitions {
-        values: Vec<FlowInputSpec>,
+        values: Vec<InputDraft>,
         invalid: bool,
     },
     Back,
@@ -30,7 +46,7 @@ struct Row {
     has_default: bool,
     sensitive: bool,
     overridden: bool,
-    applied: Option<FlowInputSpec>,
+    applied: Option<InputDraft>,
     error: Option<String>,
     anchor: gpui_kit::ScrollAnchor,
     _subscriptions: Vec<Subscription>,
@@ -40,14 +56,13 @@ impl Row {
         self.sensitive || self.applied.as_ref().is_some_and(|spec| spec.sensitive)
     }
 
-    fn sync_runtime_sensitivity(&self, v2: bool, cx: &mut App) {
+    fn sync_runtime_sensitivity(&self, cx: &mut App) {
         self.runtime.update(cx, |editor, cx| {
             let sensitive = self.declaration_sensitive()
-                || (v2
-                    && editor
-                        .parsed
-                        .as_ref()
-                        .is_ok_and(super::document::v2_value_sensitive));
+                || editor
+                    .parsed
+                    .as_ref()
+                    .is_ok_and(super::document::value_sensitive);
             editor.sensitive(sensitive, cx);
         });
     }
@@ -55,7 +70,6 @@ impl Row {
 
 pub(super) struct InputsInspector {
     rows: Vec<Row>,
-    v2: bool,
     next_id: u64,
     definitions: bool,
     scroll: [ScrollHandle; 2],
@@ -79,7 +93,6 @@ impl InputsInspector {
         let subscription = cx.observe(&environment, |_, _, cx| cx.notify());
         let mut this = Self {
             rows: Vec::new(),
-            v2: document.version() == 2,
             next_id: 0,
             definitions: false,
             scroll: std::array::from_fn(|_| ScrollHandle::new()),
@@ -96,7 +109,7 @@ impl InputsInspector {
     }
     fn row(
         &mut self,
-        applied: Option<FlowInputSpec>,
+        applied: Option<InputDraft>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Row {
@@ -147,7 +160,7 @@ impl InputsInspector {
             }),
             cx.subscribe(&runtime, move |this, _, _: &value::Changed, cx| {
                 if let Some(row) = this.rows.iter().find(|row| row.id == id) {
-                    row.sync_runtime_sensitivity(this.v2, cx);
+                    row.sync_runtime_sensitivity(cx);
                     cx.notify();
                 }
             }),
@@ -178,14 +191,12 @@ impl InputsInspector {
                 } else {
                     None
                 };
-                let mut spec = FlowInputSpec {
+                let mut spec = InputDraft {
                     name,
                     default,
                     sensitive: r.sensitive,
                 };
-                if self.v2 {
-                    spec.sensitive = super::document::v2_sensitive(&spec);
-                }
+                spec.sensitive = super::document::input_sensitive(&spec);
                 Ok(spec)
             })
             .collect();
@@ -195,9 +206,15 @@ impl InputsInspector {
             if let Ok(value) = result {
                 row.applied = Some(value);
             }
-            row.default
-                .update(cx, |v, cx| v.sensitive(row.declaration_sensitive(), cx));
-            row.sync_runtime_sensitivity(self.v2, cx);
+            row.default.update(cx, |v, cx| {
+                // A blank or duplicate name can prevent this draft from being applied.
+                let sensitive = row.declaration_sensitive()
+                    || v.parsed
+                        .as_ref()
+                        .is_ok_and(super::document::value_sensitive);
+                v.sensitive(sensitive, cx);
+            });
+            row.sync_runtime_sensitivity(cx);
         }
         cx.emit(InputsEvent::Definitions {
             values: self.rows.iter().filter_map(|r| r.applied.clone()).collect(),
@@ -283,7 +300,7 @@ impl InputsInspector {
             row.runtime
                 .update(cx, |v, cx| v.set_value(value, window, cx));
         }
-        row.sync_runtime_sensitivity(self.v2, cx);
+        row.sync_runtime_sensitivity(cx);
         row.runtime.update(cx, |v, cx| v.conceal(cx));
         self.rows
             .iter_mut()
@@ -298,8 +315,8 @@ impl InputsInspector {
         self.tab_focus[0].focus(window, cx);
         cx.notify();
     }
-    pub(super) fn prepare(&self, cx: &App) -> Result<FlowInputs, Vec<String>> {
-        let mut values = FlowInputs::new();
+    pub(super) fn prepare(&self, cx: &App) -> Result<PreparedInputs, Vec<String>> {
+        let mut values = PreparedInputs::default();
         let mut errors = Vec::new();
         for row in &self.rows {
             if row.error.is_some() || row.applied.is_none() {
@@ -316,7 +333,9 @@ impl InputsInspector {
                     .ok_or_else(|| format!("Required input '{}' is missing.", spec.name))
             };
             match value {
-                Ok(value) => values.insert(spec.name.clone(), value),
+                Ok(value) => {
+                    values.0.insert(spec.name.clone(), value);
+                }
                 Err(error) => errors.push(error),
             }
         }
@@ -328,9 +347,9 @@ impl InputsInspector {
     }
 }
 fn reconcile(
-    mut candidates: Vec<Result<FlowInputSpec, String>>,
-    previous: &[Option<FlowInputSpec>],
-) -> Vec<Result<FlowInputSpec, String>> {
+    mut candidates: Vec<Result<InputDraft, String>>,
+    previous: &[Option<InputDraft>],
+) -> Vec<Result<InputDraft, String>> {
     loop {
         let mut names: HashMap<&str, Vec<usize>> = HashMap::new();
         for (ix, result) in candidates.iter().enumerate() {

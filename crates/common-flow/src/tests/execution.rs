@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn when_short_circuit_coalesce_and_typed_comparisons_match_v1() {
+async fn when_short_circuit_coalesce_and_typed_comparisons() {
     let one = ValueReference::literal(1_i64);
     let mut flow = definition(vec![
         echo("skipped", one.clone()).when(ConditionExpr::Eq(
@@ -813,4 +813,179 @@ async fn collection_availability_is_private_for_runtime_sensitive_sources() {
             2
         );
     }
+}
+
+#[tokio::test]
+async fn scoped_bindings_are_lazy_typed_and_validated_in_caller_scope() {
+    let skipped = echo("skipped", ValueReference::literal("never")).when(ConditionExpr::Eq(
+        ValueReference::literal(false),
+        ValueReference::literal(true),
+    ));
+    let scope = ValueReference::Scope {
+        bindings: BTreeMap::from([(
+            "parameter".into(),
+            ValueReference::step_output("skipped", "value"),
+        )]),
+        value: Box::new(ValueReference::coalesce([
+            ValueReference::input("parameter"),
+            ValueReference::literal(42_i64),
+        ])),
+    };
+    let flow = definition(vec![skipped, echo("scope", scope)]);
+    let (events, _) = run(&flow, environment()).await;
+    assert!(events.iter().any(|e| matches!(e,FlowEvent::OutputExported {step_id,value,..} if step_id=="scope" && value.to_json()==json!(42))));
+    let mut invalid = flow.clone();
+    invalid.steps[1] = echo(
+        "scope",
+        ValueReference::Scope {
+            bindings: BTreeMap::from([("unused".into(), ValueReference::input("undeclared"))]),
+            value: Box::new(ValueReference::literal(1_i64)),
+        },
+    );
+    assert!(compile_flow(&invalid, &CompileEnvironment::default()).is_err());
+}
+
+#[derive(Clone)]
+struct Lazy;
+impl DomainStep for Lazy {
+    fn compile(&self, _: &DiagnosticLocation) -> Result<StepContract, Vec<Diagnostic>> {
+        Ok(StepContract {
+            reads: BTreeMap::from([
+                (
+                    "bad".into(),
+                    ValueReference::Calc(calc::Expression::parse("1/0").unwrap()),
+                ),
+                ("ok".into(), ValueReference::literal(7_i64)),
+            ]),
+            writes: BTreeMap::new(),
+            executor: Arc::new(Lazy),
+        })
+    }
+}
+impl StepExecutor for Lazy {
+    fn lazy_reads(&self) -> bool {
+        true
+    }
+    fn execute<'a>(&'a self, cx: StepContext<'a>) -> BoxFuture<'a, Result<FlowOutputs, StepError>> {
+        Box::pin(async move {
+            assert!(cx.inputs.is_empty());
+            assert!(cx.resolve("ambient").is_err());
+            assert!(cx.resolve("bad").is_err());
+            assert_eq!(cx.resolve("ok").unwrap().to_json(), json!(7));
+            assert!(cx.remaining_ms.is_some_and(|v| v <= 1000));
+            Ok(BTreeMap::new())
+        })
+    }
+}
+#[tokio::test]
+async fn lazy_reads_are_restricted_and_receive_the_enclosing_deadline() {
+    let flow = definition(vec![StepDefinition::new(
+        "poll",
+        StepAction::RepeatUntil(RepeatUntilDefinition {
+            max_iterations: 1,
+            interval_ms: 1,
+            timeout_ms: 1000,
+            until: ConditionExpr::Eq(ValueReference::literal(true), ValueReference::literal(true)),
+            fail_when: None,
+            carry: vec![],
+            steps: vec![StepDefinition::new(
+                "lazy",
+                StepAction::Domain(Arc::new(Lazy)),
+            )],
+        }),
+    )]);
+    let (events, report) = run(&flow, environment()).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert!(events.iter().any(|e| matches!(
+        e,
+        FlowEvent::LoopStarted {
+            kind: LoopKind::RepeatUntil,
+            limit: 1,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn credential_policy_exempts_cors_without_losing_secret_names() {
+    for name in [
+        "Access-Control-Allow-Credentials",
+        "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Headers",
+        "Access-Control-Allow-Methods",
+    ] {
+        assert!(!sensitive_name(name));
+    }
+    for name in [
+        "Authorization",
+        "Set-Cookie",
+        "apiToken",
+        "secret",
+        "api_key",
+    ] {
+        assert!(sensitive_name(name));
+    }
+}
+
+#[derive(Default)]
+struct InspectionRecorder(Mutex<Vec<FlowInputs>>);
+impl RunHooks for InspectionRecorder {
+    fn on_inspection_context(
+        &self,
+        inputs: &FlowInputs,
+        _: &BTreeMap<(String, String), FlowValue>,
+    ) {
+        self.0.lock().unwrap().push(inputs.clone());
+    }
+}
+#[tokio::test]
+async fn inspection_context_tracks_loop_scope_and_taint_in_unused_branches() {
+    let mut flow = definition(vec![StepDefinition::new(
+        "each",
+        StepAction::ForEach(ForEachDefinition {
+            items: ValueReference::coalesce([
+                ValueReference::literal(FlowValue::from_json(json!(["selected"]))),
+                ValueReference::input("private"),
+            ]),
+            item_name: "item".into(),
+            index_name: None,
+            max_iterations: 1,
+            on_error: LoopErrorPolicy::FailFast,
+            steps: vec![echo("echo", ValueReference::input("item"))],
+            collect: vec![],
+        }),
+    )]);
+    flow.inputs.push(
+        FlowInputSpec::with_default("private", FlowValue::from_json(json!(["unused"]))).sensitive(),
+    );
+    let hooks = Arc::new(InspectionRecorder::default());
+    let plan = compile_flow(&flow, &CompileEnvironment::default()).unwrap();
+    let events = execute_flow(
+        plan,
+        FlowSessionEnvironment {
+            hooks: hooks.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .collect::<Vec<_>>()
+    .await;
+    assert!(events.iter().any(|event| matches!(event,FlowEvent::OutputExported {step_id,value,..} if step_id=="echo" && value.is_sensitive())));
+    let contexts = hooks.0.lock().unwrap();
+    assert!(contexts
+        .iter()
+        .any(|scope| scope.get("item").is_some_and(FlowValue::is_sensitive)));
+    assert!(!contexts.last().unwrap().contains_key("item"));
+}
+#[test]
+fn nested_lexical_scopes_cannot_bypass_expression_bounds() {
+    let mut value = ValueReference::literal(1_i64);
+    for _ in 0..65 {
+        value = ValueReference::Scope {
+            bindings: BTreeMap::new(),
+            value: Box::new(value),
+        };
+    }
+    let flow = definition(vec![echo("scope", value)]);
+    assert!(compile_flow(&flow, &CompileEnvironment::default()).is_err());
 }

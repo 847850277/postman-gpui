@@ -1,12 +1,9 @@
-use postman_flow::VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON;
+use postman_flow::FLOW_DOCUMENT_SCHEMA_JSON;
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
 
-#[path = "support/versioned_schema.rs"]
-mod support;
-
 fn schema() -> Value {
-    serde_json::from_str(VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON).unwrap()
+    serde_json::from_str(FLOW_DOCUMENT_SCHEMA_JSON).unwrap()
 }
 
 fn refs<'a>(value: &'a Value, root: &'a Value, seen: &mut BTreeSet<&'a str>) {
@@ -45,8 +42,7 @@ fn assert_root_layout(value: &Value, root: &Value, is_root: bool) {
                 }
                 if key == "$ref" {
                     let pointer = value.as_str().unwrap().strip_prefix('#').unwrap();
-                    let name = pointer.strip_prefix("/$defs/").expect("root definition");
-                    assert!(name.starts_with("v1_") || name.starts_with("v2_"));
+                    assert!(pointer.starts_with("/$defs/"));
                     assert!(root.pointer(pointer).is_some(), "unresolved {pointer}");
                 }
                 assert_root_layout(value, root, false);
@@ -60,16 +56,13 @@ fn assert_root_layout(value: &Value, root: &Value, is_root: bool) {
 }
 
 #[test]
-fn union_is_draft_2020_12_with_only_root_definitions_and_references() {
+fn document_is_draft_2020_12_with_only_root_definitions_and_references() {
     let schema = schema();
     jsonschema::draft202012::meta::validate(&schema).unwrap();
     jsonschema::validator_for(&schema).unwrap();
     assert_root_layout(&schema, &schema, true);
-    let branches = schema["oneOf"].as_array().unwrap();
-    assert_eq!(branches.len(), 2);
-    for (index, branch) in branches.iter().enumerate() {
-        assert_eq!(branch["properties"]["schema_version"]["const"], index + 1);
-    }
+    assert_eq!(schema["properties"]["schema_version"]["const"], 2);
+    assert!(schema.get("oneOf").is_none());
     let mut seen = BTreeSet::new();
     refs(&schema, &schema, &mut seen);
     assert_eq!(
@@ -80,20 +73,6 @@ fn union_is_draft_2020_12_with_only_root_definitions_and_references() {
             .keys()
             .map(String::as_str)
             .collect()
-    );
-}
-
-#[test]
-fn v1_branch_exactly_matches_the_pure_http_schema() {
-    let v1: Value =
-        serde_json::from_str(include_str!("../../http-flow/flow-v1.schema.json")).unwrap();
-    let mut restored = support::standalone(&schema(), 1);
-    restored["$id"] = v1["$id"].clone();
-    assert_eq!(restored, v1);
-    #[cfg(feature = "http")]
-    assert_eq!(
-        serde_json::from_str::<Value>(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap(),
-        v1
     );
 }
 
@@ -119,20 +98,19 @@ fn adapt_item_limits(schema: &mut Value, from: u64, to: u64) {
 
 #[cfg(all(feature = "http", feature = "sql"))]
 #[test]
-fn v2_branch_exactly_tracks_the_all_domain_runtime_schema() {
+fn editor_schema_exactly_tracks_the_all_domain_runtime_schema() {
     let runtime = postman_flow::multi_flow_schema_json(postman_flow::DomainSet::ALL);
-    let mut saved = support::standalone(&schema(), 2);
-    saved["$id"] = runtime["$id"].clone();
+    let mut saved = schema();
     adapt_item_limits(&mut saved, u64::MAX, usize::MAX as u64);
     assert_eq!(
         saved, runtime,
-        "Synchronize the v2 branch in flow-v1.schema.json when changing the runtime schema"
+        "Synchronize flow.schema.json when changing the runtime schema"
     );
 }
 
 #[test]
 fn item_limit_portability_adjustment_changes_only_the_two_platform_bounds() {
-    let original = support::standalone(&schema(), 2);
+    let original = schema();
     let mut portable = original.clone();
     adapt_item_limits(&mut portable, u64::MAX, u32::MAX.into());
     adapt_item_limits(&mut portable, u32::MAX.into(), u64::MAX);
@@ -140,62 +118,58 @@ fn item_limit_portability_adjustment_changes_only_the_two_platform_bounds() {
 }
 
 #[test]
-fn absent_or_empty_includes_require_local_steps_in_both_versions() {
-    let union = jsonschema::validator_for(&schema()).unwrap();
-    let v1: Value =
-        serde_json::from_str(include_str!("../../http-flow/flow-v1.schema.json")).unwrap();
-    let v2 = postman_flow::multi_flow_schema_json(postman_flow::DomainSet::ALL);
-    for (version, standalone, step) in [
-        (
-            1,
-            v1,
-            json!({"id":"send","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}}),
-        ),
-        (2, v2, json!({"id":"state","kind":"iteration_outcome"})),
+fn absent_or_empty_includes_require_local_steps() {
+    let validator = jsonschema::validator_for(&schema()).unwrap();
+    let step = json!({"id":"state","kind":"iteration_outcome"});
+    for (includes, supplies_steps) in [
+        (None, false),
+        (Some(json!([])), false),
+        (Some(json!("part.yml")), true),
+        (Some(json!(["part.yml"])), true),
+        (Some(json!([{"path":"part.yml","prefix":"part"}])), true),
     ] {
-        let standalone = jsonschema::validator_for(&standalone).unwrap();
-        for (includes, supplies_steps) in [
-            (None, false),
-            (Some(json!([])), false),
-            (Some(json!("part.yml")), true),
-            (Some(json!(["part.yml"])), true),
-            (Some(json!([{"path":"part.yml","prefix":"part"}])), true),
-        ] {
-            for steps in [None, Some(json!([])), Some(json!([step]))] {
-                let nonempty = steps
-                    .as_ref()
-                    .is_some_and(|steps| !steps.as_array().unwrap().is_empty());
-                let mut document =
-                    json!({"schema_version":version,"flow":{"name":"includes contract"}});
-                if let Some(includes) = &includes {
-                    document["includes"] = includes.clone();
-                }
-                if let Some(steps) = steps {
-                    document["flow"]["steps"] = steps;
-                }
-                for validator in [&union, &standalone] {
-                    assert_eq!(
-                        validator.is_valid(&document),
-                        supplies_steps || nonempty,
-                        "{document}"
-                    );
-                }
+        for steps in [None, Some(json!([])), Some(json!([step]))] {
+            let nonempty = steps
+                .as_ref()
+                .is_some_and(|steps| !steps.as_array().unwrap().is_empty());
+            let mut document = json!({"schema_version":2,"flow":{"name":"includes contract"}});
+            if let Some(includes) = &includes {
+                document["includes"] = includes.clone();
             }
+            if let Some(steps) = steps {
+                document["flow"]["steps"] = steps;
+            }
+
+            assert_eq!(
+                validator.is_valid(&document),
+                supplies_steps || nonempty,
+                "{document}"
+            );
         }
     }
 }
 
 #[test]
-fn every_shipped_v1_and_v2_document_validates_with_the_editor_schema() {
+fn every_shipped_document_validates_with_the_editor_schema() {
     let schema = schema();
     let validator = jsonschema::validator_for(&schema).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut paths = vec![(root.join("examples/includes/entry.flow.yml"), 2)];
-    for (directory, suffix, version) in [
-        ("examples/flows", ".yml", 2),
-        ("examples/multi_domain", ".flow.yaml", 2),
-        ("tests/fixtures/v1", ".yml", 1),
-    ] {
+    let mut paths = vec![root.join("examples/includes/entry.flow.yml")];
+    let mut directories = vec![
+        ("examples/flows".into(), ".yml"),
+        ("examples/multi_domain".into(), ".flow.yaml"),
+        ("tests/fixtures".into(), ".http.yml"),
+        ("../postman-cli/tests/fixtures".into(), ".http.yml"),
+        ("../../tests/fixtures/flows/v2".into(), ".http.yml"),
+        ("../postman-flow-mcp/examples/workspace".into(), ".flow.yml"),
+    ];
+    for suite in std::fs::read_dir(root.join("../postman-flow-e2e/suites")).unwrap() {
+        let directory = suite.unwrap().path().join("flows");
+        if directory.is_dir() {
+            directories.push((directory, ".http.yml"));
+        }
+    }
+    for (directory, suffix) in directories {
         let mut count = 0;
         for entry in std::fs::read_dir(root.join(directory)).unwrap() {
             let path = entry.unwrap().path();
@@ -206,16 +180,16 @@ fn every_shipped_v1_and_v2_document_validates_with_the_editor_schema() {
                 .unwrap()
                 .ends_with(suffix)
             {
-                paths.push((path, version));
+                paths.push(path);
                 count += 1;
             }
         }
         assert!(count > 0);
     }
     paths.sort();
-    for (path, version) in paths {
+    for path in paths {
         let value: Value = yaml_serde::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["schema_version"], version, "{}", path.display());
+        assert_eq!(value["schema_version"], 2, "{}", path.display());
         let errors: Vec<_> = validator
             .iter_errors(&value)
             .map(|e| e.to_string())
@@ -268,49 +242,48 @@ fn httpbingo_examples_compile_and_round_trip_with_only_http_enabled() {
 }
 
 #[test]
-fn v1_still_rejects_v2_syntax_and_unknown_versions_never_match() {
+fn unsupported_versions_are_located_before_domain_validation() {
     let validator = jsonschema::validator_for(&schema()).unwrap();
-    let v1 = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{
-        "id":"send","request":{"kind":"http","method":"GET","url":{"literal":"https://example.test/"}}
-    }]}});
-    assert!(validator.is_valid(&v1));
-    for expr in [
-        json!({"get":{"value":{"literal":{}},"path":[]}}),
-        json!({"merge":[{"literal":{}}]}),
-        json!({"filter":{"items":{"literal":[]},"as":"item","max_items":1,"where":{"and":[]}}}),
-        json!({"map":{"items":{"literal":[]},"as":"item","max_items":1,"value":{"input":"item"}}}),
-        json!({"typed":postman_flow::kernel::FlowValue::from(true).to_typed_json()}),
-        json!({"iteration_failures":true}),
+    for version in [
+        json!(1),
+        json!(0),
+        json!(-1),
+        json!(999),
+        json!("2"),
+        json!(null),
+        json!(true),
     ] {
-        let mut source = v1.clone();
-        source["flow"]["outputs"] = json!([{"name":"result","value":expr}]);
-        assert!(!validator.is_valid(&source), "{expr}");
-        source["schema_version"] = json!(2);
-        source["flow"]["steps"] = json!([{"id":"state","kind":"iteration_outcome"}]);
-        assert!(validator.is_valid(&source), "v2 must accept {expr}");
+        let doc = json!({"schema_version":version,"flow":{"name":"test","steps":[{"id":"state","kind":"iteration_outcome"}]}});
+        assert!(!validator.is_valid(&doc));
+        for source in [
+            doc.to_string(),
+            format!("flow: {{steps: [private-canary]}}\nschema_version: {version}\n"),
+        ] {
+            let problem = postman_flow::multi::compile_flow(&source, &Default::default())
+                .err()
+                .unwrap();
+            let d = &problem.diagnostics()[0];
+            assert_eq!(d.code, "UnsupportedVersion");
+            assert_eq!(d.location.field, "schema_version");
+            assert_eq!(d.location.line, Some(source.lines().count()));
+            assert!(d.location.column.is_some());
+            for guide in ["schema_version: 2", "Flow v2 reference", "MCP schema {}"] {
+                assert!(d.hint.contains(guide));
+            }
+            assert!(!format!("{problem:?}").contains("private-canary"));
+        }
     }
-    for step in [
-        json!({"id":"sql","kind":"sql","dialect":"sqlite","datasource":"db","sql":"SELECT 1"}),
-        json!({"id":"tx","kind":"sql_transaction","dialect":"sqlite","datasource":"db","action":"begin","transaction":"t"}),
-        json!({"id":"state","kind":"iteration_outcome"}),
-    ] {
-        let mut source = v1.clone();
-        source["flow"]["steps"] = json!([step]);
-        assert!(!validator.is_valid(&source));
-        source["schema_version"] = json!(2);
-        assert!(validator.is_valid(&source));
-    }
-    let mut source = v1.clone();
-    source["datasources"] = json!({});
-    assert!(!validator.is_valid(&source));
-    for version in [json!(0), json!(999), json!("1"), json!(null), json!(true)] {
-        let mut source = v1.clone();
-        source["schema_version"] = version;
-        assert!(!validator.is_valid(&source));
-    }
-    let mut missing = v1;
-    missing.as_object_mut().unwrap().remove("schema_version");
-    assert!(!validator.is_valid(&missing));
+    assert!(!validator.is_valid(&json!({"flow":{}})));
+}
+
+#[test]
+fn json_version_location_ignores_nested_fields_and_handles_surrogate_pairs() {
+    let source = r#"{"flow":{"name":"\uD83D\uDE80","schema_version":2},
+  "schema_version":1}"#;
+    let problem = postman_flow::multi::parse_document(source).err().unwrap();
+    let d = &problem.diagnostics()[0];
+    assert_eq!(d.code, "UnsupportedVersion");
+    assert_eq!((d.location.line, d.location.column), (Some(2), Some(3)));
 }
 
 #[test]
@@ -326,5 +299,4 @@ fn postgres_is_v2_only_and_uses_named_params() {
     assert!(validator.is_valid(&doc));
     doc["datasources"]["accounts"]["url_env"] = json!("ACCOUNTS_DATABASE_URL");
     assert!(!validator.is_valid(&doc));
-    assert!(!schema["oneOf"][0].to_string().contains("postgres"));
 }

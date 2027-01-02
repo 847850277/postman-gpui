@@ -1,14 +1,32 @@
-//! Transport-specific integration tests; mock-only domain coverage is shared with http-flow.
-use futures::StreamExt;
+//! Exercise HTTP signing, deadlines and stream cancellation.
+use futures::{
+    future::{select, Either},
+    FutureExt, StreamExt,
+};
 use postman_flow::*;
-use postman_http::request::HttpMethod;
+use postman_flow::{
+    kernel::{FlowEvent, LoopFinishReason, RunOutcome},
+    multi::{self, MultiEvent},
+};
+use postman_http::{
+    request::{HttpMethod, Request, RequestOptions},
+    HttpError, HttpResponse, HttpTransport,
+};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
 #[tokio::test]
 async fn signatures_match_the_bytes_sent_by_the_real_http_transport() {
     use postman_request::RequestClient;
     use std::{
         io::{Read, Write},
         net::TcpListener,
-        time::{Duration, Instant},
+        time::Instant,
     };
 
     for form in [false, true] {
@@ -61,16 +79,12 @@ async fn signatures_match_the_bytes_sent_by_the_real_http_transport() {
         let url =
             format!("http://{address}/order?note=hello world&tag=中&x=%2f&x=%2F&plus=a+b#ignored");
         let request = signed_request(&url, form.then_some("quantity=7"), "test-secret");
-        let plan = compile_flow(
-            &single_request(request),
-            &ApiCatalog::new(),
-            &CompileEnvironment::default(),
-        )
-        .unwrap();
-        let events = execute_flow(
-            plan,
+        let step = encode_http_step(&HttpStepDefinition::new("step", "step", request)).unwrap();
+        let doc = serde_json::json!({"schema_version":2,"flow":{"name":"signed","steps":[step]}});
+        let events = multi::execute_document(
+            compile(&doc.to_string()),
             RequestClient::try_new("flow-regression").unwrap(),
-            FlowSessionEnvironment::default(),
+            Default::default(),
         )
         .unwrap()
         .map(Result::unwrap)
@@ -78,7 +92,7 @@ async fn signatures_match_the_bytes_sent_by_the_real_http_transport() {
         .await;
         assert!(matches!(
             events.last(),
-            Some(FlowEvent::FlowFinished { success: true, .. })
+            Some(MultiEvent::Kernel(FlowEvent::FlowFinished {report})) if report.outcome == RunOutcome::Succeeded
         ));
         let wire = server.join().unwrap();
         let (headers, body) = wire.split_once("\r\n\r\n").unwrap();
@@ -111,12 +125,6 @@ async fn signatures_match_the_bytes_sent_by_the_real_http_transport() {
             .unwrap();
     }
 }
-fn single_request(request: HttpRequestTemplate) -> FlowDefinition {
-    let mut flow = FlowDefinition::new("regression");
-    flow.steps
-        .push(HttpStepDefinition::new("step", "step", request));
-    flow
-}
 
 fn signed_request(url: &str, body: Option<&str>, secret: &str) -> HttpRequestTemplate {
     let mut request = HttpRequestTemplate::new(HttpMethod::POST, TextTemplate::literal(url));
@@ -132,16 +140,7 @@ fn signed_request(url: &str, body: Option<&str>, secret: &str) -> HttpRequestTem
 
 #[tokio::test]
 async fn unlimited_request_to_a_stalled_server_still_obeys_the_loop_deadline() {
-    use futures::{
-        future::{select, Either},
-        FutureExt,
-    };
-    use std::{
-        io::Read,
-        net::TcpListener,
-        sync::mpsc,
-        time::{Duration, Instant},
-    };
+    use std::{io::Read, net::TcpListener, sync::mpsc, time::Instant};
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -173,12 +172,12 @@ async fn unlimited_request_to_a_stalled_server_still_obeys_the_loop_deadline() {
         .replace("https://example.test", &format!("http://{address}"))
         .replace(
             "kind: http",
-            "kind: http\n            options: { timeout_ms: 0 }",
+            "kind: http\n          options: { timeout_ms: 0 }",
         );
-    let stream = execute_flow(
+    let stream = multi::execute_document(
         compile(&source),
         postman_request::RequestClient::try_new("loop-timeout-test").unwrap(),
-        FlowSessionEnvironment::new(FlowInputs::new().with("transaction_id", "0xabc")),
+        Default::default(),
     )
     .unwrap();
     let result = select(
@@ -194,36 +193,30 @@ async fn unlimited_request_to_a_stalled_server_still_obeys_the_loop_deadline() {
     assert!(
         events.iter().any(|event| matches!(
             event,
-            Ok(FlowEvent::LoopFinished {
-                success: false,
+            Ok(MultiEvent::Kernel(FlowEvent::LoopFinished {
                 reason: LoopFinishReason::Timeout,
                 ..
-            })
+            }))
         )),
         "{events:?}"
     );
     assert!(matches!(
         events.last(),
-        Some(Ok(FlowEvent::FlowFinished { success: false, .. }))
+        Some(Ok(MultiEvent::Kernel(FlowEvent::FlowFinished {report}))) if report.outcome != RunOutcome::Succeeded
     ));
 }
 
-fn compile(source: &str) -> postman_flow::FlowPlan {
-    let document = parse_flow_yaml(source).unwrap();
-    compile_flow(
-        &document.flow,
-        &document.apis,
-        &CompileEnvironment::default(),
-    )
-    .unwrap()
+fn compile(source: &str) -> multi::CompiledFlow {
+    multi::compile_flow(source, &Default::default()).unwrap()
 }
 
 const POLL_FLOW: &str = r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: wait for receipt
   inputs:
     - name: transaction_id
+      default: "0xabc"
   steps:
     - id: wait-for-receipt
       kind: repeat_until
@@ -240,10 +233,9 @@ flow:
           - { literal: failed }
       steps:
         - id: query-receipt
-          request:
-            kind: http
-            method: GET
-            url:
+          kind: http
+          method: GET
+          url:
               concat:
                 - { literal: "https://example.test/transactions/" }
                 - { input: transaction_id }
@@ -254,3 +246,83 @@ flow:
             - name: status
               path: $.status
 "#;
+
+#[derive(Clone, Default)]
+struct Pending {
+    polled: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl HttpTransport for Pending {
+    async fn execute(
+        &self,
+        _: Request,
+        options: RequestOptions,
+    ) -> Result<HttpResponse, HttpError> {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        assert!(options.timeout_ms.is_some_and(|ms| (1..=100).contains(&ms)));
+        let _guard = DropFlag(self.dropped.clone());
+        self.polled.store(true, Ordering::SeqCst);
+        futures::future::pending().await
+    }
+}
+
+fn pending_run(transport: &Pending) -> multi::MultiRun<'static> {
+    let source = POLL_FLOW
+        .replace("timeout_ms: 1000", "timeout_ms: 100")
+        .replace(
+            "kind: http",
+            "kind: http\n          options: { timeout_ms: 0 }",
+        );
+    multi::execute_document(compile(&source), transport.clone(), Default::default()).unwrap()
+}
+
+#[tokio::test]
+async fn kernel_deadline_drops_a_transport_that_ignores_timeout_options() {
+    let transport = Pending::default();
+    let result = select(
+        pending_run(&transport).collect::<Vec<_>>().boxed(),
+        futures_timer::Delay::new(Duration::from_secs(1)).boxed(),
+    )
+    .await;
+    let Either::Left((events, _)) = result else {
+        panic!("kernel failed to enforce deadline")
+    };
+    assert!(transport.polled.load(Ordering::SeqCst));
+    assert!(transport.dropped.load(Ordering::SeqCst));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Ok(MultiEvent::Kernel(FlowEvent::LoopFinished {
+            reason: LoopFinishReason::Timeout,
+            ..
+        }))
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(Ok(MultiEvent::Kernel(FlowEvent::FlowFinished {report}))) if report.outcome != RunOutcome::Succeeded
+    ));
+}
+
+#[tokio::test]
+async fn dropping_an_inflight_stream_synchronously_drops_the_transport_future() {
+    let transport = Pending::default();
+    let mut run = pending_run(&transport);
+    loop {
+        if matches!(
+            run.next().await.expect("request prepared").unwrap(),
+            MultiEvent::Http(HttpEvent::RequestPrepared { .. })
+        ) {
+            break;
+        }
+    }
+    assert!(!transport.polled.load(Ordering::SeqCst));
+    assert!(futures::poll!(run.next()).is_pending());
+    assert!(transport.polled.load(Ordering::SeqCst));
+    drop(run);
+    assert!(transport.dropped.load(Ordering::SeqCst));
+}

@@ -4,7 +4,7 @@ use super::*;
 pub struct SchemaArguments {
     #[serde(default)]
     #[schemars(schema_with = "schema_version_input")]
-    /// Defaults to 2. Version 1 requires HTTP.
+    /// Flow v2 only. Defaults to 2.
     pub schema_version: Option<u64>,
     #[serde(default)]
     #[schemars(schema_with = "domains_input")]
@@ -17,7 +17,7 @@ pub struct SchemaArguments {
 fn schema_version_input(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "anyOf": [
-            { "type": "integer", "enum": [1, 2] },
+            { "type": "integer", "enum": [2] },
             { "type": "null" }
         ]
     })
@@ -46,7 +46,7 @@ pub struct FlowSource {
     /// Flow path under --root ending in .http.yml, .http.yaml, .flow.yml or .flow.yaml.
     #[serde(default)]
     pub path: Option<String>,
-    /// Structured JSON representation of a complete v1 or v2 document.
+    /// Structured JSON representation of a complete v2 document.
     #[serde(default)]
     pub document: Option<BTreeMap<String, Value>>,
     /// Complete YAML source for an inline flow.

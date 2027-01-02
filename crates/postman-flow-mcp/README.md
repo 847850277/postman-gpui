@@ -13,15 +13,15 @@ and exposes exactly three tools.
 | `run` | `{"path":"minimal_http.flow.yml","inputs":{"token":"demo-only"}}` | Outcome, step results, outputs and diagnostics |
 
 Use `schema {}` to discover the server's v2 schema. The checked-in
-[editor schema](../postman-flow/flow-v1.schema.json) selects v2 by document version.
-For the planned v0.1.9 cutover, [upgrade v1 files manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+[editor schema](../postman-flow/flow.schema.json) requires `schema_version: 2`.
+Starting with v0.1.9, [upgrade v1 files manually](../postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
 and fix diagnostics with `check` or `postman-g check`. MCP summaries and run results
 identify the document version. The CLI's `SuiteReport.schema_version` identifies
 the JSON report format and remains 1.
 
 Edit files in your editor. Both `check` and `run` take exactly one of `path`,
 `yaml` (full YAML text) or `document` (a complete JSON object). Both resolve
-[local includes](../postman-flow/README.md#local-file-composition-v1-and-v2)
+[local includes](../postman-flow/README.md#local-file-composition)
 under `--root` and leave the source files untouched. Only `run` accepts runtime
 `inputs`. It can have external effects.
 
@@ -122,7 +122,6 @@ run `cargo test --locked --offline -p postman-flow-mcp --test examples`.
 | [sqlite_tx_write.flow.yml](examples/workspace/sqlite_tx_write.flow.yml) | Insert inventory, read it inside the transaction, roll back and count the remaining rows. |
 | [http_sql_e2e.flow.yml](examples/workspace/http_sql_e2e.flow.yml) | Extract an ID with `get`, verify the name in SQLite, fetch orders `when` active and `merge` the results. |
 | [composed_includes.flow.yml](examples/workspace/composed_includes.flow.yml) | Import [common/apis.yml](examples/workspace/common/apis.yml) with `includes`. Reuse [common/verify_step.yml](examples/workspace/common/verify_step.yml) twice with `- include`. The second use sets `prefix: again` to produce `again_verify`. |
-| [legacy_v1_http.http.yml](examples/workspace/legacy_v1_http.http.yml) | Historical v1 compatibility fixture. Use the v2 `minimal_http.flow.yml` for new flows. |
 
 For HTTP, serve only the [account](examples/http/account.json) and
 [orders](examples/http/orders/7.json) fixtures from a separate terminal at the

@@ -1,11 +1,9 @@
+use super::super::document::InputDraft;
 use super::super::tests::{add, click, create, press, replace, settle, setup};
 use super::*;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Entity, InputEvent, TestAppContext, VisualTestContext};
-use postman_flow::{
-    multi::{CompiledFlow, Document, MultiSession},
-    parse_flow_yaml, FlowDocument,
-};
+use postman_flow::multi::{CompiledFlow, MultiSession};
 use postman_http::HttpTransport;
 use postman_http::{
     request::{Request, RequestOptions},
@@ -17,34 +15,31 @@ use std::sync::{
 };
 use std::time::Duration;
 
-fn document(url: &str) -> FlowDocument {
-    parse_flow_yaml(&format!(
+fn document(url: &str) -> Snapshot {
+    let doc = Snapshot::parse(&format!(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: Native execution
   steps:
     - id: first
-      request:
-        kind: http
-        method: GET
-        url: {{ literal: "{url}" }}
+      kind: http
+      method: GET
+      url: {{ literal: "{url}" }}
       checks:
         - kind: status
           equals: 200
     - id: second
-      request:
-        kind: http
-        method: GET
-        url: {{ literal: "{url}" }}
+      kind: http
+      method: GET
+      url: {{ literal: "{url}" }}
 "#
     ))
-    .unwrap()
+    .unwrap();
+    Snapshot::HttpV2(doc.flow().clone())
 }
-fn plan(document: &FlowDocument) -> CompiledFlow {
-    Document::V1(document.clone())
-        .compile(&Default::default())
-        .unwrap()
+fn plan(document: &Snapshot) -> CompiledFlow {
+    document.compile(&Default::default()).unwrap()
 }
 async fn drive<T: HttpTransport>(
     plan: CompiledFlow,
@@ -136,7 +131,7 @@ async fn cancellation_drops_the_active_request_before_ack_and_prevents_later_ste
         tokio::task::yield_now().await;
     }
     cancel.send(()).unwrap();
-    let mut run = Run::new(1, 1, &document);
+    let mut run = Run::from_summary(1, 1, &document.summary().unwrap());
     finish(&mut receiver, &mut run).await;
     worker.await.unwrap();
     assert_eq!(run.status, Status::Cancelled);
@@ -164,19 +159,19 @@ async fn outcomes_are_real_and_raw_failures_or_response_values_do_not_reach_feed
         (
             Ok(HttpResponse::new(503, vec![], "secret-response".into())),
             Status::Failed,
-            "Response checks failed",
+            "HttpCheck",
         ),
         (
             Err(HttpError::Timeout { timeout_ms: 10 }),
             Status::Failed,
-            "Request timed out",
+            "HttpTransport",
         ),
         (
             Err(HttpError::network(
                 "Bearer secret-runtime https://user:pass@test",
             )),
             Status::Failed,
-            "Network request failed",
+            "HttpTransport",
         ),
     ] {
         let (sender, mut receiver) = mpsc::channel(64);
@@ -188,7 +183,7 @@ async fn outcomes_are_real_and_raw_failures_or_response_values_do_not_reach_feed
             cancelled,
             sender,
         ));
-        let mut run = Run::new(1, 1, &document);
+        let mut run = Run::from_summary(1, 1, &document.summary().unwrap());
         let text = finish(&mut receiver, &mut run).await.join("\n");
         worker.await.unwrap();
         assert_eq!(run.status, status);
@@ -199,11 +194,7 @@ async fn outcomes_are_real_and_raw_failures_or_response_values_do_not_reach_feed
     }
 }
 
-fn install(
-    flows: &Entity<FlowsView>,
-    document: FlowDocument,
-    cx: &mut VisualTestContext,
-) -> FlowId {
+fn install(flows: &Entity<FlowsView>, document: Snapshot, cx: &mut VisualTestContext) -> FlowId {
     let id = cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             let id = v.library.insert(document);
@@ -273,21 +264,12 @@ fn native_toolbar_reports_check_failure_timeout_and_network_failure(cx: &mut Tes
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     click(cx, "nav-flows");
     for (url, expected) in [
-        (
-            format!("{}/failed-check", server.url()),
-            "Response checks failed.",
-        ),
-        (held.url.clone(), "Request timed out."),
-        (
-            "http://127.0.0.1:0/private-url".into(),
-            "Network request failed.",
-        ),
+        (format!("{}/failed-check", server.url()), "HttpCheck"),
+        (held.url.clone(), "HttpTransport"),
+        ("http://127.0.0.1:0/private-url".into(), "HttpTransport"),
     ] {
         let mut doc = document(&url);
-        let postman_flow::HttpRequestSource::Inline(request) = &mut doc.flow.steps[0].request
-        else {
-            unreachable!()
-        };
+        let request = &mut doc.editable_flow().unwrap().steps[0].request;
         if url == held.url {
             request.options.timeout_ms = Some(100);
         }
@@ -318,9 +300,10 @@ fn invalid_hidden_drafts_and_runtime_inputs_block_network(cx: &mut TestAppContex
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     click(cx, "nav-flows");
     let mut doc = document(&format!("{}/blocked", server.url()));
-    doc.flow
+    doc.editable_flow()
+        .unwrap()
         .inputs
-        .push(postman_flow::FlowInputSpec::required("required_token").sensitive());
+        .push(InputDraft::required("required_token").sensitive());
     let id = install(&flows, doc, cx);
     click(cx, "flow-run");
     settle(cx);
@@ -365,10 +348,10 @@ fn cancel_then_switch_modes_and_rerun_rejects_late_events(cx: &mut TestAppContex
     drop(mock);
 }
 
-fn polling(interval: u64) -> FlowDocument {
-    parse_flow_yaml(&format!(
+fn polling(interval: u64) -> Snapshot {
+    Snapshot::parse(&format!(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: polling
   steps:
@@ -380,10 +363,9 @@ flow:
       until: {{ eq: [{{ literal: false }}, {{ literal: true }}] }}
       steps:
         - id: fetch
-          request:
-            kind: http
-            method: GET
-            url: {{ literal: "http://localhost/poll" }}
+          kind: http
+          method: GET
+          url: {{ literal: "http://localhost/poll" }}
 "#
     ))
     .unwrap()
@@ -404,7 +386,7 @@ async fn cancel_polling_wait_and_report_iteration_limit_truthfully() {
             cancelled,
             sender,
         ));
-        let mut run = Run::new(1, 1, &document);
+        let mut run = Run::from_summary(1, 1, &document.summary().unwrap());
         if cancelled_run {
             loop {
                 let message = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
@@ -412,7 +394,7 @@ async fn cancel_polling_wait_and_report_iteration_limit_truthfully() {
                     .unwrap()
                     .unwrap();
                 if let Message::Event(event, observed) = message {
-                    let waiting = matches!(event, FlowEvent::LoopWaiting { .. });
+                    let waiting = matches!(event, RunEvent::LoopWaiting { .. });
                     run.event(event, observed);
                     if waiting {
                         break;
@@ -464,7 +446,7 @@ async fn cancellation_is_responsive_even_when_the_ui_mailbox_is_full() {
     ));
     tokio::time::sleep(Duration::from_millis(10)).await;
     cancel.send(()).unwrap();
-    let mut run = Run::new(1, 1, &document);
+    let mut run = Run::from_summary(1, 1, &document.summary().unwrap());
     finish(&mut receiver, &mut run).await;
     worker.await.unwrap();
     assert_eq!(run.status, Status::Cancelled);
@@ -473,20 +455,16 @@ async fn cancellation_is_responsive_even_when_the_ui_mailbox_is_full() {
 
 #[tokio::test]
 async fn skipped_steps_and_sensitive_outputs_have_no_false_success_or_value_projection() {
-    let mut document = document("http://localhost/test");
-    document
-        .flow
-        .inputs
-        .push(postman_flow::FlowInputSpec::with_default("token", "secret-output").sensitive());
-    document.flow.outputs.push(postman_flow::FlowOutputSpec {
-        name: "token".into(),
-        value: postman_flow::ValueReference::input("token"),
-    });
-    document.flow.steps[0].when = Some(postman_flow::ConditionExpr::eq(
-        postman_flow::JsonTemplate::literal(false),
-        postman_flow::JsonTemplate::literal(true),
-    ));
-    let mut run = Run::new(1, 4, &document);
+    let document=Snapshot::parse(r#"schema_version: 2
+flow:
+  name: Skipped
+  inputs: [{name: token, default: secret-output, sensitive: true}]
+  outputs: [{name: token, value: {input: token}}]
+  steps:
+    - {id: first, kind: http, method: GET, url: 'http://localhost/test', when: {eq: [{literal: false}, {literal: true}]}}
+    - {id: second, kind: http, method: GET, url: 'http://localhost/test'}
+"#).unwrap();
+    let mut run = Run::from_summary(1, 4, &document.summary().unwrap());
     let (sender, mut receiver) = mpsc::channel(64);
     let (_cancel, cancelled) = oneshot::channel();
     let worker = tokio::spawn(drive(
@@ -503,7 +481,7 @@ async fn skipped_steps_and_sensitive_outputs_have_no_false_success_or_value_proj
     assert_eq!(run.steps[1].status, Status::Succeeded);
     assert_eq!(run.output_count, 1);
     assert!(run.label(5).contains("Earlier revision"));
-    let next = Run::new(2, 5, &document);
+    let next = Run::from_summary(2, 5, &document.summary().unwrap());
     assert_eq!(next.output_count, 0);
     assert!(next.steps.iter().all(|s| s.status == Status::NotExecuted));
 }
@@ -723,9 +701,9 @@ fn native_run_prepares_environment_and_typed_inputs_executes_api_and_shares_http
         .match_header("cookie", "flow_session=from-flow")
         .with_status(200)
         .create();
-    let doc = parse_flow_yaml(
+    let doc = Snapshot::parse(
         r#"
-schema_version: 1
+schema_version: 2
 apis:
   typed:
     parameters: [base_url, payload]
@@ -743,12 +721,11 @@ flow:
       sensitive: true
   steps:
     - id: call
-      request:
-        kind: api
-        api: typed
-        bindings:
-          base_url: { input: base_url }
-          payload: { input: payload }
+      kind: http
+      api: typed
+      bindings:
+        base_url: { input: base_url }
+        payload: { input: payload }
       checks: [{ kind: status, equals: 200 }]
 "#,
     )
@@ -767,7 +744,7 @@ flow:
     settle(cx);
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
     flows.read_with(cx, |v, _| {
-        assert_eq!(*v.library.get(id).unwrap().snapshot(), doc.into())
+        assert_eq!(*v.library.get(id).unwrap().snapshot(), doc)
     });
     api.assert();
     click(cx, "nav-http");
@@ -824,7 +801,7 @@ fn editing_a_later_step_does_not_change_the_running_plan(cx: &mut TestAppContext
         .create();
     let edited = server.mock("GET", "/edited").expect(0).create();
     let doc = document(&held.url);
-    let source = postman_flow::write_flow_yaml(&doc).unwrap();
+    let source = doc.yaml().unwrap();
     let split = source.rfind(&held.url).unwrap();
     let source = format!(
         "{}{}{}",
@@ -832,7 +809,7 @@ fn editing_a_later_step_does_not_change_the_running_plan(cx: &mut TestAppContext
         format_args!("{}/original", server.url()),
         &source[split + held.url.len()..]
     );
-    let doc = parse_flow_yaml(&source).unwrap();
+    let doc = Snapshot::parse(&source).unwrap();
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     click(cx, "nav-flows");
@@ -900,12 +877,10 @@ fn invalid_runtime_json_is_not_a_stale_default_and_does_not_fail_document_check(
     let mut server = mockito::Server::new();
     let request = server.mock("GET", "/blocked").expect(0).create();
     let mut doc = document(&format!("{}/blocked", server.url()));
-    doc.flow
+    doc.editable_flow()
+        .unwrap()
         .inputs
-        .push(postman_flow::FlowInputSpec::with_default(
-            "payload",
-            serde_json::Value::Null,
-        ));
+        .push(InputDraft::with_default("payload", serde_json::Value::Null));
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     click(cx, "nav-flows");

@@ -11,17 +11,68 @@ mod tests;
 
 use super::model::{request_summary, StepEdit};
 use crate::models::HttpMethod;
-use postman_flow::{multi, FlowDefinition, FlowDocument, FlowInputSpec};
+use postman_flow::{multi, HttpStepDefinition};
 use serde_json::{json, Value};
 
+/// The editable subset of a Flow. Source documents retain all other fields verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HttpDraft {
+    pub name: String,
+    pub inputs: Vec<InputDraft>,
+    pub steps: Vec<HttpStepDefinition>,
+}
+
+impl HttpDraft {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            inputs: Vec::new(),
+            steps: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct InputDraft {
+    pub name: String,
+    pub default: Option<Value>,
+    pub sensitive: bool,
+}
+
+#[cfg(test)]
+impl InputDraft {
+    pub fn required(name: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            default: None,
+            sensitive: false,
+        }
+    }
+    pub fn with_default(name: impl AsRef<str>, value: impl Into<Value>) -> Self {
+        Self {
+            default: Some(value.into()),
+            ..Self::required(name.as_ref())
+        }
+    }
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
+    }
+}
+
+#[cfg(test)]
+impl From<HttpDraft> for Snapshot {
+    fn from(draft: HttpDraft) -> Self {
+        Self::HttpV2(draft)
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Snapshot {
-    Legacy(FlowDocument),
     /// Every field in this definition is authored by the inline HTTP editor.
-    HttpV2(FlowDefinition),
+    HttpV2(HttpDraft),
     /// The projection can omit entire steps. Only source patches may change it.
     Source {
-        http: FlowDefinition,
+        http: HttpDraft,
         raw: Box<RawDocument>,
     },
 }
@@ -29,7 +80,6 @@ pub(super) enum Snapshot {
 pub(super) struct RawDocument {
     source: String,
     root: syntax::Node,
-    version: u64,
     includes: bool,
     rows: Vec<StepRow>,
 }
@@ -44,21 +94,14 @@ pub(super) struct StepRow {
     pub checks: usize,
     pub exports: Vec<String>,
 }
-impl From<FlowDocument> for Snapshot {
-    fn from(http: FlowDocument) -> Self {
-        Self::Legacy(http)
-    }
-}
 impl Snapshot {
-    pub fn flow(&self) -> &FlowDefinition {
+    pub fn flow(&self) -> &HttpDraft {
         match self {
-            Self::Legacy(doc) => &doc.flow,
             Self::HttpV2(flow) | Self::Source { http: flow, .. } => flow,
         }
     }
-    pub fn editable_flow(&mut self) -> Option<&mut FlowDefinition> {
+    pub fn editable_flow(&mut self) -> Option<&mut HttpDraft> {
         match self {
-            Self::Legacy(doc) => Some(&mut doc.flow),
             Self::HttpV2(flow) => Some(flow),
             Self::Source { .. } => None,
         }
@@ -70,26 +113,20 @@ impl Snapshot {
         }
     }
     pub fn parse(source: &str) -> Result<Self, String> {
-        // Valid legacy documents do not depend on source-range support.
         let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-        let legacy_error = match postman_flow::parse_flow_yaml(text) {
-            Ok(document) => return Ok(document.into()),
-            Err(error) => error,
-        };
-        let root = syntax::parse(source).map_err(|error| format!("{error} · {legacy_error}"))?;
+        let root = syntax::parse(source)?;
         let version = root
             .get("schema_version")
-            .and_then(|n| yaml_serde::from_str::<u64>(&excerpt(source, n.resolved())).ok())
-            .ok_or("Flow YAML needs schema_version 1 or 2.")?;
-        if !matches!(version, 1 | 2) {
-            return Err("Flow YAML needs schema_version 1 or 2.".into());
+            .and_then(|n| yaml_serde::from_str::<u64>(&excerpt(source, n.resolved())).ok());
+        if version != Some(2) {
+            return Err(multi::parse_document(text)
+                .err()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| multi::FlowDiagnostic::unsupported_version().to_string()));
         }
         let flow = root.get("flow").ok_or("Flow YAML needs a flow mapping.")?;
         let steps = flow.get("steps");
         let includes = root.get("includes").is_some() || steps.is_some_and(has_includes);
-        if version == 1 && !includes && !steps.is_some_and(unknown_legacy_step) {
-            return Err(legacy_error.to_string());
-        }
         if steps.is_none() && !includes {
             return Err("Flow YAML needs flow.steps.".into());
         }
@@ -97,7 +134,7 @@ impl Snapshot {
             return Err("flow.steps must be a sequence.".into());
         }
         let decoded: Option<Value> = yaml_serde::from_str(text).ok();
-        let mut http = FlowDefinition::new(flow.field("name"));
+        let mut http = HttpDraft::new(flow.field("name"));
         if let Some(inputs) = flow.get("inputs") {
             for (index, input) in inputs.items().iter().enumerate() {
                 let value = decoded
@@ -118,14 +155,12 @@ impl Snapshot {
                         })
                     })
                     .unwrap_or(false);
-                let mut spec = FlowInputSpec {
+                let mut spec = InputDraft {
                     name,
                     default,
                     sensitive: declared_sensitive,
                 };
-                if version == 2 {
-                    spec.sensitive = v2_sensitive(&spec);
-                }
+                spec.sensitive = input_sensitive(&spec);
                 http.inputs.push(spec);
             }
         }
@@ -147,17 +182,13 @@ impl Snapshot {
                 }
                 candidate
             };
-            let kind = if version == 2 {
-                node.field("kind")
-            } else {
-                node.get("request").map_or("", |n| n.field("kind"))
-            };
+            let kind = node.field("kind");
             let projected = (!includes
                 && !root.is_shared()
                 && !flow.is_shared()
                 && !steps.is_some_and(syntax::Node::is_shared)
                 && !node.has_anchor())
-            .then(|| http::project(&excerpt(source, node), version))
+            .then(|| http::project(&excerpt(source, node)))
             .flatten()
             .filter(|s| s.id == id);
             let (method, description) =
@@ -174,8 +205,7 @@ impl Snapshot {
                                         kind.replace('_', " ").to_uppercase()
                                     )
                                 }
-                                "http" | "api" | "for_each" | "repeat_until"
-                                | "iteration_outcome" => {
+                                "http" | "for_each" | "repeat_until" | "iteration_outcome" => {
                                     format!("{} · Readonly YAML", kind.replace('_', " "))
                                 }
                                 _ => format!("Unknown kind: {kind} · Check and Run blocked"),
@@ -195,7 +225,7 @@ impl Snapshot {
                     .or_else(|| node.get("assertions"))
                     .map_or(0, |n| n.items().len()),
                 exports: node
-                    .get(if version == 2 && kind == "repeat_until" {
+                    .get(if kind == "repeat_until" {
                         "carry"
                     } else {
                         "exports"
@@ -214,8 +244,7 @@ impl Snapshot {
         }
         // Reopen our own drafts with structural editing only when the entire
         // document is reproducible, including formatting and all top-level keys.
-        if version == 2
-            && !includes
+        if !includes
             && http.steps.len() == items.len()
             && !root.has_anchor()
             && http::yaml(&http).is_ok_and(|yaml| yaml == source)
@@ -227,7 +256,6 @@ impl Snapshot {
             raw: Box::new(RawDocument {
                 source: source.into(),
                 root,
-                version,
                 includes,
                 rows,
             }),
@@ -236,18 +264,8 @@ impl Snapshot {
     pub fn is_raw(&self) -> bool {
         matches!(self, Self::Source { .. })
     }
-    pub fn version(&self) -> u64 {
-        match self {
-            Self::Legacy(_) => 1,
-            Self::HttpV2(_) => 2,
-            Self::Source { raw, .. } => raw.version,
-        }
-    }
     pub fn yaml(&self) -> Result<String, String> {
         match self {
-            Self::Legacy(doc) => {
-                postman_flow::write_flow_yaml(doc).map_err(|e| format!("{:?} · {e}", e.code))
-            }
             Self::HttpV2(flow) => {
                 let source = http::yaml(flow)?;
                 // Enforce the same byte and nesting limits as Open, independently of Check.
@@ -259,7 +277,6 @@ impl Snapshot {
     }
     fn document(&self) -> Result<multi::Document, multi::FlowProblem> {
         match self {
-            Self::Legacy(doc) => Ok(multi::Document::V1(doc.clone())),
             Self::HttpV2(flow) => {
                 let source = http::yaml(flow).map_err(|message| multi::FlowDiagnostic {
                     code: "Serialization".into(),
@@ -309,8 +326,20 @@ impl Snapshot {
             })
             .collect()
     }
+    /// An API definition can have several callers. Only navigate to an unambiguous owner.
+    pub fn api_owner(&self, api: &str) -> Option<&str> {
+        let raw = self.raw()?;
+        let nodes = raw.root.get("flow")?.get("steps")?.items();
+        let mut calls = nodes
+            .iter()
+            .zip(&raw.rows)
+            .filter(|(node, _)| node.field("kind") == "http" && node.field("api") == api);
+        let (_, row) = calls.next()?;
+        calls.next().is_none().then_some(&row.id)
+    }
+
     pub fn output_count(&self) -> usize {
-        self.raw().map_or(self.flow().outputs.len(), |r| {
+        self.raw().map_or(0, |r| {
             r.root
                 .get("flow")
                 .and_then(|n| n.get("outputs"))
@@ -318,9 +347,6 @@ impl Snapshot {
         })
     }
     pub fn variables(&self, step_id: &str) -> Vec<String> {
-        if !self.is_raw() {
-            return super::request_source::variables(self.flow(), step_id);
-        }
         let mut names: Vec<_> = self
             .flow()
             .inputs
@@ -360,16 +386,15 @@ impl Snapshot {
         *self = Self::parse(&source)?;
         Ok(())
     }
-    pub fn set_inputs(&mut self, inputs: &[FlowInputSpec]) -> Result<(), String> {
+    pub fn set_inputs(&mut self, inputs: &[InputDraft]) -> Result<(), String> {
         if self.flow().inputs == inputs {
             return Ok(());
         }
         match self {
-            Self::Legacy(doc) => doc.flow.inputs = inputs.to_vec(),
             Self::HttpV2(flow) => {
                 flow.inputs = inputs.to_vec();
                 for input in &mut flow.inputs {
-                    input.sensitive = v2_sensitive(input);
+                    input.sensitive = input_sensitive(input);
                 }
             }
             Self::Source { http, raw } => {
@@ -393,25 +418,20 @@ impl Snapshot {
         let Some((field, value)) = http::edit(edit)? else {
             return Ok(());
         };
-        let owner = if raw.version == 1 && matches!(field, "method" | "url" | "headers" | "body") {
-            node.get("request").ok_or("Step has no HTTP request.")?
-        } else {
-            node
-        };
-        let source = owner.replace(&raw.source, field, value.as_ref())?;
+        let source = node.replace(&raw.source, field, value.as_ref())?;
         *self = Self::parse(&source)?;
         Ok(())
     }
 }
 
 /// Match the kernel even while other unfinished fields prevent compilation.
-pub(super) fn v2_sensitive(spec: &FlowInputSpec) -> bool {
+pub(super) fn input_sensitive(spec: &InputDraft) -> bool {
     spec.sensitive
         || postman_flow::kernel::sensitive_name(&spec.name)
-        || spec.default.as_ref().is_some_and(v2_value_sensitive)
+        || spec.default.as_ref().is_some_and(value_sensitive)
 }
 
-pub(super) fn v2_value_sensitive(value: &Value) -> bool {
+pub(super) fn value_sensitive(value: &Value) -> bool {
     multi::input_value(value.clone()).is_ok_and(|value| value.is_sensitive())
 }
 
@@ -449,27 +469,6 @@ fn has_includes(steps: &syntax::Node) -> bool {
             continue;
         }
         if node.get("include").is_some() {
-            return true;
-        }
-        if let Some(steps) = node.get("steps") {
-            pending.extend(steps.items());
-        }
-    }
-    false
-}
-
-fn unknown_legacy_step(steps: &syntax::Node) -> bool {
-    let mut pending: Vec<_> = steps.items().iter().collect();
-    let mut visited = std::collections::HashSet::new();
-    while let Some(node) = pending.pop() {
-        let node = node.resolved();
-        if !visited.insert((node.range.start, node.range.end)) {
-            continue;
-        }
-        let kind = node
-            .get("request")
-            .map_or_else(|| node.field("kind"), |n| n.field("kind"));
-        if !kind.is_empty() && !matches!(kind, "http" | "api" | "for_each" | "repeat_until") {
             return true;
         }
         if let Some(steps) = node.get("steps") {

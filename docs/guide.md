@@ -201,7 +201,7 @@ and results. `recent-flows.json` stores paths and names. Review files and copies
 - The response viewer buffers text. Raw byte viewing, atomic response saving and incremental
   streaming progress are unavailable.
 - Flow YAML, API and loop configuration and non-status checks are read-only in the app.
-  Use the CLI or MCP server to check or run [flows with includes](../crates/postman-flow/README.md#local-file-composition-v1-and-v2).
+  Use the CLI or MCP server to check or run [flows with includes](../crates/postman-flow/README.md#local-file-composition).
 - Files and multipart bodies are export-only in cURL interchange.
 - Unsaved drafts have no autosave or crash recovery. Save before quitting.
 
@@ -209,8 +209,7 @@ and results. `recent-flows.json` stores paths and names. Review files and copies
 
 Use [Flow DSL v2](../crates/postman-flow/README.md) for HTTP, SQL or both.
 [postman-g](../crates/postman-cli/README.md) also accepts plain `.http` files. The
-[editor schema](../crates/postman-flow/flow-v1.schema.json) retains its historical filename.
-`schema_version: 2` selects the v2 branch. From the repository root, check all eight
+[editor schema](../crates/postman-flow/flow.schema.json) requires `schema_version: 2`. From the repository root, check all eight
 [HTTP examples](../crates/postman-flow/examples/flows/) without sending requests or
 configuring a database.
 
@@ -227,9 +226,9 @@ restrict access or `--disable-run` for authoring only.
 
 ### Upgrade HTTP flows from v1 to v2
 
-Plan for v1 retirement in v0.1.9. Edit the YAML manually, including any loop bodies
+Starting with v0.1.9, the compiler rejects v1 before any step runs. Edit the YAML manually, including any loop bodies
 and included fragments. The CLI has no `migrate` subcommand.
-[Compare complete documents](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
+[Review the complete v2 example](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
 or use this checklist.
 
 | Field | v1 | v2 |

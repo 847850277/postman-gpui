@@ -1,7 +1,5 @@
-//! Headless suite compilation and reporting for plain HTTP and versioned flow files.
-//!
-//! Plain HTTP requests use the v1 facade. YAML documents use the shared
-//! [versioned compiler and runtime](postman_flow::multi).
+//! Plain HTTP requests and Flow v2 documents share the
+//! [compiler and runtime](postman_flow::multi).
 
 mod flow_runner;
 mod http_file;

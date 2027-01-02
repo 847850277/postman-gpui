@@ -1,6 +1,6 @@
 //! Literal presentation only. Native expressions are handled by postman-flow's document codec.
 use super::model::literal_url;
-use postman_flow::{FlowDefinition, TextTemplate};
+use postman_flow::TextTemplate;
 
 pub(super) fn parse_headers(source: &str) -> Result<Vec<(TextTemplate, TextTemplate)>, String> {
     source
@@ -37,32 +37,6 @@ pub(super) fn simple_headers(headers: &[(TextTemplate, TextTemplate)]) -> Option
     (parse_headers(&source).ok()?.as_slice() == headers).then_some(source)
 }
 
-/// Names only: never clone defaults, sensitive values, runtime inputs or later-step exports.
-pub(super) fn variables(flow: &FlowDefinition, step_id: &str) -> Vec<String> {
-    let mut names: Vec<_> = flow
-        .inputs
-        .iter()
-        .map(|input| format!("inputs.{}", input.name))
-        .collect();
-    for step in flow.steps.iter().take_while(|step| step.id != step_id) {
-        match &step.request {
-            postman_flow::HttpRequestSource::ForEach(loop_step) => names.extend(
-                loop_step
-                    .collect
-                    .iter()
-                    .map(|export| format!("steps.{}.{}", step.id, export.name)),
-            ),
-            postman_flow::HttpRequestSource::RepeatUntil(_) => {}
-            _ => names.extend(
-                step.exports
-                    .iter()
-                    .map(|export| format!("steps.{}.{}", step.id, export.name)),
-            ),
-        }
-    }
-    names
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,27 +70,27 @@ mod tests {
     }
     #[test]
     fn loop_hints_expose_collection_exports_but_not_nested_step_outputs() {
-        let document = postman_flow::parse_flow_yaml(include_str!(
-            "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
+        let document = super::super::document::Snapshot::parse(include_str!(
+            "../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
         ))
         .unwrap();
         assert_eq!(
-            variables(&document.flow, "wait-for-known-document"),
+            document.variables("wait-for-known-document"),
             ["inputs.host", "steps.collect-items.urls"]
         );
     }
     #[test]
     fn hints_only_expose_declared_names_and_preceding_export_ids() {
-        let document = postman_flow::parse_flow_yaml(include_str!(
-            "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
+        let document = super::super::document::Snapshot::parse(include_str!(
+            "../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
         ))
         .unwrap();
         assert_eq!(
-            variables(&document.flow, "seed"),
+            document.variables("seed"),
             ["inputs.host", "inputs.client", "inputs.optional"]
         );
         assert_eq!(
-            variables(&document.flow, "echo"),
+            document.variables("echo"),
             [
                 "inputs.host",
                 "inputs.client",

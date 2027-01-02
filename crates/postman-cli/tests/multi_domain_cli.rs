@@ -35,6 +35,28 @@ fn report(output: &Output, exit: i32) -> Value {
     assert_eq!(suite["success"], exit == 0);
     suite["files"][0]["report"].clone()
 }
+#[test]
+fn unsupported_versions_fail_preflight_for_check_and_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("unsupported.flow.yml");
+    for version in [1, 3] {
+        fs::write(&file,format!("flow: {{name: demo, steps: [{{id: fetch, kind: http, method: GET, url: 'https://example.invalid'}}]}}\nschema_version: {version}")).unwrap();
+        for action in ["check", "run"] {
+            let result = report(&command(action, &file).output().unwrap(), 2);
+            let error = result["error"].as_str().unwrap();
+            for expected in [
+                "UnsupportedVersion",
+                "schema_version (2:1)",
+                "schema_version: 2",
+                "Flow v2 reference",
+                "MCP schema {}",
+            ] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+    }
+}
+
 fn serve(
     stream: TcpStream,
     respond: impl FnOnce(&str, &str, &[(String, String)], &[u8]) -> (u16, Value),
@@ -391,7 +413,7 @@ fn invalid_constant_json_stops_the_suite_before_sql_writes() {
 }
 
 #[tokio::test]
-async fn legacy_report_preserves_session_secrets_after_filtering_inputs() {
+async fn flow_report_preserves_session_secrets_after_filtering_inputs() {
     use postman_http::{
         request::{Request, RequestOptions},
         HttpError, HttpResponse, HttpTransport,
@@ -402,24 +424,27 @@ async fn legacy_report_preserves_session_secrets_after_filtering_inputs() {
             Ok(HttpResponse::new(200, vec![], "{}".into()))
         }
     }
-    let document = postman_flow::parse_flow_yaml(
+    let plan = postman_cli::compile_flow(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: session-secret
   inputs: [{name: payload}]
-  steps:
-    - id: get
-      request: {kind: http, method: GET, url: {literal: 'http://fixture.test'}}
+  steps: [{id: get, kind: http, method: GET, url: 'http://fixture.test'}]
   outputs: [{name: result, value: {input: payload}}]
 "#,
+        &Default::default(),
     )
     .unwrap();
-    let plan =
-        postman_flow::compile_flow(&document.flow, &document.apis, &Default::default()).unwrap();
-    let mut inputs = postman_flow::FlowInputs::new();
-    inputs.insert_sensitive("payload", "session-private-canary");
-    inputs.insert_sensitive("other_file", "ignored-private-canary");
+    let mut inputs = postman_flow::kernel::FlowInputs::new();
+    inputs.insert(
+        "payload".into(),
+        postman_flow::kernel::FlowValue::from("session-private-canary").sensitive(),
+    );
+    inputs.insert(
+        "other_file".into(),
+        postman_flow::kernel::FlowValue::from("ignored-private-canary").sensitive(),
+    );
     let report = postman_cli::run_flow_plan(Reply, plan, inputs, RequestOptions::default())
         .await
         .unwrap();
@@ -753,9 +778,9 @@ async fn postgres_loopback_accounts_match_cli_and_mcp() {
 }
 
 #[test]
-fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
+fn postgres_credentials_are_hidden_in_flow_outputs_and_verbose_http_logs() {
     let lab = Lab::new();
-    let file = lab.directory.path().join("legacy.flow.yaml");
+    let file = lab.directory.path().join("fetch.flow.yaml");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let plain = lab.directory.path().join("plain.http");
@@ -763,9 +788,9 @@ fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
     fs::write(
         &file,
         json!({
-            "schema_version":1,
-            "flow":{"name":"legacy","steps":[{
-                "id":"fetch","request":{"kind":"http","method":"GET","url":{"literal":url}},
+            "schema_version":2,
+            "flow":{"name":"fetch","steps":[{
+                "id":"fetch","kind":"http","method":"GET","url":{"literal":url},
                 "exports":[{"name":"id","path":"$.id"},{"name":"state","path":"$.state"}]
             }],"outputs":[
                 {"name":"id","value":{"output":{"step":"fetch","name":"id"}}},
@@ -779,9 +804,9 @@ fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
         for _ in 0..2 {
             serve(listener.accept().unwrap().0, |_, path, _, _| {
                 let id = if path == "/plain" {
-                    "v1\"passCanary"
+                    "test\"passCanary"
                 } else {
-                    "v1@passCanary"
+                    "test@passCanary"
                 };
                 (200, json!({"id":id, "state":"active"}))
             });
@@ -794,11 +819,11 @@ fn postgres_credentials_are_hidden_in_v1_outputs_and_verbose_http_logs() {
             "--datasource",
             "db={dialect: postgres, url_env: CLI_TEST_URL}",
             "--datasource",
-            "quoted={dialect: postgres, url: 'postgres://reader:v1%22passCanary@host.invalid/db'}",
+            "quoted={dialect: postgres, url: 'postgres://reader:test%22passCanary@host.invalid/db'}",
         ])
         .env(
             "CLI_TEST_URL",
-            "postgres://reader:v1%40passCanary@host.invalid/db",
+            "postgres://reader:test%40passCanary@host.invalid/db",
         )
         .output()
         .unwrap();

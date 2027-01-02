@@ -33,53 +33,27 @@ pub struct StepSummary {
 }
 impl Document {
     pub fn schema_version(&self) -> u64 {
-        match self {
-            #[cfg(feature = "http")]
-            Self::V1(_) => 1,
-            Self::V2(_) => 2,
-        }
+        2
     }
     pub fn summary(&self) -> FlowSummary {
-        match self {
-            #[cfg(feature = "http")]
-            Self::V1(d) => FlowSummary {
-                schema_version: 1,
-                name: d.flow.name.clone(),
-                step_count: d.flow.steps.len(),
-                inputs: d
-                    .flow
-                    .inputs
-                    .iter()
-                    .map(|i| InputSummary {
-                        name: i.name.clone(),
-                        required: i.default.is_none(),
-                        sensitive: i.sensitive,
-                    })
-                    .collect(),
-                steps: d.flow.steps.iter().map(legacy).collect(),
-                outputs: d.flow.outputs.iter().map(|o| o.name.clone()).collect(),
-            },
-            Self::V2(d) => {
-                let flow = &d.source.flow;
-                FlowSummary {
-                    schema_version: 2,
-                    name: flow.name.clone(),
-                    step_count: flow.steps.len(),
-                    inputs: flow
-                        .inputs
-                        .iter()
-                        .map(|i| InputSummary {
-                            name: i.name.clone(),
-                            required: i.default.is_none(),
-                            sensitive: i.sensitive
-                                || core::sensitive_name(&i.name)
-                                || i.default.as_ref().is_some_and(FlowValue::is_sensitive),
-                        })
-                        .collect(),
-                    steps: flow.steps.iter().map(step).collect(),
-                    outputs: flow.outputs.iter().map(|o| o.name.clone()).collect(),
-                }
-            }
+        let flow = &self.source.flow;
+        FlowSummary {
+            schema_version: 2,
+            name: flow.name.clone(),
+            step_count: flow.steps.len(),
+            inputs: flow
+                .inputs
+                .iter()
+                .map(|i| InputSummary {
+                    name: i.name.clone(),
+                    required: i.default.is_none(),
+                    sensitive: i.sensitive
+                        || core::sensitive_name(&i.name)
+                        || i.default.as_ref().is_some_and(FlowValue::is_sensitive),
+                })
+                .collect(),
+            steps: flow.steps.iter().map(step).collect(),
+            outputs: flow.outputs.iter().map(|o| o.name.clone()).collect(),
         }
     }
 }
@@ -125,35 +99,5 @@ fn step(s: &Step) -> StepSummary {
         checks,
         exports,
         steps: nested,
-    }
-}
-#[cfg(feature = "http")]
-fn legacy(s: &http_flow::HttpStepDefinition) -> StepSummary {
-    use http_flow::HttpRequestSource::*;
-    let kind = match &s.request {
-        Inline(_) => "http",
-        Api(_) => "api",
-        ForEach(_) => "for_each",
-        RepeatUntil(_) => "repeat_until",
-    };
-    let (steps, exports) = match &s.request {
-        ForEach(l) => (
-            l.steps.iter().map(legacy).collect(),
-            l.collect.iter().map(|e| e.name.clone()).collect(),
-        ),
-        RepeatUntil(l) => (
-            l.steps.iter().map(legacy).collect(),
-            l.carry.iter().map(|e| e.name.clone()).collect(),
-        ),
-        _ => (vec![], s.exports.iter().map(|e| e.name.clone()).collect()),
-    };
-    StepSummary {
-        id: s.id.clone(),
-        name: s.name.clone(),
-        request_kind: kind.into(),
-        conditional: s.when.is_some(),
-        checks: s.checks.len(),
-        exports,
-        steps,
     }
 }

@@ -38,35 +38,12 @@ impl ExecutionTraceBuilder<'_> {
         value: &FlowValue,
         run: Option<&MultiRun<'_>>,
     ) -> Option<SpanId> {
-        self.output(|builder| builder.kernel_output_type(name, value, run))
-    }
-
-    #[cfg(feature = "http")]
-    pub(super) fn legacy_output(
-        &mut self,
-        name: &str,
-        value: &http_flow::InspectionValue,
-    ) -> Option<SpanId> {
-        self.output(|builder| {
-            if value.is_truncated() || value.byte_len() > builder.options.limits.max_preview_bytes {
-                None
-            } else if !value.redacted_paths().is_empty()
-                || name.len() > builder.options.limits.max_string_bytes
-                || sensitive_name(name)
-            {
-                Some("redacted")
-            } else {
-                Some(value.kind())
-            }
-        })
-    }
-
-    fn output(&mut self, preview: impl FnOnce(&Self) -> Option<&'static str>) -> Option<SpanId> {
         let id = self.active().span;
         let mut attrs = None;
         if id.is_some() && self.options.inspection == TraceInspection::OutputTypes {
-            if let Some(kind) =
-                preview(self).filter(|s| s.len() <= self.options.limits.max_preview_bytes)
+            if let Some(kind) = self
+                .kernel_output_type(name, value, run)
+                .filter(|s| s.len() <= self.options.limits.max_preview_bytes)
             {
                 attrs = Some(Attribute::OutputPreview(kind));
             } else {

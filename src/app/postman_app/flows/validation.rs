@@ -35,17 +35,6 @@ pub(super) fn indexed<'a>(field: &'a str, prefix: &str) -> Option<(usize, &'a st
     let (index, suffix) = rest.split_once(']')?;
     Some((index.parse().ok()?, suffix.trim_start_matches('.')))
 }
-fn contains_step(step: &postman_flow::HttpStepDefinition, id: &str) -> bool {
-    if step.id == id {
-        return true;
-    }
-    let children = match &step.request {
-        postman_flow::HttpRequestSource::ForEach(value) => &value.steps,
-        postman_flow::HttpRequestSource::RepeatUntil(value) => &value.steps,
-        _ => return false,
-    };
-    children.iter().any(|step| contains_step(step, id))
-}
 impl FlowsView {
     pub(super) fn draft_issues(&self, flow: FlowId, cx: &App) -> Vec<Issue> {
         let mut issues = Vec::new();
@@ -86,7 +75,6 @@ impl FlowsView {
     ) -> Result<multi::CompiledFlow, Vec<Issue>> {
         let draft = self.library.get(flow).expect("open Flow");
         let mut issues = self.draft_issues(flow, cx);
-        let definition = draft.flow();
         let compiled = draft.snapshot().compile(&multi::CompileOptions {
             catalog: self
                 .execution
@@ -108,14 +96,19 @@ impl FlowsView {
                     })
                     .or_else(|| {
                         let id = error.location.step_id.as_deref()?;
-                        let mut owners = definition
-                            .steps
-                            .iter()
-                            .filter(|step| contains_step(step, id));
+                        let mut owners = draft.rows().iter().filter(|step| step.id == id);
                         let owner = owners.next()?;
                         owners.next().is_none().then(|| {
                             Target::Step(owner.id.clone(), InspectorTarget::Field(field.clone()))
                         })
+                    })
+                    .or_else(|| {
+                        let api = error.location.api_id.as_deref()?;
+                        let owner = draft.snapshot().api_owner(api)?;
+                        Some(Target::Step(
+                            owner.to_owned(),
+                            InspectorTarget::Field(field.clone()),
+                        ))
                     })
                     .or_else(|| {
                         indexed(field, "flow.inputs").and_then(|(index, _)| {

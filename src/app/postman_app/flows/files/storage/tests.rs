@@ -1,5 +1,5 @@
 use super::*;
-use postman_flow::{compile_flow, parse_flow_yaml, CompileEnvironment};
+use crate::app::postman_app::flows::document::HttpDraft;
 
 #[cfg(unix)]
 #[test]
@@ -28,29 +28,26 @@ fn native_round_trips_preserve_catalog_loops_and_json_values() {
     let dir = tempfile::tempdir().unwrap();
     for (ix, text) in [
         include_str!(
-            "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
         ),
-        include_str!("../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"),
         include_str!(
-            "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_json_values.yml"
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        ),
+        include_str!(
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_json_values.http.yml"
         ),
     ]
     .iter()
     .enumerate()
     {
-        let document = parse_flow_yaml(text).unwrap();
+        let document = Snapshot::parse(text).unwrap();
         let path = dir.path().join(format!("{ix}.http.yml"));
         let bytes = encode(&document).unwrap();
         write(&path, &bytes, None).unwrap();
         let loaded = open(&path).unwrap();
-        assert_eq!(loaded.document, Snapshot::Legacy(document.clone()));
+        assert_eq!(loaded.document, document);
         assert_eq!(loaded.bytes, bytes);
-        assert!(compile_flow(
-            &document.flow,
-            &document.apis,
-            &CompileEnvironment::default()
-        )
-        .is_ok());
+        assert!(document.compile(&Default::default()).is_ok());
     }
 }
 #[test]
@@ -105,11 +102,7 @@ fn bounded_open_and_recent_index_fail_without_rewriting_sources() {
     }
     fs::write(&path, vec![b'x'; MAX_DOCUMENT as usize + 1]).unwrap();
     assert!(open(&path).is_err());
-    let mut too_large = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
-    ))
-    .unwrap();
-    too_large.flow.name = "x".repeat(MAX_DOCUMENT as usize);
+    let too_large = Snapshot::HttpV2(HttpDraft::new("x".repeat(MAX_DOCUMENT as usize)));
     assert!(
         encode(&too_large).is_err(),
         "Save cannot write a file that Open rejects for size"
@@ -134,13 +127,15 @@ fn moving_yaml_preserves_file_expressions_without_reading_body_files() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("another-directory");
     fs::create_dir(&target).unwrap();
-    let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
-    ))
-    .unwrap();
-    let postman_flow::HttpRequestSource::Inline(request) = &mut doc.flow.steps[0].request else {
-        panic!()
-    };
+    let mut doc = Snapshot::HttpV2(
+        Snapshot::parse(include_str!(
+            "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
+        ))
+        .unwrap()
+        .flow()
+        .clone(),
+    );
+    let request = &mut doc.editable_flow().unwrap().steps[0].request;
     request.body = postman_flow::BodyTemplate::File(postman_flow::TextTemplate::literal(
         "body-that-does-not-exist.bin",
     ));
@@ -150,7 +145,7 @@ fn moving_yaml_preserves_file_expressions_without_reading_body_files() {
         target.join("moved.http.yml"),
     ] {
         write(&path, &bytes, None).unwrap();
-        assert_eq!(open(&path).unwrap().document, Snapshot::Legacy(doc.clone()));
+        assert_eq!(open(&path).unwrap().document, doc);
     }
     assert!(!dir.path().join("body-that-does-not-exist.bin").exists());
 }
@@ -168,8 +163,8 @@ fn source_selection_explains_yaml_and_keeps_parser_details_for_broken_documents(
     assert!(error.contains("examples/flows/"), "{error}");
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
 
-    let malformed = "schema_version: 1\nflow:\n  name: [\n";
-    let diagnostic = parse_flow_yaml(malformed).unwrap_err().to_string();
+    let malformed = "schema_version: 2\nflow:\n  name: [\n";
+    let diagnostic = Snapshot::parse(malformed).unwrap_err().to_string();
     fs::write(&path, malformed).unwrap();
     assert!(open(&path).err().unwrap().contains(&diagnostic));
     // The suffix is a hint, never a filter: valid documents still open below.
@@ -185,9 +180,9 @@ fn source_selection_explains_yaml_and_keeps_parser_details_for_broken_documents(
 fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
     let dir = tempfile::tempdir().unwrap();
     let text = include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_multi_hop.yml"
+        "../../../../../../crates/postman-flow/examples/flows/httpbingo_multi_hop.http.yml"
     );
-    let expected = parse_flow_yaml(text).unwrap();
+    let expected = Snapshot::parse(text).unwrap();
     for name in [
         "flow.http.yml",
         "flow.yml",
@@ -198,23 +193,20 @@ fn matching_multi_hop_yaml_opens_with_every_previously_supported_filename() {
     ] {
         let path = dir.path().join(name);
         fs::write(&path, text).unwrap();
-        assert_eq!(
-            open(&path).unwrap().document,
-            Snapshot::Legacy(expected.clone())
-        );
+        assert_eq!(open(&path).unwrap().document, expected);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 }
 
 #[test]
-fn suffixes_do_not_select_the_schema_or_convert_legacy_documents() {
+fn suffixes_preserve_both_source_and_native_documents() {
     let dir = tempfile::tempdir().unwrap();
-    let legacy = Snapshot::parse(include_str!(
-        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_minimal.yml"
+    let source = Snapshot::parse(include_str!(
+        "../../../../../../crates/postman-flow/examples/flows/httpbingo_minimal.http.yml"
     ))
     .unwrap();
-    let native = Snapshot::HttpV2(postman_flow::FlowDefinition::new("Empty"));
-    for (version, document) in [(1, legacy), (2, native)] {
+    let native = Snapshot::HttpV2(HttpDraft::new("Empty"));
+    for (index, document) in [source, native].into_iter().enumerate() {
         let bytes = encode(&document).unwrap();
         for suffix in [
             ".flow.yml",
@@ -225,10 +217,9 @@ fn suffixes_do_not_select_the_schema_or_convert_legacy_documents() {
             ".yaml",
             "",
         ] {
-            let path = dir.path().join(format!("draft-{version}{suffix}"));
+            let path = dir.path().join(format!("draft-{index}{suffix}"));
             write(&path, &bytes, None).unwrap();
             let loaded = open(&path).unwrap();
-            assert_eq!(loaded.document.version(), version);
             assert_eq!(loaded.document, document);
             assert_eq!(loaded.bytes, bytes);
             assert_eq!(encode(&loaded.document).unwrap(), bytes);
@@ -238,47 +229,36 @@ fn suffixes_do_not_select_the_schema_or_convert_legacy_documents() {
 
 #[test]
 fn oversized_native_drafts_cannot_overwrite_a_reopenable_file() {
-    let doc = Snapshot::HttpV2(postman_flow::FlowDefinition::new(
-        "x".repeat(MAX_DOCUMENT as usize),
-    ));
+    let doc = Snapshot::HttpV2(HttpDraft::new("x".repeat(MAX_DOCUMENT as usize)));
     assert!(encode(&doc).is_err());
 }
 
 #[test]
-fn bom_prefixed_legacy_and_v2_files_preserve_unicode_source_ranges() {
+fn bom_prefixed_files_preserve_unicode_source_ranges() {
     use crate::{app::postman_app::flows::model::StepEdit, models::HttpMethod};
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("unicode.flow.yml");
-    let legacy =
-        "{id: fetch, request: {kind: http, method: GET, url: {literal: 'https://example.test'}}}";
-    let native = "{id: fetch, kind: http, method: GET, url: 'https://example.test'}";
-    for (version, step) in [(1, legacy), (2, native)] {
-        let other = step.replace("fetch", "other");
-        for steps in [
-            format!("[{step}]"),
-            format!("\n    # 🦀\n    - {step}\n    # 🦀\n    - {other}"),
-        ] {
-            let text =
-                format!("schema_version: {version}\nflow:\n  name: 流程\n  steps: {steps}\n");
-            let yaml = format!("\u{feff}{text}");
-            fs::write(&path, &yaml).unwrap();
-            let loaded = open(&path).unwrap();
-            assert_eq!(loaded.bytes, yaml.as_bytes());
-            let mut doc = loaded.document;
-            assert_eq!(doc.flow().name, "流程");
-            assert_eq!(doc.flow().steps[0].id, "fetch");
-            if version == 1 {
-                assert_eq!(doc, Snapshot::Legacy(parse_flow_yaml(&text).unwrap()));
-            } else {
-                doc.edit_raw("fetch", &StepEdit::Method(HttpMethod::POST))
-                    .unwrap();
-                assert_eq!(
-                    doc.yaml().unwrap(),
-                    yaml.replacen("method: GET", "method: \"POST\"", 1)
-                );
-                doc.compile(&Default::default()).unwrap();
-            }
-        }
+    let step = "{id: fetch, kind: http, method: GET, url: 'https://example.test'}";
+    let other = step.replace("fetch", "other");
+    for steps in [
+        format!("[{step}]"),
+        format!("\n    # 🦀\n    - {step}\n    # 🦀\n    - {other}"),
+    ] {
+        let text = format!("schema_version: 2\nflow:\n  name: 流程\n  steps: {steps}\n");
+        let yaml = format!("\u{feff}{text}");
+        fs::write(&path, &yaml).unwrap();
+        let loaded = open(&path).unwrap();
+        assert_eq!(loaded.bytes, yaml.as_bytes());
+        let mut doc = loaded.document;
+        assert_eq!(doc.flow().name, "流程");
+        assert_eq!(doc.flow().steps[0].id, "fetch");
+        doc.edit_raw("fetch", &StepEdit::Method(HttpMethod::POST))
+            .unwrap();
+        assert_eq!(
+            doc.yaml().unwrap(),
+            yaml.replacen("method: GET", "method: \"POST\"", 1)
+        );
+        doc.compile(&Default::default()).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-//! Bounded arithmetic AST. Legacy v1 f64 and explicit decimal semantics never mix.
+//! Bounded decimal arithmetic expressions.
 use bigdecimal::{BigDecimal, RoundingMode, Signed, ToPrimitive, Zero};
 
 const MAX_DEPTH: usize = 64;
@@ -24,15 +24,15 @@ impl std::error::Error for CalcError {}
 
 pub fn evaluate_calc(
     expression: &str,
-    lookup: impl Fn(&str) -> Result<f64, String>,
-) -> Result<f64, CalcError> {
-    Expression::parse(expression)?.evaluate(lookup)
+    lookup: impl Fn(&str) -> Result<BigDecimal, String>,
+) -> Result<BigDecimal, CalcError> {
+    Expression::parse(expression)?.evaluate_decimal(lookup)
 }
 
 // A flat postfix program avoids recursive evaluation/drop of long arithmetic chains.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Expression {
-    mode: ArithmeticMode,
+    context: DecimalContext,
     instructions: Vec<Instruction>,
 }
 
@@ -63,22 +63,13 @@ enum Binary {
 
 impl Expression {
     pub fn parse(source: &str) -> Result<Self, CalcError> {
-        Self::parse_mode(source, ArithmeticMode::LegacyF64)
+        Self::parse_decimal(source, DecimalContext::default())
     }
 
     pub fn parse_decimal(source: &str, context: DecimalContext) -> Result<Self, CalcError> {
         context.validate()?;
-        Self::parse_mode(source, ArithmeticMode::Decimal(context))
-    }
-
-    pub fn mode(&self) -> ArithmeticMode {
-        self.mode
-    }
-
-    fn parse_mode(source: &str, mode: ArithmeticMode) -> Result<Self, CalcError> {
         let mut parser = Parser {
-            tokens: tokenize(source, mode)?,
-            decimal: matches!(mode, ArithmeticMode::Decimal(_)),
+            tokens: tokenize(source)?,
             pos: 0,
             instructions: Vec::new(),
         };
@@ -87,7 +78,7 @@ impl Expression {
             return Err(CalcError::ParseError("unexpected trailing token".into()));
         }
         Ok(Self {
-            mode,
+            context,
             instructions: parser.instructions,
         })
     }
@@ -103,72 +94,6 @@ impl Expression {
 
     pub(crate) fn instruction_count(&self) -> usize {
         self.instructions.len()
-    }
-
-    /// Explicit v1 JSON projection for domain adapters. This intentionally emits
-    /// a JSON f64 number, unlike FlowValue's fidelity-preserving Decimal tag.
-    pub fn evaluate_legacy_json(
-        &self,
-        lookup: impl Fn(&str) -> Result<f64, String>,
-    ) -> Result<serde_json::Value, CalcError> {
-        let value = self.evaluate(lookup)?;
-        if value.fract() == 0.0 && value.abs() < 1e15 {
-            Ok(serde_json::Value::from(value as i64))
-        } else {
-            Ok(serde_json::Value::Number(
-                serde_json::Number::from_f64(value).expect("finite legacy result"),
-            ))
-        }
-    }
-
-    pub fn evaluate(&self, lookup: impl Fn(&str) -> Result<f64, String>) -> Result<f64, CalcError> {
-        if self.mode != ArithmeticMode::LegacyF64 {
-            return Err(CalcError::EvalError(
-                "use evaluate_decimal for Decimal expressions".into(),
-            ));
-        }
-        let mut stack = Vec::new();
-        for instruction in &self.instructions {
-            let value = match instruction {
-                Instruction::Number(value) => {
-                    value.parse::<f64>().expect("validated legacy number")
-                }
-                Instruction::Variable(name) => lookup(name).map_err(CalcError::EvalError)?,
-                Instruction::Unary(op) => {
-                    let value: f64 = stack.pop().expect("validated unary operand");
-                    match op {
-                        Unary::Negate => -value,
-                        Unary::Floor => value.floor(),
-                        Unary::Ceil => value.ceil(),
-                        Unary::Round => value.round(),
-                        Unary::Abs => value.abs(),
-                    }
-                }
-                Instruction::Binary(op) => {
-                    let right = stack.pop().expect("validated right operand");
-                    let left = stack.pop().expect("validated left operand");
-                    match op {
-                        Binary::RoundScale => unreachable!("decimal only"),
-                        Binary::Add => left + right,
-                        Binary::Subtract => left - right,
-                        Binary::Multiply => left * right,
-                        Binary::Divide => {
-                            if right == 0.0 {
-                                return Err(CalcError::EvalError("division by zero".into()));
-                            }
-                            left / right
-                        }
-                    }
-                }
-            };
-            if !value.is_finite() {
-                return Err(CalcError::EvalError(
-                    "calculation requires finite numbers and results".into(),
-                ));
-            }
-            stack.push(value);
-        }
-        Ok(stack.pop().expect("validated expression has a result"))
     }
 }
 
@@ -192,19 +117,16 @@ fn ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
-fn tokenize(source: &str, mode: ArithmeticMode) -> Result<Vec<Token>, CalcError> {
-    tokenize_with_identifiers(source, mode, |_, _| {})
+fn tokenize(source: &str) -> Result<Vec<Token>, CalcError> {
+    tokenize_with_identifiers(source, |_, _| {})
 }
 
 /// Return decoded identifier tokens with their original UTF-8 byte ranges.
 /// Includes function names; numbers, whitespace and quoting remain untouched.
 /// Uses the same lexical rules and source/token limits as expression parsing.
-pub fn identifier_spans(
-    source: &str,
-    mode: ArithmeticMode,
-) -> Result<Vec<(std::ops::Range<usize>, String)>, CalcError> {
+pub fn identifier_spans(source: &str) -> Result<Vec<(std::ops::Range<usize>, String)>, CalcError> {
     let mut identifiers = Vec::new();
-    tokenize_with_identifiers(source, mode, |range, name| {
+    tokenize_with_identifiers(source, |range, name| {
         identifiers.push((range, name.to_owned()));
     })?;
     Ok(identifiers)
@@ -212,7 +134,6 @@ pub fn identifier_spans(
 
 fn tokenize_with_identifiers(
     source: &str,
-    mode: ArithmeticMode,
     mut identifier: impl FnMut(std::ops::Range<usize>, &str),
 ) -> Result<Vec<Token>, CalcError> {
     if source.len() > MAX_BYTES {
@@ -246,7 +167,7 @@ fn tokenize_with_identifiers(
             '/' => Token::Slash,
             '(' => Token::LParen,
             ')' => Token::RParen,
-            ',' if matches!(mode, ArithmeticMode::Decimal(_)) => Token::Comma,
+            ',' => Token::Comma,
             '`' => {
                 i += 1;
                 let mut name = String::new();
@@ -287,22 +208,10 @@ fn tokenize_with_identifiers(
                     }
                 }
                 let value: String = chars[start..i].iter().collect();
-                match mode {
-                    ArithmeticMode::LegacyF64 => {
-                        let number = value
-                            .parse::<f64>()
-                            .map_err(|_| CalcError::ParseError("invalid number".into()))?;
-                        if !number.is_finite() {
-                            return Err(CalcError::ParseError("number must be finite".into()));
-                        }
-                    }
-                    ArithmeticMode::Decimal(_) => {
-                        let number = value
-                            .parse::<BigDecimal>()
-                            .map_err(|_| CalcError::ParseError("invalid decimal".into()))?;
-                        bounded_decimal(&number)?;
-                    }
-                }
+                let number = value
+                    .parse::<BigDecimal>()
+                    .map_err(|_| CalcError::ParseError("invalid decimal".into()))?;
+                bounded_decimal(&number)?;
                 tokens.push(Token::Number(value));
                 continue;
             }
@@ -353,7 +262,6 @@ fn tokenize_with_identifiers(
 }
 
 struct Parser {
-    decimal: bool,
     tokens: Vec<Token>,
     pos: usize,
     instructions: Vec<Instruction>,
@@ -428,7 +336,7 @@ impl Parser {
                         }
                     };
                     self.expr(depth + 1)?;
-                    if self.decimal && op == Unary::Round && self.peek() == Some(&Token::Comma) {
+                    if op == Unary::Round && self.peek() == Some(&Token::Comma) {
                         self.advance();
                         self.expr(depth + 1)?;
                         self.close_paren()?;
@@ -467,63 +375,63 @@ mod tests {
     #[test]
     fn identifier_spans_preserve_utf8_quoting_and_numeric_boundaries() {
         let source = r"1e2-取数.n + 1e-2-local.n + `本地\-值.n` + floor(balance-1)";
-        for mode in [
-            ArithmeticMode::LegacyF64,
-            ArithmeticMode::Decimal(Default::default()),
-        ] {
-            let spans = identifier_spans(source, mode).unwrap();
-            let names: Vec<_> = spans.iter().map(|(_, name)| name.as_str()).collect();
-            assert_eq!(
-                names,
-                ["取数.n", "local.n", "本地-值.n", "floor", "balance"]
-            );
-            let spelling: Vec<_> = spans
-                .iter()
-                .map(|(range, _)| &source[range.clone()])
-                .collect();
-            assert_eq!(
-                spelling,
-                ["取数.n", "local.n", r"`本地\-值.n`", "floor", "balance"]
-            );
-        }
+        let spans = identifier_spans(source).unwrap();
+        let names: Vec<_> = spans.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["取数.n", "local.n", "本地-值.n", "floor", "balance"]
+        );
+        let spelling: Vec<_> = spans
+            .iter()
+            .map(|(range, _)| &source[range.clone()])
+            .collect();
+        assert_eq!(
+            spelling,
+            ["取数.n", "local.n", r"`本地\-值.n`", "floor", "balance"]
+        );
     }
 
     #[test]
     fn subtraction_lookahead_preserves_step_ids_and_rejects_excess_tokens() {
         let source = format!("{} + step-1.n-1", vec!["a"; 1000].join("-"));
         assert_eq!(
-            evaluate_calc(&source, |name| Ok(if name == "a" { 1.0 } else { 50.0 })).unwrap(),
-            -949.0
+            evaluate_calc(&source, |name| Ok(if name == "a" {
+                1.into()
+            } else {
+                50.into()
+            }))
+            .unwrap(),
+            BigDecimal::from(-949)
         );
         let over_limit = vec!["a"; 20_000].join("-");
-        assert!(identifier_spans(&over_limit, ArithmeticMode::LegacyF64).is_err());
+        assert!(identifier_spans(&over_limit).is_err());
         assert!(Expression::parse(&over_limit).is_err());
     }
 
     #[test]
     fn arithmetic_references_and_subtraction() {
         let lookup = |name: &str| match name {
-            "balance" => Ok(100.0),
-            "price" => Ok(8.5),
-            "step-1.usdt" => Ok(50.0),
-            "risk-factor" => Ok(2.0),
+            "balance" => Ok("100.0".parse().unwrap()),
+            "price" => Ok("8.5".parse().unwrap()),
+            "step-1.usdt" => Ok("50.0".parse().unwrap()),
+            "risk-factor" => Ok("2.0".parse().unwrap()),
             _ => Err(format!("unknown variable {name}")),
         };
         for (expression, expected) in [
-            ("1 + 2 * 3", 7.0),
-            ("(1 + 2) * 3", 9.0),
-            ("floor((step-1.usdt * 2) / price)", 11.0),
-            ("balance-1", 99.0),
-            ("step-1.usdt-1", 49.0),
-            ("balance - 1.5", 98.5),
-            ("balance-1.5", 98.5),
-            ("`risk-factor`-1", 1.0),
-            ("abs(-2) + ceil(1.1) + round(2.6)", 7.0),
-            ("1e2 + .5 - 2.5e-1", 100.25),
+            ("1 + 2 * 3", "7.0"),
+            ("(1 + 2) * 3", "9.0"),
+            ("floor((step-1.usdt * 2) / price)", "11.0"),
+            ("balance-1", "99.0"),
+            ("step-1.usdt-1", "49.0"),
+            ("balance - 1.5", "98.5"),
+            ("balance-1.5", "98.5"),
+            ("`risk-factor`-1", "1.0"),
+            ("abs(-2) + ceil(1.1) + round(2.6)", "7.0"),
+            ("1e2 + .5 - 2.5e-1", "100.25"),
         ] {
             assert_eq!(
                 evaluate_calc(expression, lookup).unwrap(),
-                expected,
+                expected.parse::<BigDecimal>().unwrap(),
                 "{expression}"
             );
         }
@@ -557,25 +465,11 @@ mod tests {
             assert!(Expression::parse(&expression).is_err());
         }
         let flat = vec!["1"; 1000].join("+");
-        assert_eq!(evaluate_calc(&flat, |_| unreachable!()).unwrap(), 1000.0);
+        assert_eq!(
+            evaluate_calc(&flat, |_| unreachable!()).unwrap(),
+            BigDecimal::from(1000)
+        );
     }
-
-    #[test]
-    fn nonfinite_values_overflow_and_division_by_zero_fail() {
-        for expression in ["1/0", "1e308*2", "1e309", "value", "value*0"] {
-            assert!(
-                evaluate_calc(expression, |_| Ok(f64::INFINITY)).is_err(),
-                "{expression}"
-            );
-        }
-        assert!(evaluate_calc("value", |_| Ok(f64::NAN)).is_err());
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ArithmeticMode {
-    LegacyF64,
-    Decimal(DecimalContext),
 }
 
 /// Decimal operations are exact except division and explicit round. Precision is a
@@ -669,11 +563,7 @@ impl Expression {
         &self,
         lookup: impl Fn(&str) -> Result<BigDecimal, String>,
     ) -> Result<BigDecimal, CalcError> {
-        let ArithmeticMode::Decimal(context) = self.mode else {
-            return Err(CalcError::EvalError(
-                "use evaluate for LegacyF64 expressions".into(),
-            ));
-        };
+        let context = self.context;
         let mut stack: Vec<BigDecimal> = Vec::new();
         for instruction in &self.instructions {
             let value = match instruction {

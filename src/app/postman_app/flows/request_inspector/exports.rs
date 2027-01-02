@@ -8,7 +8,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::Input,
-        Disableable, Sizable,
+        Sizable,
     },
 };
 use gpui_kit::{
@@ -63,8 +63,7 @@ impl RequestInspector {
             .into_iter()
             .map(|input| {
                 cx.subscribe(input, move |this, _, event, cx| {
-                    if this.readonly.is_none()
-                        && matches!(event, InputEvent::Change)
+                    if matches!(event, InputEvent::Change)
                         && this.exports.iter().any(|r| r.id == id)
                     {
                         this.apply_exports(cx);
@@ -116,9 +115,6 @@ impl RequestInspector {
         cx.notify();
     }
     fn add_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.readonly.is_some() {
-            return;
-        }
         let id = self.allocate_row();
         let row = Self::export_row(id, None, &self.tab_scroll[2], window, cx);
         row.name.focus_handle(cx).focus(window, cx);
@@ -128,9 +124,6 @@ impl RequestInspector {
         cx.notify();
     }
     fn remove_export(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.readonly.is_some() {
-            return;
-        }
         let Some(ix) = self.exports.iter().position(|r| r.id == id) else {
             return;
         };
@@ -151,20 +144,18 @@ impl RequestInspector {
                 let id = row.id;
                 div().id(("flow-export-row", id)).flex().flex_col().gap_2().min_w_0().pb_3().border_b_1().border_color(LINE.resolve(cx))
                     .child(div().flex().items_start().gap_2().min_w_0()
-                        .child(div().flex_1().min_w_0().child(field("Name", div().id(("flow-export-input-anchor", id)).anchor_scroll(Some(row.anchor.clone())).child(Input::new(&row.name).id(("flow-export-name", id)).aria_label("Export name").readonly(self.readonly.is_some()).w_full()), cx)))
-                        .child(div().flex_1().min_w_0().child(field("JSONPath", Input::new(&row.path).id(("flow-export-path", id)).aria_label("Export JSONPath").readonly(self.readonly.is_some()).w_full(), cx)))
-                        .when(self.readonly.is_none(), |d| d.child(div().pt_5().child(Button::new(("flow-remove-export", id)).icon(IconName::Trash).ghost().small().accessibility_label("Remove export")
-                            .on_click(cx.listener(move |this, _, w, cx| this.remove_export(id, w, cx)))))))
-                    .child(Checkbox::new(("flow-export-sensitive", id)).label("Sensitive").checked(row.sensitive).disabled(self.readonly.is_some()).small()
+                        .child(div().flex_1().min_w_0().child(field("Name", div().id(("flow-export-input-anchor", id)).anchor_scroll(Some(row.anchor.clone())).child(Input::new(&row.name).id(("flow-export-name", id)).aria_label("Export name").w_full()), cx)))
+                        .child(div().flex_1().min_w_0().child(field("JSONPath", Input::new(&row.path).id(("flow-export-path", id)).aria_label("Export JSONPath").w_full(), cx)))
+                        .child(div().pt_5().child(Button::new(("flow-remove-export", id)).icon(IconName::Trash).ghost().small().accessibility_label("Remove export")
+                            .on_click(cx.listener(move |this, _, w, cx| this.remove_export(id, w, cx))))))
+                    .child(Checkbox::new(("flow-export-sensitive", id)).label("Sensitive").checked(row.sensitive).small()
                         .on_change(cx.listener(move |this, checked, _, cx| {
-                            if this.readonly.is_none() {
-                                if let Some(row) = this.exports.iter_mut().find(|r| r.id == id) { row.sensitive = *checked; this.apply_exports(cx); }
-                            }
+                            if let Some(row) = this.exports.iter_mut().find(|r| r.id == id) { row.sensitive = *checked; this.apply_exports(cx); }
                         })))
                     .when_some(row.error.clone(), |d, e| d.child(hint(format!("{e} Draft retained; last valid export kept."), true, cx)))
             }))
-            .when(self.readonly.is_none(), |d| d.child(div().flex().items_start().child(Button::new("flow-add-export").label("Add export").icon(IconName::Plus).ghost().small().track_focus(&self.add_export_focus)
-                .on_click(cx.listener(|this, _, w, cx| this.add_export(w, cx))))))
+            .child(div().flex().items_start().child(Button::new("flow-add-export").label("Add export").icon(IconName::Plus).ghost().small().track_focus(&self.add_export_focus)
+                .on_click(cx.listener(|this, _, w, cx| this.add_export(w, cx)))))
             .child(hint("Renaming or removing an export leaves existing references unchanged. Sensitive marks values for runtime redaction.", false, cx))
             .into_any_element()
     }

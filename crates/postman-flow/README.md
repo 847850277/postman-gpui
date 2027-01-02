@@ -2,7 +2,7 @@
 
 Use **Flow DSL v2** (`schema_version: 2`) for HTTP workflows, including flows that never
 use SQL. The desktop editor, [CLI](../postman-cli/README.md) and
-[MCP server](../postman-flow-mcp/README.md) share the versioned compiler.
+[MCP server](../postman-flow-mcp/README.md) share the v2 compiler.
 
 ## HTTP workflows in v2
 
@@ -70,32 +70,20 @@ Domain selection can only narrow the compiled features.
 
 ## Upgrading HTTP flows from v1 to v2
 
-The planned v0.1.9 cutover retires v1. Upgrade existing YAML manually. The CLI has no
+Starting with v0.1.9, only Flow v2 documents are accepted. Upgrade existing YAML manually. The CLI has no
 `migrate` subcommand. Keep the same step IDs and move the request fields up one
-level, including inside loops. These two documents send the same request.
+level, including inside loops. A complete inline HTTP flow now looks like this.
 
-<table>
-<tr><th>v1 (legacy)</th><th>v2</th></tr>
-<tr>
-<td valign="top"><pre>schema_version: 1
-flow:
-  name: uuid
-  steps:
-    - id: seed
-      request:
-        kind: http
-        method: GET
-        url: {literal: https://httpbingo.org/uuid}</pre></td>
-<td valign="top"><pre>schema_version: 2
+```yaml
+schema_version: 2
 flow:
   name: uuid
   steps:
     - id: seed
       kind: http
       method: GET
-      url: https://httpbingo.org/uuid</pre></td>
-</tr>
-</table>
+      url: https://httpbingo.org/uuid
+```
 
 | Review | v1 | v2 |
 | --- | --- | --- |
@@ -121,13 +109,12 @@ Review those against a test service before running against a live target.
 
 ## Editor schema and MCP discovery
 
-Point the editor at [flow-v1.schema.json](flow-v1.schema.json). Its historical filename
-is stable. This Draft 2020-12 `oneOf` schema selects the **v2** branch for
-`schema_version: 2`, with HTTP, SQL, includes and typed expressions. It also contains
-the legacy HTTP branch. For YAML language servers, add this comment above the version.
+Point the editor at [flow.schema.json](flow.schema.json). This Draft 2020-12 schema
+requires `schema_version: 2` and covers HTTP, SQL, includes and typed expressions.
+For YAML language servers, add this comment above the version.
 
 ```yaml
-# yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json
+# yaml-language-server: $schema=https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow.schema.json
 ```
 
 Pin a release tag or commit in place of `main` for reproducible validation, or use
@@ -139,15 +126,14 @@ The [MCP server](../postman-flow-mcp/README.md) exposes three tools. `schema {}`
 returns the v2 schema for enabled domains. Use `schema {"domains":["http"]}` for
 HTTP alone. `check` compiles offline and returns diagnostics. `run` executes the flow.
 
-In Rust, `VERSIONED_FLOW_DOCUMENT_SCHEMA_JSON` embeds the editor schema.
-`multi_flow_schema_json(DomainSet::HTTP)` generates the HTTP-only v2 schema.
-`FLOW_DOCUMENT_SCHEMA_JSON` is the [legacy HTTP schema](../http-flow/flow-v1.schema.json).
-The [schema tests](tests/versioned_schema.rs) check both branches against their generators
-and validate the examples. Keep all references under the root `$defs` and synchronize
+In Rust, `FLOW_DOCUMENT_SCHEMA_JSON` embeds the all-domain editor schema.
+`multi_flow_schema_json(DomainSet::HTTP)` generates the HTTP-only schema.
+The [schema tests](tests/versioned_schema.rs) compare the artifact with the generator
+and validate the shipped examples, fixtures and E2E suites. Synchronize
 the editor schema when changing the generator. The checked-in `max_items` bounds use
 64-bit `usize::MAX`. Only those two bounds may differ on 32-bit hosts.
 
-## Local file composition (v1 and v2)
+## Local file composition
 
 `files::FileLoader::new(root)?.load("entry.flow.yml")` performs a static file merge.
 Pass its `yaml` to the existing `multi::parse_document` → `compile` → execute pipeline.
@@ -233,13 +219,13 @@ cleanup/control-flow constructs, implicit directory scanning, or remote imports.
 
 Call `multi::parse_document(source)?.compile(&options)` to check a document. For v2, every step, expression, condition and export is lowered to a typed kernel plan before execution. Compilation checks API bindings in their local parameter scope, SQL syntax and write permissions, and the visibility of outputs across domain and loop boundaries. `CompileOptions::catalog` can supply credential-free runtime metadata for comparison with every declared datasource. Flows can share a profile with the same dialect, at least their declared write operations and tables, and any required sensitivity. Each flow still enforces its own write policy.
 
-`multi::execute_document(plan, transport, session)` returns a lazy stream. HTTP protocol events contain bounded, sanitized inspection values. Kernel events describe step and loop progress and end with the typed run report. A session accepts inputs, a clock, a random provider, request options and an SQL runtime. With HTTP disabled, the execution signature is `execute_document(plan, session)`. Both versions expose a cancellation token. Polling after cancellation awaits transaction cleanup and yields the terminal report. Dropping the stream discards any dirty database lease synchronously. The transport can borrow caller-owned state.
+`multi::execute_document(plan, transport, session)` returns a lazy stream. HTTP protocol events contain bounded, sanitized inspection values. Kernel events describe step and loop progress and end with the typed run report. A session accepts inputs, a clock, a random provider, request options and an SQL runtime. With HTTP disabled, the execution signature is `execute_document(plan, session)`. Both signatures expose a cancellation token. Polling after cancellation awaits transaction cleanup and yields the terminal report. Dropping the stream discards any dirty database lease synchronously. The transport can borrow caller-owned state.
 
-Session inputs marked sensitive retain that protection when executing either document version, including v1 request inspections and returned outputs.
+Session inputs marked sensitive retain that protection in request inspections and returned outputs.
 
 `multi_flow_schema_json(domains)` returns a Draft 2020-12 schema with local references, including SQL projections and write policies when selected. The document accepts `schema_version: 2`, `flow`, optional `editor.nodes` positions and the enabled domains’ `apis` and `datasources` sections. The YAML codec checks duplicate and non-string keys, tags, non-finite numbers, the 2 MiB input limit and nesting depth.
 
-For authoring tools, `Document::summary()` reports the version, inputs, ordered nested steps and outputs. `multi::write_document_yaml(&document)` writes canonical YAML and preserves typed values. `CompileOptions::max_steps` bounds the total number of step definitions across loop bodies for both versions. `FlowProblem::diagnostics()` provides a stable code, a field location (with step, API or source coordinates when available), a sanitized message and a repair hint. Structural schema validation and compilation are complementary. Compilation checks references, numeric conversions, consistency of legacy typed-value metadata and SQL guardrails.
+For authoring tools, `Document::summary()` reports the version, inputs, ordered nested steps and outputs. `multi::write_document_yaml(&document)` writes canonical YAML and preserves typed values. `CompileOptions::max_steps` bounds the total number of step definitions across loop bodies. `FlowProblem::diagnostics()` provides a stable code, a field location (with step, API or source coordinates when available), a sanitized message and a repair hint. Structural schema validation and compilation are complementary. Compilation checks references, numeric conversions, typed values and SQL guardrails.
 
 ### Expressions and steps
 
@@ -525,7 +511,7 @@ Trace records omit user labels, diagnostic text and execution values.
 previews. HTTP method, status and transport elapsed time come from the
 redacted inspection. Missing or protected fields stay absent.
 
-With attachment, v1 and v2 spans include engine start offsets and elapsed
+With attachment, spans include engine start offsets and elapsed
 milliseconds. Decision and wait offsets are relative to run start. Pausing
 between polls adds elapsed time to open operations. A `flow.loop.wait` event
 records the configured `flow.loop.interval_ms` and measured `flow.loop.wait_ms`
@@ -552,8 +538,7 @@ lost to the kernel's independent [observation limits](../common-flow/README.md#o
 
 An absent outcome means observation ended without a terminal event.
 Check `summary.stream_error` to distinguish an error from an incomplete
-stream. Pass the live run to `observe` for the v1 kernel outcome. Offline
-v1 events alone can identify cancellation only from a cancelled loop.
+stream. The terminal kernel report supplies the outcome, including cancellation.
 
 ## HTTP steps and inputs
 
@@ -916,13 +901,6 @@ limited to 64 levels. Set `CompileOptions::max_steps` to bound step definitions.
 semantics but can change comments, whitespace, key order and number representations.
 Dropping the `multi::execute_document` stream stops subsequent steps. HTTP operations
 that have already completed cannot be rolled back.
-
-## HTTP v1 compatibility
-
-The crate root reexports the HTTP v1 document codecs, diagnostics, inspection API, compiler and streaming runtime when the `http` feature is enabled. V1 retains its canonical YAML, legacy f64 calculations and per-expression depth/token limits; the v2 aggregate expression-analysis budgets do not apply to legacy compilation. [HTTP adapter and compatibility](../http-flow/README.md#compatibility)
-
-The [original v1 fixtures](tests/fixtures/v1/) are kept outside the executable example
-directory for codec and Rust plan parity tests.
 
 ## Verification
 

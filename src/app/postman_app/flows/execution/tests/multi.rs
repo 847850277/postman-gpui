@@ -22,14 +22,16 @@ fn source(steps: serde_json::Value) -> m::Document {
 }
 
 #[tokio::test]
-async fn legacy_output_failures_keep_redacted_diagnostic_details() {
-    let source = r#"schema_version: 1
+async fn output_failures_keep_redacted_diagnostic_details() {
+    let source = r#"schema_version: 2
 flow:
   name: Output failure
   steps:
     - id: skipped
       when: {eq: [{literal: 1}, {literal: 2}]}
-      request: {kind: http, method: GET, url: {literal: 'https://example.test'}}
+      kind: http
+      method: GET
+      url: 'https://example.test'
       exports: [{name: value, path: '$.value'}]
   outputs: [{name: output-SYNTH, value: {output: {step: skipped, name: value}}}]
 "#;
@@ -52,7 +54,7 @@ flow:
     while let Some(message) = receiver.recv().await {
         match message {
             Message::Diagnostic { code, value, .. } => {
-                assert_eq!(code, "RunFailed");
+                assert_eq!(code, "UnavailableOutput");
                 let raw = value.value().unwrap();
                 assert!(raw["message"].as_str().is_some_and(|s| !s.is_empty()));
                 assert!(!value.json().unwrap().contains("SYNTH"));
@@ -200,16 +202,15 @@ async fn datasource_password_is_redacted_from_http_details_and_outputs() {
     assert!(inspector.is_sensitive("echo", &json!("datasource-SYNTH")));
 
     for source in [
-        r#"schema_version: 1
+        r#"schema_version: 2
 flow:
   name: Datasource secret echo
   steps:
     - id: fetch
-      request:
-        kind: http
-        method: GET
-        url: {literal: 'https://example.test'}
-        headers: [{name: {literal: X-Echo}, value: {literal: datasource-SYNTH}}]
+      kind: http
+      method: GET
+      url: {literal: 'https://example.test'}
+      headers: [{name: {literal: X-Echo}, value: {literal: datasource-SYNTH}}]
       exports: [{name: echo, path: '$.echo'}]
   outputs: [{name: echo, value: {output: {step: fetch, name: echo}}}]
 "#,
@@ -285,8 +286,8 @@ flow:
 async fn native_http_edits_round_trip_and_execute_without_persisting_session_data() {
     use crate::app::postman_app::flows::model::{FlowLibrary, StepEdit};
     use postman_flow::{
-        kernel::FlowValue, BodyTemplate, ConditionExpr, FlowInputSpec, FlowInputs, JsonTemplate,
-        ResponseCheck, ResponseExport, TemplatePart, TextTemplate,
+        kernel::FlowValue, BodyTemplate, ConditionExpr, JsonTemplate, ResponseCheck,
+        ResponseExport, TemplatePart, TextTemplate,
     };
     use postman_http::request::{HttpMethod, RequestBody};
 
@@ -323,8 +324,8 @@ async fn native_http_edits_round_trip_and_execute_without_persisting_session_dat
     library.edit_inputs(
         id,
         &[
-            FlowInputSpec::with_default("count", typed),
-            FlowInputSpec::with_default("value", secret),
+            InputDraft::with_default("count", typed),
+            InputDraft::with_default("value", secret),
         ],
         false,
     );
@@ -366,10 +367,19 @@ async fn native_http_edits_round_trip_and_execute_without_persisting_session_dat
     let mut run = Run::from_summary(1, 0, &summary);
     let plan = reopened.compile(&Default::default()).unwrap();
     assert_eq!(plan.schema_version(), 2);
-    let values = FlowInputs::new()
-        .with("count", reopened.flow().inputs[0].default.clone().unwrap())
-        .with("value", "runtime-only");
-    let inputs = bind_inputs(&reopened, &values).unwrap();
+    let values = [
+        (
+            "count".into(),
+            reopened.flow().inputs[0].default.clone().unwrap(),
+        ),
+        ("value".into(), json!("runtime-only")),
+    ]
+    .into();
+    let inputs = bind_inputs(
+        &reopened,
+        &crate::app::postman_app::flows::inputs::PreparedInputs(values),
+    )
+    .unwrap();
     assert_eq!(inputs["count"].to_json(), json!(42));
     assert!(inputs["value"].is_sensitive());
     let (sender, mut receiver) = mpsc::channel(64);

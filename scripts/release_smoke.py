@@ -329,7 +329,9 @@ def verify_flow_report(fixture: Path, report: dict, count: int) -> None:
         for request in requests:
             checks = request["assertions"]
             if (request["success"] is not True or request["status"] != 200
-                    or not checks or not all(check["success"] is True for check in checks)):
+                    or not isinstance(checks, list)
+                    or not all(isinstance(check, dict) and check.get("success") is True for check in checks)
+                    or not any(check.get("expression") == "status == 200" for check in checks)):
                 raise SmokeError(f"Missing or failed HTTP assertion for {fixture.name}")
     except (KeyError, TypeError, ValueError) as error:
         raise SmokeError(f"Malformed flow report for {fixture.name}") from error
@@ -402,9 +404,14 @@ def check_cli(binary: Path, directory: Path) -> dict:
         reports = []
         for fixture, count in fixtures:
             before = len(server.records)
-            run_cli(binary, fixture, server, check=True)
+            checked = run_cli(binary, fixture, server, check=True)
             if len(server.records) != before:
                 raise SmokeError(f"Check sent network traffic: {fixture.name}")
+            files = checked.get("files")
+            if (not isinstance(files, list) or not files
+                    or not all(isinstance(entry, dict) and isinstance(entry.get("report"), dict)
+                               and entry["report"].get("success") is True for entry in files)):
+                raise SmokeError(f"Missing or failed file check for {fixture.name}")
             result = run_cli(binary, fixture, server)
             if len(server.records) - before != count:
                 raise SmokeError(f"Expected {count} requests at the fixture server for {fixture.name}")

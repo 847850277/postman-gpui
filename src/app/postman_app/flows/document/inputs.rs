@@ -1,9 +1,9 @@
 //! Patch input fields and sequence splices without reserializing neighboring inputs.
-use super::{syntax, FlowInputSpec, Value};
+use super::{syntax, InputDraft, Value};
 use serde_json::json;
 use syntax::without_separator;
 
-pub(super) fn encode(input: &FlowInputSpec) -> Value {
+pub(super) fn encode(input: &InputDraft) -> Value {
     let mut value = json!({"name": input.name, "sensitive": input.sensitive});
     if let Some(default) = &input.default {
         value["default"] = default.clone();
@@ -26,8 +26,8 @@ fn owner(root: &syntax::Node) -> Result<&syntax::Node, String> {
 
 pub(super) fn patch(
     source: &str,
-    old: &[FlowInputSpec],
-    new: &[FlowInputSpec],
+    old: &[InputDraft],
+    new: &[InputDraft],
 ) -> Result<String, String> {
     let mut source = source.to_owned();
     if old.len() == new.len() {

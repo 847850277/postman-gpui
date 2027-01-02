@@ -181,7 +181,7 @@ Flow YAML 以明文保存显式凭据和敏感默认值。运行覆盖值、环�
 
 - 响应查看器缓冲文本，暂不支持原始字节查看、原子保存响应或增量显示流式进度。
 - 应用中的 Flow YAML、API 和循环配置、非状态码检查均为只读。
-  请用 CLI 或 MCP 服务校验或运行[含文件引用的流程](../crates/postman-flow/README.md#local-file-composition-v1-and-v2)。
+  请用 CLI 或 MCP 服务校验或运行[含文件引用的流程](../crates/postman-flow/README.md#local-file-composition)。
 - cURL 转换中的文件和 multipart 请求体仅支持导出。
 - 未保存草稿没有自动保存或崩溃恢复功能，退出前请保存。
 
@@ -189,7 +189,7 @@ Flow YAML 以明文保存显式凭据和敏感默认值。运行覆盖值、环�
 
 纯 HTTP、纯 SQL 和混合流程都使用 [Flow DSL v2](../crates/postman-flow/README.md)。
 [postman-g](../crates/postman-cli/README.md) 也支持纯文本 `.http` 文件。
-[编辑器 Schema](../crates/postman-flow/flow-v1.schema.json) 沿用原文件名，`schema_version: 2` 选择 v2 分支。
+[编辑器 Schema](../crates/postman-flow/flow.schema.json) 仅接受 `schema_version: 2`。
 在仓库根目录执行以下命令即可离线检查[八个 HTTP 示例](../crates/postman-flow/examples/flows/)，
 无需配置数据源，也不会发送请求。
 
@@ -205,8 +205,8 @@ postman-g check crates/postman-flow/examples/flows/
 
 ### 从 v1 手动升级 HTTP 流程到 v2
 
-v0.1.9 计划停止支持 v1。CLI 没有 `migrate` 子命令，请手动修改 YAML，同时检查循环体和引用的文件。
-可参考[完整文档对照](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)和下表。
+从 v0.1.9 开始，编译器会在执行任何步骤前拒绝 v1 文档。CLI 没有 `migrate` 子命令，请手动修改 YAML，同时检查循环体和引用的文件。
+可参考[完整的 v2 示例](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)和下表。
 
 | 检查项 | v1 | v2 |
 | --- | --- | --- |

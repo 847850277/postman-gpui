@@ -5,7 +5,7 @@ use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
 use std::{cell::Cell, fmt};
 
-pub(crate) fn read(source: &str, version: u64) -> Result<Value, FlowProblem> {
+pub(crate) fn read(source: &str) -> Result<Value, FlowProblem> {
     let at = Location::at("$");
     if source.len() > LIMIT {
         return Err(size_error(&at).into());
@@ -36,10 +36,34 @@ pub(crate) fn read(source: &str, version: u64) -> Result<Value, FlowProblem> {
                 )
             }
         })?;
-    if version == 2 && value.get("schema_version").and_then(Value::as_u64) != Some(1) {
+    if value
+        .get("schema_version")
+        .is_none_or(|v| v.as_u64() == Some(2))
+    {
         get_paths::normalize_json(source, &mut value)?;
     }
     Ok(value)
+}
+
+// Some valid JSON (e.g. escaped surrogate pairs) cannot be scanned by libyaml.
+// Walk only the root keys, skipping complete values so nested names never match.
+pub(super) fn version_location(source: &str) -> Option<(usize, usize)> {
+    let mut rest = source.trim_start().strip_prefix('{')?;
+    loop {
+        rest = rest.trim_start();
+        let mut key = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        if key.next()?.ok()? == "schema_version" {
+            let before = &source[..source.len() - rest.len()];
+            let line = before.matches('\n').count() + 1;
+            let column = before.rsplit('\n').next()?.chars().count() + 1;
+            return Some((line, column));
+        }
+        rest = rest[key.byte_offset()..].trim_start().strip_prefix(':')?;
+        let mut value =
+            serde_json::Deserializer::from_str(rest).into_iter::<&serde_json::value::RawValue>();
+        value.next()?.ok()?;
+        rest = rest[value.byte_offset()..].trim_start().strip_prefix(',')?;
+    }
 }
 
 fn size_error(at: &Location) -> super::super::FlowDiagnostic {

@@ -51,16 +51,7 @@ fn check_diagnostics(
     problem: &FlowProblem,
     diagnostics: &[FlowDiagnostic],
 ) {
-    // V1 compiler paths can contain quoted keys. Resolve those against the
-    // flat document to get normalized paths without fragment remapping.
-    let raw = if matches!(problem, FlowProblem::LegacyCompile(_)) {
-        FileLoader::from_memory(Files::new())
-            .merge(&merged.yaml, "flat.yml")
-            .expect("parsed v1 document must stand alone")
-            .diagnostics(problem)
-    } else {
-        problem.diagnostics()
-    };
+    let raw = problem.diagnostics();
     assert!(!diagnostics.is_empty());
     assert_eq!(diagnostics.len(), raw.len());
     for (d, original) in diagnostics.iter().zip(raw) {

@@ -43,22 +43,16 @@ fn arithmetic_limits_apply_to_both_modes() {
 }
 
 #[test]
-fn decimal_and_legacy_seeds_have_distinct_expected_outcomes() {
+fn decimal_seeds_have_expected_outcomes() {
     let decimal = |source| {
         Expression::parse_decimal(source, DecimalContext::default())
             .and_then(|expr| expr.evaluate_decimal(|name| binding(name).map(Into::into)))
     };
-    let legacy = |source| {
-        Expression::parse(source)
-            .and_then(|expr| expr.evaluate(|name| binding(name).map(f64::from)))
-    };
     let names = include_str!("../corpus/calc/references.txt");
-    assert_eq!(legacy(names), Ok(0.0));
     assert_eq!(decimal(names).unwrap(), 0);
     let large = include_str!("../corpus/calc/integer.txt");
     assert_eq!(decimal(large).unwrap().to_string(), "9007199254740993.125");
     let overflow = include_str!("../corpus/calc/overflow.txt");
-    assert!(legacy(overflow).is_err());
     assert!(decimal(overflow).is_ok());
     assert!(decimal(include_str!("../corpus/calc/scale.txt")).is_ok());
     assert!(decimal(include_str!("../corpus/calc/invalid_scale.txt")).is_err());
@@ -66,7 +60,6 @@ fn decimal_and_legacy_seeds_have_distinct_expected_outcomes() {
         include_str!("../corpus/calc/unclosed.txt"),
         include_str!("../corpus/calc/division.txt"),
     ] {
-        assert!(legacy(source).is_err());
         assert!(decimal(source).is_err());
     }
 }

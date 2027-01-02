@@ -1,8 +1,8 @@
 //! Project domain events before they cross the UI mailbox. Values, errors and
 //! originals share the existing bounded inspection and explicit reveal contract.
-use super::{results::NamedValue, Message, Status};
+use super::{results::NamedValue, Message, RunEvent, Status};
 use futures::StreamExt;
-use postman_flow::{kernel as k, multi as m, protocol::HttpInspector, FlowEvent as H, StepOutcome};
+use postman_flow::{kernel as k, multi as m, protocol::HttpInspector};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -37,16 +37,13 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                 let message = tokio::select! {
                     biased;
                     _ = &mut cancel => {
-                        if let Some(token) = stream.cancellation_token() { token.cancel(); }
+                        stream.cancellation_token().cancel();
                         status = Status::Cancelled;
                         break;
                     }
                     event = stream.next() => match event {
                         Some(Ok(m::MultiEvent::Http(event))) => {
-                            if let H::FlowFinished { success, .. } = &event {
-                                status = if *success { Status::Succeeded } else { Status::Failed };
-                            }
-                            Message::Event(inspector.redact_event(event), Instant::now())
+                            Message::Event(RunEvent::Http(inspector.redact_event(event)), Instant::now())
                         }
                         Some(Ok(m::MultiEvent::Kernel(event))) => {
                             match project(event, count, &stream, &mut inspector, &mut status) {
@@ -71,7 +68,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
                 tokio::select! {
                     biased;
                     _ = &mut cancel => {
-                        if let Some(token) = stream.cancellation_token() { token.cancel(); }
+                        stream.cancellation_token().cancel();
                         status = Status::Cancelled;
                         break;
                     }
@@ -83,15 +80,6 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
     let _ = sender.send(Message::Finished(status)).await;
 }
 
-fn outcome(success: bool) -> StepOutcome {
-    if success {
-        StepOutcome::Succeeded
-    } else {
-        StepOutcome::Failed {
-            message: "Step failed; inspect Error for diagnostic details.".into(),
-        }
-    }
-}
 fn inspect(
     i: &mut HttpInspector,
     stream: &m::MultiRun<'_>,
@@ -111,29 +99,19 @@ fn project(
 ) -> Option<Message> {
     use k::FlowEvent as K;
     let event = match event {
-        K::FlowStarted { name } => H::FlowStarted {
-            name,
-            total_steps: count,
-        },
-        K::StepStarted { step_id } => H::StepStarted {
-            name: step_id.clone(),
-            step_id,
-        },
-        K::StepSkipped { step_id } => H::StepSkipped {
-            name: step_id.clone(),
-            step_id,
-            reason: "Condition was false".into(),
-        },
+        K::FlowStarted { .. } => RunEvent::Started { total_steps: count },
+        K::StepStarted { step_id } => RunEvent::StepStarted { step_id },
+        K::StepSkipped { step_id } => RunEvent::StepSkipped { step_id },
         K::OutputExported {
             step_id,
             name,
             value,
-        } => H::OutputExported {
+        } => RunEvent::OutputExported {
             step_id,
             value: inspect(i, stream, &name, &value),
             name,
         },
-        K::Log { step_id, value } => H::OutputExported {
+        K::Log { step_id, value } => RunEvent::OutputExported {
             step_id,
             name: "Log".into(),
             value: inspect(i, stream, "log", &value),
@@ -151,68 +129,44 @@ fn project(
             let step = (failure.origin == k::FailureOrigin::Step).then_some(failure.failed_step);
             return Some(Message::Diagnostic { step, code, value });
         }
-        K::StepFinished { step_id, success } => H::StepFinished {
-            step_id,
-            outcome: outcome(success),
-        },
+        K::StepFinished { step_id, success } => RunEvent::StepFinished { step_id, success },
         K::LoopStarted {
             step_id,
             kind,
             limit,
-        } => H::LoopStarted {
+        } => RunEvent::LoopStarted {
             step_id,
-            kind: match kind {
-                k::LoopKind::ForEach => postman_flow::LoopKind::ForEach,
-                k::LoopKind::RepeatUntil => postman_flow::LoopKind::RepeatUntil,
-            },
+            kind,
             limit,
         },
         K::LoopWaiting {
             step_id,
             index,
             interval_ms,
-        } => H::LoopWaiting {
+        } => RunEvent::LoopWaiting {
             step_id,
             index,
             interval_ms,
         },
-        K::IterationStarted { step_id, index } => H::IterationStarted { step_id, index },
+        K::IterationStarted { step_id, index } => RunEvent::IterationStarted { step_id, index },
         K::IterationFinished {
             step_id,
             index,
             failures,
-        } => H::IterationFinished {
+        } => RunEvent::IterationFinished {
             step_id,
             index,
-            outcome: outcome(failures.is_empty()),
+            success: failures.is_empty(),
         },
         K::LoopFinished {
             step_id,
             total_executed,
             reason,
-        } => {
-            let success = matches!(
-                reason,
-                k::LoopFinishReason::Completed | k::LoopFinishReason::ConditionMet
-            );
-            let reason = match reason {
-                k::LoopFinishReason::Completed => postman_flow::LoopFinishReason::Completed,
-                k::LoopFinishReason::ConditionMet => postman_flow::LoopFinishReason::ConditionMet,
-                k::LoopFinishReason::FailureCondition => {
-                    postman_flow::LoopFinishReason::FailureCondition
-                }
-                k::LoopFinishReason::MaxIterations => postman_flow::LoopFinishReason::MaxIterations,
-                k::LoopFinishReason::Timeout => postman_flow::LoopFinishReason::Timeout,
-                k::LoopFinishReason::StepFailed => postman_flow::LoopFinishReason::StepFailed,
-                k::LoopFinishReason::Cancelled => postman_flow::LoopFinishReason::Cancelled,
-            };
-            H::LoopFinished {
-                step_id,
-                total_executed,
-                reason,
-                success,
-            }
-        }
+        } => RunEvent::LoopFinished {
+            step_id,
+            total_executed,
+            reason,
+        },
         K::FlowFinished { report } => {
             // Discover sibling secrets before projecting any final value, regardless
             // of declaration/key order (including literal sensitive outputs).
@@ -228,6 +182,23 @@ fn project(
                 k::RunOutcome::Failed => Status::Failed,
                 k::RunOutcome::Cancelled => Status::Cancelled,
             };
+            // Output resolution happens after all step events.
+            if let Some(failure) = report
+                .failures
+                .iter()
+                .find(|f| f.origin == k::FailureOrigin::FlowOutput)
+            {
+                let raw = serde_json::to_value(failure).expect("failure JSON");
+                return Some(Message::Diagnostic {
+                    step: None,
+                    code: failure.code.clone(),
+                    value: i.inspect_value(
+                        "error",
+                        &raw,
+                        stream.is_sensitive_output("error", &raw),
+                    ),
+                });
+            }
             let mut bytes = 0usize;
             let values = report
                 .outputs

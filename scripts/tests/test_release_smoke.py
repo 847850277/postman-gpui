@@ -304,12 +304,16 @@ class RunnerTests(unittest.TestCase):
 
     def test_flow_report_requires_matching_request_count_and_passing_assertions(self):
         fixture = Path("flow.http.yml")
-        request = {"status": 200, "success": True, "assertions": [{"success": True}]}
+        request = {"status": 200, "success": True, "assertions": [{"expression": "status == 200", "success": True}]}
         report = {"success": True, "files": [{"report": {"success": True, "requests": [request]}}]}
         smoke.verify_flow_report(fixture, report, 1)
         with self.assertRaises(smoke.SmokeError):
             smoke.verify_flow_report(fixture, report, 2)
-        for assertions in ([], [{"success": False}], [{}]):
+        for assertions in ([], [{"success": True}], [{}],
+                           [{"expression": "status == 201", "success": True}],
+                           [{"expression": "body contains expected value", "success": True}],
+                           [{"expression": "status == 200", "success": False}],
+                           [{"expression": "status == 200", "success": True}, {"success": False}]):
             request["assertions"] = assertions
             with self.subTest(assertions=assertions), self.assertRaises(smoke.SmokeError):
                 smoke.verify_flow_report(fixture, report, 1)
@@ -395,9 +399,20 @@ class RunnerTests(unittest.TestCase):
                             with self.assertRaises(smoke.SmokeError):
                                 smoke.run_cli(Path("cli"), Path("fixture.http.yml"), server, check=check)
 
+    def test_check_requires_every_file_report_to_pass(self):
+        passing = {"report": {"success": True}}
+        for files in (None, [], {}, [None], [{}], [{"report": {}}],
+                      [passing, {"report": {"success": False}}], [{"report": {"success": 1}}]):
+            with self.subTest(files=files), tempfile.TemporaryDirectory() as temporary:
+                with mock.patch.object(smoke, "running_server"), mock.patch.object(
+                        smoke, "run_cli", return_value={"success": True, "files": files}) as run:
+                    with self.assertRaisesRegex(smoke.SmokeError, "failed file check"):
+                        smoke.check_cli(Path("cli"), Path(temporary))
+                    run.assert_called_once()
+
     def test_successful_report_without_observed_bytes_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
-            with mock.patch.object(smoke, "run_cli", return_value={"success": True}):
+            with mock.patch.object(smoke, "run_cli", return_value={"success": True, "files": [{"report":{"success": True}}]}):
                 with self.assertRaisesRegex(smoke.SmokeError, "Expected 35 requests"):
                     smoke.check_cli(Path("cli"), Path(temporary))
 

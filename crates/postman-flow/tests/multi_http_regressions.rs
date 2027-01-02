@@ -4,7 +4,7 @@ use futures::StreamExt;
 use postman_flow::{
     kernel::{self, FlowValue, RunOutcome},
     multi::{self, CompiledFlow, MultiEvent, MultiSession},
-    FlowEvent,
+    HttpEvent,
 };
 use postman_http::{
     request::{Request, RequestOptions},
@@ -39,8 +39,8 @@ async fn http_originals_require_explicit_local_opt_in_and_debug_stays_sanitized(
             let event = event.unwrap();
             assert!(!format!("{event:?}").contains("SYNTH"));
             if let MultiEvent::Http(
-                FlowEvent::RequestPrepared { inspection, .. }
-                | FlowEvent::ResponseReceived { inspection, .. },
+                HttpEvent::RequestPrepared { inspection, .. }
+                | HttpEvent::ResponseReceived { inspection, .. },
             ) = event
             {
                 count += 1;
@@ -98,11 +98,8 @@ async fn datasource_credentials_are_hidden_in_both_http_snapshots() {
     .unwrap()
     .runtime();
     let body = json!({"kind":"json","value":{"literal":{"message":"db-SYNTH","ok":42}}});
-    let legacy = json!({"schema_version":1, "flow":{"name":"legacy","steps":[{
-        "id":"send","request":{"kind":"http","method":"POST",
-            "url":{"literal":"http://fixture.test/?note=db-SYNTH"},"body":body}
-    }]}});
-    for doc in [legacy, flow(request(body))] {
+    let doc = flow(request(body));
+    {
         let mut events = multi::execute_document(
             compile(&doc).unwrap(),
             Echo,
@@ -116,8 +113,8 @@ async fn datasource_credentials_are_hidden_in_both_http_snapshots() {
         let mut count = 0;
         while let Some(event) = events.next().await {
             let MultiEvent::Http(
-                FlowEvent::RequestPrepared { inspection, .. }
-                | FlowEvent::ResponseReceived { inspection, .. },
+                HttpEvent::RequestPrepared { inspection, .. }
+                | HttpEvent::ResponseReceived { inspection, .. },
             ) = event.unwrap()
             else {
                 continue;
@@ -136,14 +133,14 @@ async fn datasource_credentials_are_hidden_in_both_http_snapshots() {
 }
 
 #[tokio::test]
-async fn legacy_session_sensitivity_survives_requests_and_returns() {
-    let doc = json!({"schema_version": 1, "flow": {
+async fn session_sensitivity_survives_requests_and_returns() {
+    let doc = json!({"schema_version": 2, "flow": {
         "name": "sensitivity",
         "inputs": [{"name": "payload"}],
-        "steps": [{"id": "send", "request": {
+        "steps": [{"id": "send",
             "kind": "http", "method": "POST", "url": {"literal": "http://fixture.test"},
             "body": {"kind": "json", "value": {"input": "payload"}}
-        }}],
+        }],
         "outputs": [{"name": "result", "value": {"input": "payload"}}]
     }});
     // Reusing a plan must not retain the previous session's sensitivity.
@@ -162,10 +159,11 @@ async fn legacy_session_sensitivity_survives_requests_and_returns() {
             if sensitive {
                 assert!(!format!("{event:?}").contains("session-canary-12345"));
             }
-            if let MultiEvent::Http(FlowEvent::FlowFinished { success, outputs }) = event {
-                assert!(success);
+            if let MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) = event {
+                assert_eq!(report.outcome, RunOutcome::Succeeded);
+                let outputs = report.outputs;
                 assert_eq!(outputs["result"].is_sensitive(), sensitive);
-                assert_eq!(outputs["result"].value(), "session-canary-12345");
+                assert_eq!(outputs["result"].to_json(), "session-canary-12345");
                 finished = true;
             }
         }
@@ -279,4 +277,76 @@ async fn dynamic_json_templates_remain_runtime_checked() {
     };
     assert_eq!(report.outcome, RunOutcome::Failed);
     assert_eq!(report.failures[0].code, "HttpRequest");
+}
+
+#[tokio::test]
+async fn json_body_redaction_preserves_public_siblings_while_protecting_sensitive_fields_and_containers(
+) {
+    let inspect_request = |doc: Value, session: MultiSession| async move {
+        let plan = compile(&doc).unwrap();
+        let events = multi::execute_document(
+            plan,
+            Reply(json!({"page": 1, "echo_pw": "pw-SYNTH", "echo_tok": "tok-SYNTH"})),
+            session,
+        )
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+        let mut req = None;
+        let mut resp = None;
+        for event in events {
+            match event.unwrap() {
+                MultiEvent::Http(postman_flow::HttpEvent::RequestPrepared {
+                    inspection, ..
+                }) => req = inspection.value().cloned(),
+                MultiEvent::Http(postman_flow::HttpEvent::ResponseReceived {
+                    inspection, ..
+                }) => resp = inspection.value().cloned(),
+                _ => {}
+            }
+        }
+        (req.unwrap(), resp.unwrap())
+    };
+
+    // 1. Sensitive key (`password`) and sensitive scalar input (`note`) redact their
+    // values everywhere without tainting public sibling fields (`page: 1`).
+    let mut mixed = flow(request(json!({
+        "kind": "json",
+        "value": {
+            "object": {
+                "page": {"literal": 1},
+                "password": {"literal": "pw-SYNTH"},
+                "note": {"input": "secret_token"}
+            }
+        }
+    })));
+    mixed["flow"]["inputs"] = json!([{"name": "secret_token", "sensitive": true}]);
+    let mut mixed_session = MultiSession::default();
+    mixed_session
+        .inputs
+        .insert("secret_token".into(), FlowValue::from("tok-SYNTH"));
+    let (req, resp) = inspect_request(mixed, mixed_session).await;
+    assert_eq!(req["body"]["value"]["page"], 1);
+    assert_eq!(req["body"]["value"]["password"], "[REDACTED]");
+    assert_eq!(req["body"]["value"]["note"], "[REDACTED]");
+    assert_eq!(resp["body"]["value"]["page"], 1);
+    assert_eq!(resp["body"]["value"]["echo_pw"], "[REDACTED]");
+    assert_eq!(resp["body"]["value"]["echo_tok"], "[REDACTED]");
+
+    // 2. An explicitly sensitive container input protects every leaf inside it.
+    let mut container = flow(request(json!({
+        "kind": "json",
+        "value": {"input": "secret_payload"}
+    })));
+    container["flow"]["inputs"] = json!([{"name": "secret_payload", "sensitive": true}]);
+    let mut container_session = MultiSession::default();
+    container_session.inputs.insert(
+        "secret_payload".into(),
+        FlowValue::from_json(json!({"page": 1, "note": "pw-SYNTH"})),
+    );
+    let (req, resp) = inspect_request(container, container_session).await;
+    assert_eq!(req["body"]["value"]["page"], "[REDACTED]");
+    assert_eq!(req["body"]["value"]["note"], "[REDACTED]");
+    assert_eq!(resp["body"]["value"]["page"], "[REDACTED]");
+    assert_eq!(resp["body"]["value"]["echo_pw"], "[REDACTED]");
 }

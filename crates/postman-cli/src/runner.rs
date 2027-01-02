@@ -1,25 +1,17 @@
 use std::collections::BTreeMap;
 
 use crate::{flow_runner::run_flow_plan, HttpFile, RunReport};
-use postman_flow::{compile_flow, ApiCatalog, CompileEnvironment, FlowInputs, FlowPlan};
+use postman_flow::{
+    kernel::{FlowInputs, FlowValue},
+    multi::CompiledFlow,
+};
 use postman_http::{request::RequestOptions, HttpTransport};
 
-pub fn compile_http_file(file: &HttpFile) -> Result<FlowPlan, String> {
-    let definition = file
-        .to_flow_definition()
-        .map_err(|error| error.to_string())?;
-    compile_flow(
-        &definition,
-        &ApiCatalog::new(),
-        &CompileEnvironment::default(),
-    )
-    .map_err(|diagnostics| {
-        diagnostics
-            .iter()
-            .map(|diagnostic| diagnostic.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-    })
+pub fn compile_http_file(file: &HttpFile) -> Result<CompiledFlow, String> {
+    file.to_document()
+        .map_err(|e| e.to_string())?
+        .compile(&Default::default())
+        .map_err(|e| e.to_string())
 }
 
 pub struct HeadlessRunner<T> {
@@ -56,7 +48,7 @@ where
 pub fn prepare_http_file(
     file: &HttpFile,
     overrides: &BTreeMap<String, String>,
-) -> Result<(FlowPlan, FlowInputs), String> {
+) -> Result<(CompiledFlow, FlowInputs), String> {
     let mut effective_file = file.clone();
     for name in overrides.keys() {
         if let Some(default) = effective_file.variables.get_mut(name) {
@@ -70,7 +62,7 @@ pub fn prepare_http_file(
     merged.extend(overrides.clone());
     let mut inputs = FlowInputs::new();
     for (name, value) in merged {
-        inputs.insert(name, value);
+        inputs.insert(crate::http_file::input_name(&name), FlowValue::from(value));
     }
     Ok((plan, inputs))
 }
@@ -153,7 +145,11 @@ mod tests {
         let file = parse_http_file(
             "GET https://example.invalid/?ts={{$timestamp_ms}}\nX-Trace: {{$uuid}}\n\n### second\nGET https://example.invalid/?ts={{$timestamp}}\nX-Trace: {{$guid}}\n",
         ).unwrap();
-        assert!(compile_http_file(&file).unwrap().inputs().is_empty());
+        assert!(compile_http_file(&file)
+            .unwrap()
+            .typed_plan()
+            .inputs()
+            .is_empty());
         let transport =
             FakeTransport::new((0..2).map(|_| Ok(HttpResponse::new(200, vec![], "{}".into()))));
         let report = HeadlessRunner::new(transport.clone())
@@ -209,6 +205,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plain_http_preserves_json_numbers_without_interpreting_capture_keys() {
+        let file = parse_http_file(
+            r#"# @capture data = jsonpath "$.data"
+GET https://example.test/
+"#,
+        )
+        .unwrap();
+        let payload = serde_json::json!({"data":[1.25,u64::MAX,{"$flow":"decimal","value":"1.5"}]});
+        let transport =
+            FakeTransport::new([Ok(HttpResponse::new(200, vec![], payload.to_string()))]);
+        let report = HeadlessRunner::new(transport)
+            .run(&file, &BTreeMap::new())
+            .await
+            .unwrap();
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(json["outputs"], payload);
+        assert_eq!(json.as_object().unwrap().len(), 4);
+        for key in ["success", "requests", "outputs", "redacted_outputs"] {
+            assert!(json.get(key).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_masks_datasource_secrets_in_labels_checks_and_captures() {
+        let file = parse_http_file(
+            r#"# @name fetch_canary
+# @assert jsonpath "$.canary" == 7
+# @capture canary = jsonpath "$.canary"
+# @capture echoed = jsonpath "$.echoed"
+GET https://example.test/labels
+"#,
+        )
+        .unwrap();
+        let (plan, inputs) = prepare_http_file(&file, &BTreeMap::new()).unwrap();
+        let config = postman_flow::multi::DatasourceConfig::load(
+            &[],
+            &["db={dialect: postgres, url: 'postgres://reader:canary@host.invalid/db'}".into()],
+        )
+        .unwrap();
+        let transport = FakeTransport::new([Ok(HttpResponse::new(
+            200,
+            vec![],
+            r#"{"canary":7,"echoed":"canary"}"#.into(),
+        ))]);
+        let report = crate::run_flow_plan_with_datasources(
+            transport,
+            plan,
+            inputs,
+            RequestOptions::default(),
+            Some(config.runtime()),
+        )
+        .await
+        .unwrap();
+        assert!(report.success);
+        assert_eq!(report.requests[0].name, "[REDACTED]");
+        assert_eq!(report.requests[0].assertions[0].expression, "[REDACTED]");
+        assert_eq!(report.outputs["[REDACTED]"], 7);
+        assert_eq!(report.outputs["echoed"], "[REDACTED]");
+        assert_eq!(report.redacted_outputs, ["echoed"]);
+        assert!(!serde_json::to_string(&report).unwrap().contains("canary"));
+    }
+
+    #[tokio::test]
     async fn captured_json_value_is_bound_into_the_next_typed_request() {
         let file = parse_http_file(
             r#"
@@ -254,6 +313,12 @@ Authorization: Bearer {{secret}}
         assert!(report.success, "{report:#?}");
         assert_eq!(report.requests.len(), 2);
         assert_eq!(report.requests[0].captures, ["correlation_id"]);
+        for request in &report.requests {
+            assert_eq!(
+                serde_json::to_value(request).unwrap()["assertions"][0],
+                serde_json::json!({"expression": "status == 200", "success": true, "message": null})
+            );
+        }
         let requests = transport.requests();
         assert_eq!(requests[1].url, "https://example.com/anything/flow-123");
         assert_eq!(

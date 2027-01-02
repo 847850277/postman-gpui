@@ -1,5 +1,4 @@
 "schema_version"
-"schema_version: 1"
 "schema_version: 2"
 "flow"
 "name"
@@ -91,7 +90,6 @@
 "scale"
 "bytes"
 "timestamp"
-"legacy_number"
 "carry"
 "fail_when"
 "initial"

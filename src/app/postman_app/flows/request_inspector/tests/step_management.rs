@@ -9,7 +9,7 @@ fn reorder_refreshes_cached_hints_and_preserves_invalid_sources_tabs_and_ime(
     use gpui_kit::{ElementInputHandler, InputHandler};
     let (app, cx) = setup(cx);
     let flows = app.read_with(cx, |app, _| app.flows.clone());
-    let mut flow = postman_flow::FlowDefinition::new("Draft retention");
+    let mut flow = crate::app::postman_app::flows::document::HttpDraft::new("Draft retention");
     for id in ["producer", "consumer"] {
         let mut step = postman_flow::HttpStepDefinition::new(
             id,

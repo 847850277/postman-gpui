@@ -17,7 +17,6 @@ const REJECT: [bool; 4] = [false; 4];
 #[test]
 fn canonical_examples_preserve_domains_and_plans() {
     for (source, expected) in [
-        (seed!("minimal_v1.json"), HTTP),
         (seed!("httpbingo_catalog.http.yml"), HTTP),
         (seed!("minimal_v2.yml"), KERNEL),
         (seed!("nested_http.yml"), HTTP),
@@ -32,18 +31,6 @@ fn canonical_examples_preserve_domains_and_plans() {
             "{source}"
         );
     }
-}
-
-#[test]
-fn v1_compiles_only_referenced_apis_but_validates_the_whole_catalog() {
-    let source = seed!("unused_api_v1.yml");
-    assert_eq!(round_trip(source).unwrap(), (REJECT, HTTP));
-
-    let mut called = canonical_wire(source);
-    called["flow"]["steps"][0]["request"] = serde_json::json!({
-        "kind": "api", "api": "draft", "bindings": {"": {"literal": "value"}}
-    });
-    assert_eq!(round_trip(&called.to_string()).unwrap(), (REJECT, REJECT));
 }
 
 #[test]
@@ -63,7 +50,7 @@ fn editor_node_ids_are_plain_mapping_keys() {
 fn editable_drafts_and_semantic_errors_still_round_trip() {
     for (source, structure) in [
         (seed!("empty_draft.json"), REJECT),
-        (seed!("missing_input_v1.yml"), HTTP),
+        (seed!("missing_input.yml"), HTTP),
         (seed!("wrong_url_type.yml"), REJECT),
         (seed!("invalid_template.yml"), HTTP),
         (seed!("denied_write.yml"), SQL),

@@ -472,7 +472,7 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
                 builder.observe(&item, Some(&run));
                 if matches!(
                     item.unwrap(),
-                    MultiEvent::Http(postman_flow::FlowEvent::RequestPrepared { .. })
+                    MultiEvent::Http(postman_flow::HttpEvent::RequestPrepared { .. })
                 ) {
                     break;
                 }
@@ -481,7 +481,7 @@ async fn composite_hooks_roll_back_on_finish_cancel_and_stream_drop() {
             assert!(polled.load(Ordering::SeqCst));
             assert_eq!(profile.pool_snapshot().active, 1);
             if termination == "cancel" {
-                run.cancellation_token().unwrap().cancel();
+                run.cancellation_token().cancel();
             }
         }
         let mut outcome = None;
@@ -546,35 +546,19 @@ impl HttpTransport for BodyProbe {
     }
 }
 #[tokio::test]
-async fn version_dispatch_preserves_v1_codec_and_floating_point_semantics() {
+async fn json_body_uses_decimal_arithmetic() {
     let request = json!({"method":"POST","url":{"literal":"http://fixture.test"},"body":{"kind":"json","value":{"calc":"0.1 + 0.2"}}});
-    let mut legacy = request.clone();
-    legacy["kind"] = json!("http");
-    let doc = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{"id":"sum","request":legacy}]}});
-    let source = doc.to_string();
-    let direct = postman_flow::parse_flow_yaml(&source).unwrap();
-    let parsed = multi::parse_document(&source).unwrap();
-    let multi::Document::V1(v1) = &parsed else {
-        panic!("v1 dispatch")
-    };
-    assert_eq!(
-        postman_flow::write_flow_yaml(v1).unwrap(),
-        postman_flow::write_flow_yaml(&direct).unwrap()
-    );
-    let legacy = parsed.compile(&Default::default()).unwrap();
     let mut typed = request;
     typed["id"] = json!("sum");
     typed["kind"] = json!("http");
     let typed = compile(&flow(json!([typed])), DomainSet::HTTP).unwrap();
-    for (plan, wire) in [(legacy, "0.30000000000000004"), (typed, r#""0.3""#)] {
+    let (plan, wire) = (typed, r#""0.3""#);
+    {
         let events = multi::execute_document(plan, BodyProbe(wire), Default::default())
             .unwrap()
             .collect::<Vec<_>>()
             .await;
         match events.last().unwrap().as_ref().unwrap() {
-            MultiEvent::Http(postman_flow::FlowEvent::FlowFinished { success, .. }) => {
-                assert!(success)
-            }
             MultiEvent::Kernel(kernel::FlowEvent::FlowFinished { report }) => {
                 assert_eq!(report.outcome, RunOutcome::Succeeded)
             }

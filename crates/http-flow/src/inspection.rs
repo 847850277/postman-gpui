@@ -384,7 +384,7 @@ impl Redactor {
     fn host_sensitive(&self, value: &Value) -> bool {
         self.host_secret
             .as_ref()
-            .is_some_and(|check| check(&common_flow::FlowValue::from_legacy_json(value.clone())))
+            .is_some_and(|check| check(&common_flow::FlowValue::from_json(value.clone())))
     }
 }
 struct Budget {
@@ -414,20 +414,12 @@ impl HttpInspector {
 
     /// Apply host-known secrets to event inspections without changing execution
     /// values, restoring omitted data, or enabling original-value retention.
-    pub fn redact_event(&self, mut event: crate::FlowEvent) -> crate::FlowEvent {
-        use crate::FlowEvent;
+    pub fn redact_event(&self, mut event: crate::HttpEvent) -> crate::HttpEvent {
+        use crate::HttpEvent;
         match &mut event {
-            FlowEvent::RequestPrepared { inspection, .. }
-            | FlowEvent::ResponseReceived { inspection, .. }
-            | FlowEvent::OutputExported {
-                value: inspection, ..
-            } => {
+            HttpEvent::RequestPrepared { inspection, .. }
+            | HttpEvent::ResponseReceived { inspection, .. } => {
                 *inspection = self.redact_inspection(inspection);
-            }
-            FlowEvent::FlowFinished { outputs, .. } => {
-                for output in outputs.values_mut() {
-                    output.inspection = self.redact_inspection(&output.inspection);
-                }
             }
             _ => {}
         }

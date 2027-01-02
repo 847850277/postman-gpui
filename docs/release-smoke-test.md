@@ -58,8 +58,9 @@ python3 scripts/release_smoke.py cli --archive dist/postman-g-linux-aarch64.tar.
 
 Use your platform's [CLI archive](installation.md#download-prebuilt-binary) and matching build record
 to verify release identity. For local Windows builds use `postman-g.exe`. All three smoke flows
-use DSL v2. Expect `"success": true`, zero requests during each Check and a passing HTTP 200
-assertion for each of the 40 requests during Run. The matrix pairs seven methods with no body,
+use DSL v2. Check must return a nonempty `files` list with `report.success` set to
+`true` for each file. Every Run request must include a passing `status == 200`
+assertion in `assertions`. Expect `"success": true`, zero requests during each Check and 40 requests during Run. The matrix pairs seven methods with no body,
 empty raw text, Unicode raw text, a binary file and an empty file. The echo chain adds three
 requests and polling adds two.
 

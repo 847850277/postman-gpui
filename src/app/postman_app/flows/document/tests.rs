@@ -2,13 +2,12 @@ use super::*;
 
 #[test]
 fn file_includes_are_preserved_without_file_io_or_partial_execution() {
-    for version in [1, 2] {
-        for body in [
+    for body in [
             "includes: missing.yml\nflow: {name: referenced}\n",
             "flow: {name: referenced, steps: [{include: missing.yml, prefix: p}]}\n",
             "flow: {name: referenced, steps: [{id: loop, kind: for_each, items: {literal: []}, as: item, steps: [{include: missing.yml}]}]}\n",
         ] {
-            let source = format!("# preserve references\nschema_version: {version}\n{body}");
+            let source = format!("# preserve references\nschema_version: 2\n{body}");
             let doc = Snapshot::parse(&source).unwrap();
             assert!(doc.is_raw());
             assert_eq!(doc.yaml().unwrap(), source);
@@ -18,7 +17,6 @@ fn file_includes_are_preserved_without_file_io_or_partial_execution() {
             assert!(problem.to_string().contains("CLI") || problem.to_string().contains("postman-g"));
             assert!(doc.summary().is_err());
         }
-    }
 }
 
 const MIXED: &str = "# keep this comment\nschema_version: 2\ndatasources: {db: {dialect: sqlite}}\nflow:\n  name: 混合流程\n  steps:\n    - id: fetch\n      kind: http\n      method: GET\n      url: https://example.test\n    # SQL formatting must survive HTTP edits\n    - id: read\n      kind: sql\n      datasource: db\n      dialect: sqlite\n      sql: |\n        SELECT 1 AS n\n      exports: {n: {projection: {kind: scalar}}}\n";
@@ -277,10 +275,10 @@ fn native_v2_preserves_http_options_auth_and_explicit_null_inputs() {
     use postman_flow::{
         AuthTemplate, HttpRequestTemplate, HttpStepDefinition, RequestOptionOverrides, TextTemplate,
     };
-    let mut flow = FlowDefinition::new("Options");
+    let mut flow = HttpDraft::new("Options");
     flow.inputs = vec![
-        FlowInputSpec::with_default("empty", Value::Null),
-        FlowInputSpec::required("key").sensitive(),
+        InputDraft::with_default("empty", Value::Null),
+        InputDraft::required("key").sensitive(),
     ];
     let mut request = HttpRequestTemplate::new(
         HttpMethod::GET,

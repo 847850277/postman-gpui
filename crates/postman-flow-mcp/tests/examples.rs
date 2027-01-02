@@ -95,7 +95,7 @@ fn every_workspace_entry_checks_offline_and_under_the_example_policy() {
     let host = tempfile::tempdir().unwrap();
     let default = FlowMcpServer::new(&root, None).unwrap();
     for server in [default, policy_server(host.path())] {
-        assert!(check_entries(&server, &root, &root) >= 6);
+        assert_eq!(check_entries(&server, &root, &root), 5);
     }
     HostSecurityPolicy::load(&host.path().join("policy.yaml")).unwrap();
     assert!(!host.path().join("demo.sqlite").exists());
@@ -309,11 +309,8 @@ async fn run_fixture(server: &FlowMcpServer, path: &str) -> RunFlowOutput {
 }
 
 #[tokio::test]
-async fn legacy_and_repeated_includes_read_the_same_account() {
+async fn repeated_includes_read_the_same_account() {
     let server = FlowMcpServer::new(examples().join("workspace"), None).unwrap();
-    let legacy = run_fixture(&server, "legacy_v1_http.http.yml").await;
-    assert_eq!(legacy.schema_version, 1);
-    assert_eq!(legacy.outputs["account_id"], 7);
     let composed = run_fixture(&server, "composed_includes.flow.yml").await;
     assert_eq!(composed.steps[1].id, "again_verify");
     assert_eq!(composed.outputs["first_id"], 7);

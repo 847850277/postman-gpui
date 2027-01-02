@@ -1,1368 +1,13 @@
 {
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/847850277/postman-gpui/main/crates/postman-flow/flow-v1.schema.json",
-  "title": "postman-flow documents v1 and v2",
-  "description": "Version-dispatched editor schema. HTTP v1 retains its original protocol; v2 supports all domains. The v2 max_items ceiling is the 64-bit usize maximum; runtime schemas use the host usize maximum.",
-  "oneOf": [
-    {
-      "title": "postman-flow document v1",
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "schema_version",
-        "flow"
-      ],
-      "properties": {
-        "schema_version": {
-          "const": 1
-        },
-        "includes": {
-          "oneOf": [
-            {
-              "$ref": "#/$defs/v1_include_path"
-            },
-            {
-              "type": "array",
-              "items": {
-                "oneOf": [
-                  {
-                    "$ref": "#/$defs/v1_include_path"
-                  },
-                  {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": [
-                      "path"
-                    ],
-                    "properties": {
-                      "path": {
-                        "$ref": "#/$defs/v1_include_path"
-                      },
-                      "prefix": {
-                        "$ref": "#/$defs/v1_include_prefix"
-                      }
-                    }
-                  }
-                ]
-              }
-            }
-          ]
-        },
-        "flow": {
-          "$ref": "#/$defs/v1_flow"
-        },
-        "apis": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/v1_api"
-          }
-        },
-        "editor": {
-          "$ref": "#/$defs/v1_editor"
-        }
-      },
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "includes": {
-                "type": "array",
-                "maxItems": 0
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "flow": {
-                "required": [
-                  "steps"
-                ],
-                "properties": {
-                  "steps": {
-                    "minItems": 1
-                  }
-                }
-              }
-            }
-          }
-        }
-      ]
-    },
-    {
-      "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "includes": {
-                "type": "array",
-                "maxItems": 0
-              }
-            }
-          },
-          "then": {
-            "properties": {
-              "flow": {
-                "properties": {
-                  "steps": {
-                    "minItems": 1
-                  }
-                },
-                "required": [
-                  "steps"
-                ]
-              }
-            }
-          }
-        }
-      ],
-      "properties": {
-        "apis": {
-          "additionalProperties": {
-            "$ref": "#/$defs/v2_httpApi"
-          },
-          "propertyNames": {
-            "$ref": "#/$defs/v2_name"
-          },
-          "type": "object"
-        },
-        "datasources": {
-          "additionalProperties": {
-            "additionalProperties": false,
-            "properties": {
-              "dialect": {
-                "enum": [
-                  "sqlite",
-                  "mysql",
-                  "postgres"
-                ]
-              },
-              "sensitive": {
-                "type": "boolean"
-              },
-              "write_policy": {
-                "$ref": "#/$defs/v2_sqlWritePolicy",
-                "type": "object"
-              }
-            },
-            "required": [
-              "dialect"
-            ],
-            "type": "object"
-          },
-          "propertyNames": {
-            "$ref": "#/$defs/v2_name"
-          },
-          "type": "object"
-        },
-        "editor": {
-          "additionalProperties": false,
-          "properties": {
-            "nodes": {
-              "additionalProperties": {
-                "additionalProperties": false,
-                "properties": {
-                  "x": {
-                    "type": "number"
-                  },
-                  "y": {
-                    "type": "number"
-                  }
-                },
-                "required": [
-                  "x",
-                  "y"
-                ],
-                "type": "object"
-              },
-              "type": "object"
-            }
-          },
-          "required": [],
-          "type": "object"
-        },
-        "flow": {
-          "additionalProperties": false,
-          "properties": {
-            "inputs": {
-              "items": {
-                "additionalProperties": false,
-                "properties": {
-                  "default": {
-                    "if": {
-                      "maxProperties": 1,
-                      "required": [
-                        "typed"
-                      ],
-                      "type": "object"
-                    },
-                    "then": {
-                      "properties": {
-                        "typed": {
-                          "$ref": "#/$defs/v2_typedValue"
-                        }
-                      }
-                    }
-                  },
-                  "name": {
-                    "$ref": "#/$defs/v2_name"
-                  },
-                  "sensitive": {
-                    "type": "boolean"
-                  }
-                },
-                "required": [
-                  "name"
-                ],
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "name": {
-              "$ref": "#/$defs/v2_name"
-            },
-            "outputs": {
-              "items": {
-                "additionalProperties": false,
-                "properties": {
-                  "name": {
-                    "$ref": "#/$defs/v2_name"
-                  },
-                  "value": {
-                    "$ref": "#/$defs/v2_expr"
-                  }
-                },
-                "required": [
-                  "name",
-                  "value"
-                ],
-                "type": "object"
-              },
-              "type": "array"
-            },
-            "steps": {
-              "items": {
-                "$ref": "#/$defs/v2_step"
-              },
-              "minItems": 0,
-              "type": "array"
-            }
-          },
-          "required": [
-            "name"
-          ],
-          "type": "object"
-        },
-        "includes": {
-          "oneOf": [
-            {
-              "$ref": "#/$defs/v2_includePath"
-            },
-            {
-              "items": {
-                "oneOf": [
-                  {
-                    "$ref": "#/$defs/v2_includePath"
-                  },
-                  {
-                    "additionalProperties": false,
-                    "properties": {
-                      "path": {
-                        "$ref": "#/$defs/v2_includePath"
-                      },
-                      "prefix": {
-                        "$ref": "#/$defs/v2_includePrefix"
-                      }
-                    },
-                    "required": [
-                      "path"
-                    ],
-                    "type": "object"
-                  }
-                ]
-              },
-              "type": "array"
-            }
-          ]
-        },
-        "schema_version": {
-          "const": 2
-        }
-      },
-      "required": [
-        "schema_version",
-        "flow"
-      ],
-      "title": "postman-flow document v2",
-      "type": "object"
-    }
-  ],
   "$defs": {
-    "v1_include_path": {
-      "type": "string",
-      "minLength": 1,
-      "pattern": "\\.ya?ml$"
-    },
-    "v1_include_prefix": {
-      "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
-    },
-    "v1_include": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "include"
-      ],
-      "properties": {
-        "include": {
-          "$ref": "#/$defs/v1_include_path"
-        },
-        "prefix": {
-          "$ref": "#/$defs/v1_include_prefix"
-        }
-      }
-    },
-    "v1_name": {
-      "type": "string",
-      "minLength": 1,
-      "pattern": "\\S"
-    },
-    "v1_flow": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "inputs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_input"
-          },
-          "default": []
-        },
-        "steps": {
-          "type": "array",
-          "minItems": 0,
-          "items": {
-            "$ref": "#/$defs/v1_step"
-          }
-        },
-        "outputs": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_output"
-          },
-          "default": []
-        }
-      }
-    },
-    "v1_input": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "default": true,
-        "sensitive": {
-          "type": "boolean",
-          "default": false
-        }
-      }
-    },
-    "v1_step": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/v1_include"
-        },
-        {
-          "$ref": "#/$defs/v1_http_step"
-        },
-        {
-          "$ref": "#/$defs/v1_for_each_step"
-        },
-        {
-          "$ref": "#/$defs/v1_repeat_until_step"
-        }
-      ]
-    },
-    "v1_http_step": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "request"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "name": {
-          "type": "string"
-        },
-        "when": {
-          "$ref": "#/$defs/v1_condition"
-        },
-        "request": {
-          "$ref": "#/$defs/v1_request"
-        },
-        "checks": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_check"
-          },
-          "default": []
-        },
-        "exports": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_export"
-          },
-          "default": []
-        }
-      }
-    },
-    "v1_for_each_step": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "kind",
-        "items",
-        "as",
-        "steps"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "name": {
-          "type": "string"
-        },
-        "when": {
-          "$ref": "#/$defs/v1_condition"
-        },
-        "kind": {
-          "const": "for_each"
-        },
-        "items": {
-          "$ref": "#/$defs/v1_json_expression"
-        },
-        "as": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "index_as": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "max_iterations": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 10000,
-          "default": 100
-        },
-        "on_error": {
-          "enum": [
-            "fail_fast",
-            "continue"
-          ],
-          "default": "fail_fast"
-        },
-        "steps": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/v1_step"
-          }
-        },
-        "exports": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_collection_export"
-          },
-          "default": []
-        }
-      }
-    },
-    "v1_repeat_until_step": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "kind",
-        "until",
-        "steps"
-      ],
-      "properties": {
-        "id": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "name": {
-          "type": "string"
-        },
-        "when": {
-          "$ref": "#/$defs/v1_condition"
-        },
-        "kind": {
-          "const": "repeat_until"
-        },
-        "max_iterations": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 10000,
-          "default": 20
-        },
-        "interval_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 60000,
-          "default": 1000
-        },
-        "timeout_ms": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 86400000,
-          "default": 60000
-        },
-        "until": {
-          "$ref": "#/$defs/v1_condition"
-        },
-        "fail_when": {
-          "$ref": "#/$defs/v1_condition"
-        },
-        "carry": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_carry"
-          },
-          "default": []
-        },
-        "steps": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "$ref": "#/$defs/v1_step"
-          }
-        }
-      }
-    },
-    "v1_collection_export": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "collect"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "collect": {
-          "$ref": "#/$defs/v1_step_ref"
-        }
-      }
-    },
-    "v1_carry": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "initial",
-        "from"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "initial": {
-          "$ref": "#/$defs/v1_json_expression"
-        },
-        "from": {
-          "$ref": "#/$defs/v1_step_ref"
-        }
-      }
-    },
-    "v1_request": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "method",
-            "url"
-          ],
-          "properties": {
-            "kind": {
-              "const": "http"
-            },
-            "method": {
-              "enum": [
-                "GET",
-                "POST",
-                "PUT",
-                "DELETE",
-                "PATCH",
-                "HEAD",
-                "OPTIONS"
-              ]
-            },
-            "url": {
-              "$ref": "#/$defs/v1_text"
-            },
-            "headers": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_header"
-              },
-              "default": []
-            },
-            "body": {
-              "$ref": "#/$defs/v1_body"
-            },
-            "options": {
-              "$ref": "#/$defs/v1_options"
-            },
-            "auth": {
-              "$ref": "#/$defs/v1_auth"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "api"
-          ],
-          "properties": {
-            "kind": {
-              "const": "api"
-            },
-            "api": {
-              "$ref": "#/$defs/v1_name"
-            },
-            "bindings": {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/v1_text"
-              },
-              "default": {}
-            }
-          }
-        }
-      ]
-    },
-    "v1_api": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "request"
-      ],
-      "properties": {
-        "parameters": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_name"
-          },
-          "default": []
-        },
-        "request": {
-          "$ref": "#/$defs/v1_api_request"
-        }
-      }
-    },
-    "v1_api_request": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "method",
-        "url"
-      ],
-      "properties": {
-        "method": {
-          "enum": [
-            "GET",
-            "POST",
-            "PUT",
-            "DELETE",
-            "PATCH",
-            "HEAD",
-            "OPTIONS"
-          ]
-        },
-        "url": {
-          "$ref": "#/$defs/v1_text"
-        },
-        "headers": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/v1_header"
-          },
-          "default": []
-        },
-        "body": {
-          "$ref": "#/$defs/v1_body"
-        },
-        "options": {
-          "$ref": "#/$defs/v1_options"
-        },
-        "auth": {
-          "$ref": "#/$defs/v1_auth"
-        }
-      }
-    },
-    "v1_header": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "value"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_text"
-        },
-        "value": {
-          "$ref": "#/$defs/v1_text"
-        }
-      }
-    },
-    "v1_body": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind"
-          ],
-          "properties": {
-            "kind": {
-              "const": "none"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "value"
-          ],
-          "properties": {
-            "kind": {
-              "const": "json"
-            },
-            "value": {
-              "$ref": "#/$defs/v1_json_expression"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "value"
-          ],
-          "properties": {
-            "kind": {
-              "enum": [
-                "json_template",
-                "raw",
-                "url_encoded",
-                "file"
-              ]
-            },
-            "value": {
-              "$ref": "#/$defs/v1_text"
-            }
-          }
-        }
-      ]
-    },
-    "v1_options": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "timeout_ms": {
-          "type": "integer",
-          "minimum": 0,
-          "description": "Request timeout in milliseconds. Zero disables the request timeout; an enclosing loop deadline still applies."
-        },
-        "redirect_policy": {
-          "enum": [
-            "follow",
-            "do_not_follow"
-          ]
-        },
-        "max_redirect_hops": {
-          "type": "integer",
-          "minimum": 0
-        }
-      }
-    },
-    "v1_auth": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "type",
-        "secret"
-      ],
-      "properties": {
-        "type": {
-          "const": "hmac_sha256"
-        },
-        "secret": {
-          "$ref": "#/$defs/v1_text"
-        },
-        "param": {
-          "type": "string",
-          "default": "signature"
-        }
-      }
-    },
-    "v1_text": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "literal"
-          ],
-          "properties": {
-            "literal": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "input"
-          ],
-          "properties": {
-            "input": {
-              "$ref": "#/$defs/v1_name"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "output"
-          ],
-          "properties": {
-            "output": {
-              "$ref": "#/$defs/v1_step_ref"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "concat"
-          ],
-          "properties": {
-            "concat": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_text"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "coalesce"
-          ],
-          "properties": {
-            "coalesce": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_text"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "calc"
-          ],
-          "properties": {
-            "calc": {
-              "type": "string"
-            }
-          }
-        }
-      ]
-    },
-    "v1_json_expression": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "literal"
-          ],
-          "properties": {
-            "literal": true
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "string"
-          ],
-          "properties": {
-            "string": {
-              "$ref": "#/$defs/v1_text"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "input"
-          ],
-          "properties": {
-            "input": {
-              "$ref": "#/$defs/v1_name"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "output"
-          ],
-          "properties": {
-            "output": {
-              "$ref": "#/$defs/v1_step_ref"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "object"
-          ],
-          "properties": {
-            "object": {
-              "type": "object",
-              "additionalProperties": {
-                "$ref": "#/$defs/v1_json_expression"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "array"
-          ],
-          "properties": {
-            "array": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_json_expression"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "coalesce"
-          ],
-          "properties": {
-            "coalesce": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_json_expression"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "calc"
-          ],
-          "properties": {
-            "calc": {
-              "type": "string"
-            }
-          }
-        }
-      ]
-    },
-    "v1_step_ref": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "step",
-        "name"
-      ],
-      "properties": {
-        "step": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        }
-      }
-    },
-    "v1_condition": {
-      "oneOf": [
-        {
-          "$ref": "#/$defs/v1_binary_condition"
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "and"
-          ],
-          "properties": {
-            "and": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_condition"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "or"
-          ],
-          "properties": {
-            "or": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_condition"
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "not"
-          ],
-          "properties": {
-            "not": {
-              "$ref": "#/$defs/v1_condition"
-            }
-          }
-        }
-      ]
-    },
-    "v1_binary_condition": {
-      "type": "object",
-      "minProperties": 1,
-      "maxProperties": 1,
-      "propertyNames": {
-        "enum": [
-          "eq",
-          "ne",
-          "gt",
-          "gte",
-          "lt",
-          "lte",
-          "in"
-        ]
-      },
-      "additionalProperties": {
-        "type": "array",
-        "minItems": 2,
-        "maxItems": 2,
-        "items": {
-          "$ref": "#/$defs/v1_json_expression"
-        }
-      }
-    },
-    "v1_check": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "status"
-            },
-            "equals": {
-              "type": "integer",
-              "minimum": 100,
-              "maximum": 599
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "path",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "jsonpath"
-            },
-            "path": {
-              "type": "string"
-            },
-            "equals": {
-              "$ref": "#/$defs/v1_json_expression"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "name"
-          ],
-          "properties": {
-            "kind": {
-              "const": "header_exists"
-            },
-            "name": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "name",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "header_contains"
-            },
-            "name": {
-              "type": "string"
-            },
-            "equals": {
-              "$ref": "#/$defs/v1_text"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "body_contains"
-            },
-            "equals": {
-              "$ref": "#/$defs/v1_text"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "redirects"
-            },
-            "equals": {
-              "type": "integer",
-              "minimum": 0
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "equals"
-          ],
-          "properties": {
-            "kind": {
-              "const": "error"
-            },
-            "equals": {
-              "enum": [
-                "timeout",
-                "redirect-limit",
-                "network",
-                "invalid-request",
-                "invalid-response",
-                "response-too-large",
-                "cancelled"
-              ]
-            }
-          }
-        }
-      ]
-    },
-    "v1_export": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "path"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "path": {
-          "type": "string"
-        },
-        "sensitive": {
-          "type": "boolean",
-          "default": false
-        }
-      }
-    },
-    "v1_output": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "value"
-      ],
-      "properties": {
-        "name": {
-          "$ref": "#/$defs/v1_name"
-        },
-        "value": {
-          "$ref": "#/$defs/v1_value_reference"
-        }
-      }
-    },
-    "v1_value_reference": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "input"
-          ],
-          "properties": {
-            "input": {
-              "$ref": "#/$defs/v1_name"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "output"
-          ],
-          "properties": {
-            "output": {
-              "$ref": "#/$defs/v1_step_ref"
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "literal"
-          ],
-          "properties": {
-            "literal": true
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "coalesce"
-          ],
-          "properties": {
-            "coalesce": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/v1_value_reference"
-              }
-            }
-          }
-        }
-      ]
-    },
-    "v1_editor": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "nodes": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": [
-              "x",
-              "y"
-            ],
-            "properties": {
-              "x": {
-                "type": "number"
-              },
-              "y": {
-                "type": "number"
-              }
-            }
-          }
-        }
-      }
-    },
-    "v2_condition": {
+    "condition": {
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
             "eq": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1379,7 +24,7 @@
           "properties": {
             "ne": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1396,7 +41,7 @@
           "properties": {
             "gt": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1413,7 +58,7 @@
           "properties": {
             "gte": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1430,7 +75,7 @@
           "properties": {
             "lt": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1447,7 +92,7 @@
           "properties": {
             "lte": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1464,7 +109,7 @@
           "properties": {
             "in": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "maxItems": 2,
               "minItems": 2,
@@ -1481,7 +126,7 @@
           "properties": {
             "and": {
               "items": {
-                "$ref": "#/$defs/v2_condition"
+                "$ref": "#/$defs/condition"
               },
               "type": "array"
             }
@@ -1496,7 +141,7 @@
           "properties": {
             "or": {
               "items": {
-                "$ref": "#/$defs/v2_condition"
+                "$ref": "#/$defs/condition"
               },
               "type": "array"
             }
@@ -1510,7 +155,7 @@
           "additionalProperties": false,
           "properties": {
             "not": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -1520,19 +165,19 @@
         }
       ]
     },
-    "v2_expr": {
+    "expr": {
       "oneOf": [
         {
           "type": "string"
         },
         {
-          "$ref": "#/$defs/v2_stepRef"
+          "$ref": "#/$defs/stepRef"
         },
         {
           "additionalProperties": false,
           "properties": {
             "input": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             }
           },
           "required": [
@@ -1544,7 +189,7 @@
           "additionalProperties": false,
           "properties": {
             "output": {
-              "$ref": "#/$defs/v2_stepRef"
+              "$ref": "#/$defs/stepRef"
             }
           },
           "required": [
@@ -1566,7 +211,7 @@
           "additionalProperties": false,
           "properties": {
             "typed": {
-              "$ref": "#/$defs/v2_typedValue"
+              "$ref": "#/$defs/typedValue"
             }
           },
           "required": [
@@ -1590,7 +235,7 @@
           "additionalProperties": false,
           "properties": {
             "calc": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             }
           },
           "required": [
@@ -1603,7 +248,7 @@
           "properties": {
             "coalesce": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "minItems": 1,
               "type": "array"
@@ -1619,7 +264,7 @@
           "properties": {
             "concat": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "type": "array"
             }
@@ -1633,7 +278,7 @@
           "additionalProperties": false,
           "properties": {
             "string": {
-              "$ref": "#/$defs/v2_expr"
+              "$ref": "#/$defs/expr"
             }
           },
           "required": [
@@ -1646,7 +291,7 @@
           "properties": {
             "object": {
               "additionalProperties": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "type": "object"
             }
@@ -1661,7 +306,7 @@
           "properties": {
             "array": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "type": "array"
             }
@@ -1676,7 +321,7 @@
           "properties": {
             "merge": {
               "items": {
-                "$ref": "#/$defs/v2_expr"
+                "$ref": "#/$defs/expr"
               },
               "type": "array"
             }
@@ -1693,13 +338,13 @@
               "additionalProperties": false,
               "properties": {
                 "as": {
-                  "$ref": "#/$defs/v2_name"
+                  "$ref": "#/$defs/name"
                 },
                 "index_as": {
-                  "$ref": "#/$defs/v2_name"
+                  "$ref": "#/$defs/name"
                 },
                 "items": {
-                  "$ref": "#/$defs/v2_expr"
+                  "$ref": "#/$defs/expr"
                 },
                 "max_items": {
                   "maximum": 18446744073709551615,
@@ -1707,7 +352,7 @@
                   "type": "integer"
                 },
                 "value": {
-                  "$ref": "#/$defs/v2_expr"
+                  "$ref": "#/$defs/expr"
                 }
               },
               "required": [
@@ -1731,10 +376,10 @@
               "additionalProperties": false,
               "properties": {
                 "as": {
-                  "$ref": "#/$defs/v2_name"
+                  "$ref": "#/$defs/name"
                 },
                 "items": {
-                  "$ref": "#/$defs/v2_expr"
+                  "$ref": "#/$defs/expr"
                 },
                 "max_items": {
                   "maximum": 18446744073709551615,
@@ -1742,7 +387,7 @@
                   "type": "integer"
                 },
                 "where": {
-                  "$ref": "#/$defs/v2_condition"
+                  "$ref": "#/$defs/condition"
                 }
               },
               "required": [
@@ -1766,7 +411,7 @@
               "additionalProperties": false,
               "properties": {
                 "default": {
-                  "$ref": "#/$defs/v2_expr"
+                  "$ref": "#/$defs/expr"
                 },
                 "path": {
                   "items": {
@@ -1784,7 +429,7 @@
                   "type": "array"
                 },
                 "value": {
-                  "$ref": "#/$defs/v2_expr"
+                  "$ref": "#/$defs/expr"
                 }
               },
               "required": [
@@ -1801,7 +446,7 @@
         }
       ]
     },
-    "v2_httpApi": {
+    "httpApi": {
       "additionalProperties": false,
       "properties": {
         "parameters": {
@@ -1813,7 +458,7 @@
           "uniqueItems": true
         },
         "request": {
-          "$ref": "#/$defs/v2_httpRequest"
+          "$ref": "#/$defs/httpRequest"
         }
       },
       "required": [
@@ -1821,7 +466,7 @@
       ],
       "type": "object"
     },
-    "v2_httpAuth": {
+    "httpAuth": {
       "additionalProperties": false,
       "properties": {
         "param": {
@@ -1829,7 +474,7 @@
           "type": "string"
         },
         "secret": {
-          "$ref": "#/$defs/v2_httpValueRef"
+          "$ref": "#/$defs/httpValueRef"
         },
         "type": {
           "const": "hmac_sha256"
@@ -1841,7 +486,7 @@
       ],
       "type": "object"
     },
-    "v2_httpBody": {
+    "httpBody": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1868,7 +513,7 @@
               ]
             },
             "value": {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             }
           },
           "required": [
@@ -1879,7 +524,7 @@
         }
       ]
     },
-    "v2_httpCheck": {
+    "httpCheck": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1961,7 +606,7 @@
           "additionalProperties": false,
           "properties": {
             "equals": {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             },
             "kind": {
               "const": "header_contains"
@@ -1982,7 +627,7 @@
           "additionalProperties": false,
           "properties": {
             "equals": {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             },
             "kind": {
               "const": "body_contains"
@@ -1998,7 +643,7 @@
           "additionalProperties": false,
           "properties": {
             "equals": {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             },
             "kind": {
               "const": "jsonpath"
@@ -2017,7 +662,7 @@
         }
       ]
     },
-    "v2_httpExport": {
+    "httpExport": {
       "additionalProperties": false,
       "properties": {
         "name": {
@@ -2038,13 +683,13 @@
       ],
       "type": "object"
     },
-    "v2_httpHeader": {
+    "httpHeader": {
       "additionalProperties": false,
       "properties": {
         "name": {
           "allOf": [
             {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             },
             {
               "if": {
@@ -2081,7 +726,7 @@
           ]
         },
         "value": {
-          "$ref": "#/$defs/v2_httpValueRef"
+          "$ref": "#/$defs/httpValueRef"
         }
       },
       "required": [
@@ -2090,7 +735,7 @@
       ],
       "type": "object"
     },
-    "v2_httpOptions": {
+    "httpOptions": {
       "additionalProperties": false,
       "properties": {
         "max_redirect_hops": {
@@ -2111,7 +756,7 @@
       },
       "type": "object"
     },
-    "v2_httpRequest": {
+    "httpRequest": {
       "additionalProperties": false,
       "if": {
         "required": [
@@ -2120,14 +765,14 @@
       },
       "properties": {
         "auth": {
-          "$ref": "#/$defs/v2_httpAuth"
+          "$ref": "#/$defs/httpAuth"
         },
         "body": {
-          "$ref": "#/$defs/v2_httpBody"
+          "$ref": "#/$defs/httpBody"
         },
         "headers": {
           "items": {
-            "$ref": "#/$defs/v2_httpHeader"
+            "$ref": "#/$defs/httpHeader"
           },
           "type": "array"
         },
@@ -2143,12 +788,12 @@
           ]
         },
         "options": {
-          "$ref": "#/$defs/v2_httpOptions"
+          "$ref": "#/$defs/httpOptions"
         },
         "url": {
           "allOf": [
             {
-              "$ref": "#/$defs/v2_httpValueRef"
+              "$ref": "#/$defs/httpValueRef"
             },
             {
               "if": {
@@ -2205,17 +850,17 @@
       },
       "type": "object"
     },
-    "v2_httpValueRef": {
-      "$ref": "#/$defs/v2_expr"
+    "httpValueRef": {
+      "$ref": "#/$defs/expr"
     },
-    "v2_include": {
+    "include": {
       "additionalProperties": false,
       "properties": {
         "include": {
-          "$ref": "#/$defs/v2_includePath"
+          "$ref": "#/$defs/includePath"
         },
         "prefix": {
-          "$ref": "#/$defs/v2_includePrefix"
+          "$ref": "#/$defs/includePrefix"
         }
       },
       "required": [
@@ -2223,21 +868,21 @@
       ],
       "type": "object"
     },
-    "v2_includePath": {
+    "includePath": {
       "minLength": 1,
       "pattern": "\\.ya?ml$",
       "type": "string"
     },
-    "v2_includePrefix": {
+    "includePrefix": {
       "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
       "type": "string"
     },
-    "v2_name": {
+    "name": {
       "minLength": 1,
       "pattern": "\\S",
       "type": "string"
     },
-    "v2_sqlProjection": {
+    "sqlProjection": {
       "oneOf": [
         {
           "additionalProperties": false,
@@ -2313,10 +958,10 @@
         }
       ]
     },
-    "v2_sqlValueRef": {
-      "$ref": "#/$defs/v2_expr"
+    "sqlValueRef": {
+      "$ref": "#/$defs/expr"
     },
-    "v2_sqlWritePolicy": {
+    "sqlWritePolicy": {
       "additionalProperties": false,
       "properties": {
         "delete": {
@@ -2344,25 +989,25 @@
         "null"
       ]
     },
-    "v2_step": {
+    "step": {
       "oneOf": [
         {
-          "$ref": "#/$defs/v2_include"
+          "$ref": "#/$defs/include"
         },
         {
           "additionalProperties": false,
           "properties": {
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "kind": {
               "const": "iteration_outcome"
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2375,17 +1020,17 @@
           "additionalProperties": false,
           "properties": {
             "as": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "exports": {
               "items": {
                 "additionalProperties": false,
                 "properties": {
                   "collect": {
-                    "$ref": "#/$defs/v2_stepRef"
+                    "$ref": "#/$defs/stepRef"
                   },
                   "name": {
-                    "$ref": "#/$defs/v2_name"
+                    "$ref": "#/$defs/name"
                   }
                 },
                 "required": [
@@ -2397,13 +1042,13 @@
               "type": "array"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "index_as": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "items": {
-              "$ref": "#/$defs/v2_expr"
+              "$ref": "#/$defs/expr"
             },
             "kind": {
               "const": "for_each"
@@ -2414,7 +1059,7 @@
               "type": "integer"
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "on_error": {
               "enum": [
@@ -2424,13 +1069,13 @@
             },
             "steps": {
               "items": {
-                "$ref": "#/$defs/v2_step"
+                "$ref": "#/$defs/step"
               },
               "minItems": 1,
               "type": "array"
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2451,13 +1096,13 @@
                 "additionalProperties": false,
                 "properties": {
                   "from": {
-                    "$ref": "#/$defs/v2_stepRef"
+                    "$ref": "#/$defs/stepRef"
                   },
                   "initial": {
-                    "$ref": "#/$defs/v2_expr"
+                    "$ref": "#/$defs/expr"
                   },
                   "name": {
-                    "$ref": "#/$defs/v2_name"
+                    "$ref": "#/$defs/name"
                   }
                 },
                 "required": [
@@ -2470,10 +1115,10 @@
               "type": "array"
             },
             "fail_when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "interval_ms": {
               "maximum": 60000,
@@ -2489,11 +1134,11 @@
               "type": "integer"
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "steps": {
               "items": {
-                "$ref": "#/$defs/v2_step"
+                "$ref": "#/$defs/step"
               },
               "minItems": 1,
               "type": "array"
@@ -2504,10 +1149,10 @@
               "type": "integer"
             },
             "until": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2530,31 +1175,31 @@
           },
           "properties": {
             "auth": {
-              "$ref": "#/$defs/v2_httpAuth"
+              "$ref": "#/$defs/httpAuth"
             },
             "body": {
-              "$ref": "#/$defs/v2_httpBody"
+              "$ref": "#/$defs/httpBody"
             },
             "checks": {
               "items": {
-                "$ref": "#/$defs/v2_httpCheck"
+                "$ref": "#/$defs/httpCheck"
               },
               "type": "array"
             },
             "exports": {
               "items": {
-                "$ref": "#/$defs/v2_httpExport"
+                "$ref": "#/$defs/httpExport"
               },
               "type": "array"
             },
             "headers": {
               "items": {
-                "$ref": "#/$defs/v2_httpHeader"
+                "$ref": "#/$defs/httpHeader"
               },
               "type": "array"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "kind": {
               "const": "http"
@@ -2571,15 +1216,15 @@
               ]
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "options": {
-              "$ref": "#/$defs/v2_httpOptions"
+              "$ref": "#/$defs/httpOptions"
             },
             "url": {
               "allOf": [
                 {
-                  "$ref": "#/$defs/v2_httpValueRef"
+                  "$ref": "#/$defs/httpValueRef"
                 },
                 {
                   "if": {
@@ -2616,7 +1261,7 @@
               ]
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2650,7 +1295,7 @@
             },
             "bindings": {
               "additionalProperties": {
-                "$ref": "#/$defs/v2_httpValueRef"
+                "$ref": "#/$defs/httpValueRef"
               },
               "propertyNames": {
                 "pattern": "\\S",
@@ -2660,27 +1305,27 @@
             },
             "checks": {
               "items": {
-                "$ref": "#/$defs/v2_httpCheck"
+                "$ref": "#/$defs/httpCheck"
               },
               "type": "array"
             },
             "exports": {
               "items": {
-                "$ref": "#/$defs/v2_httpExport"
+                "$ref": "#/$defs/httpExport"
               },
               "type": "array"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "kind": {
               "const": "http"
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2726,10 +1371,10 @@
                 "additionalProperties": false,
                 "properties": {
                   "actual": {
-                    "$ref": "#/$defs/v2_sqlProjection"
+                    "$ref": "#/$defs/sqlProjection"
                   },
                   "expected": {
-                    "$ref": "#/$defs/v2_sqlValueRef"
+                    "$ref": "#/$defs/sqlValueRef"
                   },
                   "predicate": {
                     "enum": [
@@ -2765,7 +1410,7 @@
               "type": "object"
             },
             "datasource": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "dialect": {
               "enum": [
@@ -2783,7 +1428,7 @@
                 "additionalProperties": false,
                 "properties": {
                   "projection": {
-                    "$ref": "#/$defs/v2_sqlProjection"
+                    "$ref": "#/$defs/sqlProjection"
                   },
                   "sensitive": {
                     "type": "boolean"
@@ -2795,12 +1440,12 @@
                 "type": "object"
               },
               "propertyNames": {
-                "$ref": "#/$defs/v2_name"
+                "$ref": "#/$defs/name"
               },
               "type": "object"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "kind": {
               "const": "sql"
@@ -2813,19 +1458,19 @@
               ]
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "params": {
               "oneOf": [
                 {
                   "additionalProperties": {
-                    "$ref": "#/$defs/v2_sqlValueRef"
+                    "$ref": "#/$defs/sqlValueRef"
                   },
                   "type": "object"
                 },
                 {
                   "items": {
-                    "$ref": "#/$defs/v2_sqlValueRef"
+                    "$ref": "#/$defs/sqlValueRef"
                   },
                   "type": "array"
                 }
@@ -2839,7 +1484,7 @@
             "transaction": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/v2_name"
+                  "$ref": "#/$defs/name"
                 },
                 {
                   "type": "null"
@@ -2847,10 +1492,10 @@
               ]
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             },
             "write_policy": {
-              "$ref": "#/$defs/v2_sqlWritePolicy"
+              "$ref": "#/$defs/sqlWritePolicy"
             }
           },
           "required": [
@@ -2923,7 +1568,7 @@
               ]
             },
             "datasource": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "dialect": {
               "enum": [
@@ -2936,7 +1581,7 @@
               "type": "boolean"
             },
             "id": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "isolation": {
               "enum": [
@@ -2956,13 +1601,13 @@
               ]
             },
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "transaction": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "when": {
-              "$ref": "#/$defs/v2_condition"
+              "$ref": "#/$defs/condition"
             }
           },
           "required": [
@@ -2977,16 +1622,16 @@
         }
       ]
     },
-    "v2_stepRef": {
+    "stepRef": {
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
             "name": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "step": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             }
           },
           "required": [
@@ -2999,10 +1644,10 @@
           "additionalProperties": false,
           "properties": {
             "output": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             },
             "step": {
-              "$ref": "#/$defs/v2_name"
+              "$ref": "#/$defs/name"
             }
           },
           "required": [
@@ -3013,84 +1658,9 @@
         }
       ]
     },
-    "v2_typedValue": {
+    "typedValue": {
       "additionalProperties": false,
-      "allOf": [
-        {
-          "if": {
-            "properties": {
-              "legacy_number": {
-                "type": "number"
-              }
-            },
-            "required": [
-              "legacy_number"
-            ]
-          },
-          "then": {
-            "properties": {
-              "value": {
-                "properties": {
-                  "type": {
-                    "enum": [
-                      "int",
-                      "decimal"
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "legacy_key_order": {
-                "type": "array"
-              }
-            },
-            "required": [
-              "legacy_key_order"
-            ]
-          },
-          "then": {
-            "properties": {
-              "value": {
-                "properties": {
-                  "type": {
-                    "enum": [
-                      "object"
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        }
-      ],
       "properties": {
-        "legacy_key_order": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
-          "uniqueItems": true
-        },
-        "legacy_number": {
-          "type": [
-            "number",
-            "null"
-          ]
-        },
-        "legacy_sensitive": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "sensitive": {
           "type": "boolean"
         },
@@ -3254,7 +1824,7 @@
                 },
                 "value": {
                   "items": {
-                    "$ref": "#/$defs/v2_typedValue"
+                    "$ref": "#/$defs/typedValue"
                   },
                   "type": "array"
                 }
@@ -3273,7 +1843,7 @@
                 },
                 "value": {
                   "additionalProperties": {
-                    "$ref": "#/$defs/v2_typedValue"
+                    "$ref": "#/$defs/typedValue"
                   },
                   "type": "object"
                 }
@@ -3293,5 +1863,213 @@
       ],
       "type": "object"
     }
-  }
+  },
+  "$id": "urn:postman-flow:schema:v2:http:true:sql:true",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "includes": {
+            "maxItems": 0,
+            "type": "array"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "flow": {
+            "properties": {
+              "steps": {
+                "minItems": 1
+              }
+            },
+            "required": [
+              "steps"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "apis": {
+      "additionalProperties": {
+        "$ref": "#/$defs/httpApi"
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "type": "object"
+    },
+    "datasources": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "dialect": {
+            "enum": [
+              "sqlite",
+              "mysql",
+              "postgres"
+            ]
+          },
+          "sensitive": {
+            "type": "boolean"
+          },
+          "write_policy": {
+            "$ref": "#/$defs/sqlWritePolicy",
+            "type": "object"
+          }
+        },
+        "required": [
+          "dialect"
+        ],
+        "type": "object"
+      },
+      "propertyNames": {
+        "$ref": "#/$defs/name"
+      },
+      "type": "object"
+    },
+    "editor": {
+      "additionalProperties": false,
+      "properties": {
+        "nodes": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            },
+            "required": [
+              "x",
+              "y"
+            ],
+            "type": "object"
+          },
+          "type": "object"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "flow": {
+      "additionalProperties": false,
+      "properties": {
+        "inputs": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "default": {
+                "if": {
+                  "maxProperties": 1,
+                  "required": [
+                    "typed"
+                  ],
+                  "type": "object"
+                },
+                "then": {
+                  "properties": {
+                    "typed": {
+                      "$ref": "#/$defs/typedValue"
+                    }
+                  }
+                }
+              },
+              "name": {
+                "$ref": "#/$defs/name"
+              },
+              "sensitive": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "name": {
+          "$ref": "#/$defs/name"
+        },
+        "outputs": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/name"
+              },
+              "value": {
+                "$ref": "#/$defs/expr"
+              }
+            },
+            "required": [
+              "name",
+              "value"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/step"
+          },
+          "minItems": 0,
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "includes": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/includePath"
+        },
+        {
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/includePath"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "$ref": "#/$defs/includePath"
+                  },
+                  "prefix": {
+                    "$ref": "#/$defs/includePrefix"
+                  }
+                },
+                "required": [
+                  "path"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        }
+      ]
+    },
+    "schema_version": {
+      "const": 2
+    }
+  },
+  "required": [
+    "schema_version",
+    "flow"
+  ],
+  "title": "postman-flow document v2",
+  "type": "object"
 }

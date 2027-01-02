@@ -315,7 +315,7 @@ fn numeric_input_limits_match_public_deserialization_and_schema_without_rounding
                 assert!(validator.is_valid(&wire), "canonical schema: {number}");
                 assert_eq!(
                     multi::write_document_yaml(&parsed).unwrap(),
-                    multi::write_document_yaml(&multi::Document::V2(direct)).unwrap()
+                    multi::write_document_yaml(&direct).unwrap()
                 );
                 parsed.compile(&CompileOptions::default()).unwrap();
             }
@@ -468,21 +468,6 @@ async fn item_limits_and_nested_shared_budgets_fail_before_http() {
             result.failures
         );
         assert!(transport.0.lock().unwrap().is_empty());
-    }
-}
-
-#[cfg(feature = "http")]
-#[test]
-fn v1_does_not_accept_array_transforms() {
-    let schema: Value = serde_json::from_str(postman_flow::FLOW_DOCUMENT_SCHEMA_JSON).unwrap();
-    let validator = jsonschema::validator_for(&schema).unwrap();
-    for expr in [
-        map(json!({"literal":[]}), json!({"input":"item"})),
-        filter(json!({"literal":[]}), json!({"and":[]})),
-    ] {
-        let doc = json!({"schema_version":1,"flow":{"name":"legacy","steps":[{"id":"send","request":{"kind":"http","method":"GET","url":{"literal":"http://fixture.test"}}}],"outputs":[{"name":"result","value":expr}]}});
-        assert!(!validator.is_valid(&doc));
-        assert!(multi::parse_document(&doc.to_string()).is_err());
     }
 }
 

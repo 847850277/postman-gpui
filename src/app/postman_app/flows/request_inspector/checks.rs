@@ -48,7 +48,7 @@ impl RequestInspector {
         });
         let subscription = input.as_ref().map(|input| {
             cx.subscribe(input, move |this, input, event, cx| {
-                if this.readonly.is_some() || !matches!(event, InputEvent::Change) {
+                if !matches!(event, InputEvent::Change) {
                     return;
                 }
                 let Some(row) = this.checks.iter_mut().find(|r| r.id == id) else {
@@ -87,9 +87,6 @@ impl RequestInspector {
         ));
     }
     fn add_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.readonly.is_some() {
-            return;
-        }
         let id = self.allocate_row();
         let row = Self::check_row(id, None, &self.tab_scroll[1], window, cx);
         row.input
@@ -103,9 +100,6 @@ impl RequestInspector {
         cx.notify();
     }
     fn remove_check(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.readonly.is_some() {
-            return;
-        }
         let Some(ix) = self
             .checks
             .iter()
@@ -141,7 +135,7 @@ impl RequestInspector {
                 let id = row.id;
                 div()
                     .id(("flow-check-row", id))
-                    .when(row.input.is_none() || self.readonly.is_some(), |d| {
+                    .when(row.input.is_none(), |d| {
                         d.anchor_scroll(Some(row.anchor.clone()))
                     })
                     .flex()
@@ -165,7 +159,7 @@ impl RequestInspector {
                                     "Native check · Readonly"
                                 },
                             ))
-                            .when(row.input.is_some() && self.readonly.is_none(), |d| {
+                            .when(row.input.is_some(), |d| {
                                 d.child(
                                     Button::new(("flow-remove-check", id))
                                         .icon(IconName::Trash)
@@ -179,7 +173,7 @@ impl RequestInspector {
                             }),
                     )
                     .when_some(
-                        row.input.as_ref().filter(|_| self.readonly.is_none()),
+                        row.input.as_ref(),
                         |d, input| {
                             d.child(field(
                                 "Expected status code",
@@ -196,7 +190,7 @@ impl RequestInspector {
                             ))
                         },
                     )
-                    .when(row.input.is_none() || self.readonly.is_some(), |d| {
+                    .when(row.input.is_none(), |d| {
                         d.child(hint(row.readonly_source.clone(), false, cx))
                     })
                     .when_some(row.error.clone(), |d, e| {
@@ -207,8 +201,7 @@ impl RequestInspector {
                         ))
                     })
             }))
-            .when(self.readonly.is_none(), |d| {
-                d.child(
+            .child(
                     div().flex().items_start().child(
                         Button::new("flow-add-check")
                             .label("Add status check")
@@ -219,7 +212,6 @@ impl RequestInspector {
                             .on_click(cx.listener(|this, _, w, cx| this.add_check(w, cx))),
                     ),
                 )
-            })
             .child(
                 div()
                     .text_size(m::CAPTION)

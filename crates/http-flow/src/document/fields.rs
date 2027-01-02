@@ -1,8 +1,6 @@
 //! JSON field editing uses exactly the document's wire types and domain conversions.
 use super::{wire, DocumentError, DocumentErrorCode, MAX_DOCUMENT_BYTES};
-use crate::{
-    BodyTemplate, ConditionExpr, HttpRequestSource, HttpStepDefinition, ResponseCheck, TextTemplate,
-};
+use crate::{BodyTemplate, ConditionExpr, HttpStepDefinition, ResponseCheck, TextTemplate};
 use serde::{de::DeserializeOwned, Serialize};
 
 fn parse<T: DeserializeOwned>(source: &str) -> Result<T, DocumentError> {
@@ -40,34 +38,15 @@ fn write(value: impl Serialize) -> Result<String, DocumentError> {
     })
 }
 
-fn inline_required() -> DocumentError {
-    DocumentError::new(
-        DocumentErrorCode::Schema,
-        "step.request",
-        "expected an inline HTTP request",
-    )
-}
-
 /// Decode one inline HTTP step in the field notation, without a surrounding document.
 pub fn decode_http_step(value: serde_json::Value) -> Result<HttpStepDefinition, DocumentError> {
-    if value
-        .pointer("/request/kind")
-        .and_then(serde_json::Value::as_str)
-        != Some("http")
-    {
-        return Err(inline_required());
-    }
-    wire::validate_step_shape(&value, "step")?;
     serde_json::from_value::<wire::Step>(value)
         .map(Into::into)
         .map_err(|e| DocumentError::new(DocumentErrorCode::Schema, "step", e.to_string()))
 }
 
-/// Encode one inline HTTP step. Loop and catalog definitions require the document codec.
+/// Encode one inline HTTP step in Flow v2 field notation.
 pub fn encode_http_step(step: &HttpStepDefinition) -> Result<serde_json::Value, DocumentError> {
-    if !matches!(step.request, HttpRequestSource::Inline(_)) {
-        return Err(inline_required());
-    }
     serde_json::to_value(wire::Step::from(step))
         .map_err(|e| DocumentError::new(DocumentErrorCode::Serialization, "step", e.to_string()))
 }

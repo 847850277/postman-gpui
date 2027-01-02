@@ -9,7 +9,7 @@ mod validation;
 mod view;
 
 use super::{
-    model::{literal_url, request_summary, StepEdit},
+    model::{literal_url, StepEdit},
     request_source,
 };
 use crate::ui::components::{
@@ -29,15 +29,14 @@ use gpui_kit::{
 use postman_flow::{
     parse_body_expression, parse_condition_expression, parse_header_expressions,
     parse_text_expression, write_body_expression, write_condition_expression,
-    write_header_expressions, write_text_expression, BodyTemplate, HttpRequestSource,
-    HttpStepDefinition, TextTemplate,
+    write_header_expressions, write_text_expression, BodyTemplate, HttpStepDefinition,
+    TextTemplate,
 };
 
 const METHODS: [&str; 7] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 pub(super) struct RequestInspector {
     step_id: String,
-    v2: bool,
     name: Entity<InputState>,
     url: Entity<InputState>,
     method: Entity<MethodState>,
@@ -68,7 +67,6 @@ pub(super) struct RequestInspector {
     headers_open: bool,
     header_count: usize,
     variables: Vec<String>,
-    readonly: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -119,7 +117,7 @@ impl RequestInspector {
         write: impl FnOnce(&T) -> Result<String, postman_flow::DocumentError>,
     ) -> Result<T, String> {
         let value = parsed.map_err(|error| error.to_string())?;
-        if self.v2 && !source.trim().is_empty() {
+        if !source.trim().is_empty() {
             let json = |text: &str| {
                 serde_json::from_str::<serde_json::Value>(text).map_err(|e| e.to_string())
             };
@@ -136,18 +134,14 @@ impl RequestInspector {
 
     pub(super) fn new(
         step: &HttpStepDefinition,
-        v2: bool,
         variables: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         tabs::bind_keys(cx);
-        let request = match &step.request {
-            HttpRequestSource::Inline(request) => Some(request),
-            _ => None,
-        };
-        let literal = request.and_then(|r| literal_url(&r.url));
-        let simple_headers = request.and_then(|r| request_source::simple_headers(&r.headers));
+        let request = &step.request;
+        let literal = literal_url(&request.url);
+        let simple_headers = request_source::simple_headers(&request.headers);
         let name = cx.new(|cx| {
             let mut input = InputState::new(window, cx).placeholder("Step name");
             input.set_value(step.name.clone(), window, cx);
@@ -161,8 +155,9 @@ impl RequestInspector {
         let method = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(METHODS.to_vec()),
-                request
-                    .and_then(|r| METHODS.iter().position(|m| *m == r.method.to_string()))
+                METHODS
+                    .iter()
+                    .position(|m| *m == request.method.to_string())
                     .map(IndexPath::new),
                 window,
                 cx,
@@ -171,9 +166,7 @@ impl RequestInspector {
         let url_expression = multiline(
             "URL expression",
             "Native text expression (JSON)",
-            request
-                .map(|r| write_text_expression(&r.url).expect("serializable text expression"))
-                .unwrap_or_default(),
+            write_text_expression(&request.url).expect("serializable text expression"),
             window,
             cx,
         );
@@ -187,21 +180,18 @@ impl RequestInspector {
         let header_expression = multiline(
             "Header expressions",
             "Ordered array of {name, value} expressions",
-            request
-                .map(|r| {
-                    write_header_expressions(&r.headers).expect("serializable header expressions")
-                })
-                .unwrap_or_default(),
+            write_header_expressions(&request.headers).expect("serializable header expressions"),
             window,
             cx,
         );
         let body = multiline(
             "Body expression",
             "No request body",
-            request
-                .filter(|r| r.body != BodyTemplate::None)
-                .map(|r| write_body_expression(&r.body).expect("serializable body expression"))
-                .unwrap_or_default(),
+            if request.body == BodyTemplate::None {
+                String::new()
+            } else {
+                write_body_expression(&request.body).expect("serializable body expression")
+            },
             window,
             cx,
         );
@@ -226,11 +216,10 @@ impl RequestInspector {
                 Self::check_row(id, Some(value.clone()), &tab_scroll[1], window, cx)
             })
             .collect();
-        if request.is_some()
-            && !step
-                .checks
-                .iter()
-                .any(|v| matches!(v, postman_flow::ResponseCheck::StatusEquals(_)))
+        if !step
+            .checks
+            .iter()
+            .any(|v| matches!(v, postman_flow::ResponseCheck::StatusEquals(_)))
         {
             checks.push(Self::check_row(
                 next_row_id,
@@ -252,9 +241,6 @@ impl RequestInspector {
             .collect();
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&condition, |this, _, event, cx| {
-            if this.readonly.is_some() {
-                return;
-            }
             let MultilineInputEvent::ValueChanged(source) = event;
             let parsed =
                 this.checked_field(source, parse_condition_expression(source), |condition| {
@@ -277,19 +263,14 @@ impl RequestInspector {
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&method, |this, _, event, cx| {
-            if this.readonly.is_none() {
-                if let SelectEvent::Confirm(Some(method)) = event {
-                    cx.emit(StepEdit::Method((*method).into()));
-                    cx.notify();
-                }
+        subscriptions.push(cx.subscribe(&method, |_, _, event, cx| {
+            if let SelectEvent::Confirm(Some(method)) = event {
+                cx.emit(StepEdit::Method((*method).into()));
+                cx.notify();
             }
         }));
         subscriptions.push(cx.subscribe(&url, |this, input, event, cx| {
-            if !this.expression_url
-                && this.readonly.is_none()
-                && matches!(event, InputEvent::Change)
-            {
+            if !this.expression_url && matches!(event, InputEvent::Change) {
                 cx.emit(StepEdit::Url(TextTemplate::literal(
                     input.read(cx).value().to_string(),
                 )));
@@ -297,7 +278,7 @@ impl RequestInspector {
             }
         }));
         subscriptions.push(cx.subscribe(&url_expression, |this, _, event, cx| {
-            if !this.expression_url || this.readonly.is_some() {
+            if !this.expression_url {
                 return;
             }
             let MultilineInputEvent::ValueChanged(source) = event;
@@ -314,7 +295,7 @@ impl RequestInspector {
         }));
         for (input, expression) in [(&headers, false), (&header_expression, true)] {
             subscriptions.push(cx.subscribe(input, move |this, _, event, cx| {
-                if this.expression_headers != expression || this.readonly.is_some() {
+                if this.expression_headers != expression {
                     return;
                 }
                 let MultilineInputEvent::ValueChanged(source) = event;
@@ -339,9 +320,6 @@ impl RequestInspector {
             }));
         }
         subscriptions.push(cx.subscribe(&body, |this, _, event, cx| {
-            if this.readonly.is_some() {
-                return;
-            }
             let MultilineInputEvent::ValueChanged(source) = event;
             let parsed =
                 this.checked_field(source, parse_body_expression(source), write_body_expression);
@@ -351,7 +329,6 @@ impl RequestInspector {
         }));
         Self {
             step_id: step.id.clone(),
-            v2,
             name,
             url,
             method,
@@ -382,9 +359,8 @@ impl RequestInspector {
             headers_error: None,
             body_error: None,
             headers_open: false,
-            header_count: request.map_or(0, |r| r.headers.len()),
+            header_count: request.headers.len(),
             variables,
-            readonly: request.is_none().then(|| request_summary(step).1),
             _subscriptions: subscriptions,
         }
     }

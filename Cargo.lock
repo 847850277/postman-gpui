@@ -3859,23 +3859,15 @@ name = "http-flow"
 version = "0.1.8"
 dependencies = [
  "common-flow",
- "futures",
- "futures-timer",
  "hex",
  "hmac 0.12.1",
- "jsonschema",
  "percent-encoding",
  "postman-http",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sha2 0.10.9",
- "tokio",
- "tracing",
- "tracing-subscriber",
  "url",
- "uuid",
- "yaml_serde",
 ]
 
 [[package]]

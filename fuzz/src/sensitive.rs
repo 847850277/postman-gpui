@@ -100,13 +100,15 @@ fn inspection(secret: &FlowValue) {
     let mixed = json!({"rows":[{"echo":raw, "label":PUBLIC}]});
     let before = HttpInspector::default().inspect_value("rows", &mixed, false);
     assert!(before.json().unwrap().contains(CANARY));
-    let event = inspector.redact_event(http_flow::FlowEvent::OutputExported {
+    let event = inspector.redact_event(http_flow::HttpEvent::RequestPrepared {
         step_id: "read".into(),
-        name: "rows".into(),
-        value: before,
+        inspection: before,
     });
     sanitized(&format!("{event:?}"));
-    let http_flow::FlowEvent::OutputExported { value, .. } = event else {
+    let http_flow::HttpEvent::RequestPrepared {
+        inspection: value, ..
+    } = event
+    else {
         unreachable!()
     };
     sanitized(&value.json().unwrap());

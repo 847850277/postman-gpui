@@ -1,3 +1,4 @@
+use super::super::document::{HttpDraft, Snapshot};
 use super::super::{
     tests::{add, click, create, press, replace, settle, setup},
     FlowsView,
@@ -8,7 +9,6 @@ use gpui_kit::{
     point, px, ClipboardItem, Modifiers, ScrollDelta, ScrollEvent, SharedString, TestAppContext,
     TouchPhase, VisualTestContext,
 };
-use postman_flow::{parse_flow_yaml, write_flow_yaml, FlowDocument};
 use serde_json::json;
 
 fn editor(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Entity<InputsInspector> {
@@ -16,24 +16,15 @@ fn editor(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Entity<Input
         v.inputs[&v.library.active().unwrap().id()].clone()
     })
 }
-fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> FlowDocument {
-    flows.read_with(cx, |v, _| {
-        let super::super::document::Snapshot::Legacy(doc) = v.library.active().unwrap().snapshot()
-        else {
-            panic!("expected the legacy input fixture")
-        };
-        doc.clone()
-    })
+fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> HttpDraft {
+    flows.read_with(cx, |v, _| v.library.active().unwrap().flow().clone())
 }
 fn revision(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> u64 {
     flows.read_with(cx, |v, _| v.library.active().unwrap().revision())
 }
-fn install(flows: &Entity<FlowsView>, values: Vec<FlowInputSpec>, cx: &mut VisualTestContext) {
-    let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
-    ))
-    .unwrap();
-    doc.flow.inputs = values;
+fn install(flows: &Entity<FlowsView>, values: Vec<InputDraft>, cx: &mut VisualTestContext) {
+    let mut doc = HttpDraft::new("Inputs");
+    doc.inputs = values;
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
             v.library.insert(doc);
@@ -105,11 +96,8 @@ fn source(cx: &mut VisualTestContext, kind: &str, id: u64, value: &str) {
 }
 
 /// Exercise the engine's binding boundary without polling an execution stream or sending I/O.
-fn native_binding_accepts(specs: Vec<FlowInputSpec>, inputs: FlowInputs) {
-    use postman_flow::{
-        compile_flow, execute_flow, ApiCatalog, CompileEnvironment, FlowDefinition,
-        FlowSessionEnvironment, HttpRequestTemplate, HttpStepDefinition, JsonTemplate,
-    };
+fn native_binding_accepts(specs: Vec<InputDraft>, inputs: PreparedInputs) {
+    use postman_flow::{multi, HttpRequestTemplate, HttpStepDefinition, JsonTemplate};
     use postman_http::{
         request::{HttpMethod, Request, RequestOptions},
         HttpError, HttpResponse, HttpTransport,
@@ -120,7 +108,7 @@ fn native_binding_accepts(specs: Vec<FlowInputSpec>, inputs: FlowInputs) {
             panic!("parameter preparation must not perform I/O")
         }
     }
-    let mut flow = FlowDefinition::new("Prepared inputs");
+    let mut flow = HttpDraft::new("Prepared inputs");
     flow.inputs = specs;
     flow.steps.push(HttpStepDefinition::new(
         "echo",
@@ -131,8 +119,13 @@ fn native_binding_accepts(specs: Vec<FlowInputSpec>, inputs: FlowInputs) {
         )
         .json_value_body(JsonTemplate::input("arg")),
     ));
-    let plan = compile_flow(&flow, &ApiCatalog::new(), &CompileEnvironment::default()).unwrap();
-    assert!(execute_flow(plan, NoIo, FlowSessionEnvironment::new(inputs)).is_ok());
+    let doc = Snapshot::HttpV2(flow);
+    let plan = doc.compile(&Default::default()).unwrap();
+    let session = multi::MultiSession {
+        inputs: super::super::execution::bind_inputs(&doc, &inputs).unwrap(),
+        ..Default::default()
+    };
+    assert!(multi::start_compiled_flow(NoIo, plan, [], session).is_ok());
 }
 
 #[gpui_kit::test]
@@ -144,8 +137,8 @@ fn definitions_preserve_null_types_drafts_identity_and_unrelated_fields(cx: &mut
     install(
         &flows,
         vec![
-            FlowInputSpec::required("required"),
-            FlowInputSpec::with_default("nullable", Value::Null),
+            InputDraft::required("required"),
+            InputDraft::with_default("nullable", Value::Null),
         ],
         cx,
     );
@@ -153,18 +146,18 @@ fn definitions_preserve_null_types_drafts_identity_and_unrelated_fields(cx: &mut
     let e = editor(&flows, cx);
     click(cx, "flow-inputs-definitions-tab");
     row_click(cx, "flow-input-has-default", 0);
-    assert_eq!(document(&flows, cx).flow.inputs[0].default, Some(json!("")));
+    assert_eq!(document(&flows, cx).inputs[0].default, Some(json!("")));
     named_click(cx, "flow-input-default-0-json");
     source(cx, "default", 0, "{\"a\":[true,2,null]}");
     assert_eq!(
-        document(&flows, cx).flow.inputs[0].default,
+        document(&flows, cx).inputs[0].default,
         Some(json!({"a":[true,2,null]}))
     );
     let before = revision(&flows, cx);
     source(cx, "default", 0, "{secret-invalid");
     assert!(revision(&flows, cx) > before);
     assert_eq!(
-        document(&flows, cx).flow.inputs[0].default,
+        document(&flows, cx).inputs[0].default,
         Some(json!({"a":[true,2,null]}))
     );
     name(cx, 1, "required");
@@ -172,21 +165,24 @@ fn definitions_preserve_null_types_drafts_identity_and_unrelated_fields(cx: &mut
     name(cx, 1, "nullable");
     row_click(cx, "flow-input-remove", 0);
     assert_eq!(
-        document(&flows, cx).flow.inputs,
-        vec![FlowInputSpec::with_default("nullable", Value::Null)]
+        document(&flows, cx).inputs,
+        vec![InputDraft::with_default("nullable", Value::Null)]
     );
     let mut expected = original;
-    expected.flow.inputs = vec![FlowInputSpec::with_default("nullable", Value::Null)];
+    expected.inputs = vec![InputDraft::with_default("nullable", Value::Null)];
     assert_eq!(document(&flows, cx), expected);
     assert_eq!(
-        parse_flow_yaml(&write_flow_yaml(&expected).unwrap()).unwrap(),
+        Snapshot::parse(&Snapshot::HttpV2(expected.clone()).yaml().unwrap())
+            .unwrap()
+            .flow()
+            .clone(),
         expected
     );
     named_click(cx, "flow-input-add");
     name(cx, 2, "nullable");
     assert!(e.read_with(cx, |v, _| v.rows[1].error.is_some()));
     name(cx, 2, "new");
-    assert!(document(&flows, cx).flow.inputs[1].default.is_none());
+    assert!(document(&flows, cx).inputs[1].default.is_none());
 }
 
 #[gpui_kit::test]
@@ -197,7 +193,7 @@ fn overrides_keep_types_block_invalid_and_never_mutate_document(cx: &mut TestApp
     settle(cx);
     install(
         &flows,
-        vec![FlowInputSpec::with_default("arg", Value::Null)],
+        vec![InputDraft::with_default("arg", Value::Null)],
         cx,
     );
     let e = editor(&flows, cx);
@@ -221,7 +217,7 @@ fn overrides_keep_types_block_invalid_and_never_mutate_document(cx: &mut TestApp
             Some(expected)
         );
         native_binding_accepts(
-            document(&flows, cx).flow.inputs,
+            document(&flows, cx).inputs,
             e.read_with(cx, |v, cx| v.prepare(cx).unwrap()),
         );
     }
@@ -252,7 +248,7 @@ fn rename_keeps_override_remove_recycle_cannot_inherit_it(cx: &mut TestAppContex
     let flows = app.read_with(cx, |a, _| a.flows.clone());
     click(cx, "nav-flows");
     settle(cx);
-    install(&flows, vec![FlowInputSpec::required("name")], cx);
+    install(&flows, vec![InputDraft::required("name")], cx);
     let e = editor(&flows, cx);
     row_click(cx, "flow-input-override", 0);
     source(cx, "runtime", 0, "synthetic-value");
@@ -336,7 +332,7 @@ fn environment_commits_cancel_and_overrides_are_independent(cx: &mut TestAppCont
     settle(cx);
     install(
         &flows,
-        vec![FlowInputSpec::with_default(
+        vec![InputDraft::with_default(
             "base_url",
             "https://httpbingo.org",
         )],
@@ -388,6 +384,32 @@ fn environment_commits_cancel_and_overrides_are_independent(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn typed_default_is_masked_even_without_a_valid_input_name(cx: &mut TestAppContext) {
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |a, _| a.flows.clone());
+    click(cx, "nav-flows");
+    create(cx, "Unfinished inputs");
+    click(cx, "flow-inputs");
+    for (i, invalid) in ["", "   "].into_iter().enumerate() {
+        named_click(cx, "flow-input-add");
+        let id = i as u64;
+        if !invalid.is_empty() {
+            name(cx, id, invalid);
+        }
+        row_click(cx, "flow-input-has-default", id);
+        named_click(cx, &format!("flow-input-default-{id}-json"));
+        let typed = json!({"typed":postman_flow::kernel::FlowValue::from("private").sensitive().to_typed_json()});
+        source(cx, "default", id, &typed.to_string());
+        editor(&flows, cx).read_with(cx, |v, _| assert!(v.rows[i].applied.is_none()));
+        cx.update(|w, _| {
+            assert!(w
+                .try_find(SharedString::from(format!("flow-input-default-{id}")))
+                .is_none())
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn editing_a_typed_sensitive_default_masks_both_editors_before_check(cx: &mut TestAppContext) {
     use postman_flow::kernel::FlowValue;
     let (app, cx) = setup(cx);
@@ -411,7 +433,7 @@ fn editing_a_typed_sensitive_default_masks_both_editors_before_check(cx: &mut Te
         assert_eq!(&reopened, snapshot);
         assert_eq!(
             reopened.flow().inputs,
-            [FlowInputSpec::with_default("value", typed.clone()).sensitive()]
+            [InputDraft::with_default("value", typed.clone()).sensitive()]
         );
     });
     // Override owns a copy of the typed default even after the default is removed.
@@ -427,7 +449,7 @@ fn editing_a_typed_sensitive_default_masks_both_editors_before_check(cx: &mut Te
     flows.read_with(cx, |v, _| {
         assert_eq!(
             v.library.active().unwrap().flow().inputs,
-            [FlowInputSpec::required("value")]
+            [InputDraft::required("value")]
         );
     });
 }
@@ -440,7 +462,7 @@ fn sensitive_reveal_is_temporary_and_parameter_errors_are_redacted(cx: &mut Test
     settle(cx);
     install(
         &flows,
-        vec![FlowInputSpec::with_default("token", "synthetic-secret").sensitive()],
+        vec![InputDraft::with_default("token", "synthetic-secret").sensitive()],
         cx,
     );
     let e = editor(&flows, cx);
@@ -487,8 +509,8 @@ fn inputs_keep_ime_undo_focus_and_row_identity(cx: &mut TestAppContext) {
     install(
         &flows,
         vec![
-            FlowInputSpec::required("first"),
-            FlowInputSpec::with_default("second", ""),
+            InputDraft::required("first"),
+            InputDraft::with_default("second", ""),
         ],
         cx,
     );
@@ -513,12 +535,9 @@ fn inputs_keep_ime_undo_focus_and_row_identity(cx: &mut TestAppContext) {
             assert!(s.marked_text_range(w, cx).is_none());
         })
     });
-    assert_eq!(
-        document(&flows, cx).flow.inputs[1].default,
-        Some(json!("你好"))
-    );
+    assert_eq!(document(&flows, cx).inputs[1].default, Some(json!("你好")));
     press(cx, "secondary-z");
-    assert_eq!(document(&flows, cx).flow.inputs[1].default, Some(json!("")));
+    assert_eq!(document(&flows, cx).inputs[1].default, Some(json!("")));
     press(cx, "secondary-shift-z");
     press(cx, "secondary-a");
     press(cx, "secondary-c");
@@ -528,10 +547,7 @@ fn inputs_keep_ime_undo_focus_and_row_identity(cx: &mut TestAppContext) {
     press(cx, "shift-tab");
     cx.update(|w, cx| assert!(input.focus_handle(cx).is_focused(w)));
     press(cx, "enter");
-    assert_eq!(
-        document(&flows, cx).flow.inputs[1].default,
-        Some(json!("\n"))
-    );
+    assert_eq!(document(&flows, cx).inputs[1].default, Some(json!("\n")));
     press(cx, "secondary-z");
     row_click(cx, "flow-input-remove", 0);
     cx.update(|w, cx| assert!(e.read(cx).rows[0].name.focus_handle(cx).is_focused(w)));
@@ -547,7 +563,7 @@ fn inputs_keep_ime_undo_focus_and_row_identity(cx: &mut TestAppContext) {
     let bounds = reveal(cx, "flow-input-default-1".into());
     cx.simulate_click(bounds.origin + point(px(12.), px(12.)), Modifiers::none());
     press(cx, "secondary-z");
-    assert_eq!(document(&flows, cx).flow.inputs[0].default, Some(json!("")));
+    assert_eq!(document(&flows, cx).inputs[0].default, Some(json!("")));
     row_click(cx, "flow-input-remove", 1);
     cx.update(|w, cx| assert!(e.read(cx).add_focus.is_focused(w)));
 }
@@ -563,7 +579,7 @@ fn inputs_layout_keeps_actions_reachable_and_console_geometry(cx: &mut TestAppCo
         &flows,
         (0..12)
             .map(|i| {
-                FlowInputSpec::with_default(
+                InputDraft::with_default(
                     format!("input_{i}"),
                     json!({"long_value":"x".repeat(300)}),
                 )
@@ -647,7 +663,6 @@ fn check_ignores_runtime_errors_but_tracks_hidden_definition_errors_and_recovery
     let yaml = cx.read_from_clipboard().unwrap().text().unwrap();
     assert!(!yaml.contains("runtime-draft"));
     let copied = super::super::document::Snapshot::parse(&yaml).unwrap();
-    assert_eq!(copied.version(), 2);
     flows.read_with(cx, |v, _| {
         assert_eq!(v.library.active().unwrap().snapshot(), &copied)
     });
@@ -681,11 +696,7 @@ fn file_save_excludes_runtime_values_and_blocks_hidden_invalid_defaults(cx: &mut
     let flows = app.read_with(cx, |a, _| a.flows.clone());
     click(cx, "nav-flows");
     settle(cx);
-    install(
-        &flows,
-        vec![FlowInputSpec::with_default("arg", json!(42))],
-        cx,
-    );
+    install(&flows, vec![InputDraft::with_default("arg", json!(42))], cx);
     let original = document(&flows, cx);
     click(cx, "flow-save");
     assert!(cx.did_prompt_for_new_path());
@@ -711,8 +722,8 @@ fn file_save_excludes_runtime_values_and_blocks_hidden_invalid_defaults(cx: &mut
     source(cx, "default", 0, "42");
     click(cx, "flow-save");
     settle(cx);
-    let stored = postman_flow::parse_flow_yaml(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(stored.flow.inputs, original.flow.inputs);
+    let stored = Snapshot::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(stored.flow().inputs, original.inputs);
     assert!(!std::fs::read_to_string(&path)
         .unwrap()
         .contains("runtime-secret-not-in-yaml"));
@@ -779,7 +790,7 @@ fn pasted_typed_override_masks_only_the_run_editor_and_never_changes_the_declara
     name(cx, 0, "renamed");
     flows.read_with(cx, |v, _| {
         let draft = v.library.active().unwrap();
-        assert_eq!(draft.flow().inputs, [FlowInputSpec::required("renamed")]);
+        assert_eq!(draft.flow().inputs, [InputDraft::required("renamed")]);
         assert!(!draft.snapshot().yaml().unwrap().contains("secret-404"));
     });
     click(cx, "flow-inputs-run-tab");

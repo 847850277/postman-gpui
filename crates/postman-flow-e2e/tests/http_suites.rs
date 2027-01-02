@@ -3,8 +3,9 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Mutex};
 use postman_cli::{prepare_flow, run_flow, RunReport};
 use postman_flow::{
     files::{classify_file, FileKind, FileLoader},
+    kernel::LoopFinishReason,
     multi::CompileOptions,
-    DomainSet, LoopFinishReason,
+    DomainSet,
 };
 use postman_http::{
     request::{HttpMethod, Request, RequestBody, RequestOptions},

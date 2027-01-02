@@ -12,7 +12,7 @@ use core::{
 use futures::future::BoxFuture;
 use http_flow::{
     protocol::{self, CompiledCheck, JsonPath},
-    ExpectedError, FlowEvent,
+    ExpectedError, HttpEvent,
 };
 use postman_http::{
     request::{HttpMethod, RedirectPolicy, Request, RequestBody, RequestOptions},
@@ -660,7 +660,7 @@ impl Executable {
             };
             passed &= result.success;
             session
-                .emit(FlowEvent::CheckFinished {
+                .emit(HttpEvent::CheckFinished {
                     step_id: self.id.clone(),
                     check: cx.redact(&result.description),
                     inspection: protocol::inspect_check(check, response.ok()),
@@ -670,6 +670,29 @@ impl Executable {
                 .await?;
         }
         Ok(passed)
+    }
+}
+fn observe_flow_value(
+    inspector: &mut http_flow::protocol::HttpInspector,
+    value: &FlowValue,
+    force_sensitive: bool,
+) {
+    if force_sensitive || value.is_whole_sensitive() {
+        inspector.observe(&wire_value(value), true);
+        return;
+    }
+    match value.value() {
+        FlowValueKind::Object(fields) => {
+            for (key, field) in fields {
+                observe_flow_value(inspector, field, core::sensitive_name(key));
+            }
+        }
+        FlowValueKind::Array(items) => {
+            for item in items {
+                observe_flow_value(inspector, item, false);
+            }
+        }
+        _ => inspector.observe(&wire_value(value), value.is_sensitive()),
     }
 }
 impl core::StepExecutor for Executable {
@@ -687,7 +710,7 @@ impl core::StepExecutor for Executable {
             let inspection = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
                 for (name, v) in cx.inputs {
-                    inspector.observe(&wire_value(v), v.is_sensitive() || name == "hmac_key");
+                    observe_flow_value(&mut inspector, v, name == "hmac_key");
                 }
                 if let Some(param) = &self.signature_param {
                     let encoded = request
@@ -711,7 +734,7 @@ impl core::StepExecutor for Executable {
                 }
             };
             session
-                .emit(FlowEvent::RequestPrepared {
+                .emit(HttpEvent::RequestPrepared {
                     step_id: self.id.clone(),
                     inspection,
                 })
@@ -730,7 +753,15 @@ impl core::StepExecutor for Executable {
                             return Ok(FlowOutputs::new());
                         }
                     }
-                    let mut failure = StepError::new("HttpTransport", "HTTP transport failed");
+                    let mut failure = StepError::new(
+                        "HttpTransport",
+                        match e {
+                            HttpError::Network(_) => "HTTP network error",
+                            HttpError::Timeout { .. } => "HTTP timeout",
+                            HttpError::Cancelled => "HTTP request cancelled",
+                            _ => "HTTP transport failed",
+                        },
+                    );
                     failure.kind = match e {
                         HttpError::Timeout { .. } => core::StepErrorKind::Timeout,
                         HttpError::Cancelled => core::StepErrorKind::Cancelled,
@@ -774,7 +805,7 @@ impl core::StepExecutor for Executable {
                 (inspection, outputs)
             };
             session
-                .emit(FlowEvent::ResponseReceived {
+                .emit(HttpEvent::ResponseReceived {
                     step_id: self.id.clone(),
                     status: response.status,
                     elapsed_ms: response.elapsed_ms,

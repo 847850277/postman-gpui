@@ -42,7 +42,7 @@ owning view so rendering a frame never overwrites an edit.
   document and any source YAML. Patch only the edited field. Check, Run, YAML preview,
   Copy, Save and Export must use the same complete document, including read-only steps.
   Preserve unrelated source and comments when patching an opened file.
-- Use the v2 branch of the [editor schema](../crates/postman-flow/flow-v1.schema.json)
+- Use the [editor schema](../crates/postman-flow/flow.schema.json)
   for structure and `postman-g check` for offline compiler diagnostics. See the
   [manual v1 upgrade](../crates/postman-flow/README.md#upgrading-http-flows-from-v1-to-v2)
   for differences that affect the inspector, inputs and run outcomes.

@@ -1,17 +1,19 @@
 use super::*;
-use postman_flow::{FlowEvent, HttpRequestSource, LoopFinishReason};
+
 use serde_json::json;
 
-fn inspected_document(url: &str) -> FlowDocument {
-    parse_flow_yaml(&format!(
+fn inspected_document(url: &str) -> Snapshot {
+    Snapshot::parse(&format!(
         r#"
-schema_version: 1
+schema_version: 2
 flow:
   name: Detailed results
   steps:
     - id: fetch
       name: Fetch result
-      request: {{kind: http, method: GET, url: {{literal: '{url}'}}}}
+      kind: http
+      method: GET
+      url: '{url}'
       checks: [{{kind: status, equals: 200}}]
       exports:
         - {{name: data, path: $}}
@@ -22,7 +24,7 @@ flow:
     ))
     .unwrap()
 }
-async fn projected(document: &FlowDocument, response: Result<HttpResponse, HttpError>) -> Run {
+async fn projected(document: &Snapshot, response: Result<HttpResponse, HttpError>) -> Run {
     let (sender, mut receiver) = mpsc::channel(64);
     let (_cancel, cancelled) = oneshot::channel();
     let worker = tokio::spawn(drive(
@@ -32,7 +34,7 @@ async fn projected(document: &FlowDocument, response: Result<HttpResponse, HttpE
         cancelled,
         sender,
     ));
-    let mut run = Run::new(7, 3, document);
+    let mut run = Run::from_summary(7, 3, &document.summary().unwrap());
     finish(&mut receiver, &mut run).await;
     worker.await.unwrap();
     run
@@ -40,7 +42,7 @@ async fn projected(document: &FlowDocument, response: Result<HttpResponse, HttpE
 #[tokio::test]
 async fn types_partial_evidence_failures_and_new_runs_are_truthful() {
     let doc = inspected_document("https://example.test");
-    let payload = json!({"zero":0,"false":false,"null":null,"empty":"","array":[],"literal":"[REDACTED]","nested":{"token":"SYNTH-private","ok":42}});
+    let payload = json!({"zero":0,"false":false,"null":null,"empty":"","array":[],"literal":"[REDACTED]","nested":{"ok":42}});
     let success = projected(
         &doc,
         Ok(HttpResponse::new(200, vec![], payload.to_string())),
@@ -54,7 +56,21 @@ async fn types_partial_evidence_failures_and_new_runs_are_truthful() {
     assert_eq!(value["empty"], json!(""));
     assert_eq!(value["literal"], json!("[REDACTED]"));
     let copied = result.outputs_json().unwrap();
-    assert!(!copied.contains("SYNTH-private"));
+    let secret = projected(
+        &doc,
+        Ok(HttpResponse::new(
+            200,
+            vec![],
+            json!({"nested":{"token":"SYNTH-private"}}).to_string(),
+        )),
+    )
+    .await;
+    assert_eq!(secret.results.nodes[0].values[0].value.kind(), "redacted");
+    assert!(!secret
+        .results
+        .outputs_json()
+        .unwrap()
+        .contains("SYNTH-private"));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&copied).unwrap()["result"],
         *value
@@ -73,7 +89,7 @@ async fn types_partial_evidence_failures_and_new_runs_are_truthful() {
         assert!(failed.results.outputs.is_empty());
         assert!(!failed.results.nodes[0].summary().contains("SYNTH"));
     }
-    let next = Run::new(8, 4, &doc);
+    let next = Run::from_summary(8, 4, &doc.summary().unwrap());
     assert!(next.results.outputs.is_empty());
     assert!(next.results.nodes[0].values.is_empty());
     assert_eq!(next.results.nodes[0].status, Status::NotExecuted);
@@ -83,11 +99,13 @@ async fn types_partial_evidence_failures_and_new_runs_are_truthful() {
 async fn non_2xx_success_is_decided_by_explicit_checks_and_explained_in_steps() {
     for status in [200, 400, 404, 503] {
         for expected in [None, Some(200), Some(status)] {
-            let mut doc = inspected_document("https://example.test");
-            doc.flow.steps[0].checks = expected
-                .map(postman_flow::ResponseCheck::StatusEquals)
-                .into_iter()
-                .collect();
+            let source = inspected_document("https://example.test").yaml().unwrap();
+            let checks = expected.map_or_else(
+                || "[]".to_owned(),
+                |n| format!("[{{kind: status, equals: {n}}}]"),
+            );
+            let doc =
+                Snapshot::parse(&source.replace("[{kind: status, equals: 200}]", &checks)).unwrap();
             let run = projected(&doc, Ok(HttpResponse::new(status, vec![], "{}".into()))).await;
             let succeeds = expected.is_none_or(|code| code == status);
             let outcome = if succeeds {
@@ -108,8 +126,8 @@ async fn non_2xx_success_is_decided_by_explicit_checks_and_explained_in_steps() 
         }
     }
 }
-fn nested() -> FlowDocument {
-    parse_flow_yaml(include_str!(concat!(
+fn nested() -> Snapshot {
+    Snapshot::parse(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/crates/postman-flow/tests/fixtures/inspection-nested.http.yml"
     )))
@@ -119,7 +137,7 @@ fn nested() -> FlowDocument {
 async fn scoped_nested_invocations_and_continue_keep_failed_iterations() {
     let doc = nested();
     let run = projected(&doc, Ok(HttpResponse::new(503, vec![], "{}".into()))).await;
-    assert_eq!(run.status, Status::Succeeded); // continue permits overall success
+    assert_eq!(run.status, Status::CompletedWithErrors);
     let nodes = &run.results.nodes;
     let inner: Vec<_> = nodes
         .iter()
@@ -147,11 +165,13 @@ async fn scoped_nested_invocations_and_continue_keep_failed_iterations() {
 }
 #[tokio::test]
 async fn loops_show_zero_limit_conditions_and_bounded_retention() {
-    let mut doc = nested();
-    let HttpRequestSource::ForEach(outer) = &mut doc.flow.steps[0].request else {
-        unreachable!()
-    };
-    outer.items = postman_flow::JsonTemplate::literal(json!([]));
+    let doc = Snapshot::parse(
+        &nested()
+            .yaml()
+            .unwrap()
+            .replace("[true, false, true]", "[]"),
+    )
+    .unwrap();
     let run = projected(&doc, Ok(HttpResponse::new(200, vec![], "{}".into()))).await;
     assert_eq!(run.results.nodes.len(), 1);
     assert_eq!(run.results.nodes[0].executed, Some(0));
@@ -159,49 +179,47 @@ async fn loops_show_zero_limit_conditions_and_bounded_retention() {
     let poll = polling(1);
     let run = projected(&poll, Ok(HttpResponse::new(200, vec![], "{}".into()))).await;
     assert_eq!(run.results.nodes[0].executed, Some(2));
-    assert_eq!(run.results.nodes[0].detail, "Iteration limit reached");
+    assert_eq!(run.results.nodes[0].detail, "MaxIterations");
     assert_eq!(run.results.nodes[0].interval, Some(1));
     assert!(run.results.nodes[0].wait > Duration::ZERO);
-    let mut projection = super::super::results::Results::new(&poll);
+    let mut projection = super::super::results::Results::from_summary(&poll.summary().unwrap());
     let time = Instant::now();
     projection.event(
-        &FlowEvent::StepStarted {
+        &RunEvent::StepStarted {
             step_id: "poll".into(),
-            name: "poll".into(),
         },
         time,
     );
     projection.event(
-        &FlowEvent::LoopStarted {
+        &RunEvent::LoopStarted {
             step_id: "poll".into(),
-            kind: postman_flow::LoopKind::RepeatUntil,
+            kind: LoopKind::RepeatUntil,
             limit: 5000,
         },
         time,
     );
     for index in 0..5000 {
         projection.event(
-            &FlowEvent::IterationStarted {
+            &RunEvent::IterationStarted {
                 step_id: "poll".into(),
                 index,
             },
             time,
         );
         projection.event(
-            &FlowEvent::IterationFinished {
+            &RunEvent::IterationFinished {
                 step_id: "poll".into(),
                 index,
-                outcome: postman_flow::StepOutcome::Succeeded,
+                success: true,
             },
             time + Duration::from_millis(10),
         );
     }
     projection.event(
-        &FlowEvent::LoopFinished {
+        &RunEvent::LoopFinished {
             step_id: "poll".into(),
             total_executed: 5000,
             reason: LoopFinishReason::Completed,
-            success: true,
         },
         time,
     );
@@ -213,7 +231,7 @@ async fn loops_show_zero_limit_conditions_and_bounded_retention() {
 #[gpui_kit::test]
 fn native_steps_values_outputs_keyboard_copy_and_rerun(cx: &mut TestAppContext) {
     let mut server = mockito::Server::new();
-    let payload = json!({"zero":0,"flag":false,"empty":"","nested":{"password":"native-SYNTH","safe":[null,1]},"literal":"[REDACTED]"});
+    let payload = json!({"data":{"zero":0,"flag":false,"empty":"","nested":{"safe":[null,1]},"literal":"[REDACTED]"},"password":"native-SYNTH"});
     let mock = server
         .mock("GET", "/result")
         .with_status(200)
@@ -225,7 +243,13 @@ fn native_steps_values_outputs_keyboard_copy_and_rerun(cx: &mut TestAppContext) 
     click(cx, "nav-flows");
     let id = install(
         &flows,
-        inspected_document(&format!("{}/result", server.url())),
+        Snapshot::parse(
+            &inspected_document(&format!("{}/result", server.url()))
+                .yaml()
+                .unwrap()
+                .replace("path: $}", "path: $.data}"),
+        )
+        .unwrap(),
         cx,
     );
     click(cx, "flow-run");
@@ -308,10 +332,10 @@ fn native_nested_iterations_expose_failures_with_distinct_paths(cx: &mut TestApp
         "/crates/postman-flow/tests/fixtures/inspection-nested.http.yml"
     ))
     .replace("https://example.test", &server.url());
-    let id = install(&flows, parse_flow_yaml(&source).unwrap(), cx);
+    let id = install(&flows, Snapshot::parse(&source).unwrap(), cx);
     click(cx, "flow-run");
     settle(cx);
-    assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
+    assert_eq!(status(&flows, id, cx), Some(Status::CompletedWithErrors));
     click(cx, "console-maximize");
     click(cx, "console-tab-steps");
     settle(cx);
@@ -358,17 +382,16 @@ async fn value_and_output_retention_are_bounded_and_copy_is_disabled_when_incomp
     )
     .await;
     let value = source.results.nodes[0].values[0].value.clone();
-    let mut results = super::super::results::Results::new(&doc);
+    let mut results = super::super::results::Results::from_summary(&doc.summary().unwrap());
     results.event(
-        &FlowEvent::StepStarted {
+        &RunEvent::StepStarted {
             step_id: "fetch".into(),
-            name: "fetch".into(),
         },
         Instant::now(),
     );
     for index in 0..1000 {
         results.event(
-            &FlowEvent::OutputExported {
+            &RunEvent::OutputExported {
                 step_id: "fetch".into(),
                 name: format!("value{index}"),
                 value: value.clone(),
@@ -401,17 +424,17 @@ async fn value_and_output_retention_are_bounded_and_copy_is_disabled_when_incomp
 
 #[tokio::test]
 async fn http_retention_does_not_consume_extraction_budget() {
-    let mut doc = inspected_document("https://example.test");
-    let mut template = doc.flow.steps[0].clone();
+    let mut doc = inspected_document("https://example.test").flow().clone();
+    let mut template = doc.steps[0].clone();
     template.exports = vec![postman_flow::ResponseExport::json("small", "$.small")];
-    doc.flow.steps = (0..400)
+    doc.steps = (0..400)
         .map(|ix| {
             let mut step = template.clone();
             step.id = format!("request-{ix}");
             step
         })
         .collect();
-    doc.flow.outputs.clear();
+    let doc = Snapshot::HttpV2(doc);
     let run = projected(
         &doc,
         Ok(HttpResponse::new(

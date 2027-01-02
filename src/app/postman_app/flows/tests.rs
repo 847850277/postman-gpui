@@ -58,7 +58,10 @@ pub(super) fn add(cx: &mut VisualTestContext) {
     click(cx, "flow-add-http");
     settle(cx);
 }
-fn current(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> postman_flow::FlowDefinition {
+fn current(
+    flows: &Entity<FlowsView>,
+    cx: &mut VisualTestContext,
+) -> crate::app::postman_app::flows::document::HttpDraft {
     flows.read_with(cx, |view, _| view.library.active().unwrap().flow().clone())
 }
 
@@ -263,8 +266,8 @@ fn api_sources_are_readonly_and_inline_expressions_are_editable(cx: &mut TestApp
     let flows = app.read_with(cx, |app, _| app.flows.clone());
     cx.update(|w, cx| {
         flows.update(cx, |view, cx| {
-            let document = postman_flow::parse_flow_yaml(include_str!(
-                "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
+            let document = super::document::Snapshot::parse(include_str!(
+                "../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
             ))
             .unwrap();
             view.library.insert(document);
@@ -276,16 +279,16 @@ fn api_sources_are_readonly_and_inline_expressions_are_editable(cx: &mut TestApp
     });
     click(cx, "nav-flows");
     settle(cx);
-    assert!(cx.debug_bounds("flow-step-readonly").is_some());
+    assert!(cx.debug_bounds("flow-yaml-editor").is_some());
     assert!(cx.debug_bounds("flow-step-url").is_none());
     click(cx, "flow-node-1-echo");
     assert!(cx.debug_bounds("flow-url-source").is_some());
     replace(cx, "flow-step-name", "Preserved echo");
     let doc = current(&flows, cx);
-    assert!(model::request_summary(&doc.steps[1])
+    assert!(model::request_summary(&doc.steps[0])
         .1
         .contains("expression"));
-    assert_eq!(doc.steps[1].checks.len(), 4);
+    assert_eq!(doc.steps[0].checks.len(), 4);
 }
 
 #[gpui_kit::test]
