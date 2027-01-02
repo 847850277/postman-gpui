@@ -1,4 +1,4 @@
-schema_version: 1
+schema_version: 2
 apis:
   get-task:
     parameters: [host, master_key, task_uid]
@@ -15,38 +15,38 @@ flow:
   - name: host
     default: http://127.0.0.1:7700
   - name: master_key
+    sensitive: true
     default: masterKey12345678901234567890
 
   steps:
   # 1. Facet Distribution & Numeric Stats on 'movies' index
   - id: step-1-facet-distribution
     name: 1. Facet Distribution & Stats Query on 'movies'
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/movies/search
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/movies/search
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "q": "",
-              "facets": ["genre", "release_year"]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "q": "",
+            "facets": ["genre", "release_year"]
+          }
     checks:
     - kind: status
       equals: 200
@@ -78,32 +78,31 @@ flow:
   # 2. Filtered Facet Search on 'movies' index (Action movies category)
   - id: step-2-filtered-facets
     name: 2. Filtered Facet Search for Action Movies
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/movies/search
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/movies/search
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "filter": "genre = 'Action'",
-              "facets": ["genre", "release_year"]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "filter": "genre = 'Action'",
+            "facets": ["genre", "release_year"]
+          }
     checks:
     - kind: status
       equals: 200
@@ -123,42 +122,41 @@ flow:
   # 3. Federated Multi-Search across 'movies' and 'hackernews' in single HTTP request
   - id: step-3-federated-multi-search
     name: 3. Federated Multi-Search across 'movies' and 'hackernews'
-    request:
-      kind: http
-      method: POST
-      url:
+    kind: http
+    method: POST
+    url:
+      concat:
+      - input: host
+      - literal: /multi-search
+    headers:
+    - name:
+        literal: Content-Type
+      value:
+        literal: application/json
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /multi-search
-      headers:
-      - name:
-          literal: Content-Type
-        value:
-          literal: application/json
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
-      body:
-        kind: raw
-        value:
-          literal: |
-            {
-              "queries": [
-                {
-                  "indexUid": "movies",
-                  "q": "Nolan",
-                  "limit": 2
-                },
-                {
-                  "indexUid": "hackernews",
-                  "q": "launch",
-                  "limit": 2
-                }
-              ]
-            }
+        - literal: 'Bearer '
+        - input: master_key
+    body:
+      kind: raw
+      value:
+        literal: |
+          {
+            "queries": [
+              {
+                "indexUid": "movies",
+                "q": "Nolan",
+                "limit": 2
+              },
+              {
+                "indexUid": "hackernews",
+                "q": "launch",
+                "limit": 2
+              }
+            ]
+          }
     checks:
     - kind: status
       equals: 200
@@ -178,20 +176,19 @@ flow:
   # 4. Clean up 'movies' index
   - id: step-4-delete-movies-index
     name: 4. Delete 'movies' Index
-    request:
-      kind: http
-      method: DELETE
-      url:
+    kind: http
+    method: DELETE
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/movies
+    headers:
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/movies
-      headers:
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
+        - literal: 'Bearer '
+        - input: master_key
     checks:
     - kind: status
       equals: 202
@@ -210,13 +207,12 @@ flow:
       in: [{output: {step: query-step-4-delete-movies-index, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-4-delete-movies-index
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-4-delete-movies-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-4-delete-movies-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
@@ -227,20 +223,19 @@ flow:
   # 5. Clean up 'hackernews' index
   - id: step-5-delete-hackernews-index
     name: 5. Delete 'hackernews' Index
-    request:
-      kind: http
-      method: DELETE
-      url:
+    kind: http
+    method: DELETE
+    url:
+      concat:
+      - input: host
+      - literal: /indexes/hackernews
+    headers:
+    - name:
+        literal: Authorization
+      value:
         concat:
-        - input: host
-        - literal: /indexes/hackernews
-      headers:
-      - name:
-          literal: Authorization
-        value:
-          concat:
-          - literal: 'Bearer '
-          - input: master_key
+        - literal: 'Bearer '
+        - input: master_key
     checks:
     - kind: status
       equals: 202
@@ -259,17 +254,15 @@ flow:
       in: [{output: {step: query-step-5-delete-hackernews-index, name: status}}, {literal: [failed, canceled]}]
     steps:
     - id: query-step-5-delete-hackernews-index
-      request:
-        kind: api
-        api: get-task
-        bindings:
-          host: {input: host}
-          master_key: {input: master_key}
-          task_uid: {output: {step: step-5-delete-hackernews-index, name: task_uid}}
+      kind: http
+      api: get-task
+      bindings:
+        host: {input: host}
+        master_key: {input: master_key}
+        task_uid: {output: {step: step-5-delete-hackernews-index, name: task_uid}}
       checks:
       - kind: status
         equals: 200
       exports:
       - name: status
         path: $.status
-

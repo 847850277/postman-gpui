@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import importlib.util
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -272,6 +273,47 @@ class McpTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_body_matrix_uses_v2_http_steps_and_distinct_body_modes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            fixture, expected = smoke.body_matrix(directory)
+            document = json.loads(fixture.read_text(encoding="utf-8"))
+            self.assertEqual(document["schema_version"], 2)
+            steps = document["flow"]["steps"]
+            cases = {
+                "none": None,
+                "empty": {"kind": "raw", "value": {"literal": ""}},
+                "raw": {"kind": "raw", "value": {"literal": "body 中文\n"}},
+                "file": {"kind": "file", "value": {"literal": str(directory / "upload.bin")}},
+                "empty-file": {"kind": "file", "value": {"literal": str(directory / "empty.bin")}},
+            }
+            methods = ("DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH")
+            self.assertEqual(len(steps), 35)
+            for step, (method, case), (sent_method, path, _) in zip(
+                steps, product(methods, cases), expected, strict=True
+            ):
+                with self.subTest(method=method, case=case):
+                    self.assertEqual(step["kind"], "http")
+                    self.assertNotIn("request", step)
+                    self.assertEqual(step["method"], method)
+                    self.assertEqual(sent_method, method)
+                    self.assertEqual(path, f"/echo?case={method.lower()}-{case}")
+                    self.assertEqual(step["url"], {"concat": [{"input": "base_url"}, path]})
+                    self.assertEqual(step.get("body"), cases[case])
+                    self.assertEqual(step["checks"], [{"kind": "status", "equals": 200}])
+
+    def test_flow_report_requires_matching_request_count_and_passing_assertions(self):
+        fixture = Path("flow.http.yml")
+        request = {"status": 200, "success": True, "assertions": [{"success": True}]}
+        report = {"success": True, "files": [{"report": {"success": True, "requests": [request]}}]}
+        smoke.verify_flow_report(fixture, report, 1)
+        with self.assertRaises(smoke.SmokeError):
+            smoke.verify_flow_report(fixture, report, 2)
+        for assertions in ([], [{"success": False}], [{}]):
+            request["assertions"] = assertions
+            with self.subTest(assertions=assertions), self.assertRaises(smoke.SmokeError):
+                smoke.verify_flow_report(fixture, report, 1)
+
     def test_child_environment_removes_only_http_proxy_variables(self):
         settings = {key: "http://127.0.0.1:1" for key in
                     ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")}
@@ -345,17 +387,18 @@ class RunnerTests(unittest.TestCase):
 
     def test_failed_cli_and_invalid_reports_are_not_success(self):
         with smoke.running_server() as server:
-            for code, stdout in ((1, ""), (0, "not JSON"), (0, '{"success":false}')):
-                with self.subTest(code=code, stdout=stdout):
-                    result = subprocess.CompletedProcess([], code, stdout, "diagnostic")
-                    with mock.patch.object(smoke.subprocess, "run", return_value=result):
-                        with self.assertRaises(smoke.SmokeError):
-                            smoke.run_cli(Path("cli"), Path("fixture.http.yml"), server)
+            for check in (True, False):
+                for code, stdout in ((1, ""), (0, "not JSON"), (0, '{"success":false}')):
+                    with self.subTest(check=check, code=code, stdout=stdout):
+                        result = subprocess.CompletedProcess([], code, stdout, "diagnostic")
+                        with mock.patch.object(smoke.subprocess, "run", return_value=result):
+                            with self.assertRaises(smoke.SmokeError):
+                                smoke.run_cli(Path("cli"), Path("fixture.http.yml"), server, check=check)
 
     def test_successful_report_without_observed_bytes_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             with mock.patch.object(smoke, "run_cli", return_value={"success": True}):
-                with self.assertRaisesRegex(smoke.SmokeError, "Body matrix"):
+                with self.assertRaisesRegex(smoke.SmokeError, "Expected 35 requests"):
                     smoke.check_cli(Path("cli"), Path(temporary))
 
     def test_check_network_side_effect_is_rejected(self):
@@ -400,6 +443,11 @@ class RealCliProxyTests(unittest.TestCase):
             self.assertEqual(len(report["flows"]), 3)
             self.assertTrue(all(flow["check_no_requests"] for flow in report["flows"]))
             self.assertEqual(len(report["requests"]), 40)
+            matrix, echo, poll = [flow["result"]["files"][0]["report"] for flow in report["flows"]]
+            self.assertEqual([len(flow["requests"]) for flow in (matrix, echo, poll)], [35, 3, 2])
+            self.assertEqual(echo["outputs"], {"request_id": smoke.UUID, "status": "active"})
+            self.assertEqual(poll["loops"][0]["reason"], "condition_met")
+            self.assertEqual(poll["loops"][0]["total_executed"], 2)
             self.assertEqual(proxy.records, [])
 
 
