@@ -197,12 +197,20 @@ pub fn execute_flow_with_host_secrets<T: HttpTransport>(
 /// Optional side channel for hosts that need the kernel outcome before the
 /// stable v1 projection reduces it to a success flag. Use one per run.
 #[derive(Clone, Default)]
-pub struct RunMetadata(Arc<OnceLock<core::RunOutcome>>);
+pub struct RunMetadata {
+    outcome: Arc<OnceLock<core::RunOutcome>>,
+    observer: Arc<OnceLock<core::observation::ObserverHandle>>,
+}
 
 impl RunMetadata {
+    /// Available after stream construction, before polling the v1 projection.
+    pub fn observer_handle(&self) -> Option<core::observation::ObserverHandle> {
+        self.observer.get().cloned()
+    }
+
     /// Available when the stream yields its terminal item.
     pub fn outcome(&self) -> Option<core::RunOutcome> {
-        self.0.get().copied()
+        self.outcome.get().copied()
     }
 }
 
@@ -269,6 +277,9 @@ pub fn execute_flow_with_metadata<T: HttpTransport>(
         },
     )
     .map_err(|e| FlowError::InvalidInputs(e.to_string()))?;
+    if let Some(metadata) = &run_metadata {
+        let _ = metadata.observer.set(kernel.observer_handle());
+    }
     let mut metadata = BTreeMap::new();
     fn visit(steps: &[HttpStepPlan], result: &mut BTreeMap<String, (String, bool)>) {
         for s in steps {
@@ -474,7 +485,7 @@ impl<T> Pump<T> {
             core::FlowEvent::FlowFinished { report } => {
                 self.finished = true;
                 if let Some(metadata) = &self.run_metadata {
-                    let _ = metadata.0.set(report.outcome);
+                    let _ = metadata.outcome.set(report.outcome);
                 }
                 if let Some(error) = report
                     .failures

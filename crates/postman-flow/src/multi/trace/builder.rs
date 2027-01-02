@@ -8,6 +8,7 @@ use common_flow::{FailureOrigin, FlowEvent as K, IterationFailure, LoopFinishRea
 #[cfg(feature = "http")]
 mod http;
 mod inspection;
+mod observations;
 
 // The compiler permits three nested loops. Keep correlation independent of
 // retention, even when whole subtrees are omitted. Never grow a stack from
@@ -40,6 +41,7 @@ pub struct ExecutionTraceBuilder<'a> {
     steps: Vec<Step<'a>>,
     options: TraceOptions,
     recorder: Recorder,
+    engine: Option<observations::Engine>,
     frames: [Frame<'a>; FRAME_COUNT],
     depth: usize,
     #[cfg(feature = "http")]
@@ -64,6 +66,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             steps,
             options,
             recorder,
+            engine: None,
             frames,
             depth: 0,
             #[cfg(feature = "http")]
@@ -82,6 +85,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
         if !self.options.enabled || self.terminal() {
             return None;
         }
+        self.drain(false, self.frames[0].span);
         let changed = match item {
             Ok(MultiEvent::Kernel(event)) => self.kernel(event, run),
             #[cfg(feature = "http")]
@@ -172,6 +176,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             self.recorder.attribute(span, Attribute::StepId(index));
             self.recorder.attribute(span, Attribute::StepKind(kind));
         }
+        self.drain(true, span);
         span
     }
 
@@ -213,6 +218,10 @@ impl<'a> ExecutionTraceBuilder<'a> {
 
     fn wait(&mut self, index: usize, interval: u64) -> Option<SpanId> {
         let id = self.active().span;
+        if self.engine.is_some() {
+            // The measured wait arrives on resumption of the kernel.
+            return id;
+        }
         self.recorder.event(
             id,
             "flow.loop.wait",
@@ -330,8 +339,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
     ) -> Option<SpanId> {
         self.recorder.trace.summary.outcome = Some(outcome);
         let root = self.frames[0].span;
-        if let Some(id) = root {
-            self.recorder.trace.spans[id.index()].duration_ms = duration;
+        if let (Some(id), Some(ms)) = (root, duration) {
+            self.recorder.trace.spans[id.index()].duration_ms = Some(ms);
         }
         if outcome != RunOutcome::Cancelled {
             self.status(root, outcome != RunOutcome::Failed);

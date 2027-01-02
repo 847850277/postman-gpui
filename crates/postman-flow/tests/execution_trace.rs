@@ -605,3 +605,300 @@ fn fixed_summary_is_fully_charged_even_for_tiny_byte_budgets() {
         );
     }
 }
+
+#[derive(Default)]
+struct VirtualClock(Arc<std::sync::atomic::AtomicU64>);
+impl kernel::Clock for VirtualClock {
+    fn monotonic_ms(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn unix_time_ms(&self) -> u64 {
+        panic!("trace accessed wall time")
+    }
+    fn sleep(&self, ms: u64) -> futures::future::BoxFuture<'static, ()> {
+        let time = self.0.clone();
+        Box::pin(async move {
+            time.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+}
+
+async fn live(plan: &CompiledFlow, options: TraceOptions) -> (ExecutionTrace, Vec<K>) {
+    let mut builder = ExecutionTraceBuilder::new(plan, options);
+    let mut run = multi::execute_document(
+        plan.clone(),
+        #[cfg(feature = "http")]
+        support::FakeTransport::new([]),
+        MultiSession {
+            clock: Arc::new(VirtualClock::default()),
+            random: Arc::new(NoRandom),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(builder.attach(&run), options.enabled);
+    let mut seen = vec![];
+    let mut recording = Recording::default();
+    while let Some(item) = run.next().await {
+        if let Some(update) = builder.observe(&item, Some(&run)) {
+            recording.on_update(&update).unwrap();
+        }
+        match item.unwrap() {
+            MultiEvent::Kernel(event) => seen.push(event),
+            #[cfg(feature = "http")]
+            MultiEvent::Http(_) => unreachable!(),
+        }
+    }
+    let trace = builder.finish();
+    assert!(assert_safe(&trace) <= trace.retained_bytes);
+    assert!(trace.retained_bytes <= options.limits.effective_max_bytes());
+    assert!(recording.bytes <= trace.update_bytes);
+    assert!(trace.update_bytes <= options.limits.max_update_bytes);
+    (trace, seen)
+}
+
+fn decisions<'a>(span: &'a TraceSpan, role: &'static str) -> impl Iterator<Item = &'a SpanEvent> {
+    span.events.iter().filter(move |event| {
+        event.name == "flow.decision" && event.attributes.contains(&Attribute::DecisionRole(role))
+    })
+}
+
+#[tokio::test]
+async fn live_evidence_distinguishes_skips_and_errors_and_respects_trace_limits() {
+    let plan = nested(2);
+    let (trace, events) = live(&plan, Default::default()).await;
+    let (off, plain) = live(
+        &plan,
+        TraceOptions {
+            enabled: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(events, plain);
+    assert!(off.spans.is_empty());
+    assert_eq!(trace.spans.len(), 22);
+    for span in &trace.spans {
+        assert_eq!((span.start_offset_ms, span.duration_ms), (Some(0), Some(0)));
+        if span.skipped || span.attributes.contains(&Attribute::StepId(0)) {
+            let when = decisions(span, "when").next().unwrap();
+            assert_eq!(when.offset_ms, Some(0));
+            assert!(when.attributes.contains(&Attribute::DecisionOperator("eq")));
+            if span.skipped {
+                assert!(when
+                    .attributes
+                    .contains(&Attribute::DecisionResult("false")));
+            } else {
+                assert!(when
+                    .attributes
+                    .contains(&Attribute::DecisionResult("error")));
+                assert!(when
+                    .attributes
+                    .contains(&Attribute::ErrorCategory("evaluation")));
+                assert_eq!(span.events.last().unwrap().name, "flow.failure");
+            }
+        }
+    }
+    let limits = TraceLimits {
+        max_links_per_span: 0,
+        max_events_per_span: 1,
+        max_update_bytes: 1024,
+        max_bytes: 10_000,
+        ..Default::default()
+    };
+    let (bounded, same) = live(
+        &plan,
+        TraceOptions {
+            limits,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(same, events);
+    assert!(bounded
+        .spans
+        .iter()
+        .all(|s| s.links.is_empty() && s.events.len() <= 1));
+    assert!(bounded.summary.omitted.links > 0);
+    assert!(bounded.summary.omitted.events > 0);
+    assert!(bounded.summary.omitted.updates > 0);
+    assert_eq!(bounded.summary.failure_count, 4);
+}
+
+#[tokio::test]
+async fn repeat_decisions_and_carry_links_keep_the_body_identity_after_it_closes() {
+    for (deadline, reason, duration) in [
+        (15, LoopFinishReason::Timeout, 15),
+        (50, LoopFinishReason::MaxIterations, 20),
+    ] {
+        let plan = compile(json!([{
+            "id":"poll","kind":"repeat_until","max_iterations":3,"interval_ms":10,"timeout_ms":deadline,
+            "carry":[{"name":"carrySYNTH","initial":{"literal":0},"from":{"step":"body","name":"failure_count"}}],
+            "steps":[{"id":"body","kind":"iteration_outcome","when":{"eq":[{"input":"carrySYNTH"},{"literal":0}]}}],
+            "fail_when":{"eq":[{"output":{"step":"body","name":"has_failure"}},{"literal":true}]},
+            "until":{"eq":[{"output":{"step":"body","name":"failure_count"}},{"literal":1}]}
+        }]));
+        let (trace, _) = live(&plan, Default::default()).await;
+        let root = &trace.spans[0];
+        let poll = &trace.spans[1];
+        assert_eq!(poll.loop_finish_reason, Some(reason));
+        assert_eq!(root.duration_ms, Some(duration));
+        assert_eq!(poll.duration_ms, Some(duration));
+        let count = if duration == 15 { 2 } else { 3 };
+        assert_eq!(decisions(poll, "carry_initial").count(), 1);
+        assert_eq!(decisions(poll, "carry_update").count(), 2);
+        let end = decisions(poll, "termination").next().unwrap();
+        assert_eq!(end.offset_ms, Some(duration));
+        assert!(end
+            .attributes
+            .contains(&Attribute::ErrorCategory(if duration == 15 {
+                "timeout"
+            } else {
+                "max_iterations"
+            })));
+        for index in 0..count {
+            let iteration = &trace.spans[2 + 2 * index];
+            let body = &trace.spans[3 + 2 * index];
+            assert_eq!(iteration.start_offset_ms, Some(index as u64 * 10));
+            assert_eq!(iteration.duration_ms, Some(0));
+            assert_eq!(body.start_offset_ms, iteration.start_offset_ms);
+            assert_eq!(body.parent_span_id, Some(iteration.span_id));
+            let producer = if index == 0 {
+                poll
+            } else {
+                &trace.spans[1 + 2 * index]
+            };
+            assert!(body.links.iter().any(|l| l.span_id == producer.span_id
+                && l.attributes.contains(&Attribute::BindingKind("carry"))));
+            for role in ["fail_when", "until"] {
+                let event = decisions(poll, role).nth(index).unwrap();
+                assert!(event
+                    .attributes
+                    .contains(&Attribute::DecisionResult("false")));
+                assert!(event.attributes.contains(&Attribute::Iteration(index)));
+                assert_eq!(event.offset_ms, body.start_offset_ms);
+                assert!(poll.links.iter().any(|l| l.span_id == body.span_id
+                    && l.attributes.contains(&Attribute::BindingTarget(role))));
+            }
+        }
+        let waits: Vec<_> = poll
+            .events
+            .iter()
+            .filter(|e| e.name == "flow.loop.wait")
+            .collect();
+        assert_eq!(waits.len(), 2);
+        assert_eq!(waits[1].offset_ms, Some(10));
+        assert!(waits[1].attributes.contains(&Attribute::IntervalMs(10)));
+        assert!(waits[1]
+            .attributes
+            .contains(&Attribute::WaitMs(duration - 10)));
+    }
+}
+
+#[tokio::test]
+async fn collection_links_survive_missing_exports_and_actual_reads_are_deduplicated() {
+    let body = json!({"output":{"step":"produceSYNTH","name":"failure_count"}});
+    let doc = json!({"schema_version":2,"flow":{"name":"SYNTH",
+        "inputs":[{"name":"rowsSYNTH","default":[0,1,2]}],
+        "steps":[{"id":"group","kind":"for_each","max_iterations":3,"as":"itemSYNTH","index_as":"ix","on_error":"continue",
+            "items":{"input":"rowsSYNTH"},"steps":[
+                {"id":"produceSYNTH","kind":"iteration_outcome","when":{"or":[
+                    {"eq":[{"input":"ix"},{"literal":0}]},
+                    {"and":[{"eq":[{"input":"itemSYNTH"},{"literal":2}]},{"eq":[{"merge":[{"literal":1}]},{"literal":{}}]}]}
+                ]}},
+                {"id":"consume","kind":"iteration_outcome","when":{"eq":[
+                    {"coalesce":[body,{"literal":0},{"input":"$randomInt"}]},
+                    {"coalesce":[body,{"literal":0}]}
+                ]}}
+            ],"exports":[{"name":"valuesSYNTH","collect":{"step":"produceSYNTH","name":"failure_count"}}]}],
+        "outputs":[{"name":"result","value":{"get":{"value":{"output":{"step":"group","name":"valuesSYNTH"}},"path":[0],"default":{"input":"$randomInt"}}}}]
+    }});
+    let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+    let (trace, _) = live(&plan, Default::default()).await;
+    let root = &trace.spans[0];
+    let group = &trace.spans[1];
+    assert_eq!(root.links[0].span_id, group.span_id);
+    assert!(root.links[0]
+        .attributes
+        .contains(&Attribute::BindingKind("collection")));
+    assert!(decisions(root, "flow_output")
+        .any(|e| e.attributes.contains(&Attribute::DecisionResult("found"))));
+    assert!(group
+        .events
+        .iter()
+        .any(|e| e.name == "flow.read" && e.attributes.contains(&Attribute::BindingKind("input"))));
+    assert_eq!(group.links.len(), 3);
+    for (index, [iteration, producer, consumer]) in
+        trace.spans[2..].as_chunks::<3>().0.iter().enumerate()
+    {
+        assert_eq!(group.links[index].span_id, producer.span_id);
+        assert!(group.links[index]
+            .attributes
+            .contains(&Attribute::BindingAvailable(index == 0)));
+        assert!(producer
+            .links
+            .iter()
+            .all(|l| l.span_id == iteration.span_id));
+        assert_eq!(
+            producer
+                .links
+                .iter()
+                .any(|l| l.attributes.contains(&Attribute::BindingKind("item"))),
+            index != 0
+        );
+        assert_eq!(
+            consumer
+                .links
+                .iter()
+                .filter(|l| l.span_id == producer.span_id)
+                .count(),
+            1
+        );
+        assert_eq!(consumer.parent_span_id, Some(iteration.span_id));
+        let collected = decisions(group, "collect").nth(index).unwrap();
+        assert!(collected
+            .attributes
+            .contains(&Attribute::DecisionResult(if index == 0 {
+                "collected"
+            } else {
+                "missing"
+            })));
+        assert!(decisions(consumer, "when").any(|e| e
+            .attributes
+            .contains(&Attribute::Candidate(usize::from(index != 0)))));
+    }
+    let limits = TraceLimits {
+        max_links_per_span: 1,
+        ..Default::default()
+    };
+    let (bounded, _) = live(
+        &plan,
+        TraceOptions {
+            limits,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(bounded.spans.iter().all(|s| s.links.len() <= 1));
+    assert!(bounded.summary.omitted.links >= 2);
+}
+
+#[tokio::test]
+async fn protected_condition_hides_fallback_branch_and_value_even_from_updates() {
+    let doc = json!({"schema_version":2,"flow":{"name":"privateSYNTH",
+        "inputs":[{"name":"keySYNTH","sensitive":true,"default":{"dataSYNTH":"valueSYNTH"}}],
+        "steps":[{"id":"privateSYNTH","kind":"iteration_outcome","when":{"eq":[
+            {"get":{"value":{"input":"keySYNTH"},"path":["dataSYNTH"],"default":{"input":"$randomInt"}}},
+            {"literal":"valueSYNTH"}
+        ]}}]
+    }});
+    let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+    let (trace, _) = live(&plan, Default::default()).await;
+    let span = &trace.spans[1];
+    let choices: Vec<_> = decisions(span, "when").collect();
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0]
+        .attributes
+        .contains(&Attribute::DecisionResult("redacted")));
+    assert!(span.links.is_empty());
+}

@@ -264,6 +264,7 @@ async fn numeric_credentials_are_omitted_from_http_updates_and_exports_in_both_v
             },
         )
         .unwrap();
+        assert!(builder.attach(&run));
         let mut responses = 0;
         while let Some(item) = run.next().await {
             let update = builder.observe(&item, Some(&run));
@@ -405,6 +406,7 @@ async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
             FakeTransport::new(recovered.then(|| Err(HttpError::invalid_request("SYNTH"))));
         let mut run = multi::execute_document(plan.clone(), transport, Default::default()).unwrap();
         let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(builder.attach(&run));
         loop {
             let item = run.next().await.unwrap();
             let update = builder.observe(&item, Some(&run)).unwrap();
@@ -419,8 +421,17 @@ async fn missing_legacy_flow_output_after_a_skip_records_one_root_failure() {
         assert!(run.next().await.is_none());
         let trace = builder.finish();
         assert_safe(&trace);
-        assert!(trace.spans.last().unwrap().skipped);
+        let skipped = trace.spans.last().unwrap();
+        assert!(skipped.skipped);
+        assert!(skipped.duration_ms.is_some());
+        assert!(decisions(skipped, "when")
+            .any(|e| e.attributes.contains(&Attribute::DecisionResult("false"))));
         let root = &trace.spans[0];
+        assert!(root.duration_ms.is_some());
+        assert_eq!(root.links[0].span_id, skipped.span_id);
+        assert!(root.links[0]
+            .attributes
+            .contains(&Attribute::BindingAvailable(false)));
         assert_eq!(root.status, SpanStatus::Error);
         assert!(root.attributes.contains(&Attribute::OutputCount(0)));
         assert_eq!(root.events.len(), 1);
