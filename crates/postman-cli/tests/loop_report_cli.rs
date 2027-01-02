@@ -139,3 +139,173 @@ fn cli_outputs_loop_progress_human_summaries_and_clean_json_with_correct_exit_co
         }
     }
 }
+
+#[test]
+fn trace_file_is_separate_bounded_and_contains_no_authored_labels_or_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("CANARY.flow.yml");
+    let trace = directory.path().join("trace.json");
+    std::fs::write(
+        &source,
+        r#"
+schema_version: 2
+flow:
+  name: CANARY
+  steps:
+    - id: skip_CANARY
+      kind: http
+      when: {eq: [{literal: true}, {literal: false}]}
+      method: GET
+      url: 'https://CANARY.test'
+  outputs: [{name: token, value: {literal: secret_CANARY}}]
+"#,
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-g"));
+        cmd.env_remove("RUST_LOG")
+            .arg("run")
+            .arg(&source)
+            .arg("--json");
+        cmd
+    };
+    let baseline = command().output().unwrap();
+    assert!(baseline.status.success());
+    assert!(!trace.exists());
+    let output = command().arg("--trace-out").arg(&trace).output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    assert_eq!(baseline.stdout, output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert!(report["files"][0]["report"].get("trace").is_none());
+    let bytes = std::fs::read(&trace).unwrap();
+    let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(detail["summary"]["outcome"], "succeeded");
+    assert_eq!(detail["spans"][1]["skipped"], true);
+    assert!(detail["spans"][1]["duration_ms"].is_number());
+    assert!(detail["spans"][1]["events"]
+        .to_string()
+        .contains("flow.decision.result"));
+    assert!(!detail.to_string().contains("CANARY"));
+    assert!(bytes.len() <= detail["retained_bytes"].as_u64().unwrap() as usize);
+    assert!(bytes.len() <= postman_flow::multi::TraceLimits::default().max_bytes);
+    // Refuse to truncate any existing file, including an input.
+    let before = std::fs::read(&source).unwrap();
+    assert_eq!(
+        command()
+            .arg("--trace-out")
+            .arg(&source)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+}
+
+#[test]
+fn suite_traces_follow_report_order_and_preserve_failure_exit_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let trace = directory.path().join("suite.json");
+    for (file, condition) in [
+        ("a.flow.yml", "gt: [{literal: {}}, {literal: 0}]"),
+        ("b.flow.yml", "eq: [{literal: 1}, {literal: 1}]"),
+    ] {
+        std::fs::write(directory.path().join(file), format!(
+            "schema_version: 2\nflow:\n  name: example\n  steps: [{{id: state, kind: iteration_outcome, when: {{{condition}}}}}]\n"
+        )).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg("run")
+        .arg(directory.path())
+        .arg("--json")
+        .arg("--trace-out")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{:?}", output);
+    let traces: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0]["summary"]["outcome"], "failed");
+    assert_eq!(
+        traces[0]["summary"]["first_failure"]["category"],
+        "condition_failed"
+    );
+    assert_eq!(traces[1]["summary"]["outcome"], "succeeded");
+}
+
+#[test]
+fn missing_runtime_input_allows_retry_with_the_same_trace_path() {
+    for suite in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let trace = directory.path().join("run.json");
+        if suite {
+            std::fs::write(directory.path().join("a.flow.yml"),
+                "schema_version: 2\nflow:\n  name: first\n  steps: [{id: ready, kind: iteration_outcome}]\n").unwrap();
+        }
+        std::fs::write(directory.path().join("b.flow.yml"),
+            "schema_version: 2\nflow:\n  name: second\n  inputs: [{name: required}]\n  steps: [{id: state, kind: iteration_outcome}]\n").unwrap();
+        let command = || {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-g"));
+            cmd.arg("run")
+                .arg(directory.path())
+                .arg("--trace-out")
+                .arg(&trace);
+            cmd
+        };
+        let file_count = || std::fs::read_dir(directory.path()).unwrap().count();
+        let inputs = file_count();
+        let missing = command().output().unwrap();
+        assert_eq!(missing.status.code(), Some(2), "{missing:?}");
+        assert!(!trace.exists());
+        assert_eq!(file_count(), inputs);
+        let retry = command()
+            .args(["--input", "required=provided"])
+            .output()
+            .unwrap();
+        assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(file_count(), inputs + 1);
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+        if suite {
+            assert_eq!(json.as_array().unwrap().len(), 2);
+        } else {
+            assert_eq!(json["summary"]["outcome"], "succeeded");
+        }
+    }
+}
+
+#[test]
+fn saturated_loop_reports_unavailable_waits_without_inventing_zeroes() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("poll.flow.yml");
+    std::fs::write(
+        &source,
+        r#"
+schema_version: 2
+flow:
+  name: saturated
+  steps:
+    - id: poll
+      kind: repeat_until
+      max_iterations: 70
+      interval_ms: 1
+      timeout_ms: 10000
+      until: {eq: [{literal: false}, {literal: true}]}
+      steps: [{id: state, kind: iteration_outcome}]
+"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg("run")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("WAIT unavailable (interval 1 ms)"), "{text}");
+    assert_eq!(text.matches("    WAIT ").count(), 69);
+}

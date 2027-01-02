@@ -60,12 +60,27 @@ impl Level {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct LogStep {
+    pub(super) id: String,
+    pub(super) redacted: bool,
+}
+impl LogStep {
+    pub(super) fn label(&self) -> &str {
+        if self.redacted {
+            "[REDACTED]"
+        } else {
+            &self.id
+        }
+    }
+}
+
 pub(super) struct LogEntry {
     pub(super) id: u64,
     pub(super) time: String,
     pub(super) level: Level,
     pub(super) message: String,
-    pub(super) step: Option<String>,
+    pub(super) step: Option<LogStep>,
     pub(super) run_revision: Option<u64>,
     pub(super) http: Option<super::super::execution::results::HttpTarget>,
     pub(super) diagnostic: Option<super::super::validation::DiagnosticTarget>,
@@ -115,7 +130,13 @@ impl Session {
             time: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
             level,
             message: message.into(),
-            step,
+            step: step.map(|id| LogStep {
+                redacted: self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.results.label_is_private(&id)),
+                id,
+            }),
             diagnostic: None,
             run_revision: None,
             http: None,
@@ -150,7 +171,7 @@ impl Session {
                     entry
                         .step
                         .as_ref()
-                        .map_or(String::new(), |id| format!("[{id}] ")),
+                        .map_or(String::new(), |step| format!("[{}] ", step.label())),
                     entry.message
                 )
             })

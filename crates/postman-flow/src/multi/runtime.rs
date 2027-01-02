@@ -87,6 +87,22 @@ impl MultiRun<'_> {
             .is_sensitive(name, value)
     }
 
+    /// Revision of the run-local credential set, including stripped URL credentials.
+    #[cfg(feature = "http")]
+    pub fn credential_revision(&self) -> u64 {
+        self.inspector
+            .lock()
+            .expect("HTTP inspection")
+            .credential_revision()
+    }
+
+    /// Snapshot the bounded credential registry for local inspection. Refresh
+    /// it when the revision changes. Traversing a snapshot never locks the run.
+    #[cfg(feature = "http")]
+    pub fn credential_filter(&self) -> http_flow::protocol::HttpInspector {
+        self.inspector.lock().expect("HTTP inspection").clone()
+    }
+
     pub fn cancellation_token(&self) -> core::CancellationToken {
         self.token.clone()
     }

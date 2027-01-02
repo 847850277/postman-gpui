@@ -13,60 +13,59 @@ use crate::http::executor::RequestExecutor;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
 use postman_flow::{
-    kernel::{LoopFinishReason, LoopKind},
+    kernel::LoopFinishReason,
+    multi::trace::{ExecutionTrace, SpanId, TraceSpan},
     HttpEvent, InspectionValue,
 };
+use std::collections::HashMap;
+use tokio::sync::{mpsc, oneshot};
 
-/// Only bounded inspection values may cross the UI mailbox.
+#[derive(Clone, Debug)]
+struct Invocation {
+    path: Vec<postman_flow::kernel::IterationLocation>,
+    step_id: String,
+    span_id: Option<SpanId>,
+}
+
+enum DiagnosticTarget {
+    Run,
+    Step(Invocation, Option<Box<TraceSpan>>),
+}
+
+/// Structural lifecycle information is independent of the snapshot budget.
+#[derive(Debug)]
+enum Lifecycle {
+    Step(Status),
+    LoopStarted(usize),
+    LoopFinished(usize, LoopFinishReason),
+    Iteration(usize, Status),
+}
+
 #[derive(Debug)]
 enum RunEvent {
     Started {
         total_steps: usize,
+        root: Option<SpanId>,
     },
-    StepStarted {
-        step_id: String,
+    Lifecycle(Lifecycle, Option<Box<TraceSpan>>),
+    Request(InspectionValue),
+    Response {
+        inspection: InspectionValue,
+        metadata: Option<(u16, u128)>,
     },
-    StepSkipped {
-        step_id: String,
+    Check {
+        success: bool,
+        detail: String,
     },
-    Http(HttpEvent),
     OutputExported {
-        step_id: String,
         name: String,
         value: InspectionValue,
     },
-    StepFinished {
-        step_id: String,
-        success: bool,
-    },
-    LoopStarted {
-        step_id: String,
-        kind: LoopKind,
-        limit: usize,
-    },
-    IterationStarted {
-        step_id: String,
-        index: usize,
-    },
-    IterationFinished {
-        step_id: String,
-        index: usize,
-        success: bool,
-    },
     LoopWaiting {
-        step_id: String,
         index: usize,
         interval_ms: u64,
     },
-    LoopFinished {
-        step_id: String,
-        total_executed: usize,
-        reason: LoopFinishReason,
-    },
 }
-
-use std::{collections::HashMap, time::Instant};
-use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Execution {
     executor: RequestExecutor,
@@ -97,13 +96,24 @@ impl Drop for RunningTask {
         self.abort.abort();
     }
 }
+
+// The desktop also protects configured datasource paths and encoded aliases.
+// Keep the snapshots separate so classifying a label never changes the
+// stream's redaction policy for inspection values and diagnostic codes.
+#[derive(Default)]
+struct CredentialFilter {
+    stream: postman_flow::protocol::HttpInspector,
+    desktop: postman_flow::protocol::HttpInspector,
+}
+
 enum Message {
-    Event(RunEvent, Instant),
+    Event(RunEvent, Option<Invocation>),
     Tick,
-    Finished(Status),
+    Reclassify(CredentialFilter),
+    Finished(Box<ExecutionTrace>),
     Outputs(Vec<results::NamedValue>, usize),
     Diagnostic {
-        step: Option<String>,
+        target: DiagnosticTarget,
         code: String,
         value: postman_flow::InspectionValue,
     },
@@ -271,7 +281,13 @@ impl FlowsView {
             .map(|c| c.inspector.clone())
             .unwrap_or_default();
         let worker = runtime.spawn(multi::drive(
-            plan, transport, session, inspector, cancelled, sender,
+            plan,
+            transport,
+            session,
+            inspector,
+            Default::default(),
+            cancelled,
+            sender,
         ));
         self.execution.tasks.insert(
             flow,
@@ -300,7 +316,7 @@ impl FlowsView {
                 .await;
             receiver = batch.0;
             let done =
-                batch.1.is_empty() || batch.1.iter().any(|m| matches!(m, Message::Finished(_)));
+                batch.1.is_empty() || batch.1.iter().any(|m| matches!(m, Message::Finished(..)));
             let applied = this
                 .update_in(cx, |this, window, cx| {
                     this.apply_run_batch(flow, id, batch.1, window, cx)
@@ -329,43 +345,12 @@ impl FlowsView {
         else {
             return false;
         };
-        let mut feedback = Vec::new();
-        let mut finished = messages.is_empty();
-        if finished {
+        let finished =
+            messages.is_empty() || messages.iter().any(|m| matches!(m, Message::Finished(..)));
+        if messages.is_empty() {
             run.finish(Status::Failed);
         }
-        for message in messages {
-            match message {
-                Message::Tick => run.tick(),
-                Message::Outputs(values, count) => {
-                    run.output_count = count;
-                    run.results.outputs(values, count);
-                }
-                Message::Diagnostic { step, code, value } => {
-                    let owner = run
-                        .results
-                        .active_owner()
-                        .map(str::to_owned)
-                        .or_else(|| step.filter(|id| run.steps.iter().any(|s| &s.id == id)));
-                    run.results.diagnostic(&code, value);
-                    feedback.push(Feedback {
-                        status: Status::Failed,
-                        step: owner,
-                        http: None,
-                        message: format!("{code} · inspect Error in Steps for details."),
-                    });
-                }
-                Message::Event(event, observed) => {
-                    if let Some(event) = run.event(event, observed) {
-                        feedback.push(event);
-                    }
-                }
-                Message::Finished(status) => {
-                    run.finish(status);
-                    finished = true;
-                }
-            }
-        }
+        let (mut feedback, reclassified) = run.apply_batch(messages);
         if finished {
             feedback.push(Feedback {
                 status: run.status,
@@ -380,8 +365,12 @@ impl FlowsView {
             self.execution.tasks.remove(&flow);
         }
         let projection = run.clone();
-        self.console
-            .update(cx, |v, cx| v.runtime_update(flow, projection, feedback, cx));
+        self.console.update(cx, |v, cx| {
+            v.runtime_update(flow, projection, feedback, cx);
+            if finished || reclassified {
+                v.sync_result_views(flow, window, cx);
+            }
+        });
         cx.emit(FlowsEvent::CookiesChanged(
             self.execution.executor.cookie_snapshot(),
         ));

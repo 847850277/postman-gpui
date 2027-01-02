@@ -11,6 +11,7 @@ mod view;
 enum Row {
     Node(usize),
     Check(usize),
+    Event(usize),
     Value(usize),
     Http(HttpPart),
 }
@@ -113,9 +114,16 @@ impl Inspector {
                         .filter(|part| node.http[*part as usize].is_some())
                         .map(Row::Http),
                 )
+                .chain((0..node.events.len()).map(Row::Event))
                 .collect()
         } else {
-            results.roots.iter().copied().map(Row::Node).collect()
+            results
+                .roots
+                .iter()
+                .copied()
+                .map(Row::Node)
+                .chain((0..results.events.len()).map(Row::Event))
+                .collect()
         };
         self.selected = selected
             .and_then(|row| self.rows.iter().position(|r| *r == row))
@@ -179,6 +187,51 @@ impl Inspector {
     }
 }
 impl FlowConsole {
+    // Read at click time. The selected row can have been reclassified since render.
+    fn copy_sanitized(&mut self, run_id: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.current() else {
+            return;
+        };
+        let (Some(i), Some(run)) = (&session.inspector, &session.run) else {
+            return;
+        };
+        if run.id == run_id {
+            if let Some(copy) = i.selected_value(&run.results).and_then(|v| v.value.json()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy));
+                self.hint = "Selected value copied as sanitized JSON.".into();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(in super::super) fn sync_result_views(
+        &mut self,
+        flow: FlowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session) = self.sessions.get_mut(&flow) {
+            if let Some(run) = &session.run {
+                if let Some(i) = &session.inspector {
+                    i.sync_editors(&run.results, window, cx);
+                }
+                for entry in &mut session.logs {
+                    if let Some(step) = &mut entry.step {
+                        step.redacted |= run.results.label_is_private(&step.id);
+                    }
+                    if let Some(target) = entry
+                        .http
+                        .filter(|h| h.run == run.id && h.part == HttpPart::Response)
+                    {
+                        if run.results.nodes[target.node].response.is_none() {
+                            entry.message = "HTTP response available in Steps.".into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn set_sensitive_visible(
         &mut self,
         visible: bool,
@@ -298,7 +351,7 @@ impl FlowConsole {
                 i.sync_editors(&run.results, window, cx);
                 i.editor().focus_handle(cx).focus(window, cx);
             }
-            Row::Check(_) => {
+            Row::Check(_) | Row::Event(_) => {
                 i.focus.focus(window, cx);
             }
         }

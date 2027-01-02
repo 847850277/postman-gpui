@@ -993,3 +993,177 @@ flow:
         assert!(!String::from_utf8_lossy(bytes).contains("sql-literal-canary"));
     }
 }
+
+#[test]
+fn invalid_trace_destinations_refuse_execution_before_sql_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("audit.sqlite");
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute("CREATE TABLE audit (id INTEGER)", [])
+        .unwrap();
+    let source = directory.path().join("write.flow.yml");
+    let policy = json!({"insert": true, "table_allowlist": ["audit"]});
+    fs::write(
+        &source,
+        json!({
+            "schema_version": 2,
+            "datasources": {"db": {"dialect": "sqlite", "write_policy": policy}},
+            "flow": {"name": "write", "steps": [{
+                "kind": "sql", "id": "insert", "dialect": "sqlite", "datasource": "db",
+                "mode": "write", "sql": "INSERT INTO audit VALUES (1)"
+            }]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dest = directory.path().join("trace.json");
+    let run = |path: &Path| {
+        command("run", &source)
+            .arg("--datasource")
+            .arg(format!(
+                "db={}",
+                json!({"dialect":"sqlite","path":db,"write_policy":policy})
+            ))
+            .arg("--trace-out")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let count = || {
+        connection
+            .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let reject = |path: &Path| {
+        let output = run(path);
+        assert_eq!(output.status.code(), Some(2), "{path:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("trace"));
+        assert_eq!(count(), 0, "executed SQL for {path:?}");
+    };
+    reject(Path::new(""));
+    reject(directory.path());
+    reject(&dest.join(""));
+    reject(&dest.join("."));
+    #[cfg(unix)]
+    {
+        let missing = directory.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &dest).unwrap();
+        reject(&dest);
+        reject(&dest.join(""));
+        assert_eq!(fs::read_link(&dest).unwrap(), missing);
+        assert!(!missing.exists());
+        fs::rename(&dest, directory.path().join("saved-link")).unwrap();
+    }
+    // The same command really writes when the path is available.
+    report(&run(&dest), 0);
+    assert_eq!(count(), 1);
+}
+
+#[test]
+fn trace_publication_race_preserves_the_completed_suite_report() {
+    let dir = tempfile::tempdir().unwrap();
+    for id in ["first", "second"] {
+        fs::write(
+            dir.path().join(format!("{id}.flow.yml")),
+            json!({
+                "schema_version": 2,
+                "datasources": {"db": {"dialect": "sqlite"}},
+                "flow": {"name": id, "steps": [{
+                    "kind": "sql", "id": id, "dialect": "sqlite", "datasource": "db",
+                    "sql": "SELECT 1 AS result"
+                }]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    for json in [true, false] {
+        // SQLite creates the destination on first use, after trace preflight
+        // but before publication. No scheduling or filesystem polling needed.
+        let dest = dir.path().join(format!("race-{json}.sqlite"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-g"));
+        cmd.arg("run")
+            .arg(dir.path())
+            .arg("--datasource")
+            .arg(format!("db={}", json!({"dialect":"sqlite","path":dest})))
+            .arg("--trace-out")
+            .arg(&dest);
+        if json {
+            cmd.arg("--json");
+        }
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cannot write trace"),
+            "{output:?}"
+        );
+        assert!(dest.is_file());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if json {
+            let suite: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(suite["schema_version"], 1);
+            assert_eq!(suite["success"], true);
+            let files = suite["files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(files.iter().all(|f| f["report"]["outcome"] == "succeeded"));
+        } else {
+            assert!(stdout.contains("PASS first (sql)"), "{stdout}");
+            assert!(stdout.contains("PASS second (sql)"), "{stdout}");
+            assert!(stdout.contains("across 2 file(s)"), "{stdout}");
+        }
+    }
+}
+
+#[test]
+fn sqlite_trace_file_contains_real_statement_assertion_and_transaction_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    rusqlite::Connection::open(&db).unwrap();
+    let source = dir.path().join("sqlite.flow.yml");
+    fs::write(
+        &source,
+        include_str!("../../postman-flow/tests/fixtures/inspection-sql.flow.yml"),
+    )
+    .unwrap();
+    let trace = dir.path().join("trace.json");
+    let output = command("run", &source)
+        .arg("--datasource")
+        .arg(format!("db={}", json!({"dialect":"sqlite", "path":db})))
+        .arg("--trace-out")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    let result = report(&output, 1);
+    assert_eq!(result["failures"][0]["code"], "SqlAssertion");
+    let trace: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    let spans = &trace["spans"];
+    for (index, action, outcome) in [(1, "begin", "began"), (3, "commit", "committed")] {
+        let event = &spans[index]["events"][0];
+        assert_eq!(event["name"], format!("flow.sql.transaction.{action}"));
+        let attrs = event["attributes"].as_array().unwrap();
+        assert!(attrs.contains(&json!({"flow.sql.transaction.requested":action})));
+        assert!(attrs.contains(&json!({"flow.sql.transaction.outcome":outcome})));
+    }
+    let statement = &spans[4];
+    let attrs = statement["attributes"].as_array().unwrap();
+    for expected in [
+        json!({"db.system.name":"sqlite"}),
+        json!({"db.operation.name":"SELECT"}),
+        json!({"flow.sql.row_count":1}),
+    ] {
+        assert!(attrs.contains(&expected), "{attrs:?}");
+    }
+    let assertions: Vec<_> = statement["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == "flow.sql.assertion")
+        .collect();
+    assert_eq!(assertions.len(), 2);
+    for (index, outcome) in ["passed", "failed"].iter().enumerate() {
+        let attrs = assertions[index]["attributes"].as_array().unwrap();
+        assert!(attrs.contains(&json!({"flow.assertion.index":index})));
+        assert!(attrs.contains(&json!({"flow.assertion.outcome":outcome})));
+    }
+}

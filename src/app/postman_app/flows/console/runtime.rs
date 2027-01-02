@@ -95,6 +95,8 @@ impl FlowConsole {
         cx: &mut Context<Self>,
     ) {
         let session = self.sessions.entry(flow).or_default();
+        let revision = run.revision;
+        session.run = Some(run);
         for event in events {
             let level = match event.status {
                 Status::Failed => Level::Error,
@@ -105,10 +107,9 @@ impl FlowConsole {
                 _ => Level::Info,
             };
             session.push(level, event.message, event.step);
-            session.logs.back_mut().unwrap().run_revision = Some(run.revision);
+            session.logs.back_mut().unwrap().run_revision = Some(revision);
             session.logs.back_mut().unwrap().http = event.http;
         }
-        session.run = Some(run);
         self.refresh_results();
         if self.active == Some(flow) {
             self.refresh_logs(false);

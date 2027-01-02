@@ -46,6 +46,7 @@ flow:
         controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
         MultiSession::default(),
         inspector,
+        Default::default(),
         cancelled,
         sender,
     ));
@@ -61,14 +62,14 @@ flow:
                 assert!(value.redacted_paths().contains(&"/message".into()));
                 diagnostic = Some(value);
             }
-            Message::Finished(status) => {
-                finished = Some(status);
+            message @ Message::Finished(..) => {
+                run.apply(message);
+                finished = Some(run.status);
                 break;
             }
-            Message::Event(event, observed) => {
-                run.event(event, observed);
+            message => {
+                run.apply(message);
             }
-            _ => {}
         }
     }
     worker.await.unwrap();
@@ -131,6 +132,100 @@ async fn sql_failures_in_continue_loops_keep_scoped_structured_evidence() {
         assert!(!error.value.json().unwrap().contains("missing_table"));
     }
     assert!(logs.iter().any(|s| s.contains("Sql")));
+}
+
+#[test]
+fn stalled_cancellation_acknowledges_before_blocking_drop_and_releases_afterward() {
+    use futures::StreamExt;
+    use std::sync::{mpsc, Mutex};
+
+    struct Lease {
+        gate: mpsc::Receiver<()>,
+        blocked: mpsc::Sender<()>,
+        dropped: mpsc::Sender<()>,
+    }
+    struct Stalled {
+        lease: Mutex<Option<Lease>>,
+        started: Arc<tokio::sync::Notify>,
+    }
+    impl HttpTransport for Stalled {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            // Cancellation drops the in-flight future inside the next poll.
+            let _lease = self.lease.lock().unwrap().take().unwrap();
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+    impl Drop for Lease {
+        fn drop(&mut self) {
+            // Model a dirty lease waiting for its worker's connection mutex.
+            let _ = self.blocked.send(());
+            let _ = self.gate.recv();
+            let _ = self.dropped.send(());
+        }
+    }
+
+    let doc = document("https://example.test");
+    let plan = plan(&doc);
+    let (release, gate) = mpsc::channel();
+    let (blocked, blocking) = mpsc::channel();
+    let (dropped, done) = mpsc::channel();
+    let (ack, terminal) = mpsc::channel();
+    // A timeout on the worker runtime itself cannot detect a synchronous Drop.
+    let worker = std::thread::spawn(move || {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let transport = Stalled {
+            lease: Mutex::new(Some(Lease {
+                gate,
+                blocked,
+                dropped,
+            })),
+            started: started.clone(),
+        };
+        let mut stream =
+            m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
+        let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(trace.attach(&stream));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            loop {
+                tokio::select! {
+                    _ = started.notified() => break,
+                    item = stream.next() => {
+                        trace.observe(&item.unwrap(), Some(&stream));
+                    }
+                }
+            }
+        });
+        let (finished, _) = runtime.block_on(super::super::multi::finish_run(
+            stream,
+            trace,
+            &Default::default(),
+            Some(Duration::from_millis(10)),
+        ));
+        drop(runtime);
+        let _ = ack.send(finished);
+    });
+    blocking.recv_timeout(Duration::from_secs(1)).unwrap();
+    let finished = terminal
+        .recv_timeout(Duration::from_secs(1))
+        .expect("neither cancellation nor runtime shutdown may wait for the lease");
+    assert_eq!(
+        finished.summary.outcome,
+        Some(postman_flow::kernel::RunOutcome::Cancelled)
+    );
+    let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+    run.apply(Message::Finished(Box::new(finished)));
+    assert_eq!(run.status, Status::Cancelled);
+    assert_eq!(run.steps[0].status, Status::Cancelled);
+    assert_eq!(run.steps[1].status, Status::NotExecuted);
+    assert_eq!(done.try_recv(), Err(mpsc::TryRecvError::Empty));
+    release.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(1)).unwrap();
+    worker.join().unwrap();
 }
 
 #[tokio::test]
@@ -249,6 +344,7 @@ flow:
                 ..Default::default()
             },
             inspector.clone(),
+            Default::default(),
             cancelled,
             sender,
         ));
@@ -420,4 +516,165 @@ async fn native_http_edits_round_trip_and_execute_without_persisting_session_dat
     assert!(!logs.join("\n").contains("runtime-only"));
     assert_eq!(reopened.yaml().unwrap(), yaml);
     assert!(!yaml.contains("runtime-only") && !yaml.contains("result-only"));
+}
+
+#[tokio::test]
+async fn sqlite_results_render_statement_metadata_assertions_and_transaction_outcomes() {
+    let (_dir, _, runtime) = database();
+    let doc = m::parse_document(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/postman-flow/tests/fixtures/inspection-sql.flow.yml"
+    )))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let plan = doc
+        .compile(&m::CompileOptions {
+            catalog: Some(runtime.catalog()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession {
+            sql: Some(runtime),
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    let nodes = &run.results.nodes;
+    for (index, action, outcome) in [(0, "begin", "began"), (2, "commit", "committed")] {
+        let event = &nodes[index].events[0];
+        assert_eq!(event.name, format!("flow.sql.transaction.{action}"));
+        assert!(event
+            .detail
+            .contains(&format!("flow.sql.transaction.requested={action}")));
+        assert!(event
+            .detail
+            .contains(&format!("flow.sql.transaction.outcome={outcome}")));
+    }
+    let node = &nodes[3];
+    assert_eq!(node.status, Status::Failed);
+    let summary = node.summary();
+    for part in [
+        "db.system.name=sqlite",
+        "db.operation.name=SELECT",
+        "flow.sql.row_count=1",
+    ] {
+        assert!(summary.contains(part), "{summary}");
+    }
+    let assertions: Vec<_> = node
+        .events
+        .iter()
+        .filter(|e| e.name == "flow.sql.assertion")
+        .collect();
+    assert_eq!(assertions.len(), 2);
+    for (index, outcome) in ["passed", "failed"].iter().enumerate() {
+        let detail = &assertions[index].detail;
+        for part in [
+            format!("flow.assertion.index={index}"),
+            format!("flow.assertion.outcome={outcome}"),
+            "flow.assertion.projection=row_count".into(),
+            "flow.assertion.predicate=eq".into(),
+        ] {
+            assert!(detail.contains(&part), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_full_mailbox_keeps_credentials_from_the_terminal_item() {
+    use m::trace::Attribute;
+    let (_dir, _, runtime) = database();
+    let doc = m::parse_document(
+        r#"
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Late credentials
+  steps:
+    - {id: read, kind: sql, datasource: db, dialect: sqlite, sql: 'SELECT 42 AS result'}
+    - {id: fetch, kind: http, method: GET, url: 'https://example.test'}
+  outputs:
+    - {name: password, value: {literal: ['503', '314159', '1']}}
+"#,
+    )
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let plan = doc
+        .compile(&m::CompileOptions {
+            catalog: Some(runtime.catalog()),
+            ..Default::default()
+        })
+        .unwrap();
+    // With a single slot, the last StepFinished fills the mailbox and the
+    // worker must wait to send the terminal item's credential invalidation.
+    let (sender, mut receiver) = mpsc::channel(1);
+    let (cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        controlled(
+            Ok(HttpResponse::new(503, vec![], "{}".into()).with_elapsed_ms(314159)),
+            false,
+        ),
+        MultiSession {
+            sql: Some(runtime),
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    loop {
+        let message = receiver.recv().await.unwrap();
+        let last = matches!(&message, Message::Event(
+            RunEvent::Lifecycle(Lifecycle::Step(Status::Succeeded), _), Some(at)
+        ) if at.step_id == "fetch");
+        run.apply(message);
+        if last {
+            assert_eq!(run.results.nodes[1].response, Some((503, 314159)));
+            assert!(run.results.nodes[0]
+                .summary()
+                .contains("flow.sql.row_count=1"));
+            run.status = Status::Stopping;
+            cancel.send(()).unwrap();
+            break;
+        }
+    }
+    let mut finished = false;
+    while let Some(message) = receiver.recv().await {
+        match &message {
+            Message::Outputs(..) => panic!("cancellation should win the blocked send"),
+            Message::Finished(trace) => {
+                finished = true;
+                assert_eq!(
+                    trace.summary.outcome,
+                    Some(postman_flow::kernel::RunOutcome::Succeeded)
+                );
+                assert!(!trace
+                    .spans
+                    .iter()
+                    .flat_map(|s| &s.attributes)
+                    .any(|a| matches!(
+                        a,
+                        Attribute::HttpStatus(503)
+                            | Attribute::HttpElapsedMs(314159)
+                            | Attribute::SqlRowCount(1)
+                    )));
+            }
+            _ => {}
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert!(finished);
+    assert_eq!(run.status, Status::Cancelled);
+    assert!(run.results.nodes[1].response.is_none());
+    assert!(!run.results.nodes[0]
+        .summary()
+        .contains("flow.sql.row_count=1"));
 }

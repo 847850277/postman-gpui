@@ -61,7 +61,11 @@ impl FlowConsole {
             "Steps".into()
         };
         let description = if let Some(value) = value {
-            let paths = value.value.redacted_paths();
+            let paths = if value.value.is_truncated() {
+                &[][..]
+            } else {
+                value.value.redacted_paths()
+            };
             format!(
                 "{}{}",
                 match http {
@@ -75,6 +79,8 @@ impl FlowConsole {
                     } else {
                         " · Original unavailable (size limit)".into()
                     }
+                } else if value.value.is_truncated() {
+                    " · Preview unavailable (size limit)".into()
                 } else if paths.is_empty() {
                     String::new()
                 } else if paths.iter().any(String::is_empty) {
@@ -96,6 +102,9 @@ impl FlowConsole {
                     )
                 }
             )
+        } else if let Some(Row::Event(index)) = i.rows.get(i.selected) {
+            let event = &scope.map_or(&results.events, |n| &n.events)[*index];
+            format!("{} {} · {}", event.name, event.offset, event.detail)
         } else if let Some(n) = scope {
             if n.generic {
                 format!(
@@ -158,10 +167,15 @@ impl FlowConsole {
             }
         } else {
             format!(
-                "{} of {} observed result rows retained{}",
+                "{} of {} observed result rows retained{}{}",
                 results.nodes.len(),
                 results.total_rows,
-                if results.total_rows > results.nodes.len() {
+                match results.failure_count {
+                    None => String::new(),
+                    Some(1) => " · 1 failure".into(),
+                    Some(count) => format!(" · {count} failures"),
+                },
+                if results.omitted || results.total_rows > results.nodes.len() {
                     " · Retention limit; later details omitted"
                 } else {
                     ""
@@ -169,7 +183,8 @@ impl FlowConsole {
             )
         };
         let back = value.is_some() || scope.is_some();
-        let copy = value.and_then(|v| v.value.json());
+        let can_copy = value.is_some_and(|v| !v.value.is_truncated());
+        let run_id = run.id;
         let original_json = value.and_then(|v| v.value.original_json());
         let original_available = original_json.is_some();
         let original_copy = original
@@ -244,16 +259,10 @@ impl FlowConsole {
                                         .ghost()
                                         .small()
                                         .label(if http.is_some() { "Copy sanitized" } else { "Copy value" })
-                                        .disabled(copy.is_none())
+                                        .disabled(!can_copy)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(copy) = &copy {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy.clone(),
-                                                ));
-                                                this.hint =
-                                                    "Selected value copied as sanitized JSON."
-                                                        .into();
-                                                cx.notify();
+                                            if this.active == Some(flow) {
+                                                this.copy_sanitized(run_id, cx);
                                             }
                                         })),
                                 )
@@ -375,6 +384,22 @@ impl FlowConsole {
                     n.status.label().to_owned(),
                     n.summary(),
                     super::super::super::execution::status_color(n.status),
+                )
+            }
+            Row::Event(id) => {
+                let events = i
+                    .scope
+                    .map_or(&run.results.events, |node| &run.results.nodes[node].events);
+                let event = &events[id];
+                (
+                    event.name.into(),
+                    event.offset.clone(),
+                    event.detail.clone(),
+                    if event.name == "flow.failure" {
+                        ERROR
+                    } else {
+                        MUTED
+                    },
                 )
             }
             Row::Check(id) => {

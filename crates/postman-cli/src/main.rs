@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use postman_cli::{
-    classify_file, parse_http_file, prepare_http_file, run_compiled_flow,
-    run_flow_plan_with_datasources, supported_suffix_list, FileKind, RunReport, StepStatus,
+    classify_file, parse_http_file, prepare_http_file, run_compiled_flow_with_trace,
+    run_flow_plan_with_trace, supported_suffix_list, FileKind, RunReport, StepStatus,
 };
 use postman_flow::{
     files::FileLoader,
@@ -19,7 +20,7 @@ use postman_request::RequestClient;
 use serde::Serialize;
 
 const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json] [--root DIR] [--print-merged]
-       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]
+       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [--trace-out FILE] [-v|--verbose]
        postman-g mcp [FLAGS...]  (see postman-g mcp --help)";
 
 struct RunArguments {
@@ -34,6 +35,7 @@ struct RunArguments {
     json: bool,
     check: bool,
     verbose: bool,
+    trace_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,6 +70,89 @@ async fn main() -> ExitCode {
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::from(2)
+        }
+    }
+}
+
+// Publish only a complete document. The destination never belongs to the
+// cleanup guard, even if another process creates it while the suite runs.
+struct TraceFile<'a> {
+    destination: &'a Path,
+    staging: PathBuf,
+    writer: Option<BufWriter<fs::File>>,
+}
+
+impl<'a> TraceFile<'a> {
+    fn create(destination: &'a Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Path::file_name normalizes trailing separators and "/.". Inspect
+        // the spelling too, before metadata lookup can follow a dangling link.
+        if destination.file_name().is_none()
+            || matches!(
+                destination
+                    .to_string_lossy()
+                    .rsplit(std::path::is_separator)
+                    .next(),
+                Some("" | ".")
+            )
+        {
+            return Err("--trace-out requires a new file path".into());
+        }
+        let error = |e| format!("cannot create trace {}: {e}", destination.display());
+        match fs::symlink_metadata(destination) {
+            Ok(_) => return Err(error(std::io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error(e)),
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let staging = destination
+                .with_file_name(format!(".postman-trace-{}-{nonce}.tmp", std::process::id()));
+            if staging == destination {
+                continue;
+            }
+            match options.open(&staging) {
+                Ok(file) => {
+                    return Ok(Self {
+                        destination,
+                        staging,
+                        writer: Some(BufWriter::new(file)),
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(error(e)),
+            }
+        }
+    }
+
+    fn writer(&mut self) -> &mut BufWriter<fs::File> {
+        self.writer.as_mut().expect("trace is still being written")
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.writer().flush()?;
+        self.writer().get_ref().sync_all()?;
+        self.writer.take();
+        fs::hard_link(&self.staging, self.destination)
+    }
+}
+
+impl Drop for TraceFile<'_> {
+    fn drop(&mut self) {
+        self.writer.take();
+        if let Err(error) = fs::remove_file(&self.staging) {
+            eprintln!(
+                "cannot remove trace staging file {}: {error}",
+                self.staging.display()
+            );
         }
     }
 }
@@ -192,12 +277,23 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         },
         ..RequestOptions::default()
     };
+    // Check the destination before any requests or writes. Stream one bounded
+    // trace per file, in report order, without exporting even the file paths.
+    let suite = prepared.len() > 1;
+    let mut traces = arguments
+        .trace_out
+        .as_deref()
+        .map(TraceFile::create)
+        .transpose()?;
+    // A failed trace is never published. Keep its first error while the
+    // remaining suite files and the normal report run to completion.
+    let mut trace_result: std::io::Result<()> = Ok(());
     let mut reports = Vec::new();
     for (path, plan) in prepared {
         let mut progress_started = false;
-        let report = match plan {
+        let (report, trace) = match plan {
             Prepared::Http(plan, inputs) => {
-                run_flow_plan_with_datasources(
+                run_flow_plan_with_trace(
                     client.clone(),
                     plan,
                     inputs,
@@ -207,7 +303,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
                 .await
             }
             Prepared::Flow(plan) => {
-                run_compiled_flow(
+                run_compiled_flow_with_trace(
                     client.clone(),
                     plan,
                     &arguments.variables,
@@ -230,6 +326,15 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             }
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(file) = &mut traces {
+            trace_result = trace_result.and_then(|()| {
+                let writer = file.writer();
+                if suite {
+                    writer.write_all(if reports.is_empty() { b"[" } else { b"," })?;
+                }
+                serde_json::to_writer(writer, &trace).map_err(Into::into)
+            });
+        }
         if arguments.verbose {
             for request in &report.requests {
                 if let Some(status) = request.status {
@@ -240,6 +345,14 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         reports.push(FileReport {
             path: path.display().to_string(),
             report,
+        });
+    }
+    if let Some(mut file) = traces {
+        trace_result = trace_result.and_then(|()| {
+            if suite {
+                file.writer().write_all(b"]")?;
+            }
+            file.finish()
         });
     }
     let report = SuiteReport {
@@ -254,6 +367,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         print_human_report(&report);
     }
 
+    trace_result.map_err(|e| format!("cannot write trace: {e}"))?;
     Ok(report.success)
 }
 
@@ -346,6 +460,7 @@ fn is_known_option(token: &str) -> bool {
             | "--check"
             | "--timeout-ms"
             | "--no-follow-redirects"
+            | "--trace-out"
             | "--json"
             | "-h"
             | "--help"
@@ -380,6 +495,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut configs = Vec::new();
     let mut profiles = Vec::new();
     let mut verbose = false;
+    let mut trace_out = None;
     let mut root = None;
     let mut print_merged = false;
 
@@ -431,6 +547,16 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
             }
             "--no-follow-redirects" => follow_redirects = false,
             "--json" => json = true,
+            "--trace-out" => {
+                if trace_out.is_some() {
+                    return Err("--trace-out can only be specified once".into());
+                }
+                trace_out = Some(PathBuf::from(value_after(
+                    &mut arguments,
+                    "--trace-out",
+                    "a new file path",
+                )?));
+            }
             option if option.starts_with('-') => {
                 return Err(format!("unknown option `{option}`\n{USAGE}"))
             }
@@ -448,7 +574,11 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     if print_merged && (!check || json) {
         return Err("--print-merged requires check (or run --check), without --json".into());
     }
+    if check && trace_out.is_some() {
+        return Err("--trace-out requires run without --check".into());
+    }
     Ok(RunArguments {
+        trace_out,
         paths,
         root,
         print_merged,
@@ -569,10 +699,10 @@ fn print_human_report(report: &SuiteReport) {
                     iteration.iteration, iteration.elapsed_ms
                 );
                 if let Some(interval_ms) = iteration.wait_interval_ms {
-                    println!(
-                        "    WAIT {} ms (interval {interval_ms} ms)",
-                        iteration.wait_elapsed_ms.unwrap_or(0)
-                    );
+                    let measured = iteration
+                        .wait_elapsed_ms
+                        .map_or_else(|| "unavailable".into(), |ms| format!("{ms} ms"));
+                    println!("    WAIT {measured} (interval {interval_ms} ms)");
                 }
                 if let Some(error) = &iteration.error {
                     println!("    {error}");
@@ -679,6 +809,45 @@ mod tests {
         ".flow.yml",
         ".flow.yaml",
     ];
+
+    #[test]
+    fn trace_publication_never_replaces_a_concurrent_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("run.json");
+        for publish in [true, false] {
+            let path = dest.with_extension(if publish { "publish" } else { "abort" });
+            let mut trace = TraceFile::create(&path).unwrap();
+            let staging = trace.staging.clone();
+            trace.writer().write_all(b"{}").unwrap();
+            assert!(!path.exists());
+            fs::write(&path, b"unrelated").unwrap();
+            if publish {
+                assert_eq!(
+                    trace.finish().unwrap_err().kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            } else {
+                drop(trace);
+            }
+            assert!(!staging.exists());
+            assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+            assert!(TraceFile::create(&path).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_created_during_a_run_is_never_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("run.json");
+        let trace = TraceFile::create(&dest).unwrap();
+        let other = directory.path().join("other");
+        fs::write(&other, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&other, &dest).unwrap();
+        assert!(trace.finish().is_err());
+        assert!(dest.is_symlink());
+        assert_eq!(fs::read(&dest).unwrap(), b"unrelated");
+    }
 
     /// The suffixes a message names, each as a whole entry, so `.http.yaml` does not also count
     /// as `.http`.

@@ -215,7 +215,7 @@ mod tests {
             let inspected = r.inspect_http("response", &json!({"password":secret}));
             assert_eq!(inspected.value().unwrap()["password"], "[REDACTED]");
             assert!(inspected.original_json().is_none());
-            assert_eq!(inspected.byte_len(), inspected.retained_byte_len());
+            assert!(inspected.retained_byte_len() >= inspected.byte_len() + "/password".len());
         }
         let inspected = r.inspect_http("response", &json!({"password":"secret-SYNTH", "ok":true}));
         assert!(inspected.original_json().unwrap().contains("secret-SYNTH"));

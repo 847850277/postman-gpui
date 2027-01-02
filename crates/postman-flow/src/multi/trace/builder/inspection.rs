@@ -58,3 +58,35 @@ impl ExecutionTraceBuilder<'_> {
         id
     }
 }
+
+#[cfg(feature = "http")]
+impl ExecutionTrace {
+    /// Remove previously public domain measurements that now match a credential.
+    /// Structural ordinals and correlation IDs are independent of these values.
+    /// Called automatically when the builder observes the terminal run item.
+    pub fn reclassify(&mut self, run: &MultiRun<'_>) {
+        for span in &mut self.spans {
+            span.reclassify(run);
+        }
+    }
+}
+
+#[cfg(feature = "http")]
+impl TraceSpan {
+    pub(super) fn reclassify(&mut self, run: &MultiRun<'_>) {
+        let public = |n: u64| !run.is_sensitive_output("", &n.into());
+        let keep = |a: &Attribute| match *a {
+            Attribute::HttpStatus(n) => public(u64::from(n)),
+            Attribute::HttpElapsedMs(n)
+            | Attribute::SqlParameterCount(n)
+            | Attribute::SqlRowCount(n)
+            | Attribute::SqlAffectedRows(n)
+            | Attribute::SqlColumnCount(n) => public(n),
+            _ => true,
+        };
+        self.attributes.retain(keep);
+        for event in &mut self.events {
+            event.attributes.retain(keep);
+        }
+    }
+}

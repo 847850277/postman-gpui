@@ -253,3 +253,78 @@ fn locate_sql_result_selects_sql_step(cx: &mut TestAppContext) {
         Some("second".into())
     );
 }
+
+#[gpui_kit::test]
+fn sqlite_datasource_path_is_private_in_result_and_log_labels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    rusqlite::Connection::open(dir.path().join("CANARY")).unwrap();
+    let config = dir.path().join("datasources.yaml");
+    std::fs::write(
+        &config,
+        "datasources: {db: {dialect: sqlite, path: CANARY}}\n",
+    )
+    .unwrap();
+    let path = dir.path().join("labels.yaml");
+    std::fs::write(
+        &path,
+        r#"
+schema_version: 2
+datasources: {db: {dialect: sqlite}}
+flow:
+  name: Labels
+  steps:
+    - id: read_CANARY
+      name: Query_CANARY
+      kind: sql
+      dialect: sqlite
+      datasource: db
+      sql: SELECT 42 AS result
+      exports: {ticket_CANARY: {projection: {kind: rows}}}
+  outputs: [{name: alias_CANARY, value: {step: read_CANARY, output: ticket_CANARY}}]
+"#,
+    )
+    .unwrap();
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |v, _| v.flows.clone());
+    let console = flows.read_with(cx, |v, _| v.console.clone());
+    click(cx, "nav-flows");
+    choose(cx, "flow-open", &path);
+    choose(cx, "flow-datasources", &config);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(6));
+    settle(cx);
+    click(cx, "flow-run");
+    settle(cx);
+    console.read_with(cx, |v, _| {
+        let s = v.current().unwrap();
+        let run = s.run.as_ref().unwrap();
+        assert_eq!(run.status, Status::Succeeded, "{}", s.copy_text());
+        assert_eq!(run.steps[0].id, "read_CANARY");
+        let row = &run.results.nodes[0];
+        assert_eq!(row.owner, "read_CANARY");
+        assert_eq!(row.step, "read_CANARY");
+        assert_eq!(row.name, "[REDACTED]");
+        assert!(row.values.iter().all(|v| !v.name.contains("CANARY")));
+        assert!(row.values.iter().any(|v| v.name == "[REDACTED]"));
+        assert!(s
+            .logs
+            .iter()
+            .filter_map(|entry| entry.step.as_ref())
+            .any(|step| step.id == "read_CANARY" && step.label() == "[REDACTED]"));
+    });
+    click(cx, "console-maximize");
+    click(cx, "console-tab-logs");
+    click(cx, "console-copy");
+    let logs = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(
+        logs.contains("[REDACTED]") && !logs.contains("CANARY"),
+        "{logs}"
+    );
+    click(cx, "console-tab-outputs");
+    settle(cx);
+    click(cx, "console-copy");
+    let copy = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    let outputs: serde_json::Value = serde_json::from_str(&copy).unwrap();
+    assert!(!copy.contains("CANARY"));
+    assert_eq!(outputs["[REDACTED]"][0]["result"], 42, "{outputs}");
+}

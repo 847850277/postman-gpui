@@ -1,5 +1,5 @@
 //! Bounded projection of engine events. Only safe inspection values enter UI/copy state.
-use super::{HttpEvent, LoopFinishReason, LoopKind, RunEvent};
+use super::{ExecutionTrace, Invocation, Lifecycle, LoopFinishReason, Message, RunEvent};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,6 @@ pub(in super::super) struct Run {
     pub(in super::super) output_count: usize,
     pub(in super::super) results: super::results::Results,
     started: Instant,
-    loops: Vec<String>,
 }
 pub(in super::super) struct Feedback {
     pub(in super::super) status: Status,
@@ -72,7 +71,6 @@ impl Run {
             status: Status::Running,
             elapsed: Duration::ZERO,
             started: Instant::now(),
-            loops: Vec::new(),
             output_count: 0,
             steps: summary
                 .steps
@@ -101,8 +99,83 @@ impl Run {
             self.elapsed = self.started.elapsed();
         }
     }
+
+    /// Each credential snapshot supersedes all previous snapshots in the same
+    /// mailbox drain. Complete the pass before publishing any rows or copies.
+    pub(super) fn apply_batch(&mut self, messages: Vec<Message>) -> (Vec<Feedback>, bool) {
+        let last = messages
+            .iter()
+            .rposition(|m| matches!(m, Message::Reclassify(_)));
+        let mut feedback = Vec::new();
+        for (index, message) in messages.into_iter().enumerate() {
+            if matches!(message, Message::Reclassify(_)) && Some(index) != last {
+                continue;
+            }
+            if let Some(event) = self.apply(message) {
+                feedback.push(event);
+            }
+        }
+        (feedback, last.is_some())
+    }
+
+    pub(super) fn apply(&mut self, message: Message) -> Option<Feedback> {
+        match message {
+            Message::Tick => self.tick(),
+            Message::Outputs(values, count) => {
+                self.output_count = count;
+                self.results.outputs(values, count);
+            }
+            Message::Reclassify(inspector) => self.results.reclassify(&inspector),
+            Message::Diagnostic {
+                target,
+                code,
+                value,
+            } => {
+                let row = self.results.diagnostic(&target, &code, value);
+                return Some(Feedback {
+                    status: Status::Failed,
+                    step: row
+                        .filter(|_| !matches!(target, super::DiagnosticTarget::Run))
+                        .map(|id| self.results.nodes[id].owner.clone()),
+                    http: None,
+                    message: format!("{code} · inspect Error in Steps for details."),
+                });
+            }
+            Message::Event(event, span) => return self.event(event, span),
+            Message::Finished(trace) => self.project(&trace),
+        }
+        None
+    }
+
+    fn project(&mut self, trace: &ExecutionTrace) {
+        use postman_flow::kernel::RunOutcome;
+        self.results.project(trace);
+        let status = match trace.summary.outcome {
+            Some(RunOutcome::Succeeded) => Status::Succeeded,
+            Some(RunOutcome::CompletedWithErrors) => Status::CompletedWithErrors,
+            Some(RunOutcome::Cancelled) => Status::Cancelled,
+            Some(RunOutcome::Failed) | None => Status::Failed,
+        };
+        // A retained span need not have a retained row. Resolve canvas
+        // identities using the plan's step table, independently of row limits.
+        if let Some(root) = trace.spans.first() {
+            for span in &trace.spans {
+                if span.parent_span_id == Some(root.span_id) {
+                    if let Some(id) = self.results.step_id(span) {
+                        if let Some(step) = self.steps.iter_mut().find(|step| step.id == id) {
+                            step.status = Status::from_span(span);
+                        }
+                    }
+                }
+            }
+        }
+        self.finish(status);
+        if let Some(ms) = trace.spans.first().and_then(|root| root.duration_ms) {
+            self.elapsed = Duration::from_millis(ms);
+        }
+    }
+
     pub(super) fn finish(&mut self, status: Status) {
-        self.tick();
         self.status = if self.status == Status::Stopping {
             Status::Cancelled
         } else {
@@ -122,30 +195,83 @@ impl Run {
             self.output_count = 0;
         }
     }
-    pub(super) fn event(&mut self, event: RunEvent, observed: Instant) -> Option<Feedback> {
+
+    pub(super) fn event(
+        &mut self,
+        event: RunEvent,
+        invocation: Option<Invocation>,
+    ) -> Option<Feedback> {
         self.tick();
-        self.results.event(&event, observed);
-        let http = self.results.http_target(&event, self.id);
-        let (id, status, message, terminal_step) = match event {
-            RunEvent::Started { total_steps, .. } => {
-                return Some(Feedback {
-                    status: Status::Running,
-                    message: format!("Run started · {total_steps} top-level steps."),
-                    step: None,
-                    http: None,
-                })
+        // The canvas follows the enclosing invocation even if its new
+        // iteration or a nested loop no longer has a retained result row.
+        if let Some(at) = &invocation {
+            let status = match &event {
+                RunEvent::Lifecycle(Lifecycle::Step(status), _) if at.path.is_empty() => {
+                    Some(*status)
+                }
+                RunEvent::Lifecycle(Lifecycle::Iteration(_, Status::Running), _) => {
+                    Some(Status::Running)
+                }
+                RunEvent::LoopWaiting { .. } => Some(Status::Waiting),
+                _ => None,
+            };
+            if let Some(status) = status {
+                let owner = at.path.first().map_or(&at.step_id, |frame| &frame.step_id);
+                if let Some(step) = self.steps.iter_mut().find(|step| &step.id == owner) {
+                    step.status = status;
+                }
             }
-            RunEvent::StepStarted { step_id, .. } => {
-                (step_id, Status::Running, "Step started.".into(), false)
+        }
+        let row = self.results.event(&event, invocation.as_ref());
+        let http = self.results.http_target(&event, self.id, row);
+        let node = row.map(|id| &self.results.nodes[id]);
+        let owner = node.map(|n| n.owner.clone());
+        if let Some(node) = node {
+            if let Some(step) = self.steps.iter_mut().find(|s| s.id == node.owner) {
+                step.status = if node.parent.is_none() || node.status == Status::Waiting {
+                    node.status
+                } else {
+                    Status::Running
+                };
             }
-            RunEvent::StepSkipped { step_id, .. } => (
-                step_id,
-                Status::Skipped,
-                "Skipped by run condition.".into(),
-                true,
+        }
+        let (status, message) = match event {
+            RunEvent::Started { total_steps, .. } => (
+                Status::Running,
+                format!("Run started · {total_steps} top-level steps."),
             ),
-            RunEvent::Http(HttpEvent::RequestPrepared { step_id, .. }) => (
-                step_id,
+            RunEvent::Lifecycle(_, _) => {
+                let node = node?;
+                let message = if let Some(index) = node.iteration {
+                    format!(
+                        "Iteration {} {}.",
+                        index + 1,
+                        if node.status.active() {
+                            "started"
+                        } else {
+                            "finished"
+                        }
+                    )
+                } else if let Some(reason) = node.reason.filter(|_| node.status.active()) {
+                    format!(
+                        "Loop finished · {} iterations · {}.",
+                        node.executed.unwrap_or_default(),
+                        loop_reason(reason)
+                    )
+                } else {
+                    match node.status {
+                        Status::Skipped => "Skipped by run condition.".into(),
+                        Status::Failed => "Step failed. Inspect Error for details.".into(),
+                        Status::Succeeded => "Step succeeded.".into(),
+                        _ => match node.limit {
+                            Some(limit) => format!("Loop started · limit {limit}."),
+                            None => "Step started.".into(),
+                        },
+                    }
+                };
+                (node.status, message)
+            }
+            RunEvent::Request(_) => (
                 Status::Running,
                 if http.is_some() {
                     "Request prepared · parameters available in Steps."
@@ -153,157 +279,39 @@ impl Run {
                     "Request prepared · details omitted (retention limit)."
                 }
                 .into(),
-                false,
             ),
-            RunEvent::Http(HttpEvent::ResponseReceived {
-                step_id,
-                status,
-                elapsed_ms,
-                ..
-            }) => (
-                step_id,
+            RunEvent::Response { metadata, .. } => (
                 Status::Running,
-                format!(
-                    "HTTP {status} · {elapsed_ms} ms · {}",
-                    if http.is_some() {
-                        "response available in Steps."
-                    } else {
-                        "details omitted (retention limit)."
+                match (http, metadata) {
+                    (None, _) => {
+                        "HTTP response received · details omitted (retention limit).".into()
                     }
-                ),
-                false,
-            ),
-            RunEvent::Http(HttpEvent::CheckFinished {
-                step_id, success, ..
-            }) => (
-                step_id,
-                if success {
-                    Status::Succeeded
-                } else {
-                    Status::Failed
+                    (Some(_), Some((status, elapsed_ms))) => {
+                        format!("HTTP {status} · {elapsed_ms} ms · response available in Steps.")
+                    }
+                    (Some(_), None) => "HTTP response available in Steps.".into(),
                 },
-                if success {
-                    "Response check passed."
-                } else {
-                    "Response check failed."
-                }
-                .into(),
-                false,
             ),
-            RunEvent::OutputExported { step_id, .. } => (
-                step_id,
+            RunEvent::Check { success, .. } => {
+                if success {
+                    (Status::Succeeded, "Response check passed.".into())
+                } else {
+                    (Status::Failed, "Response check failed.".into())
+                }
+            }
+            RunEvent::OutputExported { .. } => (
                 Status::Running,
                 "Output extracted · values omitted from logs.".into(),
-                false,
             ),
-            RunEvent::StepFinished { step_id, success } => {
-                if success {
-                    (step_id, Status::Succeeded, "Step succeeded.".into(), true)
-                } else {
-                    (
-                        step_id,
-                        Status::Failed,
-                        "Step failed. Inspect Error for details.".into(),
-                        true,
-                    )
-                }
-            }
-            RunEvent::LoopStarted {
-                step_id,
-                kind,
-                limit,
-            } => {
-                self.loops.push(step_id.clone());
-                (
-                    step_id,
-                    Status::Running,
-                    format!(
-                        "{} started · limit {limit}.",
-                        match kind {
-                            LoopKind::ForEach => "For each",
-                            LoopKind::RepeatUntil => "Repeat until",
-                        }
-                    ),
-                    false,
-                )
-            }
-            RunEvent::IterationStarted { step_id, index } => (
-                step_id,
-                Status::Running,
-                format!("Iteration {} started.", index + 1),
-                false,
-            ),
-            RunEvent::IterationFinished {
-                step_id,
-                index,
-                success,
-            } => (
-                step_id,
-                if success {
-                    Status::Succeeded
-                } else {
-                    Status::Failed
-                },
-                format!("Iteration {} finished.", index + 1),
-                false,
-            ),
-            RunEvent::LoopWaiting {
-                step_id,
-                index,
-                interval_ms,
-            } => (
-                step_id,
+            RunEvent::LoopWaiting { index, interval_ms } => (
                 Status::Waiting,
                 format!("Waiting {interval_ms} ms after iteration {}.", index + 1),
-                false,
             ),
-            RunEvent::LoopFinished {
-                step_id,
-                total_executed,
-                reason,
-            } => {
-                let owner = self
-                    .loops
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| step_id.clone());
-                if self.loops.last() == Some(&step_id) {
-                    self.loops.pop();
-                }
-                let status = if matches!(
-                    reason,
-                    LoopFinishReason::Completed | LoopFinishReason::ConditionMet
-                ) {
-                    Status::Succeeded
-                } else if reason == LoopFinishReason::Cancelled {
-                    Status::Cancelled
-                } else {
-                    Status::Failed
-                };
-                // The subsequent StepFinished event owns the terminal top-level step state.
-                return Some(Feedback {
-                    status,
-                    step: Some(owner),
-                    http: None,
-                    message: format!(
-                        "Loop finished · {total_executed} iterations · {}.",
-                        loop_reason(reason)
-                    ),
-                });
-            }
         };
-        let owner = self.loops.first().cloned().unwrap_or_else(|| id.clone());
-        if let Some(step) = self.steps.iter_mut().find(|s| s.id == owner) {
-            if terminal_step && self.loops.is_empty()
-                || matches!(status, Status::Running | Status::Waiting)
-            {
-                step.status = status;
-            }
-        }
         Some(Feedback {
             status,
             message,
-            step: Some(owner),
+            step: owner,
             http,
         })
     }

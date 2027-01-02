@@ -4,7 +4,8 @@ use futures::StreamExt;
 use postman_flow::{
     kernel::FlowInputs,
     multi::{
-        compile_flow, start_compiled_flow, CompileOptions, CompiledFlow, MultiEvent, MultiSession,
+        compile_flow, start_compiled_flow, CompileOptions, CompiledFlow, ExecutionTrace,
+        ExecutionTraceBuilder, MultiSession,
     },
     sql::SqlRuntime,
 };
@@ -76,6 +77,19 @@ pub async fn run_compiled_flow<T: HttpTransport>(
     session: MultiSession,
     progress: impl FnMut(LoopProgress<'_>),
 ) -> Result<RunReport, String> {
+    run_compiled_flow_with_trace(transport, plan, variables, session, progress)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Run a compiled YAML flow and return its separate, bounded execution trace.
+pub async fn run_compiled_flow_with_trace<T: HttpTransport>(
+    transport: T,
+    plan: CompiledFlow,
+    variables: &BTreeMap<String, String>,
+    session: MultiSession,
+    progress: impl FnMut(LoopProgress<'_>),
+) -> Result<(RunReport, ExecutionTrace), String> {
     let inputs = variables
         .iter()
         .map(|(name, value)| (name.clone(), parse_flow_input_value(value)));
@@ -89,16 +103,16 @@ async fn run_with_inputs<T: HttpTransport>(
     session: MultiSession,
     kind: FileKind,
     mut progress: impl FnMut(LoopProgress<'_>),
-) -> Result<RunReport, String> {
-    let mut report = ReportBuilder::new(&plan, session.sql.clone());
-    let mut events = start_compiled_flow(transport, plan, inputs, session)?;
+) -> Result<(RunReport, ExecutionTrace), String> {
+    let mut trace = ExecutionTraceBuilder::new(&plan, Default::default());
+    let mut report = ReportBuilder::new(&plan, kind, &session);
+    let mut events = start_compiled_flow(transport, plan.clone(), inputs, session)?;
+    trace.attach(&events);
     while let Some(event) = events.next().await {
-        match event? {
-            MultiEvent::Http(e) => report.record_http(e),
-            MultiEvent::Kernel(e) => report.record_kernel(e, kind, &events, &mut progress),
-        }
+        report.record(event, &mut trace, &events, &mut progress)?;
     }
-    Ok(report.finish(&events))
+    let trace = trace.finish();
+    Ok((report.finish(&trace, &events), trace))
 }
 
 pub async fn run_flow_plan<T: HttpTransport>(
@@ -118,6 +132,19 @@ pub async fn run_flow_plan_with_datasources<T: HttpTransport>(
     options: RequestOptions,
     sql: Option<SqlRuntime>,
 ) -> Result<RunReport, String> {
+    run_flow_plan_with_trace(transport, plan, inputs, options, sql)
+        .await
+        .map(|(report, _)| report)
+}
+
+/// Run a plain HTTP file with the same trace and redaction policy as YAML flows.
+pub async fn run_flow_plan_with_trace<T: HttpTransport>(
+    transport: T,
+    plan: CompiledFlow,
+    inputs: FlowInputs,
+    options: RequestOptions,
+    sql: Option<SqlRuntime>,
+) -> Result<(RunReport, ExecutionTrace), String> {
     // Plain .http overrides are literal strings, even when they look like JSON.
     let session = MultiSession {
         inputs: inputs

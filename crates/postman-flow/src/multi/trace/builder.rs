@@ -28,6 +28,8 @@ struct Frame<'a> {
     span: Option<SpanId>,
     step: Option<&'a str>,
     iteration: Option<usize>,
+    iteration_invocation: Option<common_flow::observation::InvocationId>,
+    iteration_duration_ms: Option<u64>,
     failures_at_start: usize,
     reported: bool,
     // SQL output types require positive evidence from the SQL observer.
@@ -46,6 +48,8 @@ pub struct ExecutionTraceBuilder<'a> {
     engine: Option<observations::Engine>,
     frames: [Frame<'a>; FRAME_COUNT],
     depth: usize,
+    last_completed_wait_ms: Option<u64>,
+    last_completed_iteration_ms: Option<u64>,
 }
 
 impl<'a> ExecutionTraceBuilder<'a> {
@@ -67,6 +71,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
             engine: None,
             frames,
             depth: 0,
+            last_completed_wait_ms: None,
+            last_completed_iteration_ms: None,
         }
     }
 
@@ -115,6 +121,8 @@ impl<'a> ExecutionTraceBuilder<'a> {
         run: Option<&MultiRun<'_>>,
         closing: Option<&mut Vec<SpanId>>,
     ) -> Option<TraceUpdate<'_>> {
+        self.last_completed_wait_ms = None;
+        self.last_completed_iteration_ms = None;
         if !self.options.enabled || self.terminal() {
             return None;
         }
@@ -142,6 +150,14 @@ impl<'a> ExecutionTraceBuilder<'a> {
                 Projection::for_span(root)
             }
         };
+        #[cfg(feature = "http")]
+        if let Some(run) = run {
+            if self.terminal() {
+                self.recorder.trace.reclassify(run);
+            } else if let Projection::Update(id) = changed {
+                self.recorder.trace.spans[id.index()].reclassify(run);
+            }
+        }
         self.recorder.update(changed, self.terminal())
     }
 
@@ -153,6 +169,18 @@ impl<'a> ExecutionTraceBuilder<'a> {
             return None;
         }
         self.recorder.update(Projection::for_span(id), false)
+    }
+
+    /// Engine wait completed during the most recent observation, independent
+    /// of span, event and live snapshot retention. Cleared on the next item.
+    pub fn last_completed_wait_ms(&self) -> Option<u64> {
+        self.last_completed_wait_ms
+    }
+
+    /// Engine duration for the most recent `IterationFinished` item, even
+    /// when the span or live snapshot was omitted. Cleared on the next item.
+    pub fn last_completed_iteration_ms(&self) -> Option<u64> {
+        self.last_completed_iteration_ms
     }
 
     /// Unfinished spans remain unset. Ending observation does not cancel a run.
@@ -367,6 +395,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             K::LoopStarted { limit, .. } => self.loop_start(*limit),
             K::IterationStarted { step_id, index } => self.push(step_id, Some(*index)),
             K::IterationFinished { failures, .. } => {
+                self.last_completed_iteration_ms = self.active().iteration_duration_ms;
                 self.reconcile(failures, self.active());
                 self.pop(failures.is_empty())
             }

@@ -1055,3 +1055,41 @@ async fn failed_second_assertion_and_failure_displace_binding_detail_at_default_
     // Two displaced binding reads and one omitted statement rollback.
     assert_eq!(trace.summary.omitted.events, 3);
 }
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn http_credentials_protect_real_sql_counts_in_updates_and_at_finalization() {
+    let steps = json!([
+        {"id":"query","kind":"sql","dialect":"sqlite","datasource":"sourceSYNTH",
+         "sql":"SELECT 42 AS result"},
+        {"id":"auth","kind":"http","method":"GET","url":"https://example.test",
+         "headers":[{"name":"Authorization","value":"Bearer 1"}]}
+    ]);
+    for late in [false, true] {
+        let mut steps = steps.clone();
+        if !late {
+            steps.as_array_mut().unwrap().reverse();
+        }
+        let (_dir, plan, mut run) = start(steps, "");
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        assert!(builder.attach(&run));
+        let mut public = false;
+        while let Some(item) = run.next().await {
+            let update = builder.observe(&item, Some(&run));
+            if let Some(span) = update.and_then(|u| u.span) {
+                public |= span.attributes.contains(&A::SqlRowCount(1));
+            }
+            item.unwrap();
+        }
+        assert_eq!(public, late);
+        let trace = builder.finish();
+        let query = trace
+            .spans
+            .iter()
+            .find(|s| s.name == "flow.step.sql")
+            .unwrap();
+        assert!(query.attributes.contains(&A::DbOperationName("SELECT")));
+        assert!(!query.attributes.contains(&A::SqlRowCount(1)));
+        assert!(!query.attributes.contains(&A::SqlColumnCount(1)));
+    }
+}

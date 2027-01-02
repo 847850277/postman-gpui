@@ -448,3 +448,41 @@ fn deeply_nested_secrets_are_registered_and_fail_closed_past_preview_depth() {
     deep.observe(&wrap(40, json!("TOO-DEEP-CANARY")), true);
     assert!(deep.is_sensitive("echo", &json!("anything")));
 }
+
+#[test]
+fn aborted_traversal_discards_private_pointer_prefixes() {
+    let mut inspector = HttpInspector::default();
+    let deep = (0..35).fold(json!(1), |value, _| json!([value]));
+    let truncated = inspector.inspect_value(
+        "body",
+        &json!({"CRED-CANARY":{"password":"abcxyz"},"z":deep}),
+        false,
+    );
+    assert!(truncated.is_truncated());
+    assert!(truncated.redacted_paths().is_empty());
+    inspector.observe_named("Authorization", &json!("Bearer CRED-CANARY"), false);
+    let safe = inspector.redact_inspection(&truncated);
+    assert!(!format!("{safe:?}").contains("CRED-CANARY"));
+    let value = inspector.inspect_value("body", &json!({"password":"abcxyz"}), false);
+    assert!(
+        value.retained_byte_len()
+            >= value.byte_len() + value.original_json().unwrap().len() + "/password".len()
+    );
+}
+
+#[test]
+fn credential_revision_tracks_new_secrets_including_url_userinfo() {
+    let mut inspector = HttpInspector::default();
+    inspector.observe(&json!({"public":"ordinary"}), false);
+    assert_eq!(inspector.credential_revision(), 0);
+    inspector.observe_named("Authorization", &json!("Bearer abc"), false);
+    let first = inspector.credential_revision();
+    assert!(first > 0);
+    inspector.observe_named("Authorization", &json!("Bearer abc"), false);
+    assert_eq!(inspector.credential_revision(), first);
+    inspector.0.url("https://username:new-private@example.test");
+    assert!(inspector.credential_revision() > first);
+    let last = inspector.credential_revision();
+    inspector.0.url("https://username:new-private@example.test");
+    assert_eq!(inspector.credential_revision(), last);
+}
