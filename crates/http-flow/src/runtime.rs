@@ -723,7 +723,10 @@ impl HttpDomain {
             if sensitive {
                 value = value.sensitive();
             }
-            outputs.insert(export.name.clone(), value);
+            // The inspection includes sibling exports and credentials from the
+            // exchange. A truncated preview cannot establish that a value is safe.
+            let private = inspection.is_truncated() || !inspection.redacted_paths().is_empty();
+            outputs.insert(export.name.clone(), value.taint_inspection(private));
             session
                 .emit(FlowEvent::OutputExported {
                     step_id: self.id.clone(),

@@ -16,7 +16,7 @@ async fn legacy_large_calculations_compile_and_run_without_typed_analysis_limits
     let body = ValueReference::object(
         (0..26).map(|i| (format!("field{i}"), ValueReference::Calc(expr.clone()))),
     );
-    let mut flow = definition(vec![echo("body", body)]);
+    let mut flow = definition(vec![echo("body", body.clone())]);
     output(
         &mut flow,
         "result",
@@ -38,6 +38,70 @@ async fn legacy_large_calculations_compile_and_run_without_typed_analysis_limits
     assert!(errors
         .iter()
         .any(|error| error.message.contains("expression operation budget")));
+
+    // Observation has its own bounded analysis, even on an unused branch.
+    // Neither that guard nor the large body consumes a v1 execution budget.
+    use ValueReference as V;
+    flow.steps[0].when = Some(ConditionExpr::Or(vec![
+        ConditionExpr::Eq(V::literal(true), V::literal(true)),
+        ConditionExpr::Eq(body, V::input("$randomInt")),
+    ]));
+    let plan = compile_legacy_flow(&flow, &Default::default()).unwrap();
+    let random = Arc::new(TestRandom::default());
+    let mut env = environment();
+    env.random = random.clone();
+    let ((_, report), records) = observed_plan(plan, env).await;
+    assert_eq!(report.outputs["result"].to_legacy_json(), result);
+    assert_eq!(random.next.load(Ordering::Relaxed), 0);
+    assert!(records.iter().any(|o| matches!(
+        o,
+        Observation::Decision {
+            field: Field::When,
+            result: DecisionResult::Redacted,
+            ..
+        }
+    )));
+    assert!(records
+        .iter()
+        .any(|o| matches!(o, Observation::Omitted { decisions: 2, .. })));
+}
+
+#[tokio::test]
+async fn legacy_private_guard_protects_the_absent_output_and_fallback() {
+    use ValueReference as V;
+    let mut flow = definition(vec![
+        echo("guarded", V::literal(1_i64))
+            .when(ConditionExpr::Eq(V::input("flag"), V::literal(true))),
+        echo(
+            "consumer",
+            V::coalesce([V::step_output("guarded", "value"), V::literal(2_i64)]),
+        ),
+    ]);
+    flow.inputs.push(FlowInputSpec::required("flag"));
+    let plan = compile_legacy_flow(&flow, &Default::default()).unwrap();
+    let mut env = environment();
+    env.inputs
+        .insert("flag".into(), FlowValue::from(false).sensitive());
+    let ((events, report), records) = observed_plan(plan, env).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert!(events.iter().any(|e| matches!(e, FlowEvent::OutputExported {step_id, value, ..}
+        if step_id == "consumer" && value.to_legacy_json() == json!(2) && !value.is_legacy_sensitive())));
+    assert!(records.iter().any(|o| matches!(
+        o,
+        Observation::Decision {
+            field: Field::When,
+            result: DecisionResult::Redacted,
+            ..
+        }
+    )));
+    assert!(!records.iter().any(|o| matches!(
+        o,
+        Observation::Read { .. }
+            | Observation::Decision {
+                operator: Operator::Coalesce,
+                ..
+            }
+    )));
 }
 
 #[test]
@@ -138,6 +202,19 @@ async fn legacy_continue_skips_rest_of_iteration_and_discards_partial_collection
     assert_eq!(report.outcome, RunOutcome::Succeeded);
     assert_eq!(report.failures.len(), 2);
     assert!(events.iter().any(|e| matches!(e,FlowEvent::OutputExported {name,value,..} if name=="values" && value.to_legacy_json()==json!([]))));
+    let plan = compile_legacy_flow(&flow, &Default::default()).unwrap();
+    let ((_, observed), records) = observed_plan(plan, environment()).await;
+    assert_eq!(observed.outcome, report.outcome);
+    assert!(!records.iter().any(|o| matches!(
+        o,
+        Observation::Read {
+            field: Field::Collect(_),
+            ..
+        } | Observation::Decision {
+            field: Field::Collect(_),
+            ..
+        }
+    )));
     let (_, report) = run(&flow, FlowSessionEnvironment::default()).await;
     assert_eq!(counter.load(Ordering::Relaxed), 2);
     assert_eq!(report.outcome, RunOutcome::CompletedWithErrors);

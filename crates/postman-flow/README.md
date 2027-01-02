@@ -363,7 +363,9 @@ Create one `multi::ExecutionTraceBuilder` from the compiled plan and
 `TraceOptions`. For live kernel evidence, call `builder.attach(&run)` before
 the first poll. It returns false for a disabled builder, a second attachment
 or a run that has started. Event-only observation remains available offline.
-After each poll, call `builder.observe(&item, Some(&run))`.
+After each poll, iterate over `builder.observe_updates(&item, Some(&run))`.
+Cancellation can close several child timers before the final root update.
+Use `builder.observe` if you only need the primary update for each item.
 Each returned update replaces the snapshot for that span ID. Call a sink
 explicitly and keep it fast. Handle sink errors independently and continue
 driving the stream through cleanup. Call `builder.finish()` for the retained

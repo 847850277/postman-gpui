@@ -2,7 +2,7 @@
 //!
 //! Call [`ExecutionTraceBuilder::attach`] before the first poll to include
 //! live decisions, dependency links and engine timing.
-//! Pass each stream item to [`ExecutionTraceBuilder::observe`] after polling.
+//! Pass each stream item to [`ExecutionTraceBuilder::observe_updates`] after polling.
 //! The builder never polls the stream or invokes user code. An update is a
 //! replacement snapshot of one span, keyed by ID, not another invocation.
 //! The finalized trace is authoritative even if updates were omitted.

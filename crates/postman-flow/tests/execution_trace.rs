@@ -54,6 +54,7 @@ fn assert_safe<T: serde::Serialize + std::fmt::Debug>(item: &T) -> usize {
 
 #[derive(Default)]
 struct Recording {
+    timed: Vec<(SpanId, u64, Option<RunOutcome>)>,
     id: Option<TraceId>,
     bytes: usize,
     outcome: Option<RunOutcome>,
@@ -65,6 +66,14 @@ impl TraceSink for Recording {
         assert_eq!(*self.id.get_or_insert(update.trace_id), update.trace_id);
         self.bytes += assert_safe(update);
         self.outcome = update.summary.outcome;
+        if let Some(TraceSpan {
+            span_id,
+            duration_ms: Some(ms),
+            ..
+        }) = update.span
+        {
+            self.timed.push((*span_id, *ms, self.outcome));
+        }
         Ok(())
     }
 }
@@ -640,7 +649,7 @@ async fn live(plan: &CompiledFlow, options: TraceOptions) -> (ExecutionTrace, Ve
     let mut seen = vec![];
     let mut recording = Recording::default();
     while let Some(item) = run.next().await {
-        if let Some(update) = builder.observe(&item, Some(&run)) {
+        for update in builder.observe_updates(&item, Some(&run)) {
             recording.on_update(&update).unwrap();
         }
         match item.unwrap() {
@@ -901,4 +910,204 @@ async fn protected_condition_hides_fallback_branch_and_value_even_from_updates()
         .attributes
         .contains(&Attribute::DecisionResult("redacted")));
     assert!(span.links.is_empty());
+}
+
+#[tokio::test]
+async fn protected_collection_and_carry_keep_links_without_availability() {
+    for (role, step) in [
+        (
+            "collect",
+            json!({"id":"group","kind":"for_each","max_iterations":1,"as":"item",
+            "items":{"literal":[1]},
+            "exports":[{"name":"values","collect":{"step":"source","name":"failure_count"}}]}),
+        ),
+        (
+            "carry_update",
+            json!({"id":"poll","kind":"repeat_until","max_iterations":2,
+            "interval_ms":1,"timeout_ms":10,"until":{"eq":[{"literal":true},{"literal":false}]},
+            "carry":[{"name":"previous","initial":{"literal":0},"from":{"step":"source","name":"failure_count"}}]}),
+        ),
+    ] {
+        let mut step = step;
+        step["steps"] = json!([{"id":"source","kind":"iteration_outcome",
+            "when":{"eq":[{"input":"flag"},{"literal":true}]}}]);
+        let doc = json!({"schema_version":2,"flow":{"name":"SYNTH",
+            "inputs":[{"name":"flag","sensitive":true,"default":false}],"steps":[step]}});
+        let plan = multi::compile_flow(&doc.to_string(), &Default::default()).unwrap();
+        let (trace, _) = live(&plan, Default::default()).await;
+        let span = &trace.spans[1];
+        let link = span
+            .links
+            .iter()
+            .find(|l| l.attributes.contains(&Attribute::BindingTarget(role)))
+            .unwrap();
+        assert_eq!(link.span_id, trace.spans[3].span_id);
+        assert!(!link
+            .attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::BindingAvailable(_))));
+        let event = decisions(span, role).next().unwrap();
+        assert!(event
+            .attributes
+            .contains(&Attribute::DecisionResult("redacted")));
+        assert!(!event
+            .attributes
+            .iter()
+            .any(|a| matches!(a, Attribute::ErrorCategory(_))));
+    }
+}
+
+#[tokio::test]
+async fn initial_carry_reads_in_repeat_predicates_are_local_events() {
+    let plan = compile(json!([{
+        "id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":1,"timeout_ms":10,
+        "carry":[{"name":"counter","initial":{"literal":0},"from":{"step":"body","name":"failure_count"}}],
+        "steps":[{"id":"body","kind":"iteration_outcome"}],
+        "fail_when":{"eq":[{"input":"counter"},{"literal":1}]},
+        "until":{"eq":[{"input":"counter"},{"literal":0}]}
+    }]));
+    let (trace, _) = live(&plan, Default::default()).await;
+    let poll = &trace.spans[1];
+    assert_eq!(trace.summary.omitted.links, 0);
+    assert!(poll.links.is_empty());
+    for role in ["fail_when", "until"] {
+        let event = poll
+            .events
+            .iter()
+            .find(|e| {
+                e.name == "flow.read" && e.attributes.contains(&Attribute::BindingTarget(role))
+            })
+            .unwrap();
+        assert_eq!(event.offset_ms, Some(0));
+        assert!(event.attributes.contains(&Attribute::BindingKind("carry")));
+        assert!(event.attributes.contains(&Attribute::BindingOutput(0)));
+        assert!(event
+            .attributes
+            .contains(&Attribute::BindingAvailable(true)));
+        assert!(event.attributes.contains(&Attribute::Iteration(0)));
+    }
+}
+
+#[tokio::test]
+async fn buffered_starts_wait_for_their_own_lifecycle_events() {
+    let plan = compile(json!([
+        {"id":"first","kind":"iteration_outcome","when":{"eq":[{"literal":false},{"literal":true}]}},
+        {"id":"second","kind":"iteration_outcome","when":{"eq":[{"literal":true},{"literal":true}]}}
+    ]));
+    let clock = Arc::new(VirtualClock::default());
+    let mut run = multi::execute_document(
+        plan.clone(),
+        #[cfg(feature = "http")]
+        support::FakeTransport::new([]),
+        MultiSession {
+            clock: clock.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    let mut items = Vec::new();
+    while let Some(item) = run.next().await {
+        clock.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        items.push(item);
+    }
+    for item in &items {
+        builder.observe(item, None);
+    }
+    let trace = builder.finish();
+    let [_, first, second] = trace.spans.as_slice() else {
+        panic!("{trace:?}")
+    };
+    assert!(first.start_offset_ms.unwrap() < second.start_offset_ms.unwrap());
+    for (span, expected) in [(first, "false"), (second, "true")] {
+        assert!(span.duration_ms.is_some());
+        let mut events = decisions(span, "when");
+        assert!(events
+            .next()
+            .unwrap()
+            .attributes
+            .contains(&Attribute::DecisionResult(expected)));
+        assert!(events.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn untracked_producer_is_redacted_and_counted() {
+    let long_id = "a".repeat(257);
+    let plan = compile(json!([
+        {"id":long_id,"kind":"iteration_outcome"},
+        {"id":"consumer","kind":"iteration_outcome","when":{"eq":[
+            {"output":{"step":long_id,"name":"has_failure"}},{"literal":false}]}}
+    ]));
+    let (trace, _) = live(&plan, Default::default()).await;
+    assert_eq!(trace.summary.omitted.observations, 1);
+    let consumer = &trace.spans[2];
+    assert!(consumer.links.is_empty());
+    assert!(decisions(consumer, "when")
+        .next()
+        .unwrap()
+        .attributes
+        .contains(&Attribute::DecisionResult("redacted")));
+}
+
+#[tokio::test]
+async fn cancellation_publishes_child_timings_before_terminal_within_budget() {
+    let plan = compile(json!([{"id":"group","kind":"for_each","max_iterations":1,
+        "items":{"literal":[1]},"as":"item","steps":[{"id":"body","kind":"iteration_outcome"}]}]));
+    for limited in [false, true] {
+        let mut options = TraceOptions::default();
+        if limited {
+            options.limits.max_update_bytes = TraceLimits::MIN_BYTES;
+        }
+        let clock = Arc::new(VirtualClock::default());
+        let mut run = multi::execute_document(
+            plan.clone(),
+            #[cfg(feature = "http")]
+            support::FakeTransport::new([]),
+            MultiSession {
+                clock: clock.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut builder = ExecutionTraceBuilder::new(&plan, options);
+        assert!(builder.attach(&run));
+        let mut sink = Recording::default();
+        while let Some(item) = run.next().await {
+            for update in builder.observe_updates(&item, Some(&run)) {
+                sink.on_update(&update).unwrap();
+            }
+            if matches!(item, Ok(MultiEvent::Kernel(K::StepStarted {step_id})) if step_id == "body")
+            {
+                clock.0.store(17, std::sync::atomic::Ordering::SeqCst);
+                run.cancellation_token().unwrap().cancel();
+            }
+        }
+        let trace = builder.finish();
+        assert_eq!(sink.outcome, Some(RunOutcome::Cancelled));
+        assert_eq!(trace.spans.len(), 4);
+        assert!(trace.spans.iter().all(|s| s.duration_ms == Some(17)));
+        if limited {
+            assert!(sink.timed.is_empty());
+            assert_eq!(trace.update_bytes, TraceLimits::MIN_BYTES);
+            // Five lifecycle updates plus the three child timer snapshots.
+            assert_eq!(trace.summary.omitted.updates, 5 + 3);
+        } else {
+            let expected: Vec<_> = trace
+                .spans
+                .iter()
+                .rev()
+                .map(|s| {
+                    (
+                        s.span_id,
+                        17,
+                        s.parent_span_id.is_none().then_some(RunOutcome::Cancelled),
+                    )
+                })
+                .collect();
+            assert_eq!(sink.timed, expected);
+            assert_eq!(trace.summary.omitted.updates, 0);
+        }
+    }
 }

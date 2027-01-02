@@ -192,7 +192,14 @@ async fn observed(
     flow: &FlowDefinition,
     environment: FlowSessionEnvironment,
 ) -> ((Vec<FlowEvent>, RunReport), Vec<Observation>) {
-    let mut stream = execute_flow(plan(flow), environment).unwrap();
+    observed_plan(plan(flow), environment).await
+}
+
+async fn observed_plan(
+    plan: FlowPlan,
+    environment: FlowSessionEnvironment,
+) -> ((Vec<FlowEvent>, RunReport), Vec<Observation>) {
+    let mut stream = execute_flow(plan, environment).unwrap();
     let records = Arc::new(Recording::default());
     assert!(stream.observer_handle().attach(records.clone()));
     assert!(records.0.lock().unwrap().is_empty());

@@ -77,15 +77,70 @@ impl<'a> ExecutionTraceBuilder<'a> {
     /// Observe one item *after* polling. Supply its run for live inspection
     /// and the v1 kernel outcome. Offline observers can pass None.
     /// An error terminates observation without retaining the error string.
+    /// Returns the primary update only. Use [Self::observe_updates] for a live sink.
     pub fn observe(
         &mut self,
         item: &Result<MultiEvent, String>,
         run: Option<&MultiRun<'_>>,
     ) -> Option<TraceUpdate<'_>> {
+        self.observe_inner(item, run, None)
+    }
+
+    /// Like [Self::observe], including child timers closed by cancellation.
+    /// Deliver these replacement snapshots in order, ending with the terminal
+    /// update. The same cumulative byte budget covers all snapshots.
+    pub fn observe_updates(
+        &mut self,
+        item: &Result<MultiEvent, String>,
+        run: Option<&MultiRun<'_>>,
+    ) -> impl Iterator<Item = TraceUpdate<'_>> {
+        let mut closing = Vec::new();
+        let primary = self
+            .observe_inner(item, run, Some(&mut closing))
+            .map(|update| update.span.map(|span| span.span_id));
+        let trace = &self.recorder.trace;
+        let before_finish = self.engine.as_ref().map(|e| &e.before_finish);
+        closing
+            .into_iter()
+            .map(move |id| TraceUpdate {
+                trace_id: trace.trace_id,
+                span: Some(&trace.spans[id.index()]),
+                summary: before_finish.expect("attached observations"),
+            })
+            .chain(primary.map(|id| TraceUpdate {
+                trace_id: trace.trace_id,
+                span: id.map(|id| &trace.spans[id.index()]),
+                summary: &trace.summary,
+            }))
+    }
+
+    fn observe_inner(
+        &mut self,
+        item: &Result<MultiEvent, String>,
+        run: Option<&MultiRun<'_>>,
+        closing: Option<&mut Vec<SpanId>>,
+    ) -> Option<TraceUpdate<'_>> {
         if !self.options.enabled || self.terminal() {
             return None;
         }
-        self.drain(false, self.frames[0].span);
+        // Cancellation closes all active timers (innermost first) without
+        // individual StepFinished or IterationFinished lifecycle events.
+        let finishing = match item {
+            Ok(MultiEvent::Kernel(K::FlowFinished { .. })) => true,
+            #[cfg(feature = "http")]
+            Ok(MultiEvent::Http(crate::FlowEvent::FlowFinished { .. })) => true,
+            _ => false,
+        };
+        let mut closing = closing.filter(|_| finishing);
+        self.drain(false, self.frames[0].span, closing.as_deref_mut());
+        if let (Some(ids), Some(engine)) = (closing, &mut self.engine) {
+            ids.retain(|id| {
+                self.recorder
+                    .update(Projection::Update(*id), false)
+                    .is_some()
+            });
+            engine.before_finish = self.recorder.trace.summary;
+        }
         let changed = match item {
             Ok(MultiEvent::Kernel(event)) => self.kernel(event, run),
             #[cfg(feature = "http")]
@@ -176,7 +231,7 @@ impl<'a> ExecutionTraceBuilder<'a> {
             self.recorder.attribute(span, Attribute::StepId(index));
             self.recorder.attribute(span, Attribute::StepKind(kind));
         }
-        self.drain(true, span);
+        self.drain(true, span, None);
         span
     }
 

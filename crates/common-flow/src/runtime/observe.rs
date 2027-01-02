@@ -222,7 +222,7 @@ impl Observations {
         owner: Option<Invocation>,
         field: Field,
         source: Option<Binding>,
-        available: bool,
+        available: Option<bool>,
     ) {
         if let (Some(state), Some(owner)) = (&self.0, owner) {
             if let Some(source) = source {
@@ -242,12 +242,18 @@ impl Observations {
     }
 }
 
+#[derive(Clone)]
+struct Producer {
+    id: InvocationId,
+    plan: Arc<StepPlan>,
+    private_guard: bool,
+}
+
 // Lexical metadata follows the same save/restore as the execution bindings.
-// Register producers before 'when', including skipped and failed invocations.
 #[derive(Clone, Default)]
 pub(super) struct Origins {
     inputs: BTreeMap<String, Binding>,
-    producers: BTreeMap<String, (InvocationId, Arc<StepPlan>)>,
+    producers: BTreeMap<String, Producer>,
     pub private: bool,
 }
 
@@ -275,16 +281,13 @@ impl Origins {
         }
     }
 
-    pub fn step(&mut self, step: &Arc<StepPlan>, invocation: Invocation) {
-        if step.id.len() <= MAX_FIELD_BYTES && self.producers.len() < MAX_BINDINGS {
-            self.producers
-                .insert(step.id.clone(), (invocation.site.invocation, step.clone()));
-        }
+    pub fn enter_loop(&mut self, step: &str) {
+        self.private |= self.producers.get(step).is_none_or(|p| p.private_guard);
     }
 
     fn output(&self, step: &str, name: &str) -> Option<Binding> {
-        let (id, plan) = self.producers.get(step)?;
-        let (kind, ordinal) = match &plan.action {
+        let producer = self.producers.get(step)?;
+        let (kind, ordinal) = match &producer.plan.action {
             ActionPlan::Domain { writes, .. } => (
                 BindingKind::Output,
                 writes.keys().take(MAX_BINDINGS).position(|key| key == name),
@@ -300,7 +303,7 @@ impl Origins {
         };
         Some(Binding {
             kind,
-            producer: Some(*id),
+            producer: Some(producer.id),
             ordinal: Some(ordinal?),
         })
     }
@@ -322,10 +325,16 @@ impl Origins {
                 return name.len() > MAX_FIELD_BYTES || sensitive_name(name);
             }
         };
-        let Some((_, plan)) = self.producers.get(step) else {
+        self.protected_output(step, name)
+    }
+
+    fn protected_output(&self, step: &str, name: &str) -> bool {
+        let Some(producer) = self.producers.get(step) else {
             return true;
         };
-        plan.sensitive
+        let plan = &producer.plan;
+        producer.private_guard
+            || plan.sensitive
             || name.len() > MAX_FIELD_BYTES
             || sensitive_name(name)
             || match &plan.action {
@@ -370,6 +379,21 @@ impl Origins {
 }
 
 impl Bindings {
+    pub(super) fn protected_output(
+        &self,
+        step: &str,
+        name: &str,
+        value: Option<&FlowValue>,
+    ) -> bool {
+        self.control_sensitive
+            || self.sensitive_steps.contains(step)
+            || value.is_some_and(FlowValue::is_sensitive)
+            || self
+                .origins
+                .as_ref()
+                .is_none_or(|o| o.private || o.protected_output(step, name))
+    }
+
     pub(super) fn source_output(&self, step: &str, name: &str) -> Option<Binding> {
         self.origins.as_ref()?.output(step, name)
     }
@@ -387,6 +411,23 @@ struct Evaluation<'a> {
 }
 
 impl Evaluation<'_> {
+    // Use a fresh bounded analysis even for v1. Its execution path keeps
+    // the legacy limits and never sees this observer's budget or errors.
+    fn protect_legacy(&self, inspect: impl FnOnce(&mut Analysis) -> Result<(), String>) {
+        if !self.context.legacy || self.private.get() {
+            return;
+        }
+        let mut analysis = Analysis::default();
+        if inspect(&mut analysis).is_err() {
+            self.private.set(true);
+            if let Some(state) = &self.observations.0 {
+                state.omitted_decisions.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.protect(analysis.sensitive, &analysis.references);
+        }
+    }
+
     fn admit(&self, decision: bool) -> bool {
         if self.private.get() {
             return false;
@@ -426,7 +467,7 @@ impl Resolver for Evaluation<'_> {
                 .as_ref()
                 .and_then(|o| o.source(self.context, reference));
             self.observations
-                .read(self.owner, self.field, source, result.is_ok());
+                .read(self.owner, self.field, source, Some(result.is_ok()));
         }
         result
     }
@@ -440,7 +481,7 @@ impl Resolver for Evaluation<'_> {
                     producer: self.owner.and_then(|o| o.site.iteration.map(|i| i.id)),
                     ordinal: None,
                 }),
-                true,
+                Some(true),
             );
         }
         self.context.failures()
@@ -517,14 +558,7 @@ impl Observations {
             return value.evaluate(context);
         }
         let evaluation = self.evaluation(owner, context, field);
-        if context.legacy {
-            let mut analysis = Analysis {
-                legacy: true,
-                ..Default::default()
-            };
-            let failed = analysis.value(value, 0).is_err();
-            evaluation.protect(failed || analysis.sensitive, &analysis.references);
-        }
+        evaluation.protect_legacy(|analysis| analysis.value(value, 0));
         let result = value.evaluate(&evaluation);
         if matches!(field, Field::Items | Field::CarryInitial(_)) {
             let decision = match &result {
@@ -541,6 +575,35 @@ impl Observations {
         result
     }
 
+    // Register even unguarded steps. Keep guard privacy with the producer
+    // before the caller can leave via a skip or condition error.
+    pub fn step_guard(
+        &self,
+        owner: Option<Invocation>,
+        context: &mut Bindings,
+        step: &Arc<StepPlan>,
+    ) -> Option<Result<bool, String>> {
+        let guard = step
+            .when
+            .as_ref()
+            .map(|when| self.evaluate_condition(owner, context, Field::When, when));
+        if let (Some(origins), Some(invocation)) = (&mut context.origins, owner) {
+            if step.id.len() <= MAX_FIELD_BYTES && origins.producers.len() < MAX_BINDINGS {
+                origins.producers.insert(
+                    step.id.clone(),
+                    Producer {
+                        id: invocation.site.invocation,
+                        plan: step.clone(),
+                        private_guard: guard.as_ref().is_some_and(|(_, private)| *private),
+                    },
+                );
+            } else if let Some(state) = &self.0 {
+                state.omitted_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        guard.map(|(result, _)| result)
+    }
+
     pub fn condition(
         &self,
         owner: Option<Invocation>,
@@ -548,18 +611,21 @@ impl Observations {
         field: Field,
         condition: &ConditionExpr,
     ) -> Result<bool, String> {
+        self.evaluate_condition(owner, context, field, condition).0
+    }
+
+    fn evaluate_condition(
+        &self,
+        owner: Option<Invocation>,
+        context: &Bindings,
+        field: Field,
+        condition: &ConditionExpr,
+    ) -> (Result<bool, String>, bool) {
         if owner.is_none() {
-            return condition.evaluate(context);
+            return (condition.evaluate(context), false);
         }
         let evaluation = self.evaluation(owner, context, field);
-        if context.legacy {
-            let mut analysis = Analysis {
-                legacy: true,
-                ..Default::default()
-            };
-            let failed = analysis.condition(condition, 0).is_err();
-            evaluation.protect(failed || analysis.sensitive, &analysis.references);
-        }
+        evaluation.protect_legacy(|analysis| analysis.condition(condition, 0));
         let result = condition.evaluate(&evaluation);
         let decision = if evaluation.private.get() {
             DecisionResult::Redacted
@@ -570,6 +636,6 @@ impl Observations {
             }
         };
         self.decision(owner, field, condition.operator(), decision);
-        result
+        (result, evaluation.private.get())
     }
 }

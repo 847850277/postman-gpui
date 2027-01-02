@@ -40,6 +40,7 @@ impl RunObserver for Buffer {
 #[derive(Default)]
 pub(super) struct Engine {
     buffer: Arc<Buffer>,
+    pub(super) before_finish: TraceSummary,
     // Only retained spans participate. Never synthesize a span for a binding.
     spans: BTreeMap<InvocationId, SpanId>,
 }
@@ -47,7 +48,7 @@ pub(super) struct Engine {
 impl ExecutionTraceBuilder<'_> {
     /// Opt into live kernel observations before polling. Returns false when
     /// disabled, already attached, or the run has started. Continue to pass
-    /// each event to [Self::observe] in order.
+    /// each event to [Self::observe_updates] or [Self::observe] in order.
     pub fn attach(&mut self, run: &MultiRun<'_>) -> bool {
         if !self.options.enabled || self.engine.is_some() || self.terminal() {
             return false;
@@ -60,7 +61,12 @@ impl ExecutionTraceBuilder<'_> {
         true
     }
 
-    pub(super) fn drain(&mut self, opening: bool, span: Option<SpanId>) {
+    pub(super) fn drain(
+        &mut self,
+        mut opening: bool,
+        span: Option<SpanId>,
+        mut closing: Option<&mut Vec<SpanId>>,
+    ) {
         let Some(engine) = &mut self.engine else {
             return;
         };
@@ -70,8 +76,11 @@ impl ExecutionTraceBuilder<'_> {
             if let Observation::Started { operation, .. } = record {
                 // A when may be followed by Started, Skipped or even Failed.
                 // Wait for the lifecycle projection to allocate that exact span.
-                if operation != Operation::Flow && !opening {
-                    break;
+                if operation != Operation::Flow {
+                    if !opening {
+                        break;
+                    }
+                    opening = false;
                 }
             }
             batch.records.pop_front();
@@ -89,7 +98,14 @@ impl ExecutionTraceBuilder<'_> {
                     duration_ms,
                 } => {
                     if let Some(id) = engine.spans.get(&invocation) {
-                        self.recorder.trace.spans[id.index()].duration_ms = Some(duration_ms);
+                        let child = &mut self.recorder.trace.spans[id.index()];
+                        if child.duration_ms.replace(duration_ms) != Some(duration_ms)
+                            && child.parent_span_id.is_some()
+                        {
+                            if let Some(ids) = &mut closing {
+                                ids.push(*id);
+                            }
+                        }
                     }
                 }
                 Observation::Read {
@@ -103,8 +119,10 @@ impl ExecutionTraceBuilder<'_> {
                     let mut attrs = vec![
                         Attribute::BindingKind(kind(source.kind)),
                         Attribute::BindingTarget(role(field)),
-                        Attribute::BindingAvailable(available),
                     ];
+                    if let Some(available) = available {
+                        attrs.push(Attribute::BindingAvailable(available));
+                    }
                     if let Some(index) = source.ordinal {
                         attrs.push(Attribute::BindingOutput(index));
                     }
@@ -114,7 +132,8 @@ impl ExecutionTraceBuilder<'_> {
                     if let Some(iteration) = site.iteration {
                         attrs.push(Attribute::Iteration(iteration.index));
                     }
-                    if let Some(producer) = source.producer {
+                    // Initial carry reads by repeat predicates are local to the loop.
+                    if let Some(producer) = source.producer.filter(|p| *p != site.invocation) {
                         self.recorder
                             .dependency(id, engine.spans.get(&producer).copied(), &attrs);
                     } else {

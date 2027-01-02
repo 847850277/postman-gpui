@@ -150,7 +150,8 @@ pub enum Observation {
         site: Site,
         field: Field,
         source: Binding,
-        available: bool,
+        /// Withheld for protected sources, even when the output is absent.
+        available: Option<bool>,
         offset_ms: u64,
     },
     Wait {
