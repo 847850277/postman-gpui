@@ -62,14 +62,17 @@ flow:
         },
     ] {
         let item = Ok(MultiEvent::Kernel(event));
-        let span = builder.observe(&item, None).unwrap().span.unwrap().span_id;
+        builder.observe(&item, None);
         if let Ok(event) = item {
-            failures.observe(&event, Some(span), &evidence);
+            failures.observe(&event, &plan, &evidence);
         }
     }
     let failure = &failures.pending[0];
     let mut trace: ExecutionTrace = builder.finish();
-    assert_eq!(failure.span, trace.summary.first_failure.unwrap().span_id);
+    assert_eq!(
+        failure.span(&trace, &plan).map(|s| s.span_id),
+        trace.summary.first_failure.unwrap().span_id
+    );
     let assertion = |attributes| SpanEvent {
         name: "flow.sql.assertion",
         offset_ms: None,
@@ -82,7 +85,7 @@ flow:
         1,
         assertion(vec![Attribute::ErrorCategory("sql_assertion")]),
     );
-    let mut observed = TraceEvidence::read(&trace, failure.span);
+    let mut observed = TraceEvidence::read(failure.span(&trace, &plan));
     assert_eq!(
         observed.assertions,
         [json!([]), json!([{"flow.error.category":"sql_assertion"}])]

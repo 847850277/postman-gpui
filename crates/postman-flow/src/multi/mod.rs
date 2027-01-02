@@ -98,6 +98,8 @@ pub struct StepInfo {
     pub name: String,
     pub kind: StepKind,
     pub limit: Option<usize>,
+    /// Whether this for_each recovers child failures with on_error: continue.
+    pub continue_on_error: bool,
     /// Zero-based position in the enclosing list after include expansion.
     pub step_index: usize,
     /// Path in the merged document, suitable for `MergedDocument::field_origin`.

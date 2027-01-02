@@ -1556,9 +1556,15 @@ async fn repeat_termination_keeps_the_iteration_that_just_finished() {
             .run_with_transport(args(json!({"document":doc})), Script::default())
             .await
             .unwrap();
-        // The kernel reports the failure on the enclosing loop as well.
-        assert_eq!(run.diagnostics.len(), 2, "{:?}", run.diagnostics);
-        assert_eq!(run.diagnostics[1].location.field, "flow.steps[0]");
+        // Both steps fail, but only the inner loop owns the termination.
+        assert_eq!(run.diagnostics.len(), 1, "{:?}", run.diagnostics);
+        assert_eq!(run.omitted_diagnostics, 0);
+        for id in ["poll", "outer"] {
+            assert!(run
+                .steps
+                .iter()
+                .any(|step| step.id == id && step.outcome == "failed"));
+        }
         let d = &run.diagnostics[0];
         assert_eq!(d.code, code);
         assert_eq!(d.location.field, format!("flow.steps[0].steps[0].{field}"));
@@ -1568,5 +1574,210 @@ async fn repeat_termination_keeps_the_iteration_that_just_finished() {
                 {"step_id":"outer","index":0},{"step_id":"poll","index":index}
             ])
         );
+    }
+}
+
+#[tokio::test]
+async fn failed_request_preparation_protects_credential_aliases_in_included_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let fragment = "verify_step.yml";
+    let mut fetch = http("https://api.test/?token=query-canary");
+    fetch["id"] = json!("query-canary");
+    fetch["headers"] = json!([{"name":"Authorization","value":"Bearer verify_step.yml"}]);
+    fetch["body"] = json!({"kind":"json_template","value":{"input":"payload"}});
+    fs::write(
+        dir.path().join(fragment),
+        json!({"flow":{"steps":[fetch]}}).to_string(),
+    )
+    .unwrap();
+    let mut doc = draft(json!([{"include":fragment}]));
+    doc["flow"]["inputs"] = json!([{"name":"payload"}]);
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let result = server
+        .run_with_transport(
+            args(json!({"document":doc,"inputs":{"payload":"{invalid-body-canary"}})),
+            Script::default(),
+        )
+        .await
+        .unwrap();
+    let d = &result.diagnostics[0];
+    assert_eq!(d.code, "HttpRequest");
+    assert_eq!(d.location.file.as_deref(), Some("[REDACTED]"));
+    assert_eq!(d.location.step_id.as_deref(), Some("[REDACTED]"));
+    assert_eq!(d.location.field, "flow.steps[0]");
+    let wire = serde_json::to_string(&result).unwrap();
+    assert!(
+        !wire.contains(fragment) && !wire.contains("canary"),
+        "{wire}"
+    );
+}
+
+#[tokio::test]
+async fn expected_policy_refusal_does_not_override_a_repeat_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = configured(dir.path(), &json!({}));
+    let mut fetch = http("https://denied.test/");
+    // Give the deadline a chance to fire while the expected-error checks
+    // are still being delivered. The wait also exceeds the repeat deadline.
+    fetch["checks"] = json!(vec![
+        json!({"kind":"error","equals":"invalid-request"});
+        10_000
+    ]);
+    let doc = draft(json!([{
+        "kind":"repeat_until","id":"poll","interval_ms":100,"timeout_ms":10,"max_iterations":2,
+        "until":{"eq":[{"literal":0},{"literal":1}]},"steps":[fetch]
+    }]));
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(run.outcome, "failed");
+    assert_eq!(run.diagnostics.len(), 1);
+    let d = &run.diagnostics[0];
+    assert_eq!(d.code, "Timeout");
+    assert_eq!(d.execution.category, FailureCategory::Timeout);
+    assert_eq!(d.message, "Loop deadline expired.");
+    assert!(d.execution.context.is_empty());
+    assert_eq!(
+        serde_json::to_value(&d.execution.iteration).unwrap(),
+        json!([{"step_id":"poll","index":0}])
+    );
+}
+
+#[tokio::test]
+async fn deadline_during_a_repeat_wait_belongs_to_the_waiting_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let doc = draft(json!([{
+        "kind":"repeat_until","id":"outer","interval_ms":500,"timeout_ms":100,"max_iterations":2,
+        "until":{"eq":[{"literal":0},{"literal":1}]},
+        "steps":[{
+            "kind":"repeat_until","id":"inner","interval_ms":1,"timeout_ms":1000,"max_iterations":1,
+            "until":{"eq":[{"literal":1},{"literal":1}]},
+            "steps":[{"kind":"iteration_outcome","id":"body"}]
+        }]
+    }]));
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(run.diagnostics.len(), 1);
+    let d = &run.diagnostics[0];
+    assert_eq!(d.code, "Timeout");
+    assert_eq!(d.location.step_id.as_deref(), Some("outer"));
+    assert_eq!(d.location.field, "flow.steps[0]");
+    assert_eq!(
+        serde_json::to_value(&d.execution.iteration).unwrap(),
+        json!([{"step_id":"outer","index":0}])
+    );
+}
+
+#[tokio::test]
+async fn nested_repeats_keep_terminal_iterations_after_trace_saturation_or_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    for (limit, fail) in [(40, false), (100, false), (2, true)] {
+        let mut doc = draft(json!([{
+            "kind":"repeat_until","id":"outer","interval_ms":1,"timeout_ms":10000,"max_iterations":2,
+            "until":{"eq":[{"literal":0},{"literal":1}]},
+            "steps":[{
+                "kind":"repeat_until","id":"poll","interval_ms":1,"timeout_ms":5000,"max_iterations":limit,
+                "fail_when":{"eq":[{"input":"secret_flag"},{"literal":true}]},
+                "until":{"eq":[{"literal":0},{"literal":1}]},
+                "steps":[{"kind":"iteration_outcome","id":"body"}]
+            }]
+        }]));
+        doc["flow"]["inputs"] = json!([{"name":"secret_flag","sensitive":true}]);
+        let run = server
+            .run_with_transport(
+                args(json!({"document":doc,"inputs":{"secret_flag":fail}})),
+                Script::default(),
+            )
+            .await
+            .unwrap();
+        let d = &run.diagnostics[0];
+        let (code, field, index) = if fail {
+            ("FailureCondition", "fail_when", 0)
+        } else {
+            ("MaxIterations", "max_iterations", limit - 1)
+        };
+        assert_eq!(d.code, code);
+        assert_eq!(d.location.field, format!("flow.steps[0].steps[0].{field}"));
+        assert_eq!(
+            serde_json::to_value(&d.execution.iteration).unwrap(),
+            json!([
+                {"step_id":"outer","index":0},{"step_id":"poll","index":index}
+            ])
+        );
+        assert_eq!(run.diagnostics.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn recovered_inner_limit_does_not_hide_the_enclosing_loops_own_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let doc = draft(json!([{
+        "kind":"for_each","id":"outer","as":"item",
+        "items":{"coalesce":[{"get":{"value":{"literal":{}},"path":["missing"]}},{"literal":[0,1]}]},
+        "max_iterations":1,"on_error":"continue","steps":[{
+            "kind":"repeat_until","id":"inner","interval_ms":1,"timeout_ms":1000,"max_iterations":1,
+            "until":{"eq":[{"literal":0},{"literal":1}]},
+            "steps":[{"kind":"iteration_outcome","id":"body"}]
+        }]
+    }]));
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), Script::default())
+        .await
+        .unwrap();
+    assert_eq!(run.diagnostics.len(), 2);
+    assert_eq!(
+        run.diagnostics[0].location.field,
+        "flow.steps[0].steps[0].max_iterations"
+    );
+    assert_eq!(
+        run.diagnostics[1].location.field,
+        "flow.steps[0].max_iterations"
+    );
+}
+
+#[tokio::test]
+async fn guard_after_live_trace_update_exhaustion_uses_the_finalized_span() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let mut fetch = http("https://ok.test");
+    fetch["checks"] = json!(vec![json!({"kind":"status","equals":200}); 30]);
+    let doc = draft(json!([
+        {"kind":"for_each","id":"many","as":"item","items":{"literal":vec![0;100]},
+         "max_iterations":100,"steps":[fetch]},
+        {"id":"guard","kind":"iteration_outcome","when":{"eq":[{"merge":[{"literal":null}]},{"literal":{}}]}}
+    ]));
+    let script = Script::returning(vec![HttpResponse::success("{}".into()); 100]);
+    let run = server
+        .run_with_transport(args(json!({"document":doc})), script.clone())
+        .await
+        .unwrap();
+    assert_eq!(script.calls(), 100);
+    assert_eq!(run.diagnostics.len(), 1);
+    assert_eq!(run.diagnostics[0].code, "ConditionFailed");
+    assert_eq!(run.diagnostics[0].location.field, "flow.steps[1].when");
+}
+
+#[tokio::test]
+async fn invalid_items_keeps_the_top_level_get_or_coalesce_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = FlowMcpServer::new(dir.path(), None).unwrap();
+    let missing = json!({"get":{"value":{"literal":{}},"path":["missing"]}});
+    for items in [missing.clone(), json!({"coalesce":[missing,missing]})] {
+        let doc = draft(json!([{
+            "kind":"for_each","id":"rows","as":"row","items":items,"max_iterations":1,
+            "steps":[{"kind":"iteration_outcome","id":"body"}]
+        }]));
+        let run = server
+            .run_with_transport(args(json!({"document":doc})), Script::default())
+            .await
+            .unwrap();
+        assert_eq!(run.diagnostics[0].code, "InvalidItems");
+        assert_eq!(run.diagnostics[0].location.field, "flow.steps[0].items");
     }
 }

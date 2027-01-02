@@ -772,37 +772,81 @@ impl Executable {
         Ok(rendered)
     }
 
-    fn prepare(&self, inputs: &core::FlowInputs) -> Result<Request, StepError> {
-        let text = |name: &str| self.json.text(&inputs[name]);
-        let url = text("url");
-        if url.trim().is_empty() {
-            return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
+    fn prepare(
+        &self,
+        inputs: &core::FlowInputs,
+        inspector: &mut protocol::HttpInspector,
+        retain_originals: bool,
+    ) -> Result<(Request, http_flow::InspectionValue), StepError> {
+        for (name, value) in inputs {
+            observe_flow_value(inspector, name, value);
         }
-        let mut r = Request::new(self.method, url);
+        let text = |name: &str| self.json.text(&inputs[name]);
+        let mut request = Request::new(self.method, text("url"));
         for i in 0..self.headers {
-            r.add_header(
+            request.add_header(
                 text(&format!("header_{i}_name")),
                 text(&format!("header_{i}_value")),
             );
         }
-        r.body = match self.body {
+        request.body = match self.body {
             BodyKind::None => RequestBody::None,
             BodyKind::Json => RequestBody::Json(self.json.project(&inputs["body"]).to_string()),
-            BodyKind::JsonTemplate => {
-                let body = text("body");
-                serde_json::from_str::<Value>(&body)
-                    .map_err(|_| StepError::new("HttpRequest", "invalid rendered JSON body"))?;
-                RequestBody::Json(body)
-            }
+            BodyKind::JsonTemplate => RequestBody::Json(text("body")),
             BodyKind::File => RequestBody::File(text("body").into()),
             BodyKind::Raw => RequestBody::Raw(text("body")),
             BodyKind::UrlEncoded => RequestBody::UrlEncoded(text("body")),
         };
-        if let Some(param) = &self.signature_param {
-            protocol::sign_request(&mut r, &text("hmac_key"), param)
-                .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
+
+        // Discover credentials under their rendered header names, and in the
+        // URL and body, even if validation or signing prevents an exchange.
+        let inspect = |inspector: &mut protocol::HttpInspector, request: &Request| {
+            // Protect the exact transmitted spelling too, including any
+            // signature or encoding added after the expression resolved.
+            if inputs["url"].is_whole_sensitive() {
+                inspector.observe(&Value::from(request.url.as_str()), true);
+            }
+            if inputs.get("body").is_some_and(|v| {
+                v.is_whole_sensitive() && !matches!(v.value(), FlowValueKind::Null)
+            }) {
+                if let Some(text) = request.body.as_text() {
+                    inspector.observe(&Value::from(text), true);
+                }
+            }
+            if retain_originals {
+                inspector.request_for_local_inspection(request)
+            } else {
+                inspector.request(request)
+            }
+        };
+        let mut inspection = inspect(inspector, &request);
+        if !request.is_valid() {
+            return Err(StepError::new("HttpRequest", "empty rendered HTTP URL"));
         }
-        Ok(r)
+        if let (BodyKind::JsonTemplate, RequestBody::Json(body)) = (self.body, &request.body) {
+            serde_json::from_str::<Value>(body)
+                .map_err(|_| StepError::new("HttpRequest", "invalid rendered JSON body"))?;
+        }
+        if let Some(param) = &self.signature_param {
+            protocol::sign_request(&mut request, &text("hmac_key"), param)
+                .map_err(|_| StepError::new("HttpSigning", "could not sign HTTP request"))?;
+            let encoded = request
+                .body
+                .as_text()
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.rsplit('&').next())
+                .or_else(|| request.url.rsplit(['?', '&']).next());
+            if let Some(value) = encoded
+                .and_then(|v| v.split_once('='))
+                .filter(|(k, _)| k == param)
+                .map(|(_, v)| v)
+            {
+                inspector.observe(&Value::from(value), true);
+            }
+
+            inspection = inspect(inspector, &request);
+        }
+        Ok((request, inspection))
     }
     fn options(&self, mut options: RequestOptions, remaining: Option<u64>) -> RequestOptions {
         if let Some(p) = self.options.redirect_policy {
@@ -909,48 +953,12 @@ impl core::StepExecutor for Executable {
                 .get_mut::<HttpSession>()
                 .ok_or_else(|| StepError::new("HttpSession", "missing HTTP run hooks"))?
                 .clone();
-            let inputs = self.interpolate(
-                cx.inputs,
-                &mut session.inspector.lock().expect("HTTP inspection"),
-            )?;
-            let request = self.prepare(&inputs)?;
-            let inspection = {
+            let (inputs, request, inspection) = {
                 let mut inspector = session.inspector.lock().expect("HTTP inspection");
-                for (name, v) in inputs.iter() {
-                    observe_flow_value(&mut inspector, name, v);
-                }
-                // Protect the exact transmitted spelling too, including any
-                // signature or encoding added after the expression resolved.
-                if inputs["url"].is_whole_sensitive() {
-                    inspector.observe(&Value::from(request.url.as_str()), true);
-                }
-                if inputs.get("body").is_some_and(|v| {
-                    v.is_whole_sensitive() && !matches!(v.value(), FlowValueKind::Null)
-                }) {
-                    if let Some(text) = request.body.as_text() {
-                        inspector.observe(&Value::from(text), true);
-                    }
-                }
-                if let Some(param) = &self.signature_param {
-                    let encoded = request
-                        .body
-                        .as_text()
-                        .filter(|v| !v.is_empty())
-                        .and_then(|v| v.rsplit('&').next())
-                        .or_else(|| request.url.rsplit(['?', '&']).next());
-                    if let Some(value) = encoded
-                        .and_then(|v| v.split_once('='))
-                        .filter(|(k, _)| k == param)
-                        .map(|(_, v)| v)
-                    {
-                        inspector.observe(&Value::from(value), true);
-                    }
-                }
-                if session.retain_local_originals {
-                    inspector.request_for_local_inspection(&request)
-                } else {
-                    inspector.request(&request)
-                }
+                let inputs = self.interpolate(cx.inputs, &mut inspector)?;
+                let (request, inspection) =
+                    self.prepare(&inputs, &mut inspector, session.retain_local_originals)?;
+                (inputs, request, inspection)
             };
             session
                 .emit(HttpEvent::RequestPrepared {

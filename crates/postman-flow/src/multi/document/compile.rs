@@ -298,6 +298,8 @@ impl Compiler {
                 name: name.clone(),
                 kind,
                 limit,
+                continue_on_error: matches!(&action, StepAction::ForEach(loop_def)
+                    if loop_def.on_error == core::LoopErrorPolicy::Continue),
                 step_index,
                 field: at.field.clone(),
                 http_status_checks,

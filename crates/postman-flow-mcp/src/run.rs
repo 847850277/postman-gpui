@@ -6,9 +6,9 @@ use super::*;
 use crate::transport::{HttpEvidence, HttpFailure};
 use futures::StreamExt;
 use postman_flow::{
-    kernel::{self, FlowEvent as K},
+    kernel::{self, FlowEvent as K, LoopFinishReason},
     multi::{
-        trace::{Attribute, SpanId},
+        trace::{Attribute, SpanStatus, TraceSpan},
         ExecutionTrace, MultiEvent,
     },
     HttpEvent,
@@ -121,14 +121,12 @@ impl FlowMcpServer {
                 event = stream.next() => event,
             };
             let Some(item) = event else { break false };
-            let span = trace
-                .observe(&item, Some(&stream))
-                .and_then(|update| update.span.map(|span| span.span_id));
+            trace.observe(&item, Some(&stream));
             let Ok(event) = item else {
                 failures.interrupted("RunFailed");
                 break false;
             };
-            failures.observe(&event, span, &evidence);
+            failures.observe(&event, &compiled, &evidence);
             let finished = matches!(event, MultiEvent::Kernel(K::FlowFinished { .. }));
             out.observe(event, &stream, policy);
             if finished {
@@ -250,12 +248,24 @@ impl HttpTransport for UnavailableHttp {
 /// need not emit StepFinished, and a failed guard can precede StepStarted.
 #[derive(Default)]
 struct Failures {
-    active: Vec<(String, Option<SpanId>)>,
+    active: Vec<ActiveStep>,
     waiting: Option<kernel::IterationLocation>,
     iteration: Vec<kernel::IterationLocation>,
     checks: Checks,
     pending: Vec<Failure>,
     total: usize,
+}
+
+struct ActiveStep {
+    id: String,
+    failed_child: bool,
+    end: Option<LoopEnd>,
+}
+
+#[derive(Clone, Copy)]
+struct LoopEnd {
+    reason: LoopFinishReason,
+    last_iteration: Option<usize>,
 }
 
 #[derive(Default)]
@@ -271,19 +281,28 @@ struct Failure {
     step_id: Option<String>,
     origin: FailureOrigin,
     iteration: Vec<kernel::IterationLocation>,
-    span: Option<SpanId>,
+    end: Option<LoopEnd>,
     http: Option<HttpFailure>,
     checks: Checks,
 }
 
 impl Failures {
-    fn observe(&mut self, event: &MultiEvent, span: Option<SpanId>, evidence: &HttpEvidence) {
+    fn observe(&mut self, event: &MultiEvent, plan: &CompiledFlow, evidence: &HttpEvidence) {
         use MultiEvent::Kernel;
         match event {
-            Kernel(K::StepStarted { step_id }) => self.active.push((step_id.clone(), span)),
-            Kernel(K::StepFinished { step_id, .. }) => {
-                if self.active.last().is_some_and(|(id, _)| id == step_id) {
+            Kernel(K::StepStarted { step_id }) => self.active.push(ActiveStep {
+                id: step_id.clone(),
+                failed_child: false,
+                end: None,
+            }),
+            Kernel(K::StepFinished { step_id, success }) => {
+                if self.active.last().is_some_and(|step| step.id == *step_id) {
                     self.active.pop();
+                }
+                if !success {
+                    if let Some(parent) = self.active.last_mut() {
+                        parent.failed_child = true;
+                    }
                 }
                 // An expected HTTP error can pass a check. Never reuse it.
                 evidence.take();
@@ -295,7 +314,22 @@ impl Failures {
                     index: *index,
                 });
             }
-            Kernel(K::LoopFinished { .. }) => self.waiting = None,
+            Kernel(K::LoopFinished {
+                total_executed,
+                reason,
+                ..
+            }) => {
+                self.waiting = None;
+                // Predicates and deadlines can fire after IterationFinished.
+                // Keep one terminal record per active loop, even for private
+                // predicates or when the trace has exhausted its event budget.
+                if let Some(step) = self.active.last_mut() {
+                    step.end = Some(LoopEnd {
+                        reason: *reason,
+                        last_iteration: total_executed.checked_sub(1),
+                    });
+                }
+            }
             Kernel(K::IterationStarted { step_id, index }) => {
                 self.waiting = None;
                 self.iteration.push(kernel::IterationLocation {
@@ -324,20 +358,38 @@ impl Failures {
             }
             // A propagated loop error can replay a previous invocation's failure.
             Kernel(K::StepFailed { failure }) if failure.iteration == self.iteration => {
-                // The trace can retain a span after its live update budget runs out.
-                let span = span.or_else(|| {
-                    self.active
-                        .last()
-                        .filter(|(id, _)| *id == failure.failed_step)
-                        .and_then(|(_, span)| *span)
-                });
-                self.record(failure, span, evidence.take());
+                let active = self
+                    .active
+                    .last()
+                    .filter(|step| step.id == failure.failed_step);
+                let end = active.and_then(|step| step.end);
+                // Fail-fast loops re-emit their child's error. A continuing
+                // for_each can still reach its own limit after a child failed.
+                if active.is_some_and(|step| step.failed_child) {
+                    let local_limit = end
+                        .is_some_and(|end| end.reason == LoopFinishReason::MaxIterations)
+                        && plan
+                            .steps()
+                            .get(&failure.failed_step)
+                            .is_some_and(|step| step.continue_on_error);
+                    if !local_limit {
+                        return;
+                    }
+                }
+                // An expected HTTP error can be followed by a kernel deadline
+                // while its checks are still being emitted.
+                let http = if failure.code == "HttpTransport" {
+                    evidence.take()
+                } else {
+                    None
+                };
+                self.record(failure, end, http);
             }
             Kernel(K::FlowFinished { report }) => {
                 // Step failures (including recovered ones) were observed in order.
                 for failure in &report.failures {
                     if failure.origin != kernel::FailureOrigin::Step {
-                        self.record(failure, span, None);
+                        self.record(failure, None, None);
                     }
                 }
                 if report.outcome == kernel::RunOutcome::Cancelled && report.failures.is_empty() {
@@ -351,10 +403,13 @@ impl Failures {
     fn record(
         &mut self,
         failure: &kernel::IterationFailure,
-        span: Option<SpanId>,
+        end: Option<LoopEnd>,
         http: Option<HttpFailure>,
     ) {
-        let checks = std::mem::take(&mut self.checks);
+        let checks = match failure.code.as_str() {
+            "HttpTransport" | "HttpCheck" => std::mem::take(&mut self.checks),
+            _ => Checks::default(),
+        };
         // Count once, independently of trace retention and both output limits.
         let full = self.total >= MAX_DIAGNOSTICS;
         self.total += checks.failed_count.max(1);
@@ -371,7 +426,7 @@ impl Failures {
                 kernel::FailureOrigin::FlowOutput => FailureOrigin::FlowOutput,
             },
             iteration: failure.iteration.clone(),
-            span,
+            end,
             http,
             checks,
         });
@@ -380,7 +435,7 @@ impl Failures {
     fn interrupted(&mut self, code: &str) {
         // Prioritize the terminal reason even after many recovered failures.
         self.total += 1;
-        let step_id = self.active.last().map(|(id, _)| id.clone());
+        let step_id = self.active.last().map(|step| step.id.clone());
         let mut iteration = self.iteration.clone();
         iteration.extend(self.waiting.clone());
         self.pending.insert(
@@ -394,7 +449,7 @@ impl Failures {
                 },
                 step_id,
                 iteration,
-                span: None,
+                end: None,
                 http: None,
                 checks: Checks::default(),
             },
@@ -411,17 +466,20 @@ impl Failures {
     ) {
         let mut bytes = 2; // JSON array brackets
         'failures: for failure in self.pending {
-            let mut evidence = TraceEvidence::read(trace, failure.span);
-            if evidence.checks.len() < failure.checks.failed.len() {
-                evidence.checks.clone_from(&failure.checks.failed);
-            }
+            let evidence = TraceEvidence::read(failure.span(trace, plan));
+            // The trace may truncate the checks, or a deadline may interrupt
+            // their delivery. Only emit checks owned by this terminal failure.
+            let indices = if evidence.checks.len() == failure.checks.failed.len() {
+                &evidence.checks
+            } else {
+                &failure.checks.failed
+            };
             // One diagnostic per failed check, or one for the invocation itself.
-            let checks = evidence
-                .checks
+            let checks = indices
                 .iter()
                 .copied()
                 .map(Some)
-                .chain(evidence.checks.is_empty().then_some(None));
+                .chain(indices.is_empty().then_some(None));
             for index in checks {
                 if out.diagnostics.len() == MAX_DIAGNOSTICS {
                     break 'failures;
@@ -444,21 +502,19 @@ impl Failures {
     }
 }
 
-/// Read only the invocation identified by the lifecycle update. A step ID
-/// alone cannot distinguish different invocations of the same loop body.
+/// Only evidence from the failed invocation can refine its diagnostic.
 #[derive(Default)]
 struct TraceEvidence {
     status: Option<u16>,
     checks: Vec<usize>,
     assertions: Vec<Value>,
     decision_field: Option<&'static str>,
-    repeat_index: Option<usize>,
 }
 
 impl TraceEvidence {
-    fn read(trace: &ExecutionTrace, span_id: Option<SpanId>) -> Self {
+    fn read(span: Option<&TraceSpan>) -> Self {
         let mut evidence = Self::default();
-        let Some(span) = span_id.and_then(|id| trace.spans.iter().find(|s| s.span_id == id)) else {
+        let Some(span) = span else {
             return evidence;
         };
         evidence.status = span.attributes.iter().find_map(|attr| match attr {
@@ -483,49 +539,23 @@ impl TraceEvidence {
                         .assertions
                         .push(serde_json::to_value(&event.attributes).expect("trace attributes"));
                 }
-                "flow.decision" => evidence.decision(span.name, &event.attributes),
+                "flow.decision" => evidence.decision(&event.attributes),
                 _ => {}
             }
         }
         evidence
     }
 
-    fn decision(&mut self, span: &str, attrs: &[Attribute]) {
-        let role = attrs.iter().find_map(|attr| match attr {
-            Attribute::DecisionRole(role) => Some(*role),
-            _ => None,
-        });
-        // A nested get/coalesce can fail and still resolve via a fallback.
-        if attrs
-            .iter()
-            .any(|a| matches!(a, Attribute::DecisionOperator("get" | "coalesce")))
+    fn decision(&mut self, attrs: &[Attribute]) {
+        // Only the enclosing predicate identifies a failed condition. A
+        // nested get/coalesce may have recovered through a fallback.
+        if attrs.contains(&Attribute::DecisionResult("error"))
+            && !attrs
+                .iter()
+                .any(|a| matches!(a, Attribute::DecisionOperator("get" | "coalesce")))
         {
-            return;
-        }
-        let matched =
-            role == Some("fail_when") && attrs.contains(&Attribute::DecisionResult("true"));
-        if !matched && !attrs.contains(&Attribute::DecisionResult("error")) {
-            return;
-        }
-        // A propagated failure has the same code on the enclosing loop. Only
-        // point at a specific condition or bound on its own decision span.
-        self.decision_field = match role {
-            Some("when" | "until" | "fail_when" | "items") => role,
-            Some("termination") if attrs.contains(&Attribute::ErrorCategory("max_iterations")) => {
-                Some("max_iterations")
-            }
-            _ => None,
-        };
-        // Repeat predicates and termination follow IterationFinished. The
-        // kernel failure path then contains only the enclosing loops.
-        if span == "flow.loop.repeat_until"
-            && matches!(
-                role,
-                Some("until" | "fail_when" | "carry_update" | "termination")
-            )
-        {
-            self.repeat_index = attrs.iter().find_map(|attr| match attr {
-                Attribute::Iteration(index) => Some(*index),
+            self.decision_field = attrs.iter().find_map(|attr| match attr {
+                Attribute::DecisionRole(role @ ("when" | "until" | "fail_when")) => Some(*role),
                 _ => None,
             });
         }
@@ -533,6 +563,31 @@ impl TraceEvidence {
 }
 
 impl Failure {
+    /// The trace is preorder. Follow the full path from the root in one pass
+    /// per retained failure, independently of the live update byte budget.
+    fn span<'a>(&self, trace: &'a ExecutionTrace, plan: &CompiledFlow) -> Option<&'a TraceSpan> {
+        if self.origin != FailureOrigin::Step {
+            return None;
+        }
+        // Trace ordinals are in compiled map order, unrelated to source indices.
+        let ordinal = |id: &str| {
+            plan.steps()
+                .keys()
+                .position(|key| key == id)
+                .map(Attribute::StepId)
+        };
+        let mut spans = trace.spans.iter();
+        let mut parent = spans.next()?;
+        let mut child = |parent: &TraceSpan, attr| {
+            spans.find(|s| s.parent_span_id == Some(parent.span_id) && s.attributes.contains(&attr))
+        };
+        for at in &self.iteration {
+            let owner = child(parent, ordinal(&at.step_id)?)?;
+            parent = child(owner, Attribute::Iteration(at.index))?;
+        }
+        child(parent, ordinal(self.step_id.as_deref()?)?).filter(|s| s.status == SpanStatus::Error)
+    }
+
     fn diagnostic(
         &self,
         plan: &CompiledFlow,
@@ -586,13 +641,27 @@ impl Failure {
         if let Some(index) = execution.assertion_index {
             field.push_str(&format!(".assertions[{index}]"));
         }
-        if let (Some(index), Some(id)) = (evidence.repeat_index, &self.step_id) {
-            execution.iteration.push(RunIteration {
-                step_id: id.clone(),
-                index: Some(index),
-            });
+        if let Some(end) = self
+            .end
+            .filter(|_| step.is_some_and(|info| info.kind == multi::StepKind::RepeatUntil))
+        {
+            if let (Some(index), Some(id)) = (end.last_iteration, &self.step_id) {
+                execution.iteration.push(RunIteration {
+                    step_id: id.clone(),
+                    index: Some(index),
+                });
+            }
         }
-        if let Some(suffix) = evidence.decision_field {
+        // InvalidItems identifies the whole items expression, even when the
+        // top-level operator is get/coalesce or its decision was redacted.
+        let suffix = match self.end.map(|end| end.reason) {
+            Some(LoopFinishReason::MaxIterations) => Some("max_iterations"),
+            Some(LoopFinishReason::FailureCondition) => Some("fail_when"),
+            _ if self.code == "InvalidItems" => Some("items"),
+            _ if self.code == "ConditionFailed" => evidence.decision_field,
+            _ => None,
+        };
+        if let Some(suffix) = suffix {
             field.push('.');
             field.push_str(suffix);
         }
@@ -612,17 +681,15 @@ impl Failure {
 
     fn category(&self) -> FailureCategory {
         use FailureCategory::*;
-        match self.http {
-            Some(HttpFailure::HostPolicy) => return HostPolicy,
-            Some(HttpFailure::Timeout) => return HttpTimeout,
-            Some(HttpFailure::Cancelled) => return Cancelled,
-            Some(HttpFailure::Transport(_)) => return HttpTransport,
-            None => {}
-        }
         match self.code.as_str() {
             "HttpCheck" => HttpCheck,
             "HttpRequest" | "HttpSigning" => HttpRequest,
-            "HttpTransport" => HttpTransport,
+            "HttpTransport" => match self.http {
+                Some(HttpFailure::HostPolicy) => HostPolicy,
+                Some(HttpFailure::Timeout) => HttpTimeout,
+                Some(HttpFailure::Cancelled) => Cancelled,
+                Some(HttpFailure::Transport(_)) | None => HttpTransport,
+            },
             "HttpExport" => HttpExport,
             "SqlAssertion" => SqlAssertion,
             "SqlProjection" => SqlProjection,
