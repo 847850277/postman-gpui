@@ -10,7 +10,7 @@ use gpui_kit::{
     assets::IconName,
     component::{
         button::{Button, ButtonVariants},
-        Icon, TitleBar,
+        Icon, Sizable, TitleBar,
     },
 };
 use gpui_kit::{
@@ -303,6 +303,8 @@ impl PostmanApp {
                 |bar, error| {
                     bar.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .text_color(crate::ui::theme::ERROR.resolve(cx))
                             .child(error),
                     )
@@ -310,8 +312,16 @@ impl PostmanApp {
             )
             .child(div().flex_1())
             .when(self.route == AppRoute::Http, |bar| {
-                bar.child("⌘/Ctrl ↵  Send request")
+                bar.child(div().flex_none().child("⌘/Ctrl ↵  Send request"))
             })
+            .child(
+                Button::new("feedback-button")
+                    .debug_selector(|| "feedback-button".into())
+                    .label("Feedback")
+                    .xsmall()
+                    .ghost()
+                    .on_click(|_, window, cx| super::feedback::open(window, cx)),
+            )
             .child(super::updates::Updates::button(&self.updates, cx))
     }
 }

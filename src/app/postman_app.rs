@@ -19,6 +19,7 @@ use std::{fs, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
 mod chrome;
+mod feedback;
 mod flows;
 mod home;
 mod navigation;
