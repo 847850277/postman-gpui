@@ -1,13 +1,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 use postman_cli::{
-    classify_file, parse_http_file, prepare_http_file, run_compiled_flow,
-    run_flow_plan_with_datasources, supported_suffix_list, FileKind, RunReport, StepStatus,
+    classify_file, parse_http_file, prepare_http_file, run_compiled_flow_with_trace,
+    run_flow_plan_with_trace, supported_suffix_list, FileKind, RunReport, StepStatus,
 };
 use postman_flow::{
     files::FileLoader,
@@ -19,7 +20,7 @@ use postman_request::RequestClient;
 use serde::Serialize;
 
 const USAGE: &str = "Usage: postman-g check <file-or-directory>... [--datasources FILE]... [--datasource name={profile}]... [--json] [--root DIR] [--print-merged]
-       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [-v|--verbose]
+       postman-g run <file-or-directory>... [--check] [--root DIR] [--datasources FILE]... [--datasource name={profile}]... [--var name=value]... [--input name=value]... [--timeout-ms N] [--no-follow-redirects] [--json] [--trace-out FILE] [-v|--verbose]
        postman-g mcp [FLAGS...]  (see postman-g mcp --help)";
 
 struct RunArguments {
@@ -34,6 +35,7 @@ struct RunArguments {
     json: bool,
     check: bool,
     verbose: bool,
+    trace_out: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -192,12 +194,25 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         },
         ..RequestOptions::default()
     };
+    // Reserve the destination before any requests or writes. Stream one bounded
+    // trace per file, in report order, without exporting even the file paths.
+    let suite = prepared.len() > 1;
+    let mut traces = arguments
+        .trace_out
+        .as_ref()
+        .map(|path| {
+            fs::File::create_new(path)
+                .map(BufWriter::new)
+                .map_err(|e| format!("cannot create trace {}: {e}", path.display()))
+        })
+        .transpose()?;
+    let trace_error = |e| format!("cannot write trace: {e}");
     let mut reports = Vec::new();
     for (path, plan) in prepared {
         let mut progress_started = false;
-        let report = match plan {
+        let (report, trace) = match plan {
             Prepared::Http(plan, inputs) => {
-                run_flow_plan_with_datasources(
+                run_flow_plan_with_trace(
                     client.clone(),
                     plan,
                     inputs,
@@ -207,7 +222,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
                 .await
             }
             Prepared::Flow(plan) => {
-                run_compiled_flow(
+                run_compiled_flow_with_trace(
                     client.clone(),
                     plan,
                     &arguments.variables,
@@ -230,6 +245,15 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             }
         }
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(writer) = &mut traces {
+            if suite {
+                writer
+                    .write_all(if reports.is_empty() { b"[" } else { b"," })
+                    .map_err(trace_error)?;
+            }
+            serde_json::to_writer(writer, &trace)
+                .map_err(|e| format!("cannot write trace: {e}"))?;
+        }
         if arguments.verbose {
             for request in &report.requests {
                 if let Some(status) = request.status {
@@ -241,6 +265,12 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
             path: path.display().to_string(),
             report,
         });
+    }
+    if let Some(mut writer) = traces {
+        if suite {
+            writer.write_all(b"]").map_err(trace_error)?;
+        }
+        writer.flush().map_err(trace_error)?;
     }
     let report = SuiteReport {
         schema_version: 1,
@@ -346,6 +376,7 @@ fn is_known_option(token: &str) -> bool {
             | "--check"
             | "--timeout-ms"
             | "--no-follow-redirects"
+            | "--trace-out"
             | "--json"
             | "-h"
             | "--help"
@@ -380,6 +411,7 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     let mut configs = Vec::new();
     let mut profiles = Vec::new();
     let mut verbose = false;
+    let mut trace_out = None;
     let mut root = None;
     let mut print_merged = false;
 
@@ -431,6 +463,16 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
             }
             "--no-follow-redirects" => follow_redirects = false,
             "--json" => json = true,
+            "--trace-out" => {
+                if trace_out.is_some() {
+                    return Err("--trace-out can only be specified once".into());
+                }
+                trace_out = Some(PathBuf::from(value_after(
+                    &mut arguments,
+                    "--trace-out",
+                    "a new file path",
+                )?));
+            }
             option if option.starts_with('-') => {
                 return Err(format!("unknown option `{option}`\n{USAGE}"))
             }
@@ -448,7 +490,11 @@ fn parse_arguments(arguments: Vec<String>) -> Result<RunArguments, String> {
     if print_merged && (!check || json) {
         return Err("--print-merged requires check (or run --check), without --json".into());
     }
+    if check && trace_out.is_some() {
+        return Err("--trace-out requires run without --check".into());
+    }
     Ok(RunArguments {
+        trace_out,
         paths,
         root,
         print_merged,

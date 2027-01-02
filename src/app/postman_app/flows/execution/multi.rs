@@ -1,9 +1,9 @@
 //! Project domain events before they cross the UI mailbox. Values, errors and
 //! originals share the existing bounded inspection and explicit reveal contract.
-use super::{results::NamedValue, Message, RunEvent, Status};
+use super::{results::NamedValue, Message, RunEvent, SpanId, Status, TraceSpan};
 use futures::StreamExt;
 use postman_flow::{kernel as k, multi as m, protocol::HttpInspector};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 pub(super) async fn drive<T: postman_http::HttpTransport>(
@@ -21,63 +21,75 @@ pub(super) async fn drive<T: postman_http::HttpTransport>(
             value.is_sensitive() || k::sensitive_name(name),
         );
     }
-    let mut status = Status::Failed;
-    match m::execute_document(plan, transport, session) {
+    let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
+    match m::execute_document(plan.clone(), transport, session) {
         Err(_) => {
             let _ = sender.send(Message::Diagnostic {
-                step: None, code: "RunStartFailed".into(),
+                span: None, code: "RunStartFailed".into(),
                 value: inspector.inspect_value("error", &serde_json::json!({
                     "code":"RunStartFailed", "message":"Check runtime inputs and datasource configuration."
                 }), false),
             }).await;
         }
         Ok(mut stream) => {
+            trace.attach(&stream);
             let mut tick = tokio::time::interval(Duration::from_millis(250));
-            loop {
+            // HTTP inspections and logs can produce no trace update. Remember
+            // the current leaf only until its own StepFinished.
+            let mut leaf = None;
+            let cancelled = loop {
                 let message = tokio::select! {
                     biased;
-                    _ = &mut cancel => {
-                        stream.cancellation_token().cancel();
-                        status = Status::Cancelled;
-                        break;
-                    }
-                    event = stream.next() => match event {
-                        Some(Ok(m::MultiEvent::Http(event))) => {
-                            Message::Event(RunEvent::Http(inspector.redact_event(event)), Instant::now())
-                        }
-                        Some(Ok(m::MultiEvent::Kernel(event))) => {
-                            match project(event, count, &stream, &mut inspector, &mut status) {
-                                Some(message) => message,
-                                None => continue,
+                    _ = &mut cancel => break true,
+                    event = stream.next() => {
+                        let Some(event) = event else { break false };
+                        let span = trace.observe(&event, Some(&stream)).and_then(|u| u.span);
+                        let id = span.map(|s| s.span_id);
+                        match event {
+                            Ok(m::MultiEvent::Http(event)) => {
+                                Message::Event(RunEvent::Http(inspector.redact_event(event)), id.or(leaf))
                             }
-                        }
-                        Some(Err(error)) => {
-                            status = Status::Failed;
-                            Message::Diagnostic {
-                                step: None,
+                            Ok(m::MultiEvent::Kernel(event)) => {
+                                match &event {
+                                    k::FlowEvent::StepStarted { .. } => leaf = id,
+                                    k::FlowEvent::StepFinished { .. } => leaf = None,
+                                    _ => {}
+                                }
+                                match project(event, span, leaf, count, &stream, &mut inspector) {
+                                    Some(message) => message,
+                                    None => continue,
+                                }
+                            }
+                            Err(error) => Message::Diagnostic {
+                                span: None,
                                 code: "RunFailed".into(),
                                 value: inspector.inspect_value("error", &serde_json::json!({
                                     "code": "RunFailed", "message": error
                                 }), false),
-                            }
+                            },
                         }
-                        None => break,
-                    },
+                    }
                     _ = tick.tick() => Message::Tick,
                 };
                 tokio::select! {
                     biased;
-                    _ = &mut cancel => {
-                        stream.cancellation_token().cancel();
-                        status = Status::Cancelled;
-                        break;
-                    }
+                    _ = &mut cancel => break true,
                     result = sender.send(message) => if result.is_err() { return; },
+                }
+            };
+            if cancelled {
+                stream.cancellation_token().cancel();
+                // Drain cancellation without waiting on the UI mailbox. The
+                // kernel closes active timers and performs transaction cleanup.
+                while let Some(item) = stream.next().await {
+                    trace.observe(&item, Some(&stream));
                 }
             }
         }
     } // Drop the stream, including SQL resources, before acknowledging completion.
-    let _ = sender.send(Message::Finished(status)).await;
+    let _ = sender
+        .send(Message::Finished(Box::new(trace.finish())))
+        .await;
 }
 
 fn inspect(
@@ -92,27 +104,20 @@ fn inspect(
 }
 fn project(
     event: k::FlowEvent,
+    span: Option<&TraceSpan>,
+    leaf: Option<SpanId>,
     count: usize,
     stream: &m::MultiRun<'_>,
     i: &mut HttpInspector,
-    status: &mut Status,
 ) -> Option<Message> {
     use k::FlowEvent as K;
     let event = match event {
         K::FlowStarted { .. } => RunEvent::Started { total_steps: count },
-        K::StepStarted { step_id } => RunEvent::StepStarted { step_id },
-        K::StepSkipped { step_id } => RunEvent::StepSkipped { step_id },
-        K::OutputExported {
-            step_id,
-            name,
-            value,
-        } => RunEvent::OutputExported {
-            step_id,
+        K::OutputExported { name, value, .. } => RunEvent::OutputExported {
             value: inspect(i, stream, &name, &value),
             name,
         },
-        K::Log { step_id, value } => RunEvent::OutputExported {
-            step_id,
+        K::Log { value, .. } => RunEvent::OutputExported {
             name: "Log".into(),
             value: inspect(i, stream, "log", &value),
         },
@@ -126,47 +131,38 @@ fn project(
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .take(80)
                 .collect();
-            let step = (failure.origin == k::FailureOrigin::Step).then_some(failure.failed_step);
-            return Some(Message::Diagnostic { step, code, value });
+            return Some(Message::Diagnostic {
+                span: span.cloned().map(Box::new),
+                code,
+                value,
+            });
         }
-        K::StepFinished { step_id, success } => RunEvent::StepFinished { step_id, success },
-        K::LoopStarted {
-            step_id,
-            kind,
-            limit,
-        } => RunEvent::LoopStarted {
-            step_id,
-            kind,
-            limit,
-        },
         K::LoopWaiting {
+            index, interval_ms, ..
+        } => RunEvent::LoopWaiting { index, interval_ms },
+        K::StepStarted { step_id } if span.is_none() => RunEvent::OmittedStep {
             step_id,
-            index,
-            interval_ms,
-        } => RunEvent::LoopWaiting {
-            step_id,
-            index,
-            interval_ms,
+            status: Status::Running,
         },
-        K::IterationStarted { step_id, index } => RunEvent::IterationStarted { step_id, index },
-        K::IterationFinished {
+        K::StepSkipped { step_id } if span.is_none() => RunEvent::OmittedStep {
             step_id,
-            index,
-            failures,
-        } => RunEvent::IterationFinished {
-            step_id,
-            index,
-            success: failures.is_empty(),
+            status: Status::Skipped,
         },
-        K::LoopFinished {
+        K::StepFinished { step_id, success } if span.is_none() => RunEvent::OmittedStep {
             step_id,
-            total_executed,
-            reason,
-        } => RunEvent::LoopFinished {
-            step_id,
-            total_executed,
-            reason,
+            status: if success {
+                Status::Succeeded
+            } else {
+                Status::Failed
+            },
         },
+        K::StepStarted { .. }
+        | K::StepSkipped { .. }
+        | K::StepFinished { .. }
+        | K::LoopStarted { .. }
+        | K::LoopFinished { .. }
+        | K::IterationStarted { .. }
+        | K::IterationFinished { .. } => RunEvent::Span(Box::new(span?.clone())),
         K::FlowFinished { report } => {
             // Discover sibling secrets before projecting any final value, regardless
             // of declaration/key order (including literal sensitive outputs).
@@ -176,21 +172,15 @@ fn project(
                     value.is_sensitive() || k::sensitive_name(name),
                 );
             }
-            *status = match report.outcome {
-                k::RunOutcome::Succeeded => Status::Succeeded,
-                k::RunOutcome::CompletedWithErrors => Status::CompletedWithErrors,
-                k::RunOutcome::Failed => Status::Failed,
-                k::RunOutcome::Cancelled => Status::Cancelled,
-            };
-            // Output resolution happens after all step events.
+            // Run-level failures have no step invocation to inspect.
             if let Some(failure) = report
                 .failures
                 .iter()
-                .find(|f| f.origin == k::FailureOrigin::FlowOutput)
+                .find(|f| f.origin != k::FailureOrigin::Step)
             {
                 let raw = serde_json::to_value(failure).expect("failure JSON");
                 return Some(Message::Diagnostic {
-                    step: None,
+                    span: None,
                     code: failure.code.clone(),
                     value: i.inspect_value(
                         "error",
@@ -216,5 +206,5 @@ fn project(
             return Some(Message::Outputs(values, report.outputs.len()));
         }
     };
-    Some(Message::Event(event, Instant::now()))
+    Some(Message::Event(event, span.map(|s| s.span_id).or(leaf)))
 }

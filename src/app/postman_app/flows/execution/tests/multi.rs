@@ -61,12 +61,13 @@ flow:
                 assert!(value.redacted_paths().contains(&"/message".into()));
                 diagnostic = Some(value);
             }
-            Message::Finished(status) => {
-                finished = Some(status);
+            Message::Finished(trace) => {
+                run.apply(Message::Finished(trace));
+                finished = Some(run.status);
                 break;
             }
-            Message::Event(event, observed) => {
-                run.event(event, observed);
+            Message::Event(event, span) => {
+                run.event(event, span);
             }
             _ => {}
         }

@@ -1,6 +1,14 @@
 use super::*;
 
+use postman_flow::{
+    kernel::{FlowEvent as K, LoopKind},
+    multi::{ExecutionTraceBuilder, MultiEvent, TraceLimits, TraceOptions},
+};
 use serde_json::json;
+
+fn observe(builder: &mut ExecutionTraceBuilder<'_>, event: K) {
+    builder.observe(&Ok(MultiEvent::Kernel(event)), None);
+}
 
 fn inspected_document(url: &str) -> Snapshot {
     Snapshot::parse(&format!(
@@ -138,13 +146,39 @@ async fn scoped_nested_invocations_and_continue_keep_failed_iterations() {
     let doc = nested();
     let run = projected(&doc, Ok(HttpResponse::new(503, vec![], "{}".into()))).await;
     assert_eq!(run.status, Status::CompletedWithErrors);
+    assert_eq!(run.results.failure_count, 4);
+    assert_eq!(run.steps[0].status, Status::Succeeded);
     let nodes = &run.results.nodes;
+    let requests: Vec<_> = nodes.iter().filter(|n| n.step == "fetch").collect();
+    assert_eq!(requests.len(), 4);
+    for (request, (outer, inner)) in requests.iter().zip([(1, 1), (1, 2), (3, 1), (3, 2)]) {
+        assert_eq!(
+            request.path,
+            format!("outer / Iteration {outer} / inner / Iteration {inner} / fetch")
+        );
+        assert_eq!(request.status, Status::Failed);
+        assert_eq!(request.response.unwrap().0, 503);
+        assert!(request.elapsed.is_some());
+        assert!(request.http.iter().all(Option::is_some));
+        assert!(request
+            .events
+            .iter()
+            .any(|event| event.name == "flow.failure"));
+    }
     let inner: Vec<_> = nodes
         .iter()
         .filter(|n| n.step == "inner" && n.iteration.is_none())
         .collect();
     assert_eq!(inner.len(), 3);
     assert_eq!(inner[1].status, Status::Skipped);
+    assert!(inner[1]
+        .events
+        .iter()
+        .any(|event| event.detail.contains("flow.decision.result=false")));
+    for node in [inner[0], inner[2]] {
+        assert_eq!(node.status, Status::Succeeded);
+        assert_eq!(node.detail, "Completed");
+    }
     assert_ne!(inner[0].parent, inner[2].parent);
     let failures: Vec<_> = nodes
         .iter()
@@ -183,46 +217,58 @@ async fn loops_show_zero_limit_conditions_and_bounded_retention() {
     assert_eq!(run.results.nodes[0].interval, Some(1));
     assert!(run.results.nodes[0].wait > Duration::ZERO);
     let mut projection = super::super::results::Results::from_summary(&poll.summary().unwrap());
-    let time = Instant::now();
-    projection.event(
-        &RunEvent::StepStarted {
+    let plan = plan(&poll);
+    let mut builder = ExecutionTraceBuilder::new(
+        &plan,
+        TraceOptions {
+            limits: TraceLimits {
+                max_spans: 6000,
+                max_bytes: 8 * 1024 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    observe(
+        &mut builder,
+        K::StepStarted {
             step_id: "poll".into(),
         },
-        time,
     );
-    projection.event(
-        &RunEvent::LoopStarted {
+    observe(
+        &mut builder,
+        K::LoopStarted {
             step_id: "poll".into(),
             kind: LoopKind::RepeatUntil,
             limit: 5000,
         },
-        time,
     );
     for index in 0..5000 {
-        projection.event(
-            &RunEvent::IterationStarted {
+        observe(
+            &mut builder,
+            K::IterationStarted {
                 step_id: "poll".into(),
                 index,
             },
-            time,
         );
-        projection.event(
-            &RunEvent::IterationFinished {
+        observe(
+            &mut builder,
+            K::IterationFinished {
                 step_id: "poll".into(),
                 index,
-                success: true,
+                failures: vec![],
             },
-            time + Duration::from_millis(10),
         );
     }
-    projection.event(
-        &RunEvent::LoopFinished {
+    observe(
+        &mut builder,
+        K::LoopFinished {
             step_id: "poll".into(),
             total_executed: 5000,
             reason: LoopFinishReason::Completed,
         },
-        time,
     );
+    projection.project(&builder.finish());
     assert_eq!(projection.nodes.len(), super::super::results::MAX_ROWS);
     assert_eq!(projection.total_rows, 10001);
     assert_eq!(projection.nodes[0].executed, Some(5000));
@@ -383,20 +429,23 @@ async fn value_and_output_retention_are_bounded_and_copy_is_disabled_when_incomp
     .await;
     let value = source.results.nodes[0].values[0].value.clone();
     let mut results = super::super::results::Results::from_summary(&doc.summary().unwrap());
-    results.event(
-        &RunEvent::StepStarted {
+    let plan = plan(&doc);
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    observe(
+        &mut builder,
+        K::StepStarted {
             step_id: "fetch".into(),
         },
-        Instant::now(),
     );
+    let trace = builder.finish();
+    results.project(&trace);
     for index in 0..1000 {
         results.event(
             &RunEvent::OutputExported {
-                step_id: "fetch".into(),
                 name: format!("value{index}"),
                 value: value.clone(),
             },
-            Instant::now(),
+            Some(trace.spans[1].span_id),
         );
     }
     assert_eq!(results.nodes[0].value_count, 1000);
@@ -455,4 +504,279 @@ async fn http_retention_does_not_consume_extraction_budget() {
         .map(|v| v.value.retained_byte_len())
         .sum();
     assert!(retained <= 2 * 1024 * 1024);
+}
+
+#[test]
+fn final_trace_alone_projects_nested_rows_durations_and_domain_events() {
+    use postman_flow::{
+        kernel::{self, RunOutcome},
+        multi::trace::{Attribute as A, SpanEvent},
+    };
+    let doc = polling(5);
+    let plan = plan(&doc);
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    let failure = kernel::IterationFailure {
+        origin: kernel::FailureOrigin::Step,
+        failed_step: "fetch".into(),
+        iteration: vec![kernel::IterationLocation {
+            step_id: "poll".into(),
+            index: 0,
+        }],
+        code: "HttpCheck".into(),
+        message: "raw-CANARY".into(),
+    };
+    for event in [
+        K::StepStarted {
+            step_id: "poll".into(),
+        },
+        K::LoopStarted {
+            step_id: "poll".into(),
+            kind: LoopKind::RepeatUntil,
+            limit: 2,
+        },
+        K::IterationStarted {
+            step_id: "poll".into(),
+            index: 0,
+        },
+        K::StepStarted {
+            step_id: "fetch".into(),
+        },
+        K::StepFailed {
+            failure: failure.clone(),
+        },
+        K::StepFinished {
+            step_id: "fetch".into(),
+            success: false,
+        },
+        K::IterationFinished {
+            step_id: "poll".into(),
+            index: 0,
+            failures: vec![failure.clone()],
+        },
+        K::LoopFinished {
+            step_id: "poll".into(),
+            total_executed: 1,
+            reason: LoopFinishReason::StepFailed,
+        },
+        K::StepFinished {
+            step_id: "poll".into(),
+            success: false,
+        },
+        K::FlowFinished {
+            report: kernel::RunReport {
+                outcome: RunOutcome::Failed,
+                outputs: Default::default(),
+                failures: vec![failure],
+                elapsed_ms: 90,
+            },
+        },
+    ] {
+        observe(&mut builder, event);
+    }
+    let mut trace = builder.finish();
+    trace.spans[1].duration_ms = Some(80);
+    trace.spans[1].events.extend([
+        SpanEvent {
+            name: "flow.decision",
+            offset_ms: Some(42),
+            attributes: vec![
+                A::DecisionRole("until"),
+                A::DecisionOperator("eq"),
+                A::DecisionResult("false"),
+            ],
+        },
+        SpanEvent {
+            name: "flow.loop.wait",
+            offset_ms: Some(43),
+            attributes: vec![A::Iteration(0), A::IntervalMs(5), A::WaitMs(7)],
+        },
+    ]);
+    trace.spans[2].duration_ms = Some(41);
+    trace.spans[3].duration_ms = Some(39);
+    trace.spans[3]
+        .attributes
+        .extend([A::HttpStatus(503), A::HttpElapsedMs(37)]);
+    trace.spans[3].events.extend([
+        SpanEvent {
+            name: "flow.http.check",
+            offset_ms: None,
+            attributes: vec![A::CheckIndex(0), A::CheckSuccess(false)],
+        },
+        SpanEvent {
+            name: "flow.sql.assertion",
+            offset_ms: None,
+            attributes: vec![A::ErrorCategory("sql_assertion")],
+        },
+    ]);
+    trace.spans[0].events.push(SpanEvent {
+        name: "flow.sql.transaction.rollback",
+        offset_ms: None,
+        attributes: vec![],
+    });
+    assert!(!serde_json::to_string(&trace).unwrap().contains("CANARY"));
+    let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+    run.apply(Message::Finished(Box::new(trace)));
+    assert_eq!(run.elapsed, Duration::from_millis(90));
+    assert_eq!(run.status, Status::Failed);
+    assert_eq!(run.steps[0].status, Status::Failed);
+    assert_eq!(run.results.failure_count, 1);
+    assert_eq!(run.results.events[0].name, "flow.sql.transaction.rollback");
+    let nodes = &run.results.nodes;
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].elapsed, Some(Duration::from_millis(80)));
+    assert_eq!(nodes[0].wait, Duration::from_millis(7));
+    assert_eq!(nodes[0].events[0].offset, "+42 ms");
+    assert!(nodes[0].events[0]
+        .detail
+        .contains("flow.decision.role=until"));
+    assert_eq!(nodes[1].elapsed, Some(Duration::from_millis(41)));
+    assert_eq!(nodes[2].path, "poll / Iteration 1 / fetch");
+    assert_eq!(nodes[2].elapsed, Some(Duration::from_millis(39)));
+    assert_eq!(nodes[2].response, Some((503, 37)));
+    assert!(!nodes[2].checks[0].success);
+    assert_eq!(nodes[2].events[0].name, "flow.failure");
+    assert!(nodes[2].events[0]
+        .detail
+        .contains("flow.error.category=http_check"));
+    assert_eq!(nodes[2].events[2].name, "flow.sql.assertion");
+    assert_eq!(
+        nodes[2].events[2].detail,
+        "flow.error.category=sql_assertion"
+    );
+}
+
+#[test]
+fn extension_attributes_keep_their_serialized_names_and_scalar_types() {
+    // The SQL attribute variants land with #380. Exercise the wire vocabulary
+    // through the same generic formatter without requiring those variants.
+    let detail = super::super::results::attributes(&[
+        json!({"flow.assertion.index": 2}),
+        json!({"flow.assertion.projection": "scalar"}),
+        json!({"flow.assertion.predicate": "eq"}),
+        json!({"flow.assertion.outcome": "failed"}),
+        json!({"flow.sql.transaction.action": "rollback"}),
+    ]);
+    assert_eq!(detail, "flow.assertion.index=2 · flow.assertion.projection=scalar · flow.assertion.predicate=eq · flow.assertion.outcome=failed · flow.sql.transaction.action=rollback");
+}
+
+#[tokio::test]
+async fn early_condition_failure_owns_its_diagnostic_and_no_http_inspection() {
+    let doc = Snapshot::parse(&nested().yaml().unwrap().replacen(
+        "kind: for_each",
+        "kind: for_each\n      when: {gt: [{literal: {}}, {literal: 1}]}",
+        1,
+    ))
+    .unwrap();
+    let run = projected(&doc, Ok(HttpResponse::new(200, vec![], "{}".into()))).await;
+    assert_eq!(run.status, Status::Failed);
+    assert_eq!(run.results.nodes.len(), 1);
+    let node = &run.results.nodes[0];
+    assert_eq!(node.status, Status::Failed);
+    assert_eq!(node.reason, Some(LoopFinishReason::StepFailed));
+    assert_eq!(node.detail, "ConditionFailed");
+    assert!(node.elapsed.is_some());
+    assert!(node.events.iter().any(|event| event.name == "flow.failure"));
+    assert!(node.http.iter().all(Option::is_none));
+}
+
+#[tokio::test]
+async fn failed_checks_keep_local_reveal_out_of_the_shared_trace() {
+    let doc = inspected_document("https://example.test");
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(
+                503,
+                vec![],
+                r#"{"password":"private-CANARY"}"#.into(),
+            )),
+            false,
+        ),
+        MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    let mut checked_trace = false;
+    while let Some(message) = receiver.recv().await {
+        if let Message::Finished(trace) = &message {
+            let shared = serde_json::to_string(trace).unwrap();
+            assert!(!shared.contains("CANARY"));
+            assert!(!shared.contains("original_json"));
+            assert!(!shared.contains("example.test"));
+            checked_trace = true;
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert!(checked_trace);
+    let request = &run.results.nodes[0];
+    assert_eq!(request.status, Status::Failed);
+    assert!(!request.checks[0].success);
+    assert!(request.http[0].is_some());
+    let response = &request.http[1].as_ref().unwrap().value;
+    assert!(response.original_json().unwrap().contains("private-CANARY"));
+    assert!(!response.json().unwrap().contains("CANARY"));
+}
+
+#[tokio::test]
+async fn step_after_an_oversized_loop_keeps_its_terminal_status() {
+    let source = json!({"schema_version":2,"flow":{"name":"long loop","steps":[
+        {"id":"loop","kind":"for_each","as":"item","max_iterations":1100,
+         "items":{"literal":vec![1;1100]},"steps":[{"id":"state","kind":"iteration_outcome"}]},
+        {"id":"last","kind":"iteration_outcome"}
+    ]}});
+    let doc = Snapshot::parse(&source.to_string()).unwrap();
+    let run = projected(&doc, Ok(HttpResponse::new(200, vec![], "{}".into()))).await;
+    assert!(run.results.omitted);
+    assert!(run.results.nodes.len() <= super::super::results::MAX_ROWS);
+    assert_eq!(run.steps[1].status, Status::Succeeded);
+    assert_eq!(run.results.nodes[0].executed, Some(1100));
+    assert_eq!(run.results.nodes[1].status, Status::Succeeded);
+}
+
+#[gpui_kit::test]
+fn skipped_step_exposes_decision_in_the_native_inspector(cx: &mut TestAppContext) {
+    let doc = Snapshot::parse(
+        r#"
+schema_version: 2
+flow:
+  name: Decisions
+  steps:
+    - id: skipped
+      kind: http
+      when: {eq: [{literal: 1}, {literal: 2}]}
+      method: GET
+      url: 'https://example.test'
+"#,
+    )
+    .unwrap();
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |v, _| v.flows.clone());
+    click(cx, "nav-flows");
+    let id = install(&flows, doc, cx);
+    click(cx, "flow-run");
+    settle(cx);
+    assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
+    click(cx, "console-tab-steps");
+    click(cx, "console-maximize");
+    settle(cx);
+    click(cx, "result-row-0");
+    settle(cx);
+    cx.update(|w, _| {
+        let row = w.find("result-row-0");
+        let label = row.label().unwrap();
+        for field in [
+            "flow.decision.role=when",
+            "flow.decision.operator=eq",
+            "flow.decision.result=false",
+        ] {
+            assert!(label.contains(field), "{label}");
+        }
+    });
 }

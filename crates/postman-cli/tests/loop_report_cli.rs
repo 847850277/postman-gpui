@@ -139,3 +139,100 @@ fn cli_outputs_loop_progress_human_summaries_and_clean_json_with_correct_exit_co
         }
     }
 }
+
+#[test]
+fn trace_file_is_separate_bounded_and_contains_no_authored_labels_or_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("CANARY.flow.yml");
+    let trace = directory.path().join("trace.json");
+    std::fs::write(
+        &source,
+        r#"
+schema_version: 2
+flow:
+  name: CANARY
+  steps:
+    - id: skip_CANARY
+      kind: http
+      when: {eq: [{literal: true}, {literal: false}]}
+      method: GET
+      url: 'https://CANARY.test'
+  outputs: [{name: token, value: {literal: secret_CANARY}}]
+"#,
+    )
+    .unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_postman-g"));
+        cmd.env_remove("RUST_LOG")
+            .arg("run")
+            .arg(&source)
+            .arg("--json");
+        cmd
+    };
+    let baseline = command().output().unwrap();
+    assert!(baseline.status.success());
+    assert!(!trace.exists());
+    let output = command().arg("--trace-out").arg(&trace).output().unwrap();
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    assert_eq!(baseline.stdout, output.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["schema_version"], 1);
+    assert!(report["files"][0]["report"].get("trace").is_none());
+    let bytes = std::fs::read(&trace).unwrap();
+    let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(detail["summary"]["outcome"], "succeeded");
+    assert_eq!(detail["spans"][1]["skipped"], true);
+    assert!(detail["spans"][1]["duration_ms"].is_number());
+    assert!(detail["spans"][1]["events"]
+        .to_string()
+        .contains("flow.decision.result"));
+    assert!(!detail.to_string().contains("CANARY"));
+    assert!(bytes.len() <= detail["retained_bytes"].as_u64().unwrap() as usize);
+    assert!(bytes.len() <= postman_flow::multi::TraceLimits::default().max_bytes);
+    // Refuse to truncate any existing file, including an input.
+    let before = std::fs::read(&source).unwrap();
+    assert_eq!(
+        command()
+            .arg("--trace-out")
+            .arg(&source)
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), before);
+}
+
+#[test]
+fn suite_traces_follow_report_order_and_preserve_failure_exit_code() {
+    let directory = tempfile::tempdir().unwrap();
+    let trace = directory.path().join("suite.json");
+    for (file, condition) in [
+        ("a.flow.yml", "gt: [{literal: {}}, {literal: 0}]"),
+        ("b.flow.yml", "eq: [{literal: 1}, {literal: 1}]"),
+    ] {
+        std::fs::write(directory.path().join(file), format!(
+            "schema_version: 2\nflow:\n  name: example\n  steps: [{{id: state, kind: iteration_outcome, when: {{{condition}}}}}]\n"
+        )).unwrap();
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_postman-g"))
+        .arg("run")
+        .arg(directory.path())
+        .arg("--json")
+        .arg("--trace-out")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{:?}", output);
+    let traces: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&trace).unwrap()).unwrap();
+    assert_eq!(traces.len(), 2);
+    assert_eq!(traces[0]["summary"]["outcome"], "failed");
+    assert_eq!(
+        traces[0]["summary"]["first_failure"]["category"],
+        "condition_failed"
+    );
+    assert_eq!(traces[1]["summary"]["outcome"], "succeeded");
+}

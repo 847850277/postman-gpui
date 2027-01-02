@@ -96,6 +96,9 @@ impl FlowConsole {
                     )
                 }
             )
+        } else if let Some(Row::Event(index)) = i.rows.get(i.selected) {
+            let event = &scope.map_or(&results.events, |n| &n.events)[*index];
+            format!("{} {} · {}", event.name, event.offset, event.detail)
         } else if let Some(n) = scope {
             if n.generic {
                 format!(
@@ -158,10 +161,11 @@ impl FlowConsole {
             }
         } else {
             format!(
-                "{} of {} observed result rows retained{}",
+                "{} of {} observed result rows retained · {} failures{}",
                 results.nodes.len(),
                 results.total_rows,
-                if results.total_rows > results.nodes.len() {
+                results.failure_count,
+                if results.omitted || results.total_rows > results.nodes.len() {
                     " · Retention limit; later details omitted"
                 } else {
                     ""
@@ -375,6 +379,22 @@ impl FlowConsole {
                     n.status.label().to_owned(),
                     n.summary(),
                     super::super::super::execution::status_color(n.status),
+                )
+            }
+            Row::Event(id) => {
+                let events = i
+                    .scope
+                    .map_or(&run.results.events, |node| &run.results.nodes[node].events);
+                let event = &events[id];
+                (
+                    event.name.into(),
+                    event.offset.clone(),
+                    event.detail.clone(),
+                    if event.name == "flow.failure" {
+                        ERROR
+                    } else {
+                        MUTED
+                    },
                 )
             }
             Row::Check(id) => {

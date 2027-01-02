@@ -88,25 +88,12 @@ async fn finish(receiver: &mut mpsc::Receiver<Message>, run: &mut Run) -> Vec<St
             .await
             .unwrap()
             .unwrap();
-        match message {
-            Message::Event(event, observed) => {
-                if let Some(event) = run.event(event, observed) {
-                    text.push(event.message);
-                }
-            }
-            Message::Tick => {}
-            Message::Outputs(values, count) => {
-                run.output_count = count;
-                run.results.outputs(values, count);
-            }
-            Message::Diagnostic { code, value, .. } => {
-                run.results.diagnostic(&code, value);
-                text.push(code);
-            }
-            Message::Finished(status) => {
-                run.finish(status);
-                break;
-            }
+        let done = matches!(message, Message::Finished(_));
+        if let Some(event) = run.apply(message) {
+            text.push(event.message);
+        }
+        if done {
+            break;
         }
     }
     text
@@ -341,7 +328,10 @@ fn cancel_then_switch_modes_and_rerun_rejects_late_events(cx: &mut TestAppContex
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
     cx.update(|w, cx| {
         flows.update(cx, |v, cx| {
-            assert!(!v.apply_run_batch(id, 1, vec![Message::Finished(Status::Failed)], w, cx));
+            let old = plan(&document("https://example.test"));
+            let trace =
+                postman_flow::multi::ExecutionTraceBuilder::new(&old, Default::default()).finish();
+            assert!(!v.apply_run_batch(id, 1, vec![Message::Finished(Box::new(trace))], w, cx));
         })
     });
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));
@@ -393,9 +383,9 @@ async fn cancel_polling_wait_and_report_iteration_limit_truthfully() {
                     .await
                     .unwrap()
                     .unwrap();
-                if let Message::Event(event, observed) = message {
+                if let Message::Event(event, span) = message {
                     let waiting = matches!(event, RunEvent::LoopWaiting { .. });
-                    run.event(event, observed);
+                    run.event(event, span);
                     if waiting {
                         break;
                     }

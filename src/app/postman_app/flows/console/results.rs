@@ -11,6 +11,7 @@ mod view;
 enum Row {
     Node(usize),
     Check(usize),
+    Event(usize),
     Value(usize),
     Http(HttpPart),
 }
@@ -113,9 +114,16 @@ impl Inspector {
                         .filter(|part| node.http[*part as usize].is_some())
                         .map(Row::Http),
                 )
+                .chain((0..node.events.len()).map(Row::Event))
                 .collect()
         } else {
-            results.roots.iter().copied().map(Row::Node).collect()
+            results
+                .roots
+                .iter()
+                .copied()
+                .map(Row::Node)
+                .chain((0..results.events.len()).map(Row::Event))
+                .collect()
         };
         self.selected = selected
             .and_then(|row| self.rows.iter().position(|r| *r == row))
@@ -298,7 +306,7 @@ impl FlowConsole {
                 i.sync_editors(&run.results, window, cx);
                 i.editor().focus_handle(cx).focus(window, cx);
             }
-            Row::Check(_) => {
+            Row::Check(_) | Row::Event(_) => {
                 i.focus.focus(window, cx);
             }
         }

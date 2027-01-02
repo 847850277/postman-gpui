@@ -5,7 +5,7 @@ use std::{
 };
 
 use postman_cli::{run_flow, run_flow_with_progress, LoopProgress};
-use postman_flow::kernel::LoopFinishReason;
+use postman_flow::kernel::{LoopFinishReason, RunOutcome};
 use postman_http::{
     request::{Request, RequestOptions},
     HttpError, HttpResponse, HttpTransport,
@@ -448,17 +448,48 @@ async fn detailed_gui_fixture_preserves_cli_schema_outcomes_and_scoped_iteration
     // Shared with the native results projection: same four failures, skipped middle loop,
     // successful continue-policy parents and final collected outputs.
     let source = include_str!("../../postman-flow/tests/fixtures/inspection-nested.http.yml");
-    let report = run_flow(
+    let plan = postman_cli::compile_flow(source, &Default::default()).unwrap();
+    let (report, trace) = postman_cli::run_compiled_flow_with_trace(
         FakeTransport::new((0..4).map(|_| Ok(HttpResponse::new(503, vec![], "{}".into())))),
-        Path::new("inspection-nested.http.yml"),
-        source,
+        plan,
         &BTreeMap::new(),
-        RequestOptions::default(),
+        Default::default(),
+        |_| {},
     )
     .await
     .unwrap();
     assert!(!report.success);
+    assert_eq!(report.outcome, Some(RunOutcome::CompletedWithErrors));
+    assert_eq!(trace.summary.outcome, report.outcome);
+    assert_eq!(trace.summary.failure_count, 4);
+    assert_eq!(report.failures.len(), 4);
+    for (failure, [outer, inner]) in report.failures.iter().zip([[0, 0], [0, 1], [2, 0], [2, 1]]) {
+        assert_eq!(failure.code, "HttpCheck");
+        assert_eq!(failure.failed_step, "fetch");
+        assert_eq!(failure.iteration[0].index, outer);
+        assert_eq!(failure.iteration[1].index, inner);
+    }
     assert_eq!(report.outputs["batches"], json!([[], []]));
+    use postman_cli::StepStatus::{Failed, Skipped, Succeeded};
+    assert_eq!(
+        report
+            .steps
+            .iter()
+            .map(|s| (s.step_id.as_str(), s.status))
+            .collect::<Vec<_>>(),
+        [
+            ("fetch", Failed),
+            ("fetch", Failed),
+            ("inner", Succeeded),
+            ("inner", Skipped),
+            ("fetch", Failed),
+            ("fetch", Failed),
+            ("inner", Succeeded),
+            ("outer", Succeeded)
+        ]
+    );
+    assert!(report.loops[2].skipped);
+    assert_eq!(report.loops[2].loop_path[0].iteration, 2);
     let requests: Vec<_> = report.requests.iter().filter(|r| !r.skipped).collect();
     assert_eq!(requests.len(), 4);
     assert!(requests
@@ -476,4 +507,78 @@ async fn detailed_gui_fixture_preserves_cli_schema_outcomes_and_scoped_iteration
     let encoded = serde_json::to_value(&report).unwrap();
     assert!(encoded["requests"][0].get("inspection").is_none());
     assert!(encoded["requests"][0].get("values").is_none());
+}
+
+#[tokio::test]
+async fn plain_http_uses_the_trace_without_exporting_a_late_credential() {
+    let file = postman_cli::parse_http_file(
+        r#"
+# @name fetch_CANARY
+# @capture z = jsonpath "$.id"
+# @capture a = jsonpath "$.value"
+GET https://example.test/login
+
+###
+GET https://example.test/account
+Authorization: Bearer {{z}}
+"#,
+    )
+    .unwrap();
+    let (plan, inputs) = postman_cli::prepare_http_file(&file, &BTreeMap::new()).unwrap();
+    let (report, trace) = postman_cli::run_flow_plan_with_trace(
+        FakeTransport::new([
+            response(json!({"id":"CANARY","value":42})),
+            response(json!({})),
+        ]),
+        plan,
+        inputs,
+        Default::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(report.success);
+    assert_eq!(report.outcome, None);
+    assert_eq!(report.requests[0].captures, ["z", "a"]);
+    assert_eq!(report.outputs["z"], "[REDACTED]");
+    assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
+    assert_eq!(trace.spans.len(), 3);
+    assert!(trace.spans[1].duration_ms.is_some());
+    assert!(!serde_json::to_string(&(report, trace))
+        .unwrap()
+        .contains("CANARY"));
+}
+
+#[tokio::test]
+async fn trace_omissions_do_not_truncate_reports_or_progress() {
+    let source = json!({"schema_version":2, "flow":{"name":"large", "steps":[{
+        "id":"loop","kind":"for_each","as":"item","max_iterations":1100,
+        "items":{"literal":vec![1;1100]},
+        "steps":[{"id":"state","kind":"iteration_outcome"}]
+    }]}})
+    .to_string();
+    let plan = postman_cli::compile_flow(&source, &Default::default()).unwrap();
+    let mut started = 0;
+    let (report, trace) = postman_cli::run_compiled_flow_with_trace(
+        FakeTransport::new([]),
+        plan,
+        &BTreeMap::new(),
+        Default::default(),
+        |event| {
+            if let LoopProgress::IterationStarted { iteration, .. } = event {
+                started += 1;
+                assert_eq!(started, iteration);
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(trace.summary.omitted.spans > 0);
+    assert!(trace.retained_bytes <= postman_flow::multi::TraceLimits::default().max_bytes);
+    assert_eq!(started, 1100);
+    assert!(report.success);
+    assert_eq!(report.loops[0].iterations.len(), started);
+    assert_eq!(report.steps.len(), started + 1);
+    assert_eq!(report.steps[1099].loop_path[0].iteration, 1100);
+    assert_eq!(report.loops[0].reason, Some(LoopFinishReason::Completed));
 }

@@ -135,6 +135,21 @@ machine-readable suite report, `--timeout-ms N` for a default request deadline,
 logs on stderr. A passing file exits with code `0`, an assertion or transport failure exits with
 code `1`, and invalid CLI/file/compile input exits with code `2`.
 
+### Detailed execution traces
+
+Use `postman-g run example.flow.yml --json --trace-out trace.json` to write a separate
+trace while keeping the usual report on stdout. Choose a new file. The option also works
+with plain `.http` files and human-readable reports. Check mode does not execute a flow
+and rejects this option.
+
+One input file produces a compact JSON `ExecutionTrace`. A suite produces an array of
+traces in report order. Each trace includes engine timings, decisions, failure categories
+and a summary with omission counts. Detail is limited to 2,000 spans and 4 MiB per file.
+Step IDs are zero-based positions in the compiled plan sorted by DSL ID. Iteration
+indices in traces are zero-based. The usual report displays them starting at one.
+The trace excludes file paths, authored labels, request and response bodies, output
+values and error messages.
+
 ## Datasource profiles and reports
 
 ```sh
@@ -329,8 +344,10 @@ expired. Use the loop reason and file-level `success` to assess the whole result
 `on_error: continue`, later steps in the same iteration can recover and return outputs.
 A batch that completes with recorded failures reports `completed_with_errors` and exits 1.
 
-Loop timing is wall-clock time observed by the CLI; body timing excludes the following polling
-wait, and the actual wait may be shorter than the configured interval at the loop deadline.
+The engine measures loop and iteration durations. Body timing excludes the following
+polling wait. The deadline can shorten a wait. If the trace runs out of detail space,
+the report keeps the rows, uses zero for unavailable durations and omits unavailable
+`wait_elapsed_ms` fields.
 Progress and reports include export names, never raw intermediate export values.
 Rust callers can use `run_flow_with_progress` to receive `LoopProgress` notifications while
 retaining the same final `RunReport` returned by `run_flow`.

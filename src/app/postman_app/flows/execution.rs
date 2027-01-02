@@ -13,60 +13,36 @@ use crate::http::executor::RequestExecutor;
 use gpui_kit::component::WindowExt;
 use gpui_kit::{Context, Window};
 use postman_flow::{
-    kernel::{LoopFinishReason, LoopKind},
+    kernel::LoopFinishReason,
+    multi::trace::{ExecutionTrace, SpanId, TraceSpan},
     HttpEvent, InspectionValue,
 };
+use std::collections::HashMap;
+use tokio::sync::{mpsc, oneshot};
 
-/// Only bounded inspection values may cross the UI mailbox.
+/// Trace snapshots drive the result tree. Local inspections travel separately
+/// and are only ever joined to a row in this run.
 #[derive(Debug)]
 enum RunEvent {
     Started {
         total_steps: usize,
     },
-    StepStarted {
+    Span(Box<TraceSpan>),
+    // Preserve canvas status for top-level steps beyond the detail budget.
+    OmittedStep {
         step_id: String,
-    },
-    StepSkipped {
-        step_id: String,
+        status: Status,
     },
     Http(HttpEvent),
     OutputExported {
-        step_id: String,
         name: String,
         value: InspectionValue,
     },
-    StepFinished {
-        step_id: String,
-        success: bool,
-    },
-    LoopStarted {
-        step_id: String,
-        kind: LoopKind,
-        limit: usize,
-    },
-    IterationStarted {
-        step_id: String,
-        index: usize,
-    },
-    IterationFinished {
-        step_id: String,
-        index: usize,
-        success: bool,
-    },
     LoopWaiting {
-        step_id: String,
         index: usize,
         interval_ms: u64,
     },
-    LoopFinished {
-        step_id: String,
-        total_executed: usize,
-        reason: LoopFinishReason,
-    },
 }
-
-use std::{collections::HashMap, time::Instant};
-use tokio::sync::{mpsc, oneshot};
 
 pub(super) struct Execution {
     executor: RequestExecutor,
@@ -98,12 +74,12 @@ impl Drop for RunningTask {
     }
 }
 enum Message {
-    Event(RunEvent, Instant),
+    Event(RunEvent, Option<SpanId>),
     Tick,
-    Finished(Status),
+    Finished(Box<ExecutionTrace>),
     Outputs(Vec<results::NamedValue>, usize),
     Diagnostic {
-        step: Option<String>,
+        span: Option<Box<TraceSpan>>,
         code: String,
         value: postman_flow::InspectionValue,
     },
@@ -335,35 +311,9 @@ impl FlowsView {
             run.finish(Status::Failed);
         }
         for message in messages {
-            match message {
-                Message::Tick => run.tick(),
-                Message::Outputs(values, count) => {
-                    run.output_count = count;
-                    run.results.outputs(values, count);
-                }
-                Message::Diagnostic { step, code, value } => {
-                    let owner = run
-                        .results
-                        .active_owner()
-                        .map(str::to_owned)
-                        .or_else(|| step.filter(|id| run.steps.iter().any(|s| &s.id == id)));
-                    run.results.diagnostic(&code, value);
-                    feedback.push(Feedback {
-                        status: Status::Failed,
-                        step: owner,
-                        http: None,
-                        message: format!("{code} · inspect Error in Steps for details."),
-                    });
-                }
-                Message::Event(event, observed) => {
-                    if let Some(event) = run.event(event, observed) {
-                        feedback.push(event);
-                    }
-                }
-                Message::Finished(status) => {
-                    run.finish(status);
-                    finished = true;
-                }
+            finished |= matches!(message, Message::Finished(_));
+            if let Some(event) = run.apply(message) {
+                feedback.push(event);
             }
         }
         if finished {

@@ -1,10 +1,10 @@
 //! Session-only inspection. IDs are row indices within a run, never unscoped DSL IDs.
 use super::model::{loop_reason, Status};
-use super::{HttpEvent, InspectionValue, RunEvent};
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+use super::{
+    ExecutionTrace, HttpEvent, InspectionValue, LoopFinishReason, RunEvent, SpanId, TraceSpan,
 };
+use postman_flow::multi::trace::{Attribute, SpanEvent, SpanStatus};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 pub(in super::super) const MAX_ROWS: usize = 2000;
 const MAX_VALUES: usize = 128;
@@ -41,8 +41,6 @@ struct Template {
     children: Vec<Arc<Template>>,
     checks: usize,
     exports: usize,
-    limit: Option<usize>,
-    interval: Option<u64>,
 }
 impl Template {
     fn from_summary(step: &postman_flow::multi::StepSummary) -> Arc<Self> {
@@ -53,8 +51,6 @@ impl Template {
             children: step.steps.iter().map(Self::from_summary).collect(),
             checks: step.checks,
             exports: step.exports.len(),
-            limit: None,
-            interval: None,
         })
     }
 }
@@ -68,6 +64,45 @@ pub(in super::super) struct Check {
     pub success: bool,
     pub detail: String,
 }
+/// The trace's serialized attribute names are the display vocabulary, including
+/// domain extensions unknown to this build. No local inspection is involved.
+pub(in super::super) struct EventDetail {
+    pub name: &'static str,
+    pub offset: String,
+    pub detail: String,
+}
+
+fn event_details(events: &[SpanEvent]) -> Arc<[EventDetail]> {
+    events
+        .iter()
+        .map(|event| EventDetail {
+            name: event.name,
+            offset: event
+                .offset_ms
+                .map_or_else(String::new, |ms| format!("+{ms} ms")),
+            detail: attributes(&event.attributes),
+        })
+        .collect()
+}
+
+pub(super) fn attributes(values: &[impl serde::Serialize]) -> String {
+    values
+        .iter()
+        .filter_map(|attr| {
+            let value = serde_json::to_value(attr).ok()?;
+            let (key, value) = value.as_object()?.iter().next()?;
+            Some(format!(
+                "{key}={}",
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            ))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 #[derive(Clone)]
 pub(in super::super) struct Node {
     pub generic: bool,
@@ -94,9 +129,9 @@ pub(in super::super) struct Node {
     waited: bool,
     pub limit: Option<usize>,
     pub executed: Option<usize>,
+    pub reason: Option<LoopFinishReason>,
     pub iteration: Option<usize>,
-    started: Option<Instant>,
-    waiting: Option<Instant>,
+    pub events: Arc<[EventDetail]>,
 }
 impl Node {
     pub fn summary(&self) -> String {
@@ -119,39 +154,103 @@ impl Node {
             ));
         }
         if let Some(elapsed) = self.elapsed {
-            parts.push(format!(
-                "Observed body {:.0} ms",
-                elapsed.as_secs_f64() * 1000.
-            ));
+            parts.push(format!("Engine {} ms", elapsed.as_millis()));
         }
         if let Some(interval) = self.interval {
             parts.push(format!(
-                "Interval {interval} ms · Observed wait {}",
+                "Interval {interval} ms · Engine wait {}",
                 if self.waited {
-                    format!("{:.0} ms", self.wait.as_secs_f64() * 1000.)
+                    format!("{} ms", self.wait.as_millis())
                 } else {
                     "—".into()
                 }
             ));
+        }
+        if let Some(reason) = self.reason.map(loop_reason).filter(|r| *r != self.detail) {
+            parts.push(reason.into());
         }
         if !self.detail.is_empty() {
             parts.push(self.detail.clone());
         }
         parts.join(" · ")
     }
-    fn settle_wait(&mut self, observed: Instant) {
-        if let Some(started) = self.waiting.take() {
-            self.wait += observed.saturating_duration_since(started);
+    fn apply(&mut self, span: &TraceSpan) {
+        self.status = match span.status {
+            _ if span.skipped => Status::Skipped,
+            SpanStatus::Ok => Status::Succeeded,
+            SpanStatus::Error => Status::Failed,
+            SpanStatus::Unset => Status::Running,
+        };
+        self.elapsed = span.duration_ms.map(Duration::from_millis);
+        let mut code = None;
+        let mut elapsed = None;
+        for attr in &span.attributes {
+            match attr {
+                Attribute::LoopLimit(limit) => {
+                    self.limit = Some(*limit);
+                    self.executed.get_or_insert(0);
+                }
+                Attribute::Executed(n) => self.executed = Some(*n),
+                Attribute::HttpStatus(status) => code = Some(*status),
+                Attribute::HttpElapsedMs(ms) => elapsed = Some(u128::from(*ms)),
+                _ => {}
+            }
         }
-    }
-    fn finish(&mut self, status: Status, observed: Instant) {
-        self.settle_wait(observed);
-        self.status = status;
-        self.elapsed = self.started.take().map(|t| {
-            observed
-                .saturating_duration_since(t)
-                .saturating_sub(self.wait)
+        if let Some(response) = code.zip(elapsed) {
+            self.response = Some(response);
+        }
+        self.reason = span.loop_finish_reason.or_else(|| {
+            (self.status == Status::Failed && span.name.starts_with("flow.loop."))
+                .then_some(LoopFinishReason::StepFailed)
         });
+        if span.skipped {
+            self.detail = "Run condition was false; step not executed.".into();
+        } else if let Some(reason) = self.reason {
+            // Keep any local diagnostic code alongside the structured failure.
+            if self.detail.is_empty() {
+                self.detail = loop_reason(reason).into();
+            }
+        } else if self.status == Status::Failed && self.detail.is_empty() {
+            self.detail = "Step failed. Inspect Error for details.".into();
+        }
+
+        // Updates replace an invocation snapshot. Recompute waits instead of
+        // adding the same observation again when the final trace arrives.
+        self.wait = Duration::ZERO;
+        self.waited = false;
+        for event in &span.events {
+            match event.name {
+                "flow.loop.wait" => {
+                    for attr in &event.attributes {
+                        match attr {
+                            Attribute::IntervalMs(ms) => self.interval = Some(*ms),
+                            Attribute::WaitMs(ms) => {
+                                self.waited = true;
+                                self.wait = self.wait.saturating_add(Duration::from_millis(*ms));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "flow.http.check" => {
+                    if let [Attribute::CheckIndex(index), Attribute::CheckSuccess(success)] =
+                        event.attributes.as_slice()
+                    {
+                        self.check_count = self.check_count.max(index.saturating_add(1));
+                        if let Some(check) = self.checks.get_mut(*index) {
+                            check.success = *success;
+                        } else if *index == self.checks.len() && *index < MAX_CHECKS {
+                            self.checks.push(Check {
+                                success: *success,
+                                detail: String::new(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.events = event_details(&span.events);
     }
 }
 #[derive(Clone, Default)]
@@ -165,41 +264,47 @@ pub(in super::super) struct Results {
     value_bytes: usize,
     http_bytes: usize,
     outputs_copy: Option<String>,
-    templates: Vec<Arc<Template>>,
-    active_templates: Vec<Option<Arc<Template>>>,
-    active: Vec<Option<usize>>,
-    loops: Vec<Frame>,
+    // Sorted exactly like CompiledFlow::steps. Display order stays authored.
+    templates: Arc<[Arc<Template>]>,
+    root_span: Option<SpanId>,
+    rows: HashMap<SpanId, Option<usize>>,
+    pub events: Arc<[EventDetail]>,
+    pub omitted: bool,
+    pub failure_count: usize,
 }
-#[derive(Clone)]
-struct Frame {
-    template: Option<Arc<Template>>,
-    node: Option<usize>,
-    iteration: Option<usize>,
-}
+
 impl Results {
     pub fn from_summary(summary: &postman_flow::multi::FlowSummary) -> Self {
+        fn collect(step: &Arc<Template>, templates: &mut Vec<Arc<Template>>) {
+            templates.push(step.clone());
+            for child in &step.children {
+                collect(child, templates);
+            }
+        }
         let mut result = Self::default();
+        let mut templates = Vec::new();
         for step in &summary.steps {
             let template = Template::from_summary(step);
-            result.templates.push(template.clone());
+            collect(&template, &mut templates);
             result.insert(None, template, None);
         }
+        templates.sort_by(|a, b| a.id.cmp(&b.id));
+        result.templates = templates.into();
         result
     }
     pub fn outputs(&mut self, values: Vec<NamedValue>, count: usize) {
         self.output_count = count;
         self.outputs = values;
     }
-    pub fn active_owner(&self) -> Option<&str> {
-        self.active
-            .last()
-            .copied()
-            .flatten()
-            .map(|id| self.nodes[id].owner.as_str())
-    }
-    pub fn diagnostic(&mut self, code: &str, value: InspectionValue) {
-        let active = if self.active.is_empty() {
-            self.insert(
+    pub(super) fn diagnostic(
+        &mut self,
+        span: Option<&TraceSpan>,
+        code: &str,
+        value: InspectionValue,
+    ) -> Option<usize> {
+        let active = match span {
+            Some(span) => self.span(span),
+            None => self.insert(
                 None,
                 Arc::new(Template {
                     generic: true,
@@ -208,25 +313,25 @@ impl Results {
                     children: Vec::new(),
                     checks: 0,
                     exports: 1,
-                    limit: None,
-                    interval: None,
                 }),
                 None,
-            )
-        } else {
-            self.active.last().copied().flatten()
+            ),
         };
-        let retain = self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
         if let Some(n) = self.node(active) {
             n.detail = code.into();
             n.status = Status::Failed;
+        }
+        self.retain_value(active, "Error".into(), value);
+        active
+    }
+    fn retain_value(&mut self, active: Option<usize>, name: String, value: InspectionValue) {
+        let bytes = value.retained_byte_len();
+        let retain = self.value_bytes.saturating_add(bytes) <= MAX_VALUE_BYTES;
+        if let Some(n) = self.node(active) {
             n.value_count += 1;
             if retain && n.values.len() < MAX_VALUES {
-                n.values.push(NamedValue {
-                    name: "Error".into(),
-                    value: value.clone(),
-                });
-                self.value_bytes += value.retained_byte_len();
+                n.values.push(NamedValue { name, value });
+                self.value_bytes += bytes;
             }
         }
     }
@@ -284,21 +389,13 @@ impl Results {
             },
             elapsed: None,
             wait: Duration::ZERO,
-            interval: if iteration.is_none() {
-                template.interval
-            } else {
-                None
-            },
+            interval: None,
             waited: false,
-            limit: if iteration.is_none() {
-                template.limit
-            } else {
-                None
-            },
+            limit: None,
             executed: None,
+            reason: None,
             iteration,
-            started: None,
-            waiting: None,
+            events: Arc::default(),
         }));
         if let Some(parent) = parent {
             Arc::make_mut(&mut self.nodes[parent]).children.push(id);
@@ -307,27 +404,97 @@ impl Results {
         }
         Some(id)
     }
-    fn step(&self, step_id: &str) -> Option<usize> {
-        let children = if let Some(frame) = self.loops.last() {
-            &self.nodes.get(frame.iteration?)?.children
+    fn locate(&mut self, span: &TraceSpan) -> Option<usize> {
+        if let Some(&row) = self.rows.get(&span.span_id) {
+            return row;
+        }
+        let parent = span.parent_span_id?;
+        let row = if span.name == "flow.iteration" {
+            let index = span.attributes.iter().find_map(|a| match a {
+                Attribute::Iteration(index) => Some(*index),
+                _ => None,
+            })?;
+            let owner = self.rows.get(&parent).copied().flatten()?;
+            let step = &self.nodes[owner].step;
+            let template = self.templates.binary_search_by(|t| t.id.cmp(step)).ok()?;
+            let template = self.templates[template].clone();
+            let node = Arc::make_mut(&mut self.nodes[owner]);
+            node.executed = Some(node.executed.unwrap_or_default().max(index + 1));
+            if node.status == Status::Waiting {
+                node.status = Status::Running;
+            }
+            let id = self.insert(Some(owner), template.clone(), Some(index));
+            if let Some(id) = id {
+                for child in &template.children {
+                    self.insert(Some(id), child.clone(), None);
+                }
+            } else {
+                self.total_rows = self.total_rows.saturating_add(template.children.len());
+            }
+            id
         } else {
-            &self.roots
+            let template = span.attributes.iter().find_map(|a| match a {
+                Attribute::StepId(index) => self.templates.get(*index),
+                _ => None,
+            })?;
+            let siblings = if Some(parent) == self.root_span {
+                &self.roots
+            } else {
+                &self.nodes[self.rows.get(&parent).copied().flatten()?].children
+            };
+            siblings
+                .iter()
+                .copied()
+                .find(|&id| self.nodes[id].step == template.id)
         };
-        children
-            .iter()
-            .copied()
-            .find(|i| self.nodes[*i].step == step_id)
+        self.rows.insert(span.span_id, row);
+        row
+    }
+
+    pub(super) fn span(&mut self, span: &TraceSpan) -> Option<usize> {
+        if span.parent_span_id.is_none() {
+            self.root_span = Some(span.span_id);
+            self.events = event_details(&span.events);
+            return None;
+        }
+        let row = self.locate(span)?;
+        Arc::make_mut(&mut self.nodes[row]).apply(span);
+        Some(row)
+    }
+
+    pub(super) fn project(&mut self, trace: &ExecutionTrace) {
+        for span in &trace.spans {
+            self.span(span);
+        }
+        let lost = trace.summary.omitted;
+        self.omitted |=
+            lost.spans > 0 || lost.events > 0 || lost.attributes > 0 || lost.observations > 0;
+        self.failure_count = trace.summary.failure_count;
+        // Every non-root span is a row. Preallocated not-executed siblings
+        // can make the visible tree larger than that lower bound.
+        self.total_rows = self.total_rows.max(
+            trace
+                .spans
+                .len()
+                .saturating_sub(1)
+                .saturating_add(lost.spans),
+        );
     }
     fn node(&mut self, id: Option<usize>) -> Option<&mut Node> {
         id.map(|id| Arc::make_mut(&mut self.nodes[id]))
     }
-    pub(super) fn http_target(&self, event: &RunEvent, run: u64) -> Option<HttpTarget> {
+    pub(super) fn http_target(
+        &self,
+        event: &RunEvent,
+        run: u64,
+        node: Option<usize>,
+    ) -> Option<HttpTarget> {
         let part = match event {
             RunEvent::Http(HttpEvent::RequestPrepared { .. }) => HttpPart::Request,
             RunEvent::Http(HttpEvent::ResponseReceived { .. }) => HttpPart::Response,
             _ => return None,
         };
-        let node = self.active.last().copied().flatten()?;
+        let node = node?;
         self.nodes[node].http[part as usize].as_ref()?;
         Some(HttpTarget { run, node, part })
     }
@@ -345,33 +512,20 @@ impl Results {
             }
         }
     }
-    pub(super) fn event(&mut self, event: &RunEvent, observed: Instant) {
-        let active = self.active.last().copied().flatten();
+    pub(super) fn event(&mut self, event: &RunEvent, id: Option<SpanId>) -> Option<usize> {
+        let active = id.and_then(|id| self.rows.get(&id).copied().flatten());
         match event {
-            RunEvent::StepStarted { step_id, .. } => {
-                let id = self.step(step_id);
-                if let Some(n) = self.node(id) {
-                    n.status = Status::Running;
-                    n.started = Some(observed);
-                }
-                let template = if let Some(frame) = self.loops.last() {
-                    frame
-                        .template
-                        .as_ref()
-                        .and_then(|t| t.children.iter().find(|t| &t.id == step_id))
-                        .cloned()
-                } else {
-                    self.templates.iter().find(|t| &t.id == step_id).cloned()
-                };
-                self.active_templates.push(template);
-                self.active.push(id);
-            }
-            RunEvent::StepSkipped { step_id, .. } => {
-                let id = self.step(step_id);
-                if let Some(n) = self.node(id) {
-                    n.status = Status::Skipped;
-                    n.detail = "Run condition was false; step not executed.".into();
-                }
+            RunEvent::Started { .. } => self.root_span = id,
+            RunEvent::Span(span) => return self.span(span),
+            RunEvent::OmittedStep { step_id, status } => {
+                self.omitted = true;
+                let row = self
+                    .roots
+                    .iter()
+                    .copied()
+                    .find(|&i| &self.nodes[i].step == step_id)?;
+                Arc::make_mut(&mut self.nodes[row]).status = *status;
+                return Some(row);
             }
             RunEvent::Http(HttpEvent::RequestPrepared { inspection, .. }) => {
                 self.retain_http(active, HttpPart::Request, inspection);
@@ -402,128 +556,34 @@ impl Results {
                     }
                 }
             }
-            RunEvent::OutputExported { name, value, .. } => {
-                let retain =
-                    self.value_bytes.saturating_add(value.retained_byte_len()) <= MAX_VALUE_BYTES;
-                if let Some(n) = self.node(active) {
-                    n.value_count += 1;
-                    if retain && n.values.len() < MAX_VALUES {
-                        n.values.push(NamedValue {
-                            name: name.clone(),
-                            value: value.clone(),
-                        });
-                        self.value_bytes += value.retained_byte_len();
-                    }
-                }
-            }
-            RunEvent::StepFinished { success, .. } => {
-                if let Some(n) = self.node(active) {
-                    n.finish(outcome_status(*success), observed);
-                    if !success && n.detail.is_empty() {
-                        n.detail = "Step failed. Inspect Error for details.".into();
-                    }
-                }
-                self.active.pop();
-                self.active_templates.pop();
-            }
-            RunEvent::LoopStarted { limit, kind, .. } => {
-                if let Some(n) = self.node(active) {
-                    n.limit = Some(*limit);
-                    n.executed = Some(0);
-                    n.detail = format!("{kind:?}");
-                }
-                self.loops.push(Frame {
-                    template: self.active_templates.last().cloned().flatten(),
-                    node: active,
-                    iteration: None,
-                });
-            }
-            RunEvent::IterationStarted { index, .. } => {
-                let parent = self.loops.last().and_then(|f| f.node);
-                let template = self.loops.last().and_then(|f| f.template.clone());
-                let id = if let Some((parent, template)) = parent.zip(template.clone()) {
-                    self.node(Some(parent)).unwrap().executed = Some(index + 1);
-                    self.node(Some(parent)).unwrap().settle_wait(observed);
-                    self.node(Some(parent)).unwrap().status = Status::Running;
-                    let id = self.insert(Some(parent), template.clone(), Some(*index));
-                    if let Some(id) = id {
-                        let n = self.node(Some(id)).unwrap();
-                        n.started = Some(observed);
-                        n.status = Status::Running;
-                        for child in &template.children {
-                            self.insert(Some(id), child.clone(), None);
-                        }
-                    } else {
-                        self.total_rows = self.total_rows.saturating_add(template.children.len());
-                    }
-                    id
-                } else {
-                    self.total_rows = self
-                        .total_rows
-                        .saturating_add(1 + template.map_or(0, |t| t.children.len()));
-                    None
-                };
-                if let Some(frame) = self.loops.last_mut() {
-                    frame.iteration = id;
-                }
-            }
-            RunEvent::IterationFinished { success, .. } => {
-                let id = self.loops.last().and_then(|f| f.iteration);
-                if let Some(n) = self.node(id) {
-                    n.finish(outcome_status(*success), observed);
-                }
-                if let Some(frame) = self.loops.last_mut() {
-                    frame.iteration = None;
-                }
+            RunEvent::OutputExported { name, value } => {
+                self.retain_value(active, name.clone(), value.clone())
             }
             RunEvent::LoopWaiting { interval_ms, .. } => {
-                let id = self.loops.last().and_then(|f| f.node);
-                if let Some(n) = self.node(id) {
+                if let Some(n) = self.node(active) {
                     n.interval = Some(*interval_ms);
-                    n.waited = true;
-                    n.waiting = Some(observed);
                     n.status = Status::Waiting;
                 }
             }
-            RunEvent::LoopFinished {
-                total_executed,
-                reason,
-                ..
-            } => {
-                if let Some(frame) = self.loops.pop() {
-                    if let Some(n) = self.node(frame.node) {
-                        n.settle_wait(observed);
-                        n.executed = Some(*total_executed);
-                        n.detail = loop_reason(*reason).into();
-                    }
-                }
-            }
-            RunEvent::Started { .. } => {}
         }
+        active
     }
     pub fn finish(&mut self, status: Status) {
         for node in &mut self.nodes {
             if node.status.active() {
                 let n = Arc::make_mut(node);
-                n.finish(
-                    if status == Status::Cancelled {
-                        Status::Cancelled
-                    } else {
-                        Status::Failed
-                    },
-                    Instant::now(),
-                );
+                n.status = if status == Status::Cancelled {
+                    Status::Cancelled
+                } else {
+                    Status::Failed
+                };
                 if status == Status::Cancelled {
                     n.detail = "Cancelled; partial evidence retained.".into();
                 }
             }
         }
-        self.active.clear();
-        self.active_templates.clear();
-        self.loops.clear();
         self.complete = status.completed();
         if !status.completed() {
-            self.complete = false;
             self.outputs.clear();
             self.output_count = 0;
         }
@@ -545,12 +605,5 @@ impl Results {
             .map(|v| Some((v.name.clone(), v.value.value()?.clone())))
             .collect::<Option<serde_json::Map<_, _>>>()?;
         serde_json::to_string_pretty(&values).ok()
-    }
-}
-fn outcome_status(success: bool) -> Status {
-    if success {
-        Status::Succeeded
-    } else {
-        Status::Failed
     }
 }
