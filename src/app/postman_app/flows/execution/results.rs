@@ -141,7 +141,7 @@ pub(in super::super) struct Node {
     pub wait: Duration,
     pub interval: Option<u64>,
     loop_kind: Option<LoopKind>,
-    waits_started: usize,
+    waits_expected: usize,
     waits_measured: usize,
     observed_iterations: usize,
     sql: Vec<Attribute>,
@@ -188,16 +188,10 @@ impl Node {
         if let Some(elapsed) = self.elapsed {
             parts.push(format!("Engine {} ms", elapsed.as_millis()));
         }
-        let expected = if self.loop_kind == Some(LoopKind::RepeatUntil) {
-            self.waits_started
-                .max(self.executed.unwrap_or_default().saturating_sub(1))
-        } else {
-            self.waits_started
-        };
-        if self.interval.is_some() || expected > 0 {
+        if self.interval.is_some() || self.waits_expected > 0 {
             let wait = match self.waits_measured {
                 0 => "unavailable".to_owned(),
-                n if n < expected => format!("(partial) {} ms", self.wait.as_millis()),
+                n if n < self.waits_expected => format!("(partial) {} ms", self.wait.as_millis()),
                 _ => format!("{} ms", self.wait.as_millis()),
             };
             if let Some(interval) = self.interval {
@@ -298,6 +292,33 @@ impl Node {
             self.reason.get_or_insert(LoopFinishReason::StepFailed);
         }
     }
+    fn infer_trace_waits(&mut self, detail_lost: bool) {
+        // An interrupted repeat may have waited after its last iteration.
+        // Omissions are counted across the trace, so assume that wait may
+        // be missing only when we lost detail and the ending permits it.
+        let executed = self.executed.unwrap_or_default();
+        let terminal_wait_possible = detail_lost
+            && matches!(
+                self.reason,
+                None | Some(
+                    LoopFinishReason::Timeout
+                        | LoopFinishReason::StepFailed
+                        | LoopFinishReason::Cancelled
+                )
+            );
+        let expected = if terminal_wait_possible {
+            executed
+        } else {
+            executed.saturating_sub(1)
+        };
+        // Even a retained wait event may have lost its duration attribute.
+        self.waits_expected = expected.max(
+            self.events
+                .iter()
+                .filter(|e| e.name == "flow.loop.wait")
+                .count(),
+        );
+    }
 }
 #[derive(Clone, Default)]
 pub(in super::super) struct Results {
@@ -384,6 +405,7 @@ impl Results {
         if let Some(n) = self.node(active) {
             n.detail = code.into();
             n.status = Status::Failed;
+            n.infer_loop_failure();
         }
         self.retain_value(active, "Error".into(), value);
         active
@@ -458,7 +480,7 @@ impl Results {
             wait: Duration::ZERO,
             interval: None,
             loop_kind: template.loop_kind.filter(|_| iteration.is_none()),
-            waits_started: 0,
+            waits_expected: 0,
             waits_measured: 0,
             observed_iterations: 0,
             sql: Vec::new(),
@@ -596,8 +618,16 @@ impl Results {
             self.span(span);
         }
         let lost = trace.summary.omitted;
-        self.omitted |=
+        let detail_lost =
             lost.spans > 0 || lost.events > 0 || lost.attributes > 0 || lost.observations > 0;
+        self.omitted |= detail_lost;
+        for node in &mut self.nodes {
+            // A live LoopWaiting count is authoritative. Otherwise wait until
+            // all iteration spans have contributed to the executed count.
+            if node.loop_kind == Some(LoopKind::RepeatUntil) && node.waits_expected == 0 {
+                Arc::make_mut(node).infer_trace_waits(detail_lost);
+            }
+        }
         self.failure_count = Some(trace.summary.failure_count);
         // Every non-root span is a row. Preallocated not-executed siblings
         // can make the visible tree larger than that lower bound.
@@ -710,30 +740,36 @@ impl Results {
             RunEvent::LoopWaiting { interval_ms, .. } => {
                 if let Some(n) = self.node(active) {
                     n.interval = Some(*interval_ms);
-                    n.waits_started += 1;
+                    n.waits_expected += 1;
                     n.status = Status::Waiting;
                 }
             }
         }
         active
     }
-    pub(super) fn reclassify(&mut self, inspector: &postman_flow::protocol::HttpInspector) {
-        let private = |text: &str| inspector.is_sensitive("", &text.into());
+    pub(super) fn reclassify(&mut self, filter: &super::CredentialFilter) {
+        let inspector = &filter.stream;
+        let private_label = |text: &str| {
+            let raw = text.into();
+            filter.desktop.is_sensitive("", &raw) || inspector.is_sensitive("", &raw)
+        };
         let labels = Arc::make_mut(&mut self.private_labels);
         for template in self.templates.iter() {
             for label in [&template.id, &template.name] {
-                if !labels.contains(label) && private(label) {
+                if !labels.contains(label) && private_label(label) {
                     labels.insert(label.clone());
                 }
             }
         }
         let mask = |text: &mut String| {
-            if private(text) {
+            if inspector.is_sensitive("", &text.as_str().into()) {
                 *text = "[REDACTED]".into();
             }
         };
         let recheck = |entry: &mut NamedValue, bytes: &mut usize, limit: usize| {
-            mask(&mut entry.name);
+            if private_label(&entry.name) {
+                entry.name = "[REDACTED]".into();
+            }
             entry.value = inspector.redact_inspection(&entry.value);
             // A short credential can grow when replaced by a marker.
             let next = bytes.saturating_add(entry.value.retained_byte_len());
@@ -747,7 +783,7 @@ impl Results {
         self.value_bytes = 0;
         for node in &mut self.nodes {
             let hide_name = labels.contains(&node.name);
-            let hide_path = !labels.is_empty() && private(&node.path);
+            let hide_path = !labels.is_empty() && private_label(&node.path);
             if node.values.is_empty()
                 && node.http.iter().all(Option::is_none)
                 && node.checks.is_empty()

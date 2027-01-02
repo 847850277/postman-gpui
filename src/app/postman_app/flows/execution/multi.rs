@@ -1,8 +1,8 @@
 //! Project domain events before they cross the UI mailbox. Values, errors and
 //! originals share the existing bounded inspection and explicit reveal contract.
 use super::{
-    results::NamedValue, DiagnosticTarget, HttpEvent, Invocation, Lifecycle, Message, RunEvent,
-    SpanId, Status, TraceSpan,
+    results::NamedValue, CredentialFilter, DiagnosticTarget, HttpEvent, Invocation, Lifecycle,
+    Message, RunEvent, SpanId, Status, TraceSpan,
 };
 use futures::StreamExt;
 use postman_flow::{kernel as k, multi as m, protocol::HttpInspector};
@@ -60,7 +60,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                             tokio::select! {
                                 biased;
                                 _ = &mut cancel => break true,
-                                sent = sender.send(Message::Reclassify(stream.credential_filter())) =>
+                                sent = sender.send(Message::Reclassify(credential_filter(&stream, &inspector))) =>
                                     if sent.is_err() { return; },
                             }
                             revision = Some(current);
@@ -104,7 +104,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
             finished.reclassify(&stream);
             // Final outputs and their names may have arrived after the last
             // revision change. Invalidate them before publishing completion.
-            let filter = stream.credential_filter();
+            let filter = credential_filter(&stream, &inspector);
             drop(stream);
             let _ = sender.send(Message::Reclassify(filter)).await;
             finished
@@ -176,8 +176,16 @@ fn inspect(
     i.inspect_value(name, &raw, sensitive)
 }
 
-fn display_name(stream: &m::MultiRun<'_>, name: &str) -> String {
-    if stream.is_sensitive_output("", &name.into()) {
+fn credential_filter(stream: &m::MultiRun<'_>, desktop: &HttpInspector) -> CredentialFilter {
+    CredentialFilter {
+        stream: stream.credential_filter(),
+        desktop: desktop.clone(),
+    }
+}
+
+fn display_name(stream: &m::MultiRun<'_>, desktop: &HttpInspector, name: &str) -> String {
+    let raw = name.into();
+    if desktop.is_sensitive("", &raw) || stream.is_sensitive_output("", &raw) {
         "[REDACTED]".into()
     } else {
         name.to_owned()
@@ -204,7 +212,7 @@ fn project(
         },
         K::OutputExported { name, value, .. } => RunEvent::OutputExported {
             value: inspect(i, stream, &name, &value),
-            name: display_name(stream, &name),
+            name: display_name(stream, i, &name),
         },
         K::Log { value, .. } => RunEvent::OutputExported {
             name: "Log".into(),
@@ -316,7 +324,7 @@ fn project(
                 .iter()
                 .take(128)
                 .map(|(name, v)| NamedValue {
-                    name: display_name(stream, name),
+                    name: display_name(stream, i, name),
                     value: inspect(i, stream, name, v),
                 })
                 .take_while(|v| {

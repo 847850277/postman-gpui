@@ -96,10 +96,20 @@ impl Drop for RunningTask {
         self.abort.abort();
     }
 }
+
+// The desktop also protects configured datasource paths and encoded aliases.
+// Keep the snapshots separate so classifying a label never changes the
+// stream's redaction policy for inspection values and diagnostic codes.
+#[derive(Default)]
+struct CredentialFilter {
+    stream: postman_flow::protocol::HttpInspector,
+    desktop: postman_flow::protocol::HttpInspector,
+}
+
 enum Message {
     Event(RunEvent, Option<Invocation>),
     Tick,
-    Reclassify(postman_flow::protocol::HttpInspector),
+    Reclassify(CredentialFilter),
     Finished(Box<ExecutionTrace>),
     Outputs(Vec<results::NamedValue>, usize),
     Diagnostic {

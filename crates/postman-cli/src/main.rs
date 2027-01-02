@@ -86,6 +86,19 @@ impl<'a> TraceFile<'a> {
     fn create(destination: &'a Path) -> Result<Self, String> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        // Path::file_name normalizes trailing separators and "/.". Inspect
+        // the spelling too, before metadata lookup can follow a dangling link.
+        if destination.file_name().is_none()
+            || matches!(
+                destination
+                    .to_string_lossy()
+                    .rsplit(std::path::is_separator)
+                    .next(),
+                Some("" | ".")
+            )
+        {
+            return Err("--trace-out requires a new file path".into());
+        }
         let error = |e| format!("cannot create trace {}: {e}", destination.display());
         match fs::symlink_metadata(destination) {
             Ok(_) => return Err(error(std::io::ErrorKind::AlreadyExists.into())),

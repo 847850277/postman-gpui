@@ -995,8 +995,7 @@ flow:
 }
 
 #[test]
-#[cfg(unix)]
-fn dangling_trace_symlink_refuses_execution_before_sql_writes() {
+fn invalid_trace_destinations_refuse_execution_before_sql_writes() {
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("audit.sqlite");
     let connection = rusqlite::Connection::open(&db).unwrap();
@@ -1019,30 +1018,44 @@ fn dangling_trace_symlink_refuses_execution_before_sql_writes() {
     )
     .unwrap();
     let dest = directory.path().join("trace.json");
-    let missing = directory.path().join("missing");
-    std::os::unix::fs::symlink(&missing, &dest).unwrap();
-    let mut run = command("run", &source);
-    run.arg("--datasource")
-        .arg(format!(
-            "db={}",
-            json!({"dialect":"sqlite","path":db,"write_policy":policy})
-        ))
-        .arg("--trace-out")
-        .arg(&dest);
-    let output = run.output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot create trace"));
-    assert_eq!(fs::read_link(&dest).unwrap(), missing);
-    assert!(!missing.exists());
+    let run = |path: &Path| {
+        command("run", &source)
+            .arg("--datasource")
+            .arg(format!(
+                "db={}",
+                json!({"dialect":"sqlite","path":db,"write_policy":policy})
+            ))
+            .arg("--trace-out")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
     let count = || {
         connection
             .query_row("SELECT COUNT(*) FROM audit", [], |r| r.get::<_, i64>(0))
             .unwrap()
     };
-    assert_eq!(count(), 0);
+    let reject = |path: &Path| {
+        let output = run(path);
+        assert_eq!(output.status.code(), Some(2), "{path:?}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("trace"));
+        assert_eq!(count(), 0, "executed SQL for {path:?}");
+    };
+    reject(Path::new(""));
+    reject(&dest.join(""));
+    reject(&dest.join("."));
+    #[cfg(unix)]
+    {
+        let missing = directory.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &dest).unwrap();
+        reject(&dest);
+        reject(&dest.join(""));
+        assert_eq!(fs::read_link(&dest).unwrap(), missing);
+        assert!(!missing.exists());
+        fs::rename(&dest, directory.path().join("saved-link")).unwrap();
+    }
     // The same command really writes when the path is available.
-    fs::rename(&dest, directory.path().join("saved-link")).unwrap();
-    report(&run.output().unwrap(), 0);
+    report(&run(&dest), 0);
     assert_eq!(count(), 1);
 }
 

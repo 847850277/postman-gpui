@@ -1458,6 +1458,8 @@ fn only_the_latest_invalidation_visits_history_before_a_batch_is_published() {
     let mut inspector = HttpInspector::default();
     let mut credentials = HttpInspector::default();
     credentials.protect("CANARY");
+    let mut desktop = HttpInspector::default();
+    desktop.protect("LOCAL");
     let stale = HttpInspector::with_host_secrets(|_| panic!("superseded snapshot was traversed"));
     let at = Invocation {
         path: vec![],
@@ -1469,15 +1471,28 @@ fn only_the_latest_invalidation_visits_history_before_a_batch_is_published() {
         Some(at.clone()),
     );
     let (_, invalidated) = run.apply_batch(vec![
-        Message::Reclassify(stale),
+        Message::Reclassify(CredentialFilter {
+            stream: stale,
+            ..Default::default()
+        }),
         Message::Event(
             RunEvent::OutputExported {
-                name: "copy_CANARY".into(),
+                name: "copy_LOCAL".into(),
                 value: inspector.inspect_value("", &json!("CANARY"), false),
             },
             Some(at),
         ),
-        Message::Reclassify(credentials),
+        Message::Outputs(
+            vec![super::super::results::NamedValue {
+                name: "alias_LOCAL".into(),
+                value: inspector.inspect_value("", &json!(42), false),
+            }],
+            1,
+        ),
+        Message::Reclassify(CredentialFilter {
+            stream: credentials,
+            desktop,
+        }),
     ]);
     assert!(invalidated);
     let node = &run.results.nodes[0];
@@ -1490,6 +1505,8 @@ fn only_the_latest_invalidation_visits_history_before_a_batch_is_published() {
         .contains("CANARY"));
     assert_eq!(node.values[0].name, "[REDACTED]");
     assert_eq!(node.values[0].value.value(), Some(&json!("[REDACTED]")));
+    assert_eq!(run.results.outputs[0].name, "[REDACTED]");
+    assert_eq!(run.results.outputs[0].value.value(), Some(&json!(42)));
     assert!(run.status.active());
 }
 
@@ -1564,4 +1581,150 @@ async fn omitted_loop_failure_before_loop_started_keeps_step_failed() {
         assert_eq!(row.detail, "ConditionFailed");
         assert_eq!(row.reason, Some(LoopFinishReason::StepFailed));
     }
+}
+
+#[tokio::test]
+async fn trace_only_timeout_accounts_for_a_dropped_terminal_wait() {
+    use std::sync::atomic::AtomicU64;
+    #[derive(Default)]
+    struct VirtualClock(Arc<AtomicU64>);
+    impl postman_flow::kernel::Clock for VirtualClock {
+        fn monotonic_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn unix_time_ms(&self) -> u64 {
+            0
+        }
+        fn sleep(&self, ms: u64) -> futures::future::BoxFuture<'static, ()> {
+            let now = self.0.clone();
+            Box::pin(async move {
+                now.fetch_add(ms, Ordering::SeqCst);
+            })
+        }
+    }
+    let doc = Snapshot::parse(
+        r#"schema_version: 2
+flow:
+  name: Timeout
+  steps:
+    - id: poll
+      kind: repeat_until
+      max_iterations: 3
+      interval_ms: 10
+      timeout_ms: 15
+      until: {eq: [{literal: false}, {literal: true}]}
+      steps: [{id: state, kind: iteration_outcome}]
+"#,
+    )
+    .unwrap();
+    // Each iteration emits a decision followed by a wait. With just three
+    // slots the second wait (the final 5 ms of the deadline) is lost.
+    for (cap, expected) in [
+        (64, "Engine wait 15 ms"),
+        (3, "Engine wait (partial) 10 ms"),
+        (0, "Engine wait unavailable"),
+    ] {
+        let (sender, mut receiver) = mpsc::channel(64);
+        let (_cancel, cancelled) = oneshot::channel();
+        let mut options = TraceOptions::default();
+        options.limits.max_events_per_span = cap;
+        let worker = tokio::spawn(super::super::multi::drive(
+            plan(&doc),
+            controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
+            MultiSession {
+                clock: Arc::new(VirtualClock::default()),
+                ..Default::default()
+            },
+            Default::default(),
+            options,
+            cancelled,
+            sender,
+        ));
+        let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
+        let mut waits = 0;
+        while let Some(message) = receiver.recv().await {
+            match message {
+                Message::Event(RunEvent::LoopWaiting { .. }, _) => waits += 1,
+                Message::Finished(trace) => {
+                    assert_eq!(trace.summary.omitted.events > 0, cap < 4);
+                    run.apply(Message::Finished(trace));
+                }
+                _ => {}
+            }
+        }
+        worker.await.unwrap();
+        assert_eq!(waits, 2);
+        let poll = &run.results.nodes[0];
+        assert_eq!(poll.executed, Some(2));
+        assert_eq!(poll.reason, Some(LoopFinishReason::Timeout));
+        assert!(
+            poll.summary().contains(expected),
+            "cap {cap}: {}",
+            poll.summary()
+        );
+    }
+}
+
+#[test]
+fn omitted_loop_diagnostic_survives_cancellation_before_step_finished() {
+    let mut run = Run::from_summary(1, 0, &polling(1).summary().unwrap());
+    let at = Invocation {
+        path: vec![],
+        step_id: "poll".into(),
+        span_id: None,
+    };
+    run.apply(Message::Diagnostic {
+        target: DiagnosticTarget::Step(at, None),
+        code: "ConditionFailed".into(),
+        value: postman_flow::protocol::HttpInspector::default().inspect_value(
+            "error",
+            &json!({"code":"ConditionFailed"}),
+            false,
+        ),
+    });
+    run.finish(Status::Cancelled);
+    assert_eq!(run.status, Status::Cancelled);
+    let row = &run.results.nodes[0];
+    assert_eq!(row.status, Status::Failed);
+    assert_eq!(row.detail, "ConditionFailed");
+    assert_eq!(row.reason, Some(LoopFinishReason::StepFailed));
+}
+
+#[tokio::test]
+async fn desktop_aliases_mask_names_before_they_cross_the_mailbox() {
+    let doc = late_bearer();
+    let mut inspector = postman_flow::protocol::HttpInspector::default();
+    // The stream only learns the unrelated bearer. The desktop also knows
+    // the decoded form of the host-supplied secret.
+    inspector.protect("%43ANARY");
+    let (sender, mut receiver) = mpsc::channel(16);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(super::super::multi::drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(200, vec![], r#"{"id":"other"}"#.into())),
+            false,
+        ),
+        MultiSession::default(),
+        inspector,
+        Default::default(),
+        cancelled,
+        sender,
+    ));
+    let mut exports = Vec::new();
+    let mut outputs = Vec::new();
+    while let Some(message) = receiver.recv().await {
+        match message {
+            Message::Event(RunEvent::OutputExported { name, .. }, Some(at)) => {
+                assert_eq!(name, "[REDACTED]");
+                assert!(at.span_id.is_some());
+                exports.push(at.step_id);
+            }
+            Message::Outputs(values, _) => outputs.extend(values.into_iter().map(|v| v.name)),
+            _ => {}
+        }
+    }
+    worker.await.unwrap();
+    assert_eq!(exports, ["issue_CANARY", "use_ticket"]);
+    assert_eq!(outputs, ["[REDACTED]"]);
 }
