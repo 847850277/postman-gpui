@@ -48,7 +48,16 @@ async fn drive<T: HttpTransport + 'static>(
     cancel: oneshot::Receiver<()>,
     sender: mpsc::Sender<Message>,
 ) {
-    super::multi::drive(plan, transport, session, Default::default(), cancel, sender).await;
+    super::multi::drive(
+        plan,
+        transport,
+        session,
+        Default::default(),
+        Default::default(),
+        cancel,
+        sender,
+    )
+    .await;
 }
 
 struct Controlled {
@@ -331,13 +340,7 @@ fn cancel_then_switch_modes_and_rerun_rejects_late_events(cx: &mut TestAppContex
             let old = plan(&document("https://example.test"));
             let trace =
                 postman_flow::multi::ExecutionTraceBuilder::new(&old, Default::default()).finish();
-            assert!(!v.apply_run_batch(
-                id,
-                1,
-                vec![Message::Finished(Box::new(trace), None)],
-                w,
-                cx
-            ));
+            assert!(!v.apply_run_batch(id, 1, vec![Message::Finished(Box::new(trace))], w, cx));
         })
     });
     assert_eq!(status(&flows, id, cx), Some(Status::Succeeded));

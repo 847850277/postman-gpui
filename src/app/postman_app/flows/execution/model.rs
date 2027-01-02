@@ -1,5 +1,5 @@
 //! Bounded projection of engine events. Only safe inspection values enter UI/copy state.
-use super::{ExecutionTrace, HttpEvent, LoopFinishReason, Message, RunEvent, SpanId};
+use super::{ExecutionTrace, Invocation, Lifecycle, LoopFinishReason, Message, RunEvent};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,9 +106,7 @@ impl Run {
                 self.output_count = count;
                 self.results.outputs(values, count);
             }
-            Message::Reclassify(reply) => {
-                let _ = reply.send(self.results.clone());
-            }
+            Message::Reclassify(inspector) => self.results.reclassify(&inspector),
             Message::Diagnostic {
                 target,
                 code,
@@ -125,12 +123,7 @@ impl Run {
                 });
             }
             Message::Event(event, span) => return self.event(event, span),
-            Message::Finished(trace, retained) => {
-                if let Some(results) = retained {
-                    self.results = *results;
-                }
-                self.project(&trace);
-            }
+            Message::Finished(trace) => self.project(&trace),
         }
         None
     }
@@ -184,20 +177,20 @@ impl Run {
         }
     }
 
-    pub(super) fn event(&mut self, event: RunEvent, span: Option<SpanId>) -> Option<Feedback> {
+    pub(super) fn event(
+        &mut self,
+        event: RunEvent,
+        invocation: Option<Invocation>,
+    ) -> Option<Feedback> {
         self.tick();
-        if let RunEvent::OmittedStep { invocation, status } = &event {
-            if invocation.path.is_empty() {
-                if let Some(step) = self
-                    .steps
-                    .iter_mut()
-                    .find(|step| step.id == invocation.step_id)
-                {
-                    step.status = *status;
-                }
+        if let (RunEvent::Lifecycle(Lifecycle::Step(status), _), Some(at)) =
+            (&event, invocation.as_ref().filter(|at| at.path.is_empty()))
+        {
+            if let Some(step) = self.steps.iter_mut().find(|step| step.id == at.step_id) {
+                step.status = *status;
             }
         }
-        let row = self.results.event(&event, span);
+        let row = self.results.event(&event, invocation.as_ref());
         let http = self.results.http_target(&event, self.id, row);
         let node = row.map(|id| &self.results.nodes[id]);
         let owner = node.map(|n| n.owner.clone());
@@ -211,12 +204,11 @@ impl Run {
             }
         }
         let (status, message) = match event {
-            RunEvent::Started { total_steps } => (
+            RunEvent::Started { total_steps, .. } => (
                 Status::Running,
                 format!("Run started · {total_steps} top-level steps."),
             ),
-            RunEvent::OmittedStep { .. } => return None,
-            RunEvent::Span(span) => {
+            RunEvent::Lifecycle(_, _) => {
                 let node = node?;
                 let message = if let Some(index) = node.iteration {
                     format!(
@@ -228,9 +220,7 @@ impl Run {
                             "finished"
                         }
                     )
-                } else if let Some(reason) =
-                    span.loop_finish_reason.filter(|_| node.status.active())
-                {
+                } else if let Some(reason) = node.reason.filter(|_| node.status.active()) {
                     format!(
                         "Loop finished · {} iterations · {}.",
                         node.executed.unwrap_or_default(),
@@ -249,7 +239,7 @@ impl Run {
                 };
                 (node.status, message)
             }
-            RunEvent::Http(HttpEvent::RequestPrepared { .. }) => (
+            RunEvent::Request(_) => (
                 Status::Running,
                 if http.is_some() {
                     "Request prepared · parameters available in Steps."
@@ -258,20 +248,19 @@ impl Run {
                 }
                 .into(),
             ),
-            RunEvent::Http(HttpEvent::ResponseReceived {
-                status, elapsed_ms, ..
-            }) => (
+            RunEvent::Response { metadata, .. } => (
                 Status::Running,
-                format!(
-                    "HTTP {status} · {elapsed_ms} ms · {}",
-                    if http.is_some() {
-                        "response available in Steps."
-                    } else {
-                        "details omitted (retention limit)."
+                match (http, metadata) {
+                    (None, _) => {
+                        "HTTP response received · details omitted (retention limit).".into()
                     }
-                ),
+                    (Some(_), Some((status, elapsed_ms))) => {
+                        format!("HTTP {status} · {elapsed_ms} ms · response available in Steps.")
+                    }
+                    (Some(_), None) => "HTTP response available in Steps.".into(),
+                },
             ),
-            RunEvent::Http(HttpEvent::CheckFinished { success, .. }) => {
+            RunEvent::Check { success, .. } => {
                 if success {
                     (Status::Succeeded, "Response check passed.".into())
                 } else {

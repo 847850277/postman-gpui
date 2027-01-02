@@ -993,3 +993,56 @@ flow:
         assert!(!String::from_utf8_lossy(bytes).contains("sql-literal-canary"));
     }
 }
+
+#[test]
+fn sqlite_trace_file_contains_real_statement_assertion_and_transaction_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    rusqlite::Connection::open(&db).unwrap();
+    let source = dir.path().join("sqlite.flow.yml");
+    fs::write(
+        &source,
+        include_str!("../../postman-flow/tests/fixtures/inspection-sql.flow.yml"),
+    )
+    .unwrap();
+    let trace = dir.path().join("trace.json");
+    let output = command("run", &source)
+        .arg("--datasource")
+        .arg(format!("db={}", json!({"dialect":"sqlite", "path":db})))
+        .arg("--trace-out")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    let result = report(&output, 1);
+    assert_eq!(result["failures"][0]["code"], "SqlAssertion");
+    let trace: Value = serde_json::from_slice(&fs::read(trace).unwrap()).unwrap();
+    let spans = &trace["spans"];
+    for (index, action, outcome) in [(1, "begin", "began"), (3, "commit", "committed")] {
+        let event = &spans[index]["events"][0];
+        assert_eq!(event["name"], format!("flow.sql.transaction.{action}"));
+        let attrs = event["attributes"].as_array().unwrap();
+        assert!(attrs.contains(&json!({"flow.sql.transaction.requested":action})));
+        assert!(attrs.contains(&json!({"flow.sql.transaction.outcome":outcome})));
+    }
+    let statement = &spans[4];
+    let attrs = statement["attributes"].as_array().unwrap();
+    for expected in [
+        json!({"db.system.name":"sqlite"}),
+        json!({"db.operation.name":"SELECT"}),
+        json!({"flow.sql.row_count":1}),
+    ] {
+        assert!(attrs.contains(&expected), "{attrs:?}");
+    }
+    let assertions: Vec<_> = statement["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["name"] == "flow.sql.assertion")
+        .collect();
+    assert_eq!(assertions.len(), 2);
+    for (index, outcome) in ["passed", "failed"].iter().enumerate() {
+        let attrs = assertions[index]["attributes"].as_array().unwrap();
+        assert!(attrs.contains(&json!({"flow.assertion.index":index})));
+        assert!(attrs.contains(&json!({"flow.assertion.outcome":outcome})));
+    }
+}

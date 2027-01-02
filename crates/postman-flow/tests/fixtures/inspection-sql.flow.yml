@@ -1,0 +1,22 @@
+schema_version: 2
+datasources:
+  db: {dialect: sqlite}
+flow:
+  name: SQLite inspection
+  steps:
+    - {id: begin, kind: sql_transaction, datasource: db, dialect: sqlite, action: begin, transaction: tx}
+    - id: read
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      transaction: tx
+      sql: SELECT 42 AS result
+    - {id: commit, kind: sql_transaction, datasource: db, dialect: sqlite, action: commit, transaction: tx}
+    - id: verify
+      kind: sql
+      datasource: db
+      dialect: sqlite
+      sql: SELECT 42 AS result
+      assertions:
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 1}}
+        - {actual: {kind: row_count}, predicate: eq, expected: {literal: 2}}

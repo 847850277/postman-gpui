@@ -688,3 +688,95 @@ flow:
         );
     }
 }
+
+#[tokio::test]
+async fn exhausted_live_updates_still_report_the_exact_engine_wait() {
+    use postman_flow::kernel::Clock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    #[derive(Default)]
+    struct Virtual(Arc<AtomicU64>);
+    impl Clock for Virtual {
+        fn monotonic_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn unix_time_ms(&self) -> u64 {
+            0
+        }
+        fn sleep(&self, ms: u64) -> futures::future::BoxFuture<'static, ()> {
+            let time = self.0.clone();
+            Box::pin(async move {
+                time.fetch_add(ms + 4, Ordering::SeqCst);
+            })
+        }
+    }
+    let source = json!({"schema_version":2,"flow":{"name":"wait","steps":[
+        {"id":"many","kind":"for_each","items":{"literal":vec![1;900]},"as":"i",
+         "max_iterations":900,"steps":[{"id":"state","kind":"iteration_outcome"}]},
+        {"id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":13,"timeout_ms":5000,
+         "until":{"eq":[{"literal":1},{"literal":2}]},"steps":[{"id":"again","kind":"iteration_outcome"}]}
+    ]}});
+    let plan = postman_cli::compile_flow(&source.to_string(), &Default::default()).unwrap();
+    let mut live = None;
+    let (report, trace) = postman_cli::run_compiled_flow_with_trace(
+        FakeTransport::new([]),
+        plan,
+        &BTreeMap::new(),
+        postman_flow::multi::MultiSession {
+            clock: Arc::new(Virtual::default()),
+            ..Default::default()
+        },
+        |event| {
+            if let LoopProgress::IterationStarted {
+                report,
+                iteration: 2,
+            } = event
+            {
+                if report.step_id == "poll" {
+                    live = report.iterations[0].wait_elapsed_ms;
+                }
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert!(trace.summary.omitted.updates > 0);
+    assert_eq!(live, Some(17));
+    assert_eq!(report.loops[1].iterations[0].wait_elapsed_ms, live);
+}
+
+#[tokio::test]
+async fn numeric_credentials_protect_report_and_trace_before_and_after_an_exchange() {
+    for late in [false, true] {
+        let source = json!({"schema_version":2,"flow":{"name":"numbers","steps":[
+            {"id":"first","kind":"http","method":"GET","url":"https://example.test"},
+            {"id":"second","kind":"http","method":"GET","url":"https://example.test"}
+        ]}});
+        let target = Ok(HttpResponse::new(503, vec![], "{}".into()).with_elapsed_ms(314159));
+        let secrets = response(json!({"password":"503","token":"314159"}));
+        let replies = if late {
+            [target, secrets]
+        } else {
+            [secrets, target]
+        };
+        let (report, trace) = postman_cli::run_compiled_flow_with_trace(
+            FakeTransport::new(replies),
+            postman_cli::compile_flow(&source.to_string(), &Default::default()).unwrap(),
+            &BTreeMap::new(),
+            Default::default(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let index = usize::from(!late);
+        assert_eq!(report.requests[index].status, None);
+        assert_eq!(report.requests[index].elapsed_ms, None);
+        let attrs = &trace.spans[index + 1].attributes;
+        assert!(!attrs.iter().any(|a| matches!(
+            a,
+            postman_flow::multi::trace::Attribute::HttpStatus(_)
+                | postman_flow::multi::trace::Attribute::HttpElapsedMs(_)
+        )));
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("503") && !json.contains("314159"));
+    }
+}

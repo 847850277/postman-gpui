@@ -74,21 +74,48 @@ async fn main() -> ExitCode {
     }
 }
 
-// Own only files reserved by this invocation. On an early return, close the
-// handle before unlinking the incomplete document (including on Windows).
+// Publish only a complete document. The destination never belongs to the
+// cleanup guard, even if another process creates it while the suite runs.
 struct TraceFile<'a> {
-    path: &'a Path,
+    destination: &'a Path,
+    staging: PathBuf,
     writer: Option<BufWriter<fs::File>>,
 }
 
 impl<'a> TraceFile<'a> {
-    fn create(path: &'a Path) -> Result<Self, String> {
-        let file = fs::File::create_new(path)
-            .map_err(|e| format!("cannot create trace {}: {e}", path.display()))?;
-        Ok(Self {
-            path,
-            writer: Some(BufWriter::new(file)),
-        })
+    fn create(destination: &'a Path) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let error = |e| format!("cannot create trace {}: {e}", destination.display());
+        if destination.try_exists().map_err(error)? {
+            return Err(error(std::io::ErrorKind::AlreadyExists.into()));
+        }
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        loop {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let staging = destination
+                .with_file_name(format!(".postman-trace-{}-{nonce}.tmp", std::process::id()));
+            if staging == destination {
+                continue;
+            }
+            match options.open(&staging) {
+                Ok(file) => {
+                    return Ok(Self {
+                        destination,
+                        staging,
+                        writer: Some(BufWriter::new(file)),
+                    })
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(error(e)),
+            }
+        }
     }
 
     fn writer(&mut self) -> &mut BufWriter<fs::File> {
@@ -97,21 +124,20 @@ impl<'a> TraceFile<'a> {
 
     fn finish(mut self) -> std::io::Result<()> {
         self.writer().flush()?;
+        self.writer().get_ref().sync_all()?;
         self.writer.take();
-        Ok(())
+        fs::hard_link(&self.staging, self.destination)
     }
 }
 
 impl Drop for TraceFile<'_> {
     fn drop(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            drop(writer);
-            if let Err(error) = fs::remove_file(self.path) {
-                eprintln!(
-                    "cannot remove incomplete trace {}: {error}",
-                    self.path.display()
-                );
-            }
+        self.writer.take();
+        if let Err(error) = fs::remove_file(&self.staging) {
+            eprintln!(
+                "cannot remove trace staging file {}: {error}",
+                self.staging.display()
+            );
         }
     }
 }
@@ -236,7 +262,7 @@ async fn execute(arguments: Vec<String>) -> Result<bool, String> {
         },
         ..RequestOptions::default()
     };
-    // Reserve the destination before any requests or writes. Stream one bounded
+    // Check the destination before any requests or writes. Stream one bounded
     // trace per file, in report order, without exporting even the file paths.
     let suite = prepared.len() > 1;
     let mut traces = arguments
@@ -764,6 +790,45 @@ mod tests {
         ".flow.yml",
         ".flow.yaml",
     ];
+
+    #[test]
+    fn trace_publication_never_replaces_a_concurrent_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("run.json");
+        for publish in [true, false] {
+            let path = dest.with_extension(if publish { "publish" } else { "abort" });
+            let mut trace = TraceFile::create(&path).unwrap();
+            let staging = trace.staging.clone();
+            trace.writer().write_all(b"{}").unwrap();
+            assert!(!path.exists());
+            fs::write(&path, b"unrelated").unwrap();
+            if publish {
+                assert_eq!(
+                    trace.finish().unwrap_err().kind(),
+                    std::io::ErrorKind::AlreadyExists
+                );
+            } else {
+                drop(trace);
+            }
+            assert!(!staging.exists());
+            assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+            assert!(TraceFile::create(&path).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_created_during_a_run_is_never_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = directory.path().join("run.json");
+        let trace = TraceFile::create(&dest).unwrap();
+        let other = directory.path().join("other");
+        fs::write(&other, b"unrelated").unwrap();
+        std::os::unix::fs::symlink(&other, &dest).unwrap();
+        assert!(trace.finish().is_err());
+        assert!(dest.is_symlink());
+        assert_eq!(fs::read(&dest).unwrap(), b"unrelated");
+    }
 
     /// The suffixes a message names, each as a whole entry, so `.http.yaml` does not also count
     /// as `.http`.

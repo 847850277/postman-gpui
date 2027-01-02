@@ -20,32 +20,43 @@ use postman_flow::{
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Invocation {
     path: Vec<postman_flow::kernel::IterationLocation>,
     step_id: String,
+    span_id: Option<SpanId>,
 }
 
 enum DiagnosticTarget {
     Run,
-    Span(Box<TraceSpan>),
-    Invocation(Invocation),
+    Step(Invocation, Option<Box<TraceSpan>>),
 }
 
-/// Trace snapshots drive the result tree. Local inspections travel separately
-/// and are only ever joined to a row in this run.
+/// Structural lifecycle information is independent of the snapshot budget.
+#[derive(Debug)]
+enum Lifecycle {
+    Step(Status),
+    LoopStarted(usize),
+    LoopFinished(usize, LoopFinishReason),
+    Iteration(usize, Status),
+}
+
 #[derive(Debug)]
 enum RunEvent {
     Started {
         total_steps: usize,
+        root: Option<SpanId>,
     },
-    Span(Box<TraceSpan>),
-    // Preserve canvas status for top-level steps beyond the detail budget.
-    OmittedStep {
-        invocation: Invocation,
-        status: Status,
+    Lifecycle(Lifecycle, Option<Box<TraceSpan>>),
+    Request(InspectionValue),
+    Response {
+        inspection: InspectionValue,
+        metadata: Option<(u16, u128)>,
     },
-    Http(HttpEvent),
+    Check {
+        success: bool,
+        detail: String,
+    },
     OutputExported {
         name: String,
         value: InspectionValue,
@@ -86,12 +97,10 @@ impl Drop for RunningTask {
     }
 }
 enum Message {
-    Event(RunEvent, Option<SpanId>),
+    Event(RunEvent, Option<Invocation>),
     Tick,
-    // Return the bounded local snapshot to the worker for one final pass.
-    // The credential registry never enters the UI or the shared trace.
-    Reclassify(oneshot::Sender<results::Results>),
-    Finished(Box<ExecutionTrace>, Option<Box<results::Results>>),
+    Reclassify(postman_flow::protocol::HttpInspector),
+    Finished(Box<ExecutionTrace>),
     Outputs(Vec<results::NamedValue>, usize),
     Diagnostic {
         target: DiagnosticTarget,
@@ -262,7 +271,13 @@ impl FlowsView {
             .map(|c| c.inspector.clone())
             .unwrap_or_default();
         let worker = runtime.spawn(multi::drive(
-            plan, transport, session, inspector, cancelled, sender,
+            plan,
+            transport,
+            session,
+            inspector,
+            Default::default(),
+            cancelled,
+            sender,
         ));
         self.execution.tasks.insert(
             flow,
@@ -325,7 +340,9 @@ impl FlowsView {
         if finished {
             run.finish(Status::Failed);
         }
+        let mut reclassified = false;
         for message in messages {
+            reclassified |= matches!(message, Message::Reclassify(_));
             finished |= matches!(message, Message::Finished(..));
             if let Some(event) = run.apply(message) {
                 feedback.push(event);
@@ -347,7 +364,7 @@ impl FlowsView {
         let projection = run.clone();
         self.console.update(cx, |v, cx| {
             v.runtime_update(flow, projection, feedback, cx);
-            if finished {
+            if finished || reclassified {
                 v.sync_result_editors(flow, window, cx);
             }
         });

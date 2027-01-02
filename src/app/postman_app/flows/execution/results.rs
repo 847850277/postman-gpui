@@ -1,7 +1,7 @@
 //! Session-only inspection. IDs are row indices within a run, never unscoped DSL IDs.
 use super::model::{loop_reason, Status};
 use super::{
-    DiagnosticTarget, ExecutionTrace, HttpEvent, InspectionValue, Invocation, LoopFinishReason,
+    DiagnosticTarget, ExecutionTrace, InspectionValue, Invocation, Lifecycle, LoopFinishReason,
     RunEvent, SpanId, TraceSpan,
 };
 use postman_flow::multi::trace::{Attribute, SpanEvent, SpanStatus};
@@ -127,7 +127,10 @@ pub(in super::super) struct Node {
     pub elapsed: Option<Duration>,
     pub wait: Duration,
     pub interval: Option<u64>,
-    waited: bool,
+    waits_started: usize,
+    waits_measured: usize,
+    observed_iterations: usize,
+    sql: Vec<Attribute>,
     pub limit: Option<usize>,
     pub executed: Option<usize>,
     pub reason: Option<LoopFinishReason>,
@@ -159,6 +162,9 @@ impl Node {
                 );
             }
         }
+        if !self.sql.is_empty() {
+            parts.push(attributes(&self.sql));
+        }
         if let Some(limit) = self.limit {
             parts.push(format!(
                 "{} executed · Limit {limit}",
@@ -169,14 +175,12 @@ impl Node {
             parts.push(format!("Engine {} ms", elapsed.as_millis()));
         }
         if let Some(interval) = self.interval {
-            parts.push(format!(
-                "Interval {interval} ms · Engine wait {}",
-                if self.waited {
-                    format!("{} ms", self.wait.as_millis())
-                } else {
-                    "—".into()
-                }
-            ));
+            let wait = match self.waits_measured {
+                0 => "unavailable".to_owned(),
+                n if n < self.waits_started => format!("(partial) {} ms", self.wait.as_millis()),
+                _ => format!("{} ms", self.wait.as_millis()),
+            };
+            parts.push(format!("Interval {interval} ms · Engine wait {wait}"));
         }
         if let Some(reason) = self.reason.map(loop_reason).filter(|r| *r != self.detail) {
             parts.push(reason.into());
@@ -189,6 +193,7 @@ impl Node {
     fn apply(&mut self, span: &TraceSpan) {
         self.status = Status::from_span(span);
         self.elapsed = span.duration_ms.map(Duration::from_millis);
+        self.sql.clear();
         let mut code = None;
         let mut elapsed = None;
         for attr in &span.attributes {
@@ -198,6 +203,14 @@ impl Node {
                     self.executed.get_or_insert(0);
                 }
                 Attribute::Executed(n) => self.executed = Some(*n),
+                Attribute::DbSystemName(_)
+                | Attribute::DbOperationName(_)
+                | Attribute::SqlMode(_)
+                | Attribute::SqlDryRun(_)
+                | Attribute::SqlParameterCount(_)
+                | Attribute::SqlRowCount(_)
+                | Attribute::SqlColumnCount(_)
+                | Attribute::SqlAffectedRows(_) => self.sql.push(*attr),
                 Attribute::HttpStatus(status) => code = Some(*status),
                 Attribute::HttpElapsedMs(ms) => elapsed = Some(u128::from(*ms)),
                 _ => {}
@@ -224,7 +237,7 @@ impl Node {
         // Updates replace an invocation snapshot. Recompute waits instead of
         // adding the same observation again when the final trace arrives.
         self.wait = Duration::ZERO;
-        self.waited = false;
+        self.waits_measured = 0;
         for event in &span.events {
             match event.name {
                 "flow.loop.wait" => {
@@ -232,7 +245,7 @@ impl Node {
                         match attr {
                             Attribute::IntervalMs(ms) => self.interval = Some(*ms),
                             Attribute::WaitMs(ms) => {
-                                self.waited = true;
+                                self.waits_measured += 1;
                                 self.wait = self.wait.saturating_add(Duration::from_millis(*ms));
                             }
                             _ => {}
@@ -278,7 +291,6 @@ pub(in super::super) struct Results {
     pub events: Arc<[EventDetail]>,
     pub omitted: bool,
     pub failure_count: Option<usize>,
-    omitted_leaf: Option<usize>,
 }
 
 impl Results {
@@ -311,8 +323,11 @@ impl Results {
         value: InspectionValue,
     ) -> Option<usize> {
         let active = match target {
-            DiagnosticTarget::Span(span) => self.span(span),
-            DiagnosticTarget::Invocation(at) => self.invocation(at),
+            DiagnosticTarget::Step(at, span) => {
+                let row = self.invocation(at);
+                self.snapshot(row, span.as_deref());
+                row
+            }
             DiagnosticTarget::Run => self.insert(
                 None,
                 Arc::new(Template {
@@ -399,7 +414,10 @@ impl Results {
             elapsed: None,
             wait: Duration::ZERO,
             interval: None,
-            waited: false,
+            waits_started: 0,
+            waits_measured: 0,
+            observed_iterations: 0,
+            sql: Vec::new(),
             limit: None,
             executed: None,
             reason: None,
@@ -428,15 +446,36 @@ impl Results {
             .find(|&id| self.nodes[id].step == step)
     }
 
-    // When live updates run out, materialize the same bounded rows the final
-    // trace will resolve. A repeated step id alone cannot identify a child.
-    fn invocation(&mut self, at: &Invocation) -> Option<usize> {
+    // Lookup is side-effect free. Only iteration lifecycle or final trace
+    // projection can create an iteration and its authored children.
+    fn invocation(&self, at: &Invocation) -> Option<usize> {
+        if let Some(id) = at
+            .span_id
+            .and_then(|id| self.rows.get(&id).copied().flatten())
+        {
+            return Some(id);
+        }
         let mut parent = None;
         for frame in &at.path {
             let owner = self.child(parent, &frame.step_id)?;
-            parent = Some(self.iteration(owner, frame.index)?);
+            let children = &self.nodes[owner].children;
+            let index = children
+                .binary_search_by_key(&Some(frame.index), |&id| self.nodes[id].iteration)
+                .ok()?;
+            parent = Some(children[index]);
         }
         self.child(parent, &at.step_id)
+    }
+
+    fn snapshot(&mut self, row: Option<usize>, span: Option<&TraceSpan>) {
+        if let Some(span) = span {
+            self.rows.insert(span.span_id, row);
+            if let Some(n) = self.node(row) {
+                n.apply(span);
+            }
+        } else {
+            self.omitted = true;
+        }
     }
 
     fn iteration(&mut self, owner: usize, index: usize) -> Option<usize> {
@@ -450,6 +489,11 @@ impl Results {
         let template = self.templates.binary_search_by(|t| t.id.cmp(step)).ok()?;
         let template = self.templates[template].clone();
         let node = Arc::make_mut(&mut self.nodes[owner]);
+        // A capped iteration can be seen at start, finish and final projection.
+        if index < node.observed_iterations {
+            return None;
+        }
+        node.observed_iterations = index + 1;
         node.executed = Some(node.executed.unwrap_or_default().max(index + 1));
         if node.status == Status::Waiting {
             node.status = Status::Running;
@@ -531,8 +575,8 @@ impl Results {
         node: Option<usize>,
     ) -> Option<HttpTarget> {
         let part = match event {
-            RunEvent::Http(HttpEvent::RequestPrepared { .. }) => HttpPart::Request,
-            RunEvent::Http(HttpEvent::ResponseReceived { .. }) => HttpPart::Response,
+            RunEvent::Request(_) => HttpPart::Request,
+            RunEvent::Response { .. } => HttpPart::Response,
             _ => return None,
         };
         let node = node?;
@@ -553,45 +597,64 @@ impl Results {
             }
         }
     }
-    pub(super) fn event(&mut self, event: &RunEvent, id: Option<SpanId>) -> Option<usize> {
-        let active = id
-            .and_then(|id| self.rows.get(&id).copied())
-            .unwrap_or(self.omitted_leaf);
+    pub(super) fn event(
+        &mut self,
+        event: &RunEvent,
+        invocation: Option<&Invocation>,
+    ) -> Option<usize> {
+        let active = invocation.and_then(|at| self.invocation(at));
         match event {
-            RunEvent::Started { .. } => self.root_span = id,
-            RunEvent::Span(span) => return self.span(span),
-            RunEvent::OmittedStep { invocation, status } => {
-                self.omitted = true;
-                let row = self.invocation(invocation);
-                self.omitted_leaf = row.filter(|_| *status == Status::Running);
-                self.node(row)?.status = *status;
+            RunEvent::Started { root, .. } => self.root_span = *root,
+            RunEvent::Lifecycle(state, span) => {
+                let owner = active?;
+                let row = match *state {
+                    Lifecycle::Iteration(index, Status::Running) => self.iteration(owner, index),
+                    Lifecycle::Iteration(index, _) => {
+                        let children = &self.nodes[owner].children;
+                        children
+                            .binary_search_by_key(&Some(index), |&id| self.nodes[id].iteration)
+                            .ok()
+                            .map(|pos| children[pos])
+                    }
+                    _ => Some(owner),
+                };
+                self.snapshot(row, span.as_deref());
+                let n = self.node(row)?;
+                match *state {
+                    Lifecycle::Step(status) | Lifecycle::Iteration(_, status) if span.is_none() => {
+                        n.status = status
+                    }
+                    Lifecycle::LoopStarted(limit) => {
+                        n.limit = Some(limit);
+                        n.executed.get_or_insert(0);
+                    }
+                    Lifecycle::LoopFinished(count, reason) => {
+                        n.executed = Some(count);
+                        n.reason = Some(reason);
+                    }
+                    _ => {}
+                }
                 return row;
             }
-            RunEvent::Http(HttpEvent::RequestPrepared { inspection, .. }) => {
-                self.retain_http(active, HttpPart::Request, inspection);
+            RunEvent::Request(inspection) => {
+                self.retain_http(active, HttpPart::Request, inspection)
             }
-            RunEvent::Http(HttpEvent::ResponseReceived {
-                status,
-                elapsed_ms,
+            RunEvent::Response {
+                metadata,
                 inspection,
-                ..
-            }) => {
+            } => {
                 if let Some(n) = self.node(active) {
-                    n.response = Some((*status, *elapsed_ms));
+                    n.response = *metadata;
                 }
                 self.retain_http(active, HttpPart::Response, inspection);
             }
-            RunEvent::Http(HttpEvent::CheckFinished {
-                success,
-                inspection,
-                ..
-            }) => {
+            RunEvent::Check { success, detail } => {
                 if let Some(n) = self.node(active) {
                     n.check_count += 1;
                     if n.checks.len() < MAX_CHECKS {
                         n.checks.push(Check {
                             success: *success,
-                            detail: inspection.clone(),
+                            detail: detail.clone(),
                         });
                     }
                 }
@@ -602,6 +665,7 @@ impl Results {
             RunEvent::LoopWaiting { interval_ms, .. } => {
                 if let Some(n) = self.node(active) {
                     n.interval = Some(*interval_ms);
+                    n.waits_started += 1;
                     n.status = Status::Waiting;
                 }
             }
@@ -616,16 +680,7 @@ impl Results {
         };
         let recheck = |entry: &mut NamedValue, bytes: &mut usize, limit: usize| {
             mask(&mut entry.name);
-            // redact_event is the public inspection adapter that preserves
-            // redaction paths and the separate, opt-in local original. It only
-            // visits the existing sanitized preview, never original_json.
-            let event = HttpEvent::RequestPrepared {
-                step_id: String::new(),
-                inspection: entry.value.clone(),
-            };
-            if let HttpEvent::RequestPrepared { inspection, .. } = inspector.redact_event(event) {
-                entry.value = inspection;
-            }
+            entry.value = inspector.redact_inspection(&entry.value);
             // A short credential can grow when replaced by a marker.
             let next = bytes.saturating_add(entry.value.retained_byte_len());
             if next > limit {
@@ -640,10 +695,23 @@ impl Results {
             if node.values.is_empty()
                 && node.http.iter().all(Option::is_none)
                 && node.checks.is_empty()
+                && node.response.is_none()
+                && node.sql.is_empty()
             {
                 continue;
             }
             let node = Arc::make_mut(node);
+            let public = |n: u64| !inspector.is_sensitive("", &n.into());
+            node.response = node.response.filter(|&(status, ms)| {
+                public(u64::from(status)) && u64::try_from(ms).is_ok_and(public)
+            });
+            node.sql.retain(|attr| match *attr {
+                Attribute::SqlParameterCount(n)
+                | Attribute::SqlRowCount(n)
+                | Attribute::SqlColumnCount(n)
+                | Attribute::SqlAffectedRows(n) => public(n),
+                _ => true,
+            });
             for part in &mut node.http {
                 if part
                     .take_if(|v| !recheck(v, &mut self.http_bytes, MAX_HTTP_BYTES))

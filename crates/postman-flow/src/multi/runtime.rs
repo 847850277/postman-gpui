@@ -87,6 +87,28 @@ impl MultiRun<'_> {
             .is_sensitive(name, value)
     }
 
+    /// Revision of the run-local credential set, including stripped URL credentials.
+    #[cfg(feature = "http")]
+    pub fn credential_revision(&self) -> u64 {
+        self.inspector
+            .lock()
+            .expect("HTTP inspection")
+            .credential_revision()
+    }
+
+    /// Read-only classifier for a local inspector. It shares only the credential
+    /// registry, never execution state, the transport or inspection originals.
+    #[cfg(feature = "http")]
+    pub fn credential_filter(&self) -> http_flow::protocol::HttpInspector {
+        let registry = self.inspector.clone();
+        http_flow::protocol::HttpInspector::with_host_secrets(move |value| {
+            registry
+                .lock()
+                .expect("HTTP inspection")
+                .is_sensitive("", &value.to_json())
+        })
+    }
+
     pub fn cancellation_token(&self) -> core::CancellationToken {
         self.token.clone()
     }

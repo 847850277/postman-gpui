@@ -140,8 +140,10 @@ code `1`, and invalid CLI/file/compile input exits with code `2`.
 Use `postman-g run example.flow.yml --json --trace-out trace.json` to write a separate
 trace while keeping the usual report on stdout. Choose a new file. The option also works
 with plain `.http` files and human-readable reports. Check mode does not execute a flow
-and rejects this option. If a startup or suite error interrupts trace writing, the CLI
-removes the incomplete file so you can retry with the same path.
+and rejects this option. The CLI stages the trace in the destination directory and
+publishes the complete file using a hard link. The filesystem must support hard links.
+An existing destination is never replaced. After a startup or suite error you can retry
+with the same path.
 
 One input file produces a compact JSON `ExecutionTrace`. A suite produces an array of
 traces in report order. Each trace includes engine timings, decisions, failure categories

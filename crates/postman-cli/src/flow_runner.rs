@@ -109,8 +109,7 @@ async fn run_with_inputs<T: HttpTransport>(
     let mut events = start_compiled_flow(transport, plan.clone(), inputs, session)?;
     trace.attach(&events);
     while let Some(event) = events.next().await {
-        let update = trace.observe(&event, Some(&events));
-        report.record(event?, update, &events, &mut progress);
+        report.record(event, &mut trace, &events, &mut progress)?;
     }
     let trace = trace.finish();
     Ok((report.finish(&trace, &events), trace))

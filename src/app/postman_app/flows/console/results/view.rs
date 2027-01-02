@@ -61,7 +61,11 @@ impl FlowConsole {
             "Steps".into()
         };
         let description = if let Some(value) = value {
-            let paths = value.value.redacted_paths();
+            let paths = if value.value.is_truncated() {
+                &[][..]
+            } else {
+                value.value.redacted_paths()
+            };
             format!(
                 "{}{}",
                 match http {
@@ -75,6 +79,8 @@ impl FlowConsole {
                     } else {
                         " · Original unavailable (size limit)".into()
                     }
+                } else if value.value.is_truncated() {
+                    " · Preview unavailable (size limit)".into()
                 } else if paths.is_empty() {
                     String::new()
                 } else if paths.iter().any(String::is_empty) {
@@ -177,7 +183,8 @@ impl FlowConsole {
             )
         };
         let back = value.is_some() || scope.is_some();
-        let copy = value.and_then(|v| v.value.json());
+        let can_copy = value.is_some_and(|v| !v.value.is_truncated());
+        let run_id = run.id;
         let original_json = value.and_then(|v| v.value.original_json());
         let original_available = original_json.is_some();
         let original_copy = original
@@ -252,16 +259,10 @@ impl FlowConsole {
                                         .ghost()
                                         .small()
                                         .label(if http.is_some() { "Copy sanitized" } else { "Copy value" })
-                                        .disabled(copy.is_none())
+                                        .disabled(!can_copy)
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(copy) = &copy {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy.clone(),
-                                                ));
-                                                this.hint =
-                                                    "Selected value copied as sanitized JSON."
-                                                        .into();
-                                                cx.notify();
+                                            if this.active == Some(flow) {
+                                                this.copy_sanitized(run_id, cx);
                                             }
                                         })),
                                 )

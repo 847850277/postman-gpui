@@ -1,7 +1,8 @@
 //! Project domain events before they cross the UI mailbox. Values, errors and
 //! originals share the existing bounded inspection and explicit reveal contract.
 use super::{
-    results::NamedValue, DiagnosticTarget, Invocation, Message, RunEvent, SpanId, Status, TraceSpan,
+    results::NamedValue, DiagnosticTarget, HttpEvent, Invocation, Lifecycle, Message, RunEvent,
+    SpanId, Status, TraceSpan,
 };
 use futures::StreamExt;
 use postman_flow::{kernel as k, multi as m, protocol::HttpInspector};
@@ -13,6 +14,7 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
     transport: T,
     session: m::MultiSession,
     mut inspector: HttpInspector,
+    trace_options: m::TraceOptions,
     mut cancel: oneshot::Receiver<()>,
     sender: mpsc::Sender<Message>,
 ) {
@@ -23,8 +25,8 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
             value.is_sensitive() || k::sensitive_name(name),
         );
     }
-    let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
-    let retained = match m::execute_document(plan.clone(), transport, session) {
+    let mut trace = m::ExecutionTraceBuilder::new(&plan, trace_options);
+    match m::execute_document(plan.clone(), transport, session) {
         Err(_) => {
             let _ = sender.send(Message::Diagnostic {
                 target: DiagnosticTarget::Run, code: "RunStartFailed".into(),
@@ -32,29 +34,36 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                     "code":"RunStartFailed", "message":"Check runtime inputs and datasource configuration."
                 }), false),
             }).await;
-            None
         }
         Ok(mut stream) => {
             trace.attach(&stream);
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             let mut cursor = Cursor::default();
+            let mut revision = 0;
             let cancelled = loop {
                 let message = tokio::select! {
                     biased;
                     _ = &mut cancel => break true,
                     event = stream.next() => {
                         let Some(event) = event else { break false };
+                        if revision != stream.credential_revision() {
+                            // Enqueue invalidation before the request that revealed
+                            // the secret, even if its transport never completes.
+                            tokio::select! {
+                                biased;
+                                _ = &mut cancel => break true,
+                                sent = sender.send(Message::Reclassify(stream.credential_filter())) =>
+                                    if sent.is_err() { return; },
+                            }
+                            revision = stream.credential_revision();
+                        }
                         let span = trace.observe(&event, Some(&stream)).and_then(|u| u.span);
-                        let id = span.map(|s| s.span_id);
                         match event {
                             Ok(m::MultiEvent::Http(event)) => {
-                                Message::Event(RunEvent::Http(inspector.redact_event(event)), id.or(cursor.leaf))
+                                Message::Event(http(inspector.redact_event(event), &stream), cursor.steps.last().cloned())
                             }
                             Ok(m::MultiEvent::Kernel(event)) => {
-                                if !cursor.advance(&event, id) {
-                                    continue;
-                                }
-                                match project(event, span, &cursor, count, &stream, &mut inspector) {
+                                match project(event, span, &mut cursor, count, &stream, &mut inspector) {
                                     Some(message) => message,
                                     None => continue,
                                 }
@@ -84,77 +93,67 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                     trace.observe(&item, Some(&stream));
                 }
             }
-            // Recheck just the retained inspections, including on cancellation.
-            // The worker owns the exhausted stream and its credential registry.
-            let (reply, snapshot) = oneshot::channel();
-            if sender.send(Message::Reclassify(reply)).await.is_err() {
-                return;
+            if stream.credential_revision() != revision {
+                let _ = sender
+                    .send(Message::Reclassify(stream.credential_filter()))
+                    .await;
             }
-            snapshot.await.ok().map(|mut results| {
-                let stream = std::sync::Mutex::new(stream);
-                let final_inspector = HttpInspector::with_host_secrets(move |value| {
-                    stream
-                        .lock()
-                        .expect("finished run")
-                        .is_sensitive_output("", &value.to_json())
-                });
-                results.reclassify(&final_inspector);
-                Box::new(results)
-            })
         }
-    }; // Drop the stream, including SQL resources, before acknowledging completion.
+    }
     let _ = sender
-        .send(Message::Finished(Box::new(trace.finish()), retained))
+        .send(Message::Finished(Box::new(trace.finish())))
         .await;
 }
 
-// Live span snapshots are lossy. Keep the active invocation independently,
-// including guards that fail before StepStarted and loops resuming after a child.
+fn http(event: HttpEvent, stream: &m::MultiRun<'_>) -> RunEvent {
+    match event {
+        HttpEvent::RequestPrepared { inspection, .. } => RunEvent::Request(inspection),
+        HttpEvent::ResponseReceived {
+            status,
+            elapsed_ms,
+            inspection,
+            ..
+        } => {
+            let metadata = u64::try_from(elapsed_ms)
+                .ok()
+                .filter(|ms| {
+                    !stream.is_sensitive_output("", &status.into())
+                        && !stream.is_sensitive_output("", &(*ms).into())
+                })
+                .map(|_| (status, elapsed_ms));
+            RunEvent::Response {
+                inspection,
+                metadata,
+            }
+        }
+        HttpEvent::CheckFinished {
+            success,
+            inspection,
+            ..
+        } => {
+            let detail = if stream.is_sensitive_output("", &inspection.as_str().into()) {
+                "[REDACTED]".into()
+            } else {
+                inspection
+            };
+            RunEvent::Check { success, detail }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Cursor {
     path: Vec<k::IterationLocation>,
-    steps: Vec<String>,
-    leaf: Option<SpanId>,
+    steps: Vec<Invocation>,
 }
 
 impl Cursor {
-    fn invocation(&self, step_id: String) -> Invocation {
+    fn invocation(&self, step_id: String, span_id: Option<SpanId>) -> Invocation {
         Invocation {
             path: self.path.clone(),
             step_id,
+            span_id,
         }
-    }
-
-    fn advance(&mut self, event: &k::FlowEvent, id: Option<SpanId>) -> bool {
-        use k::FlowEvent as K;
-        match event {
-            K::StepStarted { step_id } => {
-                self.steps.push(step_id.clone());
-                self.leaf = id;
-            }
-            K::StepFailed { failure } => {
-                if failure.iteration != self.path {
-                    return false;
-                }
-                if self.steps.len() == self.path.len() {
-                    self.steps.push(failure.failed_step.clone());
-                }
-                return self.steps.last() == Some(&failure.failed_step);
-            }
-            K::StepFinished { .. } => {
-                self.steps.pop();
-                self.leaf = None;
-            }
-            K::IterationStarted { step_id, index } => self.path.push(k::IterationLocation {
-                step_id: step_id.clone(),
-                index: *index,
-            }),
-            K::IterationFinished { .. } => {
-                self.path.pop();
-            }
-            _ => {}
-        }
-        true
     }
 }
 
@@ -171,14 +170,21 @@ fn inspect(
 fn project(
     event: k::FlowEvent,
     span: Option<&TraceSpan>,
-    cursor: &Cursor,
+    cursor: &mut Cursor,
     count: usize,
     stream: &m::MultiRun<'_>,
     i: &mut HttpInspector,
 ) -> Option<Message> {
     use k::FlowEvent as K;
+    let id = span.map(|s| s.span_id);
+    let snapshot = || span.cloned().map(Box::new);
+    let lifecycle = |state| RunEvent::Lifecycle(state, snapshot());
+    let mut active = cursor.steps.last().cloned();
     let event = match event {
-        K::FlowStarted { .. } => RunEvent::Started { total_steps: count },
+        K::FlowStarted { .. } => RunEvent::Started {
+            total_steps: count,
+            root: id,
+        },
         K::OutputExported { name, value, .. } => RunEvent::OutputExported {
             value: inspect(i, stream, &name, &value),
             name,
@@ -188,6 +194,20 @@ fn project(
             value: inspect(i, stream, "log", &value),
         },
         K::StepFailed { failure } => {
+            // An earlier invocation can be replayed while a child error propagates.
+            if failure.iteration != cursor.path {
+                return None;
+            }
+            if cursor.steps.len() == cursor.path.len() {
+                // A guard can fail before StepStarted.
+                cursor
+                    .steps
+                    .push(cursor.invocation(failure.failed_step.clone(), id));
+            }
+            let owner = cursor
+                .steps
+                .last()
+                .filter(|s| s.step_id == failure.failed_step)?;
             let raw = serde_json::to_value(&failure).expect("failure JSON");
             let value = i.inspect_value("error", &raw, stream.is_sensitive_output("error", &raw));
             // Codes are categorical. Never display untrusted driver messages in Logs.
@@ -198,10 +218,7 @@ fn project(
                 .take(80)
                 .collect();
             return Some(Message::Diagnostic {
-                target: match span {
-                    Some(span) => DiagnosticTarget::Span(Box::new(span.clone())),
-                    None => DiagnosticTarget::Invocation(cursor.invocation(failure.failed_step)),
-                },
+                target: DiagnosticTarget::Step(owner.clone(), snapshot()),
                 code,
                 value,
             });
@@ -209,29 +226,47 @@ fn project(
         K::LoopWaiting {
             index, interval_ms, ..
         } => RunEvent::LoopWaiting { index, interval_ms },
-        K::StepStarted { step_id } if span.is_none() => RunEvent::OmittedStep {
-            invocation: cursor.invocation(step_id),
-            status: Status::Running,
-        },
-        K::StepSkipped { step_id } if span.is_none() => RunEvent::OmittedStep {
-            invocation: cursor.invocation(step_id),
-            status: Status::Skipped,
-        },
-        K::StepFinished { step_id, success } if span.is_none() => RunEvent::OmittedStep {
-            invocation: cursor.invocation(step_id),
-            status: if success {
+        K::StepStarted { step_id } => {
+            let step = cursor.invocation(step_id, id);
+            cursor.steps.push(step.clone());
+            active = Some(step);
+            lifecycle(Lifecycle::Step(Status::Running))
+        }
+        K::StepSkipped { step_id } => {
+            active = Some(cursor.invocation(step_id, id));
+            lifecycle(Lifecycle::Step(Status::Skipped))
+        }
+        K::StepFinished { success, .. } => {
+            cursor.steps.pop();
+            lifecycle(Lifecycle::Step(if success {
                 Status::Succeeded
             } else {
                 Status::Failed
-            },
-        },
-        K::StepStarted { .. }
-        | K::StepSkipped { .. }
-        | K::StepFinished { .. }
-        | K::LoopStarted { .. }
-        | K::LoopFinished { .. }
-        | K::IterationStarted { .. }
-        | K::IterationFinished { .. } => RunEvent::Span(Box::new(span?.clone())),
+            }))
+        }
+        K::LoopStarted { limit, .. } => lifecycle(Lifecycle::LoopStarted(limit)),
+        K::LoopFinished {
+            total_executed,
+            reason,
+            ..
+        } => lifecycle(Lifecycle::LoopFinished(total_executed, reason)),
+        K::IterationStarted { step_id, index } => {
+            cursor.path.push(k::IterationLocation { step_id, index });
+            lifecycle(Lifecycle::Iteration(index, Status::Running))
+        }
+        K::IterationFinished {
+            index, failures, ..
+        } => {
+            cursor.path.pop();
+            lifecycle(Lifecycle::Iteration(
+                index,
+                if failures.is_empty() {
+                    Status::Succeeded
+                } else {
+                    Status::Failed
+                },
+            ))
+        }
         K::FlowFinished { report } => {
             // Discover sibling secrets before projecting any final value, regardless
             // of declaration/key order (including literal sensitive outputs).
@@ -275,8 +310,5 @@ fn project(
             return Some(Message::Outputs(values, report.outputs.len()));
         }
     };
-    Some(Message::Event(
-        event,
-        span.map(|s| s.span_id).or(cursor.leaf),
-    ))
+    Some(Message::Event(event, active))
 }

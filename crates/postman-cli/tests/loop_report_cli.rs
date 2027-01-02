@@ -256,14 +256,18 @@ fn missing_runtime_input_allows_retry_with_the_same_trace_path() {
                 .arg(&trace);
             cmd
         };
+        let file_count = || std::fs::read_dir(directory.path()).unwrap().count();
+        let inputs = file_count();
         let missing = command().output().unwrap();
         assert_eq!(missing.status.code(), Some(2), "{missing:?}");
         assert!(!trace.exists());
+        assert_eq!(file_count(), inputs);
         let retry = command()
             .args(["--input", "required=provided"])
             .output()
             .unwrap();
         assert!(retry.status.success(), "{retry:?}");
+        assert_eq!(file_count(), inputs + 1);
         let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
         if suite {

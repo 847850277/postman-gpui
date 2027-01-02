@@ -445,7 +445,11 @@ async fn value_and_output_retention_are_bounded_and_copy_is_disabled_when_incomp
                 name: format!("value{index}"),
                 value: value.clone(),
             },
-            Some(trace.spans[1].span_id),
+            Some(&Invocation {
+                path: vec![],
+                step_id: "fetch".into(),
+                span_id: Some(trace.spans[1].span_id),
+            }),
         );
     }
     assert_eq!(results.nodes[0].value_count, 1000);
@@ -615,7 +619,7 @@ fn final_trace_alone_projects_nested_rows_durations_and_domain_events() {
     });
     assert!(!serde_json::to_string(&trace).unwrap().contains("CANARY"));
     let mut run = Run::from_summary(1, 0, &doc.summary().unwrap());
-    run.apply(Message::Finished(Box::new(trace), None));
+    run.apply(Message::Finished(Box::new(trace)));
     assert_eq!(run.elapsed, Duration::from_millis(90));
     assert_eq!(run.status, Status::Failed);
     assert_eq!(run.steps[0].status, Status::Failed);
@@ -647,16 +651,15 @@ fn final_trace_alone_projects_nested_rows_durations_and_domain_events() {
 
 #[test]
 fn extension_attributes_keep_their_serialized_names_and_scalar_types() {
-    // The SQL attribute variants land with #380. Exercise the wire vocabulary
-    // through the same generic formatter without requiring those variants.
+    use postman_flow::multi::trace::Attribute as A;
     let detail = super::super::results::attributes(&[
-        json!({"flow.assertion.index": 2}),
-        json!({"flow.assertion.projection": "scalar"}),
-        json!({"flow.assertion.predicate": "eq"}),
-        json!({"flow.assertion.outcome": "failed"}),
-        json!({"flow.sql.transaction.action": "rollback"}),
+        A::AssertionIndex(2),
+        A::AssertionProjection("scalar"),
+        A::AssertionPredicate("eq"),
+        A::AssertionOutcome("failed"),
+        A::SqlTransactionRequested("rollback"),
     ]);
-    assert_eq!(detail, "flow.assertion.index=2 · flow.assertion.projection=scalar · flow.assertion.predicate=eq · flow.assertion.outcome=failed · flow.sql.transaction.action=rollback");
+    assert_eq!(detail, "flow.assertion.index=2 · flow.assertion.projection=scalar · flow.assertion.predicate=eq · flow.assertion.outcome=failed · flow.sql.transaction.requested=rollback");
 }
 
 #[tokio::test]
@@ -704,7 +707,7 @@ async fn failed_checks_keep_local_reveal_out_of_the_shared_trace() {
     ));
     let mut checked_trace = false;
     while let Some(message) = receiver.recv().await {
-        if let Message::Finished(trace, _) = &message {
+        if let Message::Finished(trace) = &message {
             let shared = serde_json::to_string(trace).unwrap();
             assert!(!shared.contains("CANARY"));
             assert!(!shared.contains("original_json"));
@@ -737,6 +740,7 @@ async fn step_after_an_oversized_loop_keeps_its_terminal_status() {
     assert!(run.results.nodes.len() <= super::super::results::MAX_ROWS);
     assert_eq!(run.steps[1].status, Status::Succeeded);
     assert_eq!(run.results.nodes[0].executed, Some(1100));
+    assert_eq!(run.results.total_rows, 2202);
     assert_eq!(run.results.nodes[1].status, Status::Succeeded);
 }
 
@@ -781,9 +785,8 @@ flow:
     });
 }
 
-#[tokio::test]
-async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copies() {
-    let doc = Snapshot::parse(
+fn late_bearer() -> Snapshot {
+    Snapshot::parse(
         r#"
 schema_version: 2
 flow:
@@ -801,10 +804,16 @@ flow:
       headers:
         - name: {literal: Authorization}
           value: {concat: [{literal: 'Bearer '}, {output: {step: issue, name: ticket}}]}
+        - {name: Cookie, value: 'a=503; b=314159'}
   outputs: [{name: alias, value: {output: {step: issue, name: ticket}}}]
 "#,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn later_bearer_credentials_are_removed_from_retained_inspections_and_copies() {
+    let doc = late_bearer();
     let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
     let (sender, mut receiver) = mpsc::channel(4);
     let (_cancel, cancelled) = oneshot::channel();
@@ -827,7 +836,7 @@ flow:
     ));
     let mut initially_public = false;
     while let Some(message) = receiver.recv().await {
-        if let Message::Finished(trace, _) = &message {
+        if let Message::Finished(trace) = &message {
             assert!(!serde_json::to_string(trace)
                 .unwrap()
                 .contains("CRED-CANARY"));
@@ -897,10 +906,12 @@ async fn missing_live_snapshots_keep_http_inspection_and_diagnostics_on_the_reta
     ));
     let mut missing = false;
     while let Some(message) = receiver.recv().await {
-        if let Message::Event(RunEvent::Http(_), None) = &message {
+        if let Message::Event(RunEvent::Request(_), Some(Invocation { span_id: None, .. })) =
+            &message
+        {
             missing = true;
         }
-        if let Message::Finished(trace, _) = &message {
+        if let Message::Finished(trace) = &message {
             assert!(trace.summary.omitted.updates > 0);
             assert_eq!(trace.summary.omitted.spans, 0);
             assert!(!serde_json::to_string(trace)
@@ -1001,14 +1012,12 @@ fn canvas_status_survives_the_row_cap_for_both_omitted_and_retained_spans() {
     assert_eq!(run.results.nodes.len(), MAX_ROWS);
     for status in [Status::Running, Status::Failed] {
         run.event(
-            RunEvent::OmittedStep {
-                invocation: Invocation {
-                    path: vec![],
-                    step_id: summary.steps[MAX_ROWS].id.clone(),
-                },
-                status,
-            },
-            None,
+            RunEvent::Lifecycle(Lifecycle::Step(status), None),
+            Some(Invocation {
+                path: vec![],
+                step_id: summary.steps[MAX_ROWS].id.clone(),
+                span_id: None,
+            }),
         );
         assert_eq!(run.steps[MAX_ROWS].status, status);
     }
@@ -1022,7 +1031,7 @@ fn canvas_status_survives_the_row_cap_for_both_omitted_and_retained_spans() {
     );
     let mut trace = builder.finish();
     trace.spans[1].attributes = vec![Attribute::StepId(MAX_ROWS + 1)];
-    run.apply(Message::Finished(Box::new(trace), None));
+    run.apply(Message::Finished(Box::new(trace)));
     assert_eq!(run.steps[MAX_ROWS].status, Status::Failed);
     assert_eq!(run.steps[MAX_ROWS + 1].status, Status::Skipped);
 }
@@ -1051,4 +1060,365 @@ async fn live_failure_count_is_deferred_until_the_trace_summary_arrives() {
     worker.await.unwrap();
     assert!(live_failure);
     assert_eq!(run.results.failure_count, Some(1));
+}
+
+#[tokio::test]
+async fn nested_rows_survive_selectively_missing_iteration_updates() {
+    use futures::StreamExt;
+    let doc = nested();
+    let plan = plan(&doc);
+    // Measure the prefix, then leave room for just the child and terminal
+    // update. The iteration is larger because it also has a binding decision.
+    let mut prefix = ExecutionTraceBuilder::new(&plan, Default::default());
+    let mut stream = postman_flow::multi::execute_document(
+        plan.clone(),
+        controlled(Ok(HttpResponse::new(503, vec![], "{}".into())), false),
+        Default::default(),
+    )
+    .unwrap();
+    assert!(prefix.attach(&stream));
+    while let Some(event) = stream.next().await {
+        if matches!(&event, Ok(MultiEvent::Kernel(K::IterationStarted{step_id,..})) if step_id=="inner")
+        {
+            break;
+        }
+        prefix.observe(&event, Some(&stream));
+    }
+    let mut child = ExecutionTraceBuilder::new(&plan, Default::default());
+    observe(
+        &mut child,
+        K::StepStarted {
+            step_id: "fetch".into(),
+        },
+    );
+    let mut options = TraceOptions::default();
+    options.limits.max_update_bytes =
+        prefix.finish().update_bytes + child.finish().update_bytes + TraceLimits::MIN_BYTES;
+
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(super::super::multi::drive(
+        plan,
+        controlled(
+            Ok(HttpResponse::new(
+                503,
+                vec![],
+                r#"{"value":"inspect"}"#.into(),
+            )),
+            false,
+        ),
+        MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        Default::default(),
+        options,
+        cancelled,
+        sender,
+    ));
+    let mut missing_iteration = false;
+    let mut children = 0;
+    while let Some(message) = receiver.recv().await {
+        match &message {
+            Message::Event(
+                RunEvent::Lifecycle(Lifecycle::Iteration(_, Status::Running), snapshot),
+                Some(at),
+            ) if at.step_id == "inner" => {
+                missing_iteration = snapshot.is_none();
+            }
+            Message::Event(
+                RunEvent::Lifecycle(Lifecycle::Step(Status::Running), Some(span)),
+                Some(at),
+            ) if at.step_id == "fetch" => {
+                assert!(missing_iteration);
+                assert!(span.parent_span_id.is_some());
+                assert_eq!(at.path.len(), 2);
+                children += 1;
+            }
+            _ => {}
+        }
+        run.apply(message);
+    }
+    worker.await.unwrap();
+    assert_eq!(children, 1);
+    let rows: Vec<_> = run
+        .results
+        .nodes
+        .iter()
+        .filter(|n| n.step == "fetch")
+        .collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(run.results.roots.len(), 1);
+    for row in rows {
+        assert!(row.http[0].is_some());
+        assert!(row.http[1]
+            .as_ref()
+            .unwrap()
+            .value
+            .original_json()
+            .unwrap()
+            .contains("inspect"));
+        assert_eq!(row.detail, "HttpCheck");
+        assert_eq!(row.values[0].name, "Error");
+        assert_eq!(row.check_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn omitted_loop_spans_keep_parent_exports_waits_and_finish_metadata() {
+    let source = json!({"schema_version":2,"flow":{"name":"beyond spans","steps":[
+        {"id":"many","kind":"for_each","as":"item","max_iterations":1100,
+         "items":{"literal":vec![1;1100]},"steps":[{"id":"state","kind":"iteration_outcome"}]},
+        {"id":"collect","kind":"for_each","as":"entry","max_iterations":2,
+         "items":{"literal":[1,2]},"steps":[
+             {"id":"fetch","kind":"http","method":"GET","url":"https://example.test",
+              "exports":[{"name":"v","path":"$.value"}]}],
+         "exports":[{"name":"values","collect":{"step":"fetch","name":"v"}}]},
+        {"id":"poll","kind":"repeat_until","max_iterations":2,"interval_ms":1,"timeout_ms":5000,
+         "until":{"eq":[{"literal":1},{"literal":2}]},"steps":[{"id":"again","kind":"iteration_outcome"}]}
+    ]}});
+    let doc = Snapshot::parse(&source.to_string()).unwrap();
+    let mut run = Run::from_summary(1, 1, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(200, vec![], r#"{"value":9}"#.into())),
+            false,
+        ),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    let mut waiting = false;
+    while let Some(message) = receiver.recv().await {
+        if let Message::Finished(trace) = &message {
+            assert!(trace.summary.omitted.spans > 0);
+        }
+        run.apply(message);
+        waiting |= run.steps[2].status == Status::Waiting;
+    }
+    worker.await.unwrap();
+    assert!(waiting);
+    let parent = &run.results.nodes[1];
+    assert_eq!(parent.executed, Some(2));
+    assert_eq!(parent.reason, Some(LoopFinishReason::Completed));
+    assert_eq!(parent.values[0].name, "values");
+    assert_eq!(parent.values[0].value.value(), Some(&json!([9, 9])));
+    let poll = &run.results.nodes[2];
+    assert_eq!(poll.interval, Some(1));
+    assert_eq!(poll.executed, Some(2));
+    assert_eq!(poll.reason, Some(LoopFinishReason::MaxIterations));
+    assert!(poll.summary().contains("Engine wait unavailable"));
+}
+
+#[tokio::test]
+async fn a_saturated_loop_labels_the_partial_engine_wait() {
+    let poll = polling(1);
+    let doc = Snapshot::parse(
+        &poll
+            .yaml()
+            .unwrap()
+            .replace("max_iterations: 2", "max_iterations: 70"),
+    )
+    .unwrap();
+    let run = projected(&doc, Ok(HttpResponse::new(200, vec![], "{}".into()))).await;
+    let row = &run.results.nodes[0];
+    assert_eq!(row.executed, Some(70));
+    assert!(
+        row.summary().contains("Engine wait (partial)"),
+        "{}",
+        row.summary()
+    );
+}
+
+#[gpui_kit::test]
+fn in_flight_credentials_refresh_open_response_copy_extraction_and_logs(cx: &mut TestAppContext) {
+    struct HoldSecond(Arc<AtomicUsize>);
+    impl HttpTransport for HoldSecond {
+        async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(HttpResponse::new(
+                    503,
+                    vec![],
+                    r#"{"id":"CRED-CANARY","keep":"visible"}"#.into(),
+                )
+                .with_elapsed_ms(314159))
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (app, cx) = setup(cx);
+    let flows = app.read_with(cx, |app, _| app.flows.clone());
+    click(cx, "nav-flows");
+    let doc = late_bearer();
+    let plan = plan(&doc);
+    let run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let flow = install(&flows, doc, cx);
+    cx.update(|w, cx| {
+        flows.update(cx, |v, cx| {
+            v.execution.runs.insert(flow, run.clone());
+            v.console.update(cx, |c, cx| c.begin_run(flow, run, w, cx));
+        })
+    });
+    let (sender, mut receiver) = mpsc::channel(1);
+    let (cancel, cancelled) = oneshot::channel();
+    let count = Arc::new(AtomicUsize::new(0));
+    let worker = runtime.spawn(drive(
+        plan,
+        HoldSecond(count.clone()),
+        MultiSession {
+            retain_local_http_originals: true,
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    let mut receive_until = |done: fn(&Message) -> bool| {
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut batch = vec![];
+                loop {
+                    let item = receiver.recv().await.unwrap();
+                    let last = done(&item);
+                    batch.push(item);
+                    if last {
+                        return batch;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        })
+    };
+    let apply = |messages, cx: &mut VisualTestContext| {
+        cx.update(|w, cx| {
+            flows.update(cx, |v, cx| {
+                assert!(v.apply_run_batch(flow, 7, messages, w, cx))
+            })
+        });
+        settle(cx);
+    };
+    apply(
+        receive_until(|m| matches!(m, Message::Event(RunEvent::OutputExported { .. }, _))),
+        cx,
+    );
+    click(cx, "console-tab-steps");
+    click(cx, "console-maximize");
+    settle(cx);
+    click(cx, "result-row-0");
+    settle(cx);
+    click(cx, "result-row-2");
+    settle(cx);
+    let editor_copy = |cx: &mut VisualTestContext| {
+        press(cx, "secondary-a");
+        press(cx, "secondary-c");
+        cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap())
+    };
+    assert!(editor_copy(cx).contains("CRED-CANARY"));
+    let second = receive_until(
+        |m| matches!(m,Message::Event(RunEvent::Request(_),Some(at)) if at.step_id=="use_ticket"),
+    );
+    runtime.block_on(async { tokio::task::yield_now().await });
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    apply(second, cx);
+    assert_eq!(status(&flows, flow, cx), Some(Status::Running));
+    flows.read_with(cx, |v, _| {
+        let row = &v.execution.runs[&flow].results.nodes[0];
+        assert!(row.response.is_none());
+        assert_eq!(row.values[0].value.value(), Some(&json!("[REDACTED]")));
+        assert!(row.http[1]
+            .as_ref()
+            .unwrap()
+            .value
+            .original_json()
+            .unwrap()
+            .contains("CRED-CANARY"));
+    });
+    let text = editor_copy(cx);
+    assert!(text.contains("visible"), "{text}");
+    click(cx, "result-copy-value");
+    let copy = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert_eq!(copy, text);
+    click(cx, "console-tab-logs");
+    click(cx, "console-copy");
+    let logs = cx.update(|_, cx| cx.read_from_clipboard().unwrap().text().unwrap());
+    assert!(logs.contains("HTTP response"));
+    for value in [&copy, &logs] {
+        for private in ["CRED-CANARY", "HTTP 503", "314159"] {
+            assert!(!value.contains(private), "{value}");
+        }
+    }
+    cancel.send(()).unwrap();
+    apply(receive_until(|m| matches!(m, Message::Finished(_))), cx);
+    runtime.block_on(worker).unwrap();
+}
+
+#[tokio::test]
+async fn truncated_previews_have_no_private_pointers_even_after_late_credentials() {
+    let doc = late_bearer();
+    let nested = (0..35).fold(json!(0), |v, _| json!([v]));
+    let payload = json!({"CRED-CANARY":{"password":"abcxyz"},"id":"CRED-CANARY","z":nested});
+    let run = projected(
+        &doc,
+        Ok(HttpResponse::new(200, vec![], payload.to_string())),
+    )
+    .await;
+    assert_eq!(run.status, Status::Succeeded);
+    let response = &run.results.nodes[0].http[1].as_ref().unwrap().value;
+    assert!(response.is_truncated());
+    assert!(response.redacted_paths().is_empty());
+    assert!(!format!("{response:?}").contains("CRED-CANARY"));
+}
+
+#[tokio::test]
+async fn protected_numeric_metadata_is_absent_from_live_checks_feedback_and_final_trace() {
+    let doc=Snapshot::parse(r#"
+schema_version: 2
+flow:
+  name: Protected metadata
+  inputs: [{name: password, default: '503', sensitive: true}, {name: token, default: '314159', sensitive: true}]
+  steps:
+    - id: fetch
+      kind: http
+      url: 'https://example.test'
+      method: GET
+      checks: [{kind: status, equals: 200}]
+"#).unwrap();
+    let mut run = Run::from_summary(7, 3, &doc.summary().unwrap());
+    let (sender, mut receiver) = mpsc::channel(32);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan(&doc),
+        controlled(
+            Ok(HttpResponse::new(503, vec![], "{}".into()).with_elapsed_ms(314159)),
+            false,
+        ),
+        MultiSession::default(),
+        cancelled,
+        sender,
+    ));
+    let mut text = String::new();
+    while let Some(message) = receiver.recv().await {
+        if let Message::Finished(trace) = &message {
+            text.push_str(&serde_json::to_string(&trace.spans[1].attributes).unwrap());
+        }
+        if let Some(f) = run.apply(message) {
+            text.push_str(&f.message);
+        }
+        let row = &run.results.nodes[0];
+        text.push_str(&row.summary());
+        if let Some(check) = row.checks.first() {
+            text.push_str(&check.detail);
+        }
+    }
+    worker.await.unwrap();
+    assert!(!text.contains("503") && !text.contains("314159"), "{text}");
 }

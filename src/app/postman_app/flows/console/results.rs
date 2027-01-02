@@ -187,15 +187,42 @@ impl Inspector {
     }
 }
 impl FlowConsole {
+    // Read at click time. The selected row can have been reclassified since render.
+    fn copy_sanitized(&mut self, run_id: u64, cx: &mut Context<Self>) {
+        let Some(session) = self.current() else {
+            return;
+        };
+        let (Some(i), Some(run)) = (&session.inspector, &session.run) else {
+            return;
+        };
+        if run.id == run_id {
+            if let Some(copy) = i.selected_value(&run.results).and_then(|v| v.value.json()) {
+                cx.write_to_clipboard(ClipboardItem::new_string(copy));
+                self.hint = "Selected value copied as sanitized JSON.".into();
+                cx.notify();
+            }
+        }
+    }
+
     pub(in super::super) fn sync_result_editors(
-        &self,
+        &mut self,
         flow: FlowId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(session) = self.sessions.get(&flow) {
+        if let Some(session) = self.sessions.get_mut(&flow) {
             if let (Some(i), Some(run)) = (&session.inspector, &session.run) {
                 i.sync_editors(&run.results, window, cx);
+                for entry in &mut session.logs {
+                    if let Some(target) = entry
+                        .http
+                        .filter(|h| h.run == run.id && h.part == HttpPart::Response)
+                    {
+                        if run.results.nodes[target.node].response.is_none() {
+                            entry.message = "HTTP response available in Steps.".into();
+                        }
+                    }
+                }
             }
         }
     }

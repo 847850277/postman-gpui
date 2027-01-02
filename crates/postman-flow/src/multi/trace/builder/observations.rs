@@ -290,6 +290,7 @@ impl ExecutionTraceBuilder<'_> {
                     interval_ms,
                     elapsed_ms,
                 } => {
+                    self.last_completed_wait_ms = Some(elapsed_ms);
                     let id = engine.spans.get(&site.invocation).copied();
                     self.recorder.event_at(
                         id,

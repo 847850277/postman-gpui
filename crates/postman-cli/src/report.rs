@@ -290,13 +290,18 @@ struct Invocation {
 // single lookup, even if each iteration handles sensitive input.
 #[derive(Default)]
 struct ProgressErrors {
-    epoch: usize,
+    revision: u64,
+    probes_left: usize,
+    withheld: Vec<(usize, String)>,
     public: HashMap<String, Vec<usize>>,
 }
 
 impl ProgressErrors {
     fn remember(&mut self, index: usize, message: &str) {
         if message != "[REDACTED]" {
+            // Amortize historical probes over newly recorded errors. On a
+            // credential-heavy run defer excess messages to the final pass.
+            self.probes_left += 2;
             self.public
                 .entry(message.to_owned())
                 .or_default()
@@ -306,14 +311,25 @@ impl ProgressErrors {
 
     fn refresh(
         &mut self,
-        epoch: usize,
+        revision: u64,
         iterations: &mut [IterationReport],
         mut sensitive: impl FnMut(&str) -> bool,
     ) {
-        if self.epoch == epoch {
+        if self.revision == revision {
             return;
         }
-        self.epoch = epoch;
+        self.revision = revision;
+        if self.probes_left < self.public.len() {
+            for positions in std::mem::take(&mut self.public).into_values() {
+                for index in positions {
+                    if let Some(error) = iterations[index].error.replace("[REDACTED]".into()) {
+                        self.withheld.push((index, error));
+                    }
+                }
+            }
+            return;
+        }
+        self.probes_left -= self.public.len();
         self.public.retain(|error, positions| {
             if !sensitive(error) {
                 return true;
@@ -332,9 +348,6 @@ pub(crate) struct ReportBuilder<'a> {
     steps: &'a BTreeMap<String, StepInfo>,
     open: Vec<Invocation>,
     path: Vec<kernel::IterationLocation>,
-    clock: std::sync::Arc<dyn kernel::Clock>,
-    wait_start: Option<u64>,
-    credential_epoch: usize,
     progress_errors: Vec<ProgressErrors>,
     completed: Vec<Invocation>,
     failure_slots: HashMap<SpanId, usize>,
@@ -349,9 +362,6 @@ impl<'a> ReportBuilder<'a> {
             sql: session.sql.clone(),
             open: Vec::new(),
             path: Vec::new(),
-            clock: session.clock.clone(),
-            wait_start: None,
-            credential_epoch: 0,
             progress_errors: Vec::new(),
             completed: Vec::new(),
             failure_slots: HashMap::new(),
@@ -481,13 +491,6 @@ impl<'a> ReportBuilder<'a> {
     ) {
         let mut step = self.open.pop().expect("step invocation");
         step.status = span.map_or(fallback, step_status);
-        // MultiRun exposes classification but no registry version. Even an
-        // unmarked preview may have registered credentials (URL user info is
-        // stripped). Coalesce HTTP exchanges and sensitive exports until the
-        // next live callback, then probe each distinct public message once.
-        if step.request_index.is_some() && step.status != StepStatus::Skipped {
-            self.credential_epoch += 1;
-        }
         match step.status {
             StepStatus::Skipped => {
                 step.error = Some("Skipped: condition evaluated to false".into())
@@ -506,9 +509,11 @@ impl<'a> ReportBuilder<'a> {
             if !report.success && report.reason.is_none() {
                 report.reason = Some(LoopFinishReason::StepFailed);
             }
-            self.wait_start = None;
-            progress(LoopProgress::Finished(self.progress_report(i, run)));
-            self.progress_errors.pop();
+            for (index, error) in self.progress_errors.pop().unwrap().withheld {
+                report.iterations[index].error = Some(error);
+            }
+            report.mask_all(run);
+            progress(LoopProgress::Finished(report));
         }
         self.completed.push(step);
     }
@@ -517,7 +522,7 @@ impl<'a> ReportBuilder<'a> {
         let report = &mut self.report.loops[i];
         report.mask_labels(run);
         self.progress_errors.last_mut().unwrap().refresh(
-            self.credential_epoch,
+            run.credential_revision(),
             &mut report.iterations,
             |error| private_label(run, error),
         );
@@ -526,16 +531,20 @@ impl<'a> ReportBuilder<'a> {
 
     pub(crate) fn record(
         &mut self,
-        event: MultiEvent,
-        update: Option<TraceUpdate<'_>>,
+        item: Result<MultiEvent, String>,
+        trace: &mut postman_flow::multi::ExecutionTraceBuilder<'_>,
         run: &MultiRun<'_>,
         progress: &mut impl FnMut(LoopProgress<'_>),
-    ) {
+    ) -> Result<(), String> {
         use kernel::FlowEvent as E;
+        let update = trace.observe(&item, Some(run));
         let span = update.and_then(|u| u.span);
-        let event = match event {
+        let event = match item? {
             MultiEvent::Kernel(event) => event,
-            MultiEvent::Http(event) => return self.record_http(event),
+            MultiEvent::Http(event) => {
+                self.record_http(event);
+                return Ok(());
+            }
         };
         match event {
             E::StepStarted { step_id } => self.open_step(step_id),
@@ -547,15 +556,17 @@ impl<'a> ReportBuilder<'a> {
                 // Propagation can replay a failure from a previous invocation of
                 // this step. A missing snapshot alone also occurs at the update cap.
                 if failure.iteration != self.path {
-                    return;
+                    return Ok(());
                 }
                 if self.open.len() == self.path.len() {
                     // A guard can fail before StepStarted.
                     self.open_step(failure.failed_step.clone());
                 }
-                let Some(step) = self.open.last() else { return };
+                let Some(step) = self.open.last() else {
+                    return Ok(());
+                };
                 if step.id != failure.failed_step || step.error.is_some() {
-                    return;
+                    return Ok(());
                 }
                 // The summary counts each distinct failure once, in the same
                 // order as the kernel's final list of exact codes and messages.
@@ -585,18 +596,13 @@ impl<'a> ReportBuilder<'a> {
             }
             E::IterationStarted { step_id, index } => {
                 self.path.push(kernel::IterationLocation { step_id, index });
-                // The live update here is the new iteration, not its parent.
-                // Use the session clock until the loop's measured events arrive.
-                let elapsed = self
-                    .wait_start
-                    .take()
-                    .map(|start| self.clock.monotonic_ms().saturating_sub(start));
+                let iteration = span.and_then(iteration_index).unwrap_or(index) + 1;
+                let elapsed = trace.last_completed_wait_ms();
                 let i = self.active_loop().expect("active loop");
                 let report = self.progress_report(i, run);
                 if let Some(previous) = report.iterations.last_mut() {
                     previous.wait_elapsed_ms = elapsed.map(u128::from);
                 }
-                let iteration = span.and_then(iteration_index).unwrap_or(index) + 1;
                 report.iterations.push(IterationReport {
                     iteration,
                     success: false,
@@ -637,12 +643,6 @@ impl<'a> ReportBuilder<'a> {
                     iteration: index + 1,
                     interval_ms,
                 });
-                self.wait_start = span
-                    .filter(|s| {
-                        s.events.len()
-                            < postman_flow::multi::TraceLimits::default().max_events_per_span
-                    })
-                    .map(|_| self.clock.monotonic_ms());
             }
             E::LoopFinished {
                 total_executed,
@@ -654,10 +654,7 @@ impl<'a> ReportBuilder<'a> {
                 report.total_executed = total_executed;
                 report.reason = Some(reason);
             }
-            E::OutputExported { name, value, .. } => {
-                if value.is_sensitive() {
-                    self.credential_epoch += 1;
-                }
+            E::OutputExported { name, .. } => {
                 if let Some(i) = self.active_loop() {
                     let name = self.redact(name);
                     self.report.loops[i].captures.push(name);
@@ -666,6 +663,7 @@ impl<'a> ReportBuilder<'a> {
             E::FlowFinished { report } => self.returns(report, run),
             E::LoopStarted { .. } | E::Log { .. } | E::FlowStarted { .. } => {}
         }
+        Ok(())
     }
 
     fn returns(&mut self, report: kernel::RunReport, run: &MultiRun<'_>) {
@@ -876,6 +874,12 @@ impl<'a> ReportBuilder<'a> {
             mask_path(&mut step.loop_path);
         }
         for request in &mut self.report.requests {
+            request.status = request
+                .status
+                .filter(|n| !run.is_sensitive_output("", &Value::from(*n)));
+            request.elapsed_ms = request.elapsed_ms.filter(|n| {
+                u64::try_from(*n).is_ok_and(|n| !run.is_sensitive_output("", &Value::from(n)))
+            });
             mask(&mut request.name);
             mask_path(&mut request.loop_path);
             request.captures.iter_mut().for_each(mask);
@@ -1041,6 +1045,45 @@ mod tests {
             true
         });
         assert!(history.public.is_empty());
+    }
+
+    #[test]
+    fn unique_progress_errors_have_linear_probe_cost_even_with_constant_churn() {
+        for churn in [false, true] {
+            let mut history = ProgressErrors::default();
+            let mut iterations = Vec::new();
+            let mut probes = 0;
+            for index in 0..1000 {
+                let message = format!("error-{index}");
+                history.remember(index, &message);
+                iterations.push(IterationReport {
+                    iteration: index + 1,
+                    success: false,
+                    elapsed_ms: 0,
+                    error: Some(message),
+                    wait_interval_ms: None,
+                    wait_elapsed_ms: None,
+                });
+                history.refresh(
+                    if churn { index as u64 + 1 } else { 0 },
+                    &mut iterations,
+                    |_| {
+                        probes += 1;
+                        false
+                    },
+                );
+            }
+            assert!(probes <= 2000);
+            if !churn {
+                assert_eq!(probes, 0);
+                history.refresh(1, &mut iterations, |text| {
+                    probes += 1;
+                    text == "error-314"
+                });
+                assert_eq!(probes, 1000);
+                assert_eq!(iterations[314].error.as_deref(), Some("[REDACTED]"));
+            }
+        }
     }
 
     #[test]

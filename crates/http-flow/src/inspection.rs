@@ -62,9 +62,16 @@ impl InspectionValue {
     pub fn original_json(&self) -> Option<&str> {
         self.original_json.as_deref()
     }
-    /// Retention cost of both JSON representations, including the original.
+    /// Retention cost of both JSON representations and sanitized JSON pointers.
     pub fn retained_byte_len(&self) -> usize {
-        self.byte_len() + self.original_json.as_ref().map_or(0, |v| v.len())
+        self.byte_len()
+            + self.original_json.as_ref().map_or(0, |v| v.len())
+            + self.redacted_paths.capacity() * std::mem::size_of::<String>()
+            + self
+                .redacted_paths
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>()
     }
 }
 
@@ -74,6 +81,7 @@ pub(crate) type HostSecret = dyn Fn(&common_flow::FlowValue) -> bool + Send + Sy
 pub(crate) struct Redactor {
     host_secret: Option<Arc<HostSecret>>,
     secrets: BTreeSet<String>,
+    revision: u64,
     bytes: usize,
     exhausted: bool,
 }
@@ -98,15 +106,21 @@ impl Redactor {
             return;
         }
         if text.len() > MAX_SECRET_BYTES {
+            self.revision += 1;
             self.exhausted = true;
             return;
         }
         let encoded = serde_json::to_string(text).expect("string serialization");
         let url = url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
         let percent = url.replace('+', "%20");
+        let mut changed = false;
         for pattern in [text, &encoded[1..encoded.len() - 1], &url, &percent] {
             if self.secrets.contains(pattern) {
                 continue;
+            }
+            if !changed {
+                self.revision += 1;
+                changed = true;
             }
             if self.bytes.saturating_add(pattern.len()) > MAX_SECRET_BYTES
                 || self.secrets.len() >= 2048
@@ -209,6 +223,7 @@ impl Redactor {
         }
         if value_depth > 32 {
             // Fail closed beyond the maximum preview traversal depth.
+            self.revision += 1;
             self.exhausted = true;
             return;
         }
@@ -340,19 +355,19 @@ impl Redactor {
         } else {
             self.visit(value, "", 0, &mut budget, &mut paths)
         };
-        if value
+        let json = value
             .as_ref()
-            .is_some_and(|v| serde_json::to_vec_pretty(v).map_or(true, |v| v.len() > MAX_BYTES))
-        {
+            .and_then(|v| serde_json::to_string_pretty(v).ok())
+            .filter(|text| text.len() <= MAX_BYTES);
+        if json.is_none() {
+            // A partial traversal can leave pointers containing private keys.
+            // They have no meaning without a complete sanitized document.
             value = None;
-            paths.clear();
+            paths = Vec::new();
         }
         InspectionValue {
             original_json: None,
-            json: value
-                .as_ref()
-                .and_then(|v| serde_json::to_string_pretty(v).ok())
-                .map(Arc::from),
+            json: json.map(Arc::from),
             value: value.map(Arc::new),
             redacted_paths: Arc::new(paths),
         }
@@ -479,6 +494,12 @@ mod tests;
 #[derive(Default, Debug, Clone)]
 pub struct HttpInspector(Redactor);
 impl HttpInspector {
+    /// Monotonic revision of the local credential set. Repeated observations
+    /// leave it unchanged. Entering fail-closed mode also invalidates previews.
+    pub fn credential_revision(&self) -> u64 {
+        self.0.revision
+    }
+
     /// Check host credentials while building sanitized previews, before keys
     /// become JSON pointers. Explicit local originals keep their own policy.
     pub fn with_host_secrets(
@@ -501,7 +522,9 @@ impl HttpInspector {
         event
     }
 
-    fn redact_inspection(&self, inspection: &InspectionValue) -> InspectionValue {
+    /// Reclassify an existing sanitized preview without consulting, exposing,
+    /// or enabling retention of an original.
+    pub fn redact_inspection(&self, inspection: &InspectionValue) -> InspectionValue {
         let Some(value) = inspection.value() else {
             return inspection.clone();
         };

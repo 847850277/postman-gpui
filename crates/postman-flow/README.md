@@ -509,13 +509,17 @@ one child span per iteration. Resolve a numeric `flow.step.id` locally with
 Trace records omit user labels, diagnostic text and execution values.
 `multi::trace::TraceInspection::OutputTypes` opts into small categorical
 previews. HTTP method, status and transport elapsed time come from the
-redacted inspection. Missing or protected fields stay absent.
+redacted inspection. Missing or protected fields stay absent. Passing the run
+to the builder lets it check HTTP measurements and SQL counts against known
+credentials and check all retained spans again at the terminal event.
 
 With attachment, spans include engine start offsets and elapsed
 milliseconds. Decision and wait offsets are relative to run start. Pausing
 between polls adds elapsed time to open operations. A `flow.loop.wait` event
 records the configured `flow.loop.interval_ms` and measured `flow.loop.wait_ms`
-when the wait ends. A deadline can shorten the wait.
+when the wait ends. A deadline can shorten the wait. Read
+`builder.last_completed_wait_ms()` after observing an item to obtain its
+completed engine wait even when the live snapshot budget is exhausted.
 
 A `flow.decision` event identifies the field role, operator and result.
 Repeat predicates and collection decisions on the loop span carry the
@@ -939,8 +943,11 @@ can access an unredacted preview through `InspectionValue::original_json()` for 
 reveal or copy. Originals independently obey the 16 KiB / 2,048-node / depth-32 limits and keep the same content omissions; an unavailable
 original returns `None`. `value()`, `json()` and `Debug` remain sanitized. Non-HTTP inspection
 values never retain originals. GUI consumers keep request/response evidence session-only and use
-`retained_byte_len()` to count both JSON representations against their separate HTTP retention
-budget. Do not persist originals or include them in logs/reports. CLI report contents/schema are unchanged.
+`retained_byte_len()` to count both JSON representations and redaction pointers against their
+separate HTTP retention budget. A truncated preview has no pointers. When
+`MultiRun::credential_revision()` advances, use `MultiRun::credential_filter()` to reclassify
+retained previews with `HttpInspector::redact_inspection()` before displaying or copying them.
+Do not persist originals or include them in logs/reports. CLI report contents/schema are unchanged.
 
 Credential names are matched as words (including snake/kebab/camel case), so `token_count` and
 `secretary` are ordinary data. `Access-Control-Allow-Credentials` is a standard CORS policy header,

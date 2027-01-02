@@ -46,6 +46,7 @@ flow:
         controlled(Ok(HttpResponse::new(200, vec![], "{}".into())), false),
         MultiSession::default(),
         inspector,
+        Default::default(),
         cancelled,
         sender,
     ));
@@ -249,6 +250,7 @@ flow:
                 ..Default::default()
             },
             inspector.clone(),
+            Default::default(),
             cancelled,
             sender,
         ));
@@ -420,4 +422,73 @@ async fn native_http_edits_round_trip_and_execute_without_persisting_session_dat
     assert!(!logs.join("\n").contains("runtime-only"));
     assert_eq!(reopened.yaml().unwrap(), yaml);
     assert!(!yaml.contains("runtime-only") && !yaml.contains("result-only"));
+}
+
+#[tokio::test]
+async fn sqlite_results_render_statement_metadata_assertions_and_transaction_outcomes() {
+    let (_dir, _, runtime) = database();
+    let doc = m::parse_document(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/postman-flow/tests/fixtures/inspection-sql.flow.yml"
+    )))
+    .unwrap();
+    let mut run = Run::from_summary(1, 0, &doc.summary());
+    let plan = doc
+        .compile(&m::CompileOptions {
+            catalog: Some(runtime.catalog()),
+            ..Default::default()
+        })
+        .unwrap();
+    let (sender, mut receiver) = mpsc::channel(64);
+    let (_cancel, cancelled) = oneshot::channel();
+    let worker = tokio::spawn(drive(
+        plan,
+        controlled(Ok(HttpResponse::new(200, vec![], "".into())), false),
+        MultiSession {
+            sql: Some(runtime),
+            ..Default::default()
+        },
+        cancelled,
+        sender,
+    ));
+    finish(&mut receiver, &mut run).await;
+    worker.await.unwrap();
+    let nodes = &run.results.nodes;
+    for (index, action, outcome) in [(0, "begin", "began"), (2, "commit", "committed")] {
+        let event = &nodes[index].events[0];
+        assert_eq!(event.name, format!("flow.sql.transaction.{action}"));
+        assert!(event
+            .detail
+            .contains(&format!("flow.sql.transaction.requested={action}")));
+        assert!(event
+            .detail
+            .contains(&format!("flow.sql.transaction.outcome={outcome}")));
+    }
+    let node = &nodes[3];
+    assert_eq!(node.status, Status::Failed);
+    let summary = node.summary();
+    for part in [
+        "db.system.name=sqlite",
+        "db.operation.name=SELECT",
+        "flow.sql.row_count=1",
+    ] {
+        assert!(summary.contains(part), "{summary}");
+    }
+    let assertions: Vec<_> = node
+        .events
+        .iter()
+        .filter(|e| e.name == "flow.sql.assertion")
+        .collect();
+    assert_eq!(assertions.len(), 2);
+    for (index, outcome) in ["passed", "failed"].iter().enumerate() {
+        let detail = &assertions[index].detail;
+        for part in [
+            format!("flow.assertion.index={index}"),
+            format!("flow.assertion.outcome={outcome}"),
+            "flow.assertion.projection=row_count".into(),
+            "flow.assertion.predicate=eq".into(),
+        ] {
+            assert!(detail.contains(&part), "{detail}");
+        }
+    }
 }
