@@ -304,9 +304,15 @@ jobs:
           dpkg-deb --info "$deb"
           "$appimage" --verify-runtime-assets
           sudo apt-get install --yes "$deb"
+          test -x /usr/bin/postman-g
+          test "$(command -v postman-g)" = /usr/bin/postman-g
+          dpkg-query -L postman-gpui | grep -Fx /usr/bin/postman-g
+          postman-g --help | grep -F 'postman-g mcp'
+          postman-g mcp --help
           /usr/bin/postman-gpui --verify-runtime-assets
           test "$(find /usr/lib/postman-gpui/licenses -maxdepth 1 -type f | wc -l | tr -d ' ')" = "3"
           sudo apt-get remove --yes postman-gpui
+          test ! -e /usr/bin/postman-g
           test ! -e /usr/bin/postman-gpui
           test ! -e /usr/lib/postman-gpui
           printf 'tag=%s\ncommit=%s\nworkflow_run=%s\ntarget=x86_64-unknown-linux-gnu\nsigned=false\nnotarized=n/a\n' \
@@ -331,6 +337,7 @@ jobs:
           chmod 755 "$smoke_dir"
           python scripts/release.py verify-appimage "$appimage" \
             --extract-to "$smoke_dir/squashfs-root"
+          test ! -e "$smoke_dir/squashfs-root/usr/bin/postman-g"
           # A root-owned mount, as used by Firejail, must not require owner execute bits.
           # Do not chmod the extracted payload: that would hide a packaging regression.
           sudo chown -R root:root "$smoke_dir/squashfs-root"
