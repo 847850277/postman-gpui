@@ -132,6 +132,29 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
         let output = tool.get("outputSchema").expect("missing output schema");
         assert!(output["properties"].is_object(), "{name}");
         assert_described(output, output);
+        if name == "run" {
+            let properties = &output["$defs"]["ExecutionDiagnostic"]["properties"];
+            for name in [
+                "category",
+                "origin",
+                "step_index",
+                "check_index",
+                "assertion_index",
+                "iteration",
+                "context",
+            ] {
+                assert!(properties.get(name).is_some(), "missing {name} in {output}");
+            }
+            assert!(output["properties"].get("omitted_diagnostics").is_some());
+            assert_eq!(
+                output["properties"]["omitted_diagnostics_redacted"]["type"],
+                "boolean"
+            );
+            let categories = &output["$defs"]["FailureCategory"]["enum"];
+            for name in ["sql_result_limit", "sql_parameters"] {
+                assert!(categories.as_array().unwrap().contains(&json!(name)));
+            }
+        }
         if name == "schema" {
             let input_schema = &tool["inputSchema"];
             if let Some(required) = input_schema["required"].as_array() {
@@ -215,8 +238,37 @@ fn stdio_exposes_only_schema_check_and_run_and_executes_a_checked_sql_plan() {
         "tools/call",
         json!({"name":"run","arguments":{"path":"answer.flow.yml"}}),
     );
-    assert_eq!(run["structuredContent"]["outcome"], "succeeded");
-    assert_eq!(run["structuredContent"]["outputs"]["answer"], 42);
+    assert_eq!(
+        run["structuredContent"],
+        json!({
+            "schema_version":2,"flow_name":"stdio","outcome":"succeeded",
+            "steps":[{"id":"q","outcome":"succeeded"}],"diagnostics":[],
+            "outputs":{"answer":42},"redacted_outputs":[]
+        })
+    );
+    doc["flow"]["steps"][0]["sql"] = json!("SELECT 'sql-literal-canary' FROM missing_table_canary");
+    fs::write(root.join("answer.flow.yml"), doc.to_string()).unwrap();
+    let failed = call(
+        &mut input,
+        12,
+        "tools/call",
+        json!({"name":"run","arguments":{"path":"answer.flow.yml"}}),
+    );
+    assert_eq!(failed["isError"], false);
+    assert_eq!(failed["structuredContent"]["outcome"], "failed");
+    let d = &failed["structuredContent"]["diagnostics"][0];
+    assert_eq!(d["code"], "SqlDriver");
+    assert_eq!(
+        d["location"],
+        json!({"file":"answer.flow.yml","field":"flow.steps[0]","step_id":"q"})
+    );
+    assert_eq!(
+        d["execution"],
+        json!({"category":"sql_driver","origin":"step","step_index":0})
+    );
+    for private in ["canary", "no such table", "SELECT", "data.sqlite"] {
+        assert!(!failed.to_string().contains(private));
+    }
     send(
         &mut input,
         json!({"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"flow://unknown"}}),

@@ -170,7 +170,7 @@ async fn taint_crosses_templates_conditions_calc_outputs_logs_and_errors() {
             |mut cx| {
                 Box::pin(async move {
                     cx.log("echo prefix-credential");
-                    Err(StepError::new("BadValue", "echo prefix-credential"))
+                    Err(StepError::new("Bad-credential", "echo prefix-credential"))
                 })
             },
         ),
@@ -186,6 +186,12 @@ async fn taint_crosses_templates_conditions_calc_outputs_logs_and_errors() {
     let (events, report) = run(&flow, environment()).await;
     assert_eq!(report.outcome, RunOutcome::Failed);
     assert_eq!(report.failures[0].message, "[REDACTED]");
+    assert!(report.failures[0].is_code("Bad-credential"));
+    assert_eq!(report.failures[0].code, "Bad-[REDACTED]");
+    assert!(serde_json::to_value(&report.failures[0])
+        .unwrap()
+        .get("metadata")
+        .is_none());
     let serialized = serde_json::to_string(&events).unwrap();
     assert!(!serialized.contains("credential"));
     assert!(!format!("{events:?}").contains("credential"));

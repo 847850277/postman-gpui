@@ -318,6 +318,38 @@ async fn repeated_includes_read_the_same_account() {
 }
 
 #[tokio::test]
+async fn repeated_include_status_failure_points_back_to_the_documented_fragment() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct ChangedStatus(AtomicBool);
+    impl HttpTransport for ChangedStatus {
+        async fn execute(
+            &self,
+            request: Request,
+            options: RequestOptions,
+        ) -> Result<HttpResponse, HttpError> {
+            let mut response = Fixtures { expect_auth: false }
+                .execute(request, options)
+                .await?;
+            if self.0.swap(true, Ordering::Relaxed) {
+                response.status = 503;
+            }
+            Ok(response)
+        }
+    }
+
+    let server = FlowMcpServer::new(examples().join("workspace"), None).unwrap();
+    let result = server
+        .run_with_transport(
+            run_args("composed_includes.flow.yml"),
+            ChangedStatus(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.outcome, "failed");
+    assert_documented(result);
+}
+
+#[tokio::test]
 async fn mixed_http_and_sql_follow_the_database_state() {
     let dir = tempfile::tempdir().unwrap();
     let db = seed(dir.path());

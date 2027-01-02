@@ -1,6 +1,6 @@
 use crate::{
-    ConditionExpr, Diagnostic, DiagnosticLocation, FlowValue, JsonTemplate, ResourceBag,
-    ValueReference,
+    observation::Field, ConditionExpr, Diagnostic, DiagnosticLocation, FlowValue, JsonTemplate,
+    ResourceBag, ValueReference,
 };
 use futures::future::BoxFuture;
 use serde::Serialize;
@@ -34,6 +34,10 @@ pub trait StepExecutor: Send + Sync {
     fn lazy_reads(&self) -> bool {
         false
     }
+
+    /// Register sensitive aliases from completed eager reads when a later
+    /// read fails. Execution is skipped. Do not perform I/O or retry reads.
+    fn on_binding_failure(&self, _resolved: &FlowInputs, _resources: &mut ResourceBag) {}
 
     fn execute<'a>(
         &'a self,
@@ -281,15 +285,37 @@ pub enum FailureOrigin {
     RunFinish,
     FlowOutput,
 }
+/// Control-flow provenance and an opaque discriminator for adapters.
+/// A validated code can itself contain a secret, so never display the original.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct FailureMetadata {
+    pub field: Option<Field>,
+    pub(crate) masked_code: Option<Arc<str>>,
+}
+impl fmt::Debug for FailureMetadata {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FailureMetadata")
+            .field("field", &self.field)
+            .finish_non_exhaustive()
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct IterationFailure {
     /// Typed provenance for adapters. Keep the existing failure JSON shape.
     #[serde(skip)]
     pub origin: FailureOrigin,
+    #[serde(skip)]
+    pub metadata: FailureMetadata,
     pub iteration: Vec<IterationLocation>,
     pub failed_step: String,
     pub code: String,
     pub message: String,
+}
+impl IterationFailure {
+    /// Compare a known discriminator independently of display redaction.
+    pub fn is_code(&self, code: &'static str) -> bool {
+        self.metadata.masked_code.as_deref().unwrap_or(&self.code) == code
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunReport {

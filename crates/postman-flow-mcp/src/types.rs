@@ -88,3 +88,94 @@ pub struct CheckSummary {
     /// Number of top-level steps in the compiled flow.
     pub step_count: usize,
 }
+
+/// One runtime failure. Authoring diagnostics keep their existing shape.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunDiagnostic {
+    /// Original kernel or host failure code.
+    pub code: String,
+    /// Field in the original source when known, otherwise in the expanded flow.
+    pub location: multi::FlowDiagnosticLocation,
+    /// Categorical summary without service or driver text.
+    pub message: String,
+    /// Suggested correction for this category.
+    pub hint: String,
+    /// Invocation and safe evidence for this failure.
+    pub execution: ExecutionDiagnostic,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ExecutionDiagnostic {
+    /// Classification for deciding what to inspect next.
+    pub category: FailureCategory,
+    /// Stage that produced the failure.
+    pub origin: FailureOrigin,
+    /// Zero-based step position in its expanded enclosing list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    /// Zero-based failed HTTP check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_index: Option<usize>,
+    /// Zero-based failed SQL assertion, when observed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assertion_index: Option<usize>,
+    /// Enclosing loop invocations, outermost first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub iteration: Vec<RunIteration>,
+    /// Allowlisted status codes, transport kind or SQL assertion metadata.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: BTreeMap<&'static str, Value>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RunIteration {
+    /// Loop step ID, masked if sensitive.
+    pub step_id: String,
+    /// Zero-based item or repetition number, omitted if sensitive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureOrigin {
+    Step,
+    RunStart,
+    RunFinish,
+    FlowOutput,
+    Run,
+    #[serde(rename = "[REDACTED]")]
+    Redacted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    HostPolicy,
+    HttpCheck,
+    HttpRequest,
+    HttpTransport,
+    HttpTimeout,
+    HttpExport,
+    SqlAssertion,
+    SqlProjection,
+    SqlDriver,
+    SqlResultLimit,
+    SqlParameters,
+    SqlType,
+    SqlTransaction,
+    SqlLifecycle,
+    Expression,
+    UnavailableInput,
+    UnavailableOutput,
+    UnavailableCarry,
+    InvalidItems,
+    FailureCondition,
+    MaxIterations,
+    Timeout,
+    Cancelled,
+    RunTimeout,
+    Other,
+    #[serde(rename = "[REDACTED]")]
+    Redacted,
+}
