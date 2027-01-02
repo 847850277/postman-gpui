@@ -37,6 +37,7 @@ impl FlowPlan {
 }
 #[derive(Clone)]
 pub(crate) struct StepPlan {
+    pub ordinal: usize,
     pub id: String,
     pub when: Option<ConditionExpr>,
     pub sensitive: bool,

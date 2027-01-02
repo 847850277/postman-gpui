@@ -355,3 +355,82 @@ async fn get_failure_retains_input_iteration_index_and_field_path() {
     assert_eq!(report.failures[0].iteration[0].index, 1);
     assert!(report.failures[0].message.contains("$[\"skuId\"]"));
 }
+
+#[tokio::test]
+async fn fallback_observation_preserves_short_circuit_and_suppresses_sensitive_choices() {
+    use ValueReference as V;
+    let present = V::get(
+        literal(json!({"x": null})),
+        [key("x")],
+        Some(V::input("$uuid")),
+    );
+    let missing = V::get(literal(json!({})), [key("x")], Some(V::input("$randomInt")));
+    let mut flow = definition(vec![
+        echo(
+            "public",
+            V::array([V::coalesce([present, V::input("$uuid")]), missing]),
+        ),
+        echo(
+            "private",
+            V::coalesce([V::input("protected"), V::input("$guid")]),
+        )
+        .when(ConditionExpr::Eq(
+            V::input("protected"),
+            V::literal("privateValue"),
+        )),
+    ]);
+    flow.inputs
+        .push(FlowInputSpec::with_default("protected", "privateValue").sensitive());
+    let random = Arc::new(TestRandom::default());
+    let mut env = environment();
+    env.random = random.clone();
+    let (result, records) = observed(&flow, env).await;
+    assert_eq!(result, run(&flow, environment()).await);
+    assert_eq!(random.next.load(Ordering::SeqCst), 1);
+    let decisions: Vec<_> = records
+        .iter()
+        .filter_map(|o| match o {
+            Observation::Decision {
+                operator, result, ..
+            } => Some((*operator, *result)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (Operator::Get, DecisionResult::Found),
+            (Operator::Coalesce, DecisionResult::Selected(0)),
+            (Operator::Get, DecisionResult::Default),
+            (Operator::Eq, DecisionResult::Redacted),
+        ]
+    );
+    let debug = format!("{records:?}");
+    assert!(!debug.contains("protected") && !debug.contains("privateValue"));
+}
+
+#[tokio::test]
+async fn skipped_private_output_still_protects_the_fallback_selection() {
+    use ValueReference as V;
+    let producer = mock(
+        "source",
+        Reads::new(),
+        &[("hidden", true)],
+        |_| unreachable!(),
+    )
+    .when(ConditionExpr::Eq(V::literal(false), V::literal(true)));
+    let consumer = echo(
+        "consumer",
+        V::coalesce([V::step_output("source", "hidden"), V::literal(10_i64)]),
+    );
+    let ((_, report), observations) =
+        observed(&definition(vec![producer, consumer]), environment()).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert!(!observations.iter().any(|o| matches!(
+        o,
+        Observation::Decision {
+            operator: Operator::Coalesce,
+            ..
+        } | Observation::Read { .. }
+    )));
+}

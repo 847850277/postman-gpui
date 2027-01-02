@@ -338,3 +338,88 @@ async fn cancellation_from_start_hook_prevents_domain_work_in_the_same_poll() {
     assert_eq!(stream.report().unwrap().outcome, RunOutcome::Cancelled);
     assert!(stream.report().unwrap().failures.is_empty());
 }
+
+#[tokio::test]
+async fn observer_registration_is_lazy_and_does_not_retain_resources_or_change_cancellation() {
+    for cancel in [true, false] {
+        let (flow, env, state) = setup(true);
+        let mut stream = execute_flow(plan(&flow), env).unwrap();
+        let observer = Arc::new(Recording::default());
+        let handle = stream.observer_handle();
+        assert!(handle.attach(observer.clone()));
+        assert!(observer.0.lock().unwrap().is_empty());
+        poll_until_pending(&mut stream);
+        assert!(!handle.attach(observer.clone()));
+        if cancel {
+            assert_eq!(stream.cancel().await.outcome, RunOutcome::Cancelled);
+        }
+        drop(stream);
+        let state = state.lock().unwrap();
+        assert_eq!(state.active, 0);
+        assert_eq!(state.discarded, usize::from(!cancel));
+        assert_eq!(state.clean_returns, usize::from(cancel));
+        assert_eq!(state.finishes.len(), usize::from(cancel));
+        let records = observer.0.lock().unwrap();
+        assert!(matches!(
+            records.first(),
+            Some(Observation::Started {
+                operation: Operation::Flow,
+                ..
+            })
+        ));
+        assert_eq!(
+            matches!(records.last(), Some(Observation::Finished { .. })),
+            cancel
+        );
+    }
+}
+
+#[tokio::test]
+async fn elapsed_time_is_sampled_before_yielding_results_and_includes_in_progress_backpressure() {
+    let clock = Arc::new(TestClock::default());
+    let now = clock.now.clone();
+    let step = mock("work", Reads::new(), &[("done", false)], move |_| {
+        now.fetch_add(7, Ordering::SeqCst);
+        Box::pin(async { Ok([("done".into(), true.into())].into()) })
+    });
+    let flow = definition(vec![step]);
+    let mut env = environment();
+    env.clock = clock.clone();
+    let mut stream = execute_flow(plan(&flow), env).unwrap();
+    let observer = Arc::new(Recording::default());
+    assert!(stream.observer_handle().attach(observer.clone()));
+    clock.now.store(100, Ordering::SeqCst);
+    while let Some(event) = stream.next().await {
+        let pause = match event {
+            FlowEvent::FlowStarted { .. } => 3,
+            FlowEvent::StepStarted { .. } => 2,
+            FlowEvent::OutputExported { .. } => 11,
+            FlowEvent::StepFinished { .. } => 13,
+            FlowEvent::FlowFinished { .. } => 17,
+            _ => 0,
+        };
+        clock.now.fetch_add(pause, Ordering::SeqCst);
+    }
+    let records = observer.0.lock().unwrap();
+    assert!(matches!(
+        records[..],
+        [
+            Observation::Started {
+                operation: Operation::Flow,
+                offset_ms: 0,
+                ..
+            },
+            Observation::Started {
+                operation: Operation::Step(0),
+                offset_ms: 3,
+                ..
+            },
+            Observation::Finished { duration_ms: 9, .. },
+            Observation::Finished {
+                duration_ms: 36,
+                ..
+            },
+        ]
+    ));
+    assert_eq!(stream.report().unwrap().elapsed_ms, 36);
+}

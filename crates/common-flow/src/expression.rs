@@ -1,5 +1,6 @@
 use crate::{
     calc::{ArithmeticMode, Expression},
+    observation::{DecisionError, DecisionResult, Operator},
     FlowValue, FlowValueKind,
 };
 use bigdecimal::BigDecimal;
@@ -72,6 +73,25 @@ pub struct FilterExpression {
 
 pub type JsonTemplate = ValueReference;
 impl ValueReference {
+    pub(crate) fn operator(&self) -> Operator {
+        match self {
+            Self::StepOutput { .. } => Operator::Output,
+            Self::Get { .. } => Operator::Get,
+            Self::Scope { .. } => Operator::Scope,
+            Self::IterationFailures => Operator::IterationFailures,
+            Self::String(_) => Operator::Text,
+            Self::Input(_) => Operator::Input,
+            Self::Literal(_) => Operator::Literal,
+            Self::Coalesce(_) => Operator::Coalesce,
+            Self::Array(_) => Operator::Array,
+            Self::Object(_) => Operator::Object,
+            Self::Merge(_) => Operator::Merge,
+            Self::Map(_) => Operator::Map,
+            Self::Filter(_) => Operator::Filter,
+            Self::Calc(_) => Operator::Calc,
+        }
+    }
+
     pub fn input(name: impl Into<String>) -> Self {
         Self::Input(name.into())
     }
@@ -526,6 +546,8 @@ pub(crate) fn calc_reference(name: &str) -> Reference {
     Reference::Symbol(name.into())
 }
 pub(crate) trait Resolver {
+    fn fallback(&self, _operator: Operator, _result: DecisionResult) {}
+    fn protect(&self, _sensitive: bool, _references: &BTreeSet<Reference>) {}
     fn budget(&self) -> Option<&Rc<Budget>> {
         None
     }
@@ -592,10 +614,17 @@ impl ValueReference {
                 path,
                 default,
             } => {
-                let value = value
+                let result = value
                     .evaluate(context)
-                    .map_err(|e| format!("get.value: {e}"))?;
-                get::evaluate(&value, path, default.as_deref(), context)?
+                    .map_err(|e| format!("get.value: {e}"))
+                    .and_then(|v| get::evaluate(&v, path, default.as_deref(), context));
+                if default.is_some() && result.is_err() {
+                    context.fallback(
+                        Operator::Get,
+                        DecisionResult::Error(DecisionError::Evaluation),
+                    );
+                }
+                result?
             }
             Self::Scope { bindings, value } => value.evaluate(&ScopedResolver {
                 bindings,
@@ -668,15 +697,26 @@ fn first_available(
     context: &dyn Resolver,
     unavailable: &str,
 ) -> Result<FlowValue, String> {
-    for value in values {
+    for (index, value) in values.into_iter().enumerate() {
         match value {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                context.fallback(Operator::Coalesce, DecisionResult::Selected(index));
+                return Ok(value);
+            }
             Err(error) if context.budget().is_some_and(|budget| budget.exhausted()) => {
-                return Err(error)
+                context.fallback(
+                    Operator::Coalesce,
+                    DecisionResult::Error(DecisionError::Budget),
+                );
+                return Err(error);
             }
             Err(_) => (),
         }
     }
+    context.fallback(
+        Operator::Coalesce,
+        DecisionResult::Error(DecisionError::Unavailable),
+    );
     Err(unavailable.into())
 }
 pub(crate) fn at_expression(context: &dyn Resolver, field: &str, error: String) -> String {
@@ -822,6 +862,21 @@ fn evaluate_calc(expr: &Expression, context: &dyn Resolver) -> Result<FlowValue,
     Ok(result.taint(sensitive))
 }
 impl ConditionExpr {
+    pub(crate) fn operator(&self) -> Operator {
+        match self {
+            Self::Eq(..) => Operator::Eq,
+            Self::Ne(..) => Operator::Ne,
+            Self::Gt(..) => Operator::Gt,
+            Self::Gte(..) => Operator::Gte,
+            Self::Lt(..) => Operator::Lt,
+            Self::Lte(..) => Operator::Lte,
+            Self::In(..) => Operator::In,
+            Self::And(..) => Operator::And,
+            Self::Or(..) => Operator::Or,
+            Self::Not(..) => Operator::Not,
+        }
+    }
+
     pub(crate) fn evaluate(&self, context: &dyn Resolver) -> Result<bool, String> {
         if !context.legacy() {
             let Some(budget) = context.budget() else {
@@ -989,6 +1044,9 @@ struct ScopedResolver<'a> {
     parent: &'a dyn Resolver,
 }
 impl Resolver for ScopedResolver<'_> {
+    fn fallback(&self, operator: Operator, result: DecisionResult) {
+        self.parent.fallback(operator, result);
+    }
     fn budget(&self) -> Option<&Rc<Budget>> {
         self.parent.budget()
     }

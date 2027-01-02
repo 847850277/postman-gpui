@@ -233,6 +233,7 @@ impl<'a> BudgetedResolver<'a> {
 
     pub(super) fn value(&self, value: &ValueReference) -> Result<FlowValue, String> {
         let facts = self.budget.analyze(value)?;
+        self.parent.protect(facts.sensitive, &facts.references);
         self.budget.evaluation.set(facts.transforms);
         value.evaluate(self)
     }
@@ -243,12 +244,17 @@ impl<'a> BudgetedResolver<'a> {
             ..Default::default()
         };
         analysis.condition(condition, 0)?;
+        self.parent
+            .protect(analysis.sensitive, &analysis.references);
         self.budget.evaluation.set(analysis.transforms);
         condition.evaluate(self)
     }
 }
 
 impl Resolver for BudgetedResolver<'_> {
+    fn fallback(&self, operator: super::Operator, result: super::DecisionResult) {
+        self.parent.fallback(operator, result);
+    }
     fn budget(&self) -> Option<&Rc<Budget>> {
         Some(&self.budget)
     }
