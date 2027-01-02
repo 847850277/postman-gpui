@@ -94,9 +94,6 @@ pub(super) async fn drive<T: postman_http::HttpTransport + 'static>(
                     result = sender.send(message) => if result.is_err() { return; },
                 }
             };
-            if cancelled {
-                stream.cancellation_token().cancel();
-            }
             let (finished, filter) = finish_run(
                 stream,
                 trace,
@@ -119,30 +116,58 @@ pub(super) async fn finish_run(
     inspector: &HttpInspector,
     drain_timeout: Option<Duration>,
 ) -> (m::ExecutionTrace, CredentialFilter) {
-    let mut timed_out = false;
-    if let Some(timeout) = drain_timeout {
-        // Give the kernel one deadline for all remaining timers and transaction
-        // cleanup. A stalled rollback must not prevent closing Studio.
-        timed_out = tokio::time::timeout(timeout, async {
-            while let Some(item) = stream.next().await {
-                trace.observe_updates(&item, Some(&stream)).for_each(drop);
-            }
-        })
-        .await
-        .is_err();
+    let mut filter = credential_filter(&stream, inspector);
+    let Some(timeout) = drain_timeout else {
+        let mut finished = trace.finish();
+        finished.reclassify(&stream);
+        return (finished, filter);
+    };
+
+    // Both polling cancellation and dropping the stream can synchronously
+    // wait for SQLite. Keep the timer independent of both, including on quit.
+    stream.cancellation_token().cancel();
+    let runtime = tokio::runtime::Handle::current();
+    let (mut tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        runtime.block_on(async move {
+            // After cancellation only queued events and the finish report remain.
+            let items = tokio::select! {
+                _ = tx.closed() => return,
+                items = stream.by_ref().collect::<Vec<_>>() => items,
+            };
+            let credentials = stream.credential_filter();
+            drop(stream);
+            let _ = tx.send((items, credentials));
+        });
+    });
+    if let Ok(Ok((items, credentials))) = tokio::time::timeout(timeout, rx).await {
+        filter.stream = credentials;
+        for item in items {
+            trace.observe_updates(&item, None).for_each(drop);
+        }
     }
     let mut finished = trace.finish();
-    finished.reclassify(&stream);
-    let filter = credential_filter(&stream, inspector);
-    if timed_out {
-        finished
-            .summary
-            .outcome
-            .get_or_insert(k::RunOutcome::Cancelled);
-        // SQLite lease cleanup can wait for a worker's connection lock. Let
-        // the guards run on a detached thread so neither Finished nor Tokio
-        // shutdown waits for that lock.
-        std::thread::spawn(move || drop(stream));
+    finished
+        .summary
+        .outcome
+        .get_or_insert(k::RunOutcome::Cancelled);
+    // The stream is gone or still blocked. Recheck numeric evidence against
+    // the last available credential snapshot before projecting it again.
+    use m::trace::Attribute::*;
+    let keep = |a: &m::trace::Attribute| {
+        let n = match *a {
+            HttpStatus(n) => u64::from(n),
+            HttpElapsedMs(n) | SqlParameterCount(n) | SqlRowCount(n) | SqlColumnCount(n)
+            | SqlAffectedRows(n) => n,
+            _ => return true,
+        };
+        !filter.stream.is_sensitive("", &n.into())
+    };
+    for span in &mut finished.spans {
+        span.attributes.retain(keep);
+        for event in &mut span.events {
+            event.attributes.retain(keep);
+        }
     }
     (finished, filter)
 }

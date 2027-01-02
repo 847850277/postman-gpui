@@ -136,21 +136,31 @@ async fn sql_failures_in_continue_loops_keep_scoped_structured_evidence() {
 
 #[test]
 fn stalled_cancellation_acknowledges_before_blocking_drop_and_releases_afterward() {
+    use futures::StreamExt;
     use std::sync::{mpsc, Mutex};
 
-    struct Stalled {
-        gate: Mutex<mpsc::Receiver<()>>,
+    struct Lease {
+        gate: mpsc::Receiver<()>,
+        blocked: mpsc::Sender<()>,
         dropped: mpsc::Sender<()>,
+    }
+    struct Stalled {
+        lease: Mutex<Option<Lease>>,
+        started: Arc<tokio::sync::Notify>,
     }
     impl HttpTransport for Stalled {
         async fn execute(&self, _: Request, _: RequestOptions) -> Result<HttpResponse, HttpError> {
+            // Cancellation drops the in-flight future inside the next poll.
+            let _lease = self.lease.lock().unwrap().take().unwrap();
+            self.started.notify_one();
             std::future::pending().await
         }
     }
-    impl Drop for Stalled {
+    impl Drop for Lease {
         fn drop(&mut self) {
             // Model a dirty lease waiting for its worker's connection mutex.
-            let _ = self.gate.get_mut().unwrap().recv();
+            let _ = self.blocked.send(());
+            let _ = self.gate.recv();
             let _ = self.dropped.send(());
         }
     }
@@ -158,21 +168,38 @@ fn stalled_cancellation_acknowledges_before_blocking_drop_and_releases_afterward
     let doc = document("https://example.test");
     let plan = plan(&doc);
     let (release, gate) = mpsc::channel();
+    let (blocked, blocking) = mpsc::channel();
     let (dropped, done) = mpsc::channel();
     let (ack, terminal) = mpsc::channel();
     // A timeout on the worker runtime itself cannot detect a synchronous Drop.
     let worker = std::thread::spawn(move || {
+        let started = Arc::new(tokio::sync::Notify::new());
         let transport = Stalled {
-            gate: Mutex::new(gate),
-            dropped,
+            lease: Mutex::new(Some(Lease {
+                gate,
+                blocked,
+                dropped,
+            })),
+            started: started.clone(),
         };
-        let stream = m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
+        let mut stream =
+            m::execute_document(plan.clone(), transport, MultiSession::default()).unwrap();
         let mut trace = m::ExecutionTraceBuilder::new(&plan, Default::default());
         assert!(trace.attach(&stream));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
+        runtime.block_on(async {
+            loop {
+                tokio::select! {
+                    _ = started.notified() => break,
+                    item = stream.next() => {
+                        trace.observe(&item.unwrap(), Some(&stream));
+                    }
+                }
+            }
+        });
         let (finished, _) = runtime.block_on(super::super::multi::finish_run(
             stream,
             trace,
@@ -182,6 +209,7 @@ fn stalled_cancellation_acknowledges_before_blocking_drop_and_releases_afterward
         drop(runtime);
         let _ = ack.send(finished);
     });
+    blocking.recv_timeout(Duration::from_secs(1)).unwrap();
     let finished = terminal
         .recv_timeout(Duration::from_secs(1))
         .expect("neither cancellation nor runtime shutdown may wait for the lease");
