@@ -106,7 +106,9 @@ or JSON block conversion. Notes, inactive drafts and session cookies stay out of
 ### Inputs and overrides
 
 **Inputs → Definitions** sets names, sensitivity and defaults. Inputs without defaults are required.
-Text keeps `00123` as a string. JSON preserves `null`, `false`, `0`, arrays and objects. Hints show names only.
+Text keeps `00123` as a string. JSON preserves `null`, `false`, `0`, arrays and ordinary objects.
+See the [upgrade checklist](#upgrade-http-flows-from-v1-to-v2) for the reserved `literal` and `typed` wrappers.
+Hints show names only.
 
 **Run inputs** uses a session **Override**, then the environment URL for a declared `base_url`, then the
 default. **Reset** restores inheritance. Empty Text supplies an empty string. Missing required values or
@@ -167,7 +169,12 @@ commands and Tab completes a unique prefix. Clear removes logs and keeps results
 
 - **Save** (Cmd/Ctrl+S) chooses a path on first use. **Save as…** (Cmd/Ctrl+Shift+S) changes
   the associated file. **Export…** writes a copy without changing that path or saved state.
-  New HTTP drafts save as v2 YAML. Edits to opened v2 files preserve unrelated source and comments.
+  New HTTP drafts save as v2 YAML with a suggested `.flow.yml` suffix. The document's
+  `schema_version` determines the version regardless of the filename.
+- You can reopen a saved v2 draft and add, move or remove steps if the editor can reproduce
+  the entire file byte for byte. Even a comment or formatting change can prevent this.
+  In that case, edit supported fields in the form or change the structure in the source file.
+  The form preserves unrelated YAML and comments.
 - For external changes, choose **Replace file** explicitly or cancel and use **Save as…** to
   keep both versions. **Recent flows…** reopens saved paths after restart. Removing an entry
   leaves the file intact. Repair a damaged index and choose **Reload**.
@@ -231,6 +238,7 @@ or use this checklist.
 | Inline step | `{id: ping, request: {kind: http, method: GET, url: {literal: https://httpbingo.org/get}}}` | `{id: ping, kind: http, method: GET, url: https://httpbingo.org/get}` |
 | Catalog call | `request.kind: api` | Put `kind: http`, `api` and `bindings` on the step. Keep `apis.<id>.request`. |
 | Loops | Bounds could be omitted. | Set `max_iterations` on both loops, plus `interval_ms` and `timeout_ms` on `repeat_until`. |
+| Input defaults and overrides | `{literal: 42}` and `{typed: hi}` were ordinary objects. | V2 reserves these single-key wrappers. `{literal: 42}` becomes the integer `42`. `{typed: hi}` fails because `hi` is not a typed value. To keep the objects, use `{literal: {literal: 42}}` and `{literal: {typed: hi}}`. |
 | Numbers | `calc` used `f64` and accepted numeric strings. | V2 uses Decimal arithmetic. Pass Int or Decimal to `calc`. Structured HTTP JSON sends Decimal as a string. Keep quoted IDs as strings and check response types. |
 | Secrets | Explicit sensitivity flags | Keep the flags. Sensitive names, inputs and guards can also make derived outputs sensitive. |
 | Built-ins | Could be overridden | Rename bindings that shadow `$timestamp`, `$timestamp_ms`, `$uuid`, `$guid` or `$randomInt`. |

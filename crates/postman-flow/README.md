@@ -56,8 +56,11 @@ postman-g run crates/postman-flow/examples/flows/httpbingo_catalog.http.yml --in
 | [httpbingo_loops.http.yml](examples/flows/httpbingo_loops.http.yml) | Collect results and poll an idempotent endpoint. |
 | [httpbingo_branching.http.yml](examples/flows/httpbingo_branching.http.yml) | Select a branch with `when` and combine results with `coalesce`. |
 
-In the CLI, `--input` and `--var` are aliases. JSON values keep their types and `00123`
-remains text. Undeclared inputs are ignored. The outer CLI JSON field
+In the CLI, `--input` and `--var` are aliases. Ordinary JSON values keep their types and
+`00123` remains text. In v2, an input default or override with `literal` or `typed` as its
+only key is a wrapper. To pass the object `{"literal":42}`, use
+`--input 'data={"literal":{"literal":42}}'` for an input named `data`.
+Undeclared inputs are ignored. The outer CLI JSON field
 `SuiteReport.schema_version` is **1** for the report format. Keep **2** in the Flow document.
 
 In Rust, use `postman_flow::multi` like the [example runner](examples/support/run.rs).
@@ -100,8 +103,9 @@ flow:
 | Inline HTTP | `request.kind: http` | Put `kind: http`, `method`, `url`, headers, body, auth and options on the step. Keep `checks` and `exports` there. |
 | Catalog call | `request.kind: api` | Use step-level `kind: http`, `api` and `bindings`. Keep the template under `apis.<id>.request`. |
 | Loop limits | Omitted values used defaults. | Set `max_iterations` on both loops. To keep the old defaults use 100 for `for_each`, and 20 plus `interval_ms: 1000` and `timeout_ms: 60000` for `repeat_until`. |
+| Input defaults and overrides | `{literal: 42}` and `{typed: hi}` were ordinary objects. | With a single key, `{literal: 42}` unwraps to integer `42` and `{typed: hi}` fails typed-value validation. Preserve the objects with `{literal: {literal: 42}}` and `{literal: {typed: hi}}`. |
 | Arithmetic | `calc` used `f64` and `round(x)` rounded ties away from zero. | Decimal arithmetic defaults to half-even rounding. Check precision and use `round(x, scale)` where needed. |
-| HTTP JSON | Decimal numbers were JSON numbers. | Structured bodies encode Decimal as a JSON string. For an echo, compare with `{string: {input: price}}`. Ordinary integers stay numbers. |
+| HTTP JSON | Decimal numbers were JSON numbers. | Structured bodies encode Decimal as a JSON string and integers as numbers. Use `{calc: price}` to send either numeric input as a Decimal string and compare the echo with `{string: {input: price}}`. |
 | Numeric strings | `calc` accepted numeric text. | Supply Int or Decimal operands. Keep IDs like `"00123"` quoted. JSONPath checks distinguish strings from numbers. |
 | Sensitivity | Execution used explicit flags. | Keep `sensitive: true` for secrets. Credential names, guards and dependencies also propagate sensitivity. Recheck redacted exports and outputs. |
 | Built-ins | Inputs could shadow built-ins. | Rename bindings that shadow `$timestamp`, `$timestamp_ms`, `$uuid`, `$guid` or `$randomInt`. |

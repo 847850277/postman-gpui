@@ -18,7 +18,7 @@ fn document(flows: &Entity<FlowsView>, cx: &mut VisualTestContext) -> Snapshot {
 }
 fn fixture() -> FlowDocument {
     let mut doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     doc.flow.steps.insert(
@@ -332,7 +332,7 @@ fn readonly_api_and_loops_keep_checks_exports_and_conditions(cx: &mut TestAppCon
     assert_eq!(revision(&flows, cx), before);
     assert_eq!(document(&flows, cx), Snapshot::Legacy(api.clone()));
     let loop_doc = parse_flow_yaml(include_str!(
-        "../../../../../../crates/postman-flow/examples/flows/httpbingo_loops.http.yml"
+        "../../../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_loops.yml"
     ))
     .unwrap();
     install(&flows, loop_doc.clone(), cx);

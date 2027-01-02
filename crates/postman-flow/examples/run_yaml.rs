@@ -57,6 +57,26 @@ mod tests {
         httpbingo::{body, HttpBingoFixture},
         runner,
     };
+    use postman_http::request::{HttpMethod, Request};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    async fn run_example(
+        scenario: &str,
+        inputs: BTreeMap<String, Value>,
+        count: usize,
+    ) -> Vec<Request> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("examples/flows/httpbingo_{scenario}.http.yml"));
+        let plan = runner::compile_http(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let transport = HttpBingoFixture::default();
+        runner::run_with_transport(plan, inputs, transport.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{scenario}: {e}"));
+        let requests = transport.requests();
+        assert_eq!(requests.len(), count, "{scenario}");
+        requests
+    }
 
     #[tokio::test]
     async fn httpbingo_examples_execute_offline_with_default_inputs() {
@@ -64,28 +84,93 @@ mod tests {
             ("minimal", 2),
             ("order_chain", 3),
             ("multi_hop", 5),
-            ("dynamic_chain", 8),
-            ("json_values", 2),
             ("catalog", 2),
             ("loops", 3),
             ("branching", 3),
         ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join(format!("examples/flows/httpbingo_{scenario}.http.yml"));
-            let plan = runner::compile_http(&std::fs::read_to_string(path).unwrap()).unwrap();
-            let transport = HttpBingoFixture::default();
-            runner::run_with_transport(plan, Default::default(), transport.clone())
-                .await
-                .unwrap_or_else(|e| panic!("{scenario}: {e}"));
-            let requests = transport.requests();
-            assert_eq!(requests.len(), count, "{scenario}");
-            if scenario == "json_values" {
-                let sent = body(&requests[0]);
-                assert_eq!(sent["decimal"], "19.95");
-                assert_eq!(sent["integer"], 42);
-                assert_eq!(sent["numeric_string"], "00123");
-                assert_eq!(body(&requests[1])["fields"], sent);
+            run_example(scenario, BTreeMap::new(), count).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn json_values_send_decimal_strings_even_with_an_integer_override() {
+        for (inputs, expected) in [
+            (BTreeMap::new(), "19.95"),
+            (BTreeMap::from([("decimal".into(), json!(20))]), "20"),
+        ] {
+            let requests = run_example("json_values", inputs, 2).await;
+            let sent = body(&requests[0]);
+            assert_eq!(sent["decimal"], expected);
+            assert_eq!(sent["integer"], 42);
+            assert_eq!(sent["numeric_string"], "00123");
+            assert_eq!(body(&requests[1])["fields"], sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_chain_authorizes_each_post_and_dispatches_the_combined_payload() {
+        let requests = run_example("dynamic_chain", BTreeMap::new(), 8).await;
+        for request in &requests {
+            let auth: Vec<_> = request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                .map(|(_, value)| value.as_str())
+                .collect();
+            if request.method == HttpMethod::POST {
+                assert_eq!(auth, ["Bearer 00000000-0000-4000-8000-000000000001"]);
+            } else {
+                assert!(auth.is_empty());
             }
+        }
+        let order_id = "00000000-0000-4000-8000-000000000002";
+        let payment_id = "00000000-0000-4000-8000-000000000003";
+        let receipt_id = "00000000-0000-4000-8000-000000000004";
+        assert_eq!(
+            requests[7].url,
+            "https://httpbingo.org/anything/flow/dispatch"
+        );
+        assert_eq!(
+            body(&requests[7]),
+            json!({
+                "address": "实验小学\n二楼\\东侧",
+                "order": {
+                    "order_id": order_id, "customer": "张\"三\"", "quantity": 2,
+                    "amount_minor": 129900, "metadata": {"gift": false, "note": null}
+                },
+                "payment": {
+                    "order_id": order_id, "payment_id": payment_id, "amount_minor": 129900
+                },
+                "settlement": {
+                    "order_id": order_id, "payment_id": payment_id, "receipt_id": receipt_id
+                }
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn branching_notifies_only_the_selected_action_and_invoice() {
+        for (status, branch, action, invoice) in [
+            (1, "reminder", "SEND_REMINDER_SMS", "INV-PENDING-000"),
+            (2, "fulfill", "SHIP_IMMEDIATELY", "INV-PAID-999"),
+            (9, "audit", "LOG_UNKNOWN_STATUS", "INV-AUDIT-NONE"),
+        ] {
+            let inputs = BTreeMap::from([("status".into(), json!(status))]);
+            let requests = run_example("branching", inputs, 3).await;
+            assert_eq!(body(&requests[0])["status"], status);
+            assert_eq!(
+                requests[1].url,
+                format!("https://httpbingo.org/anything/{branch}")
+            );
+            assert_eq!(requests[2].url, "https://httpbingo.org/anything/notify");
+            assert_eq!(
+                body(&requests[2]),
+                json!({
+                    "order_id": "ORD-2026-8888",
+                    "resolved_action": action,
+                    "resolved_invoice": invoice
+                })
+            );
         }
     }
 

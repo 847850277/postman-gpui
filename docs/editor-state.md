@@ -33,6 +33,11 @@ owning view so rendering a frame never overwrites an edit.
 - New HTTP drafts, including those created by **Add to flow**, use native Flow DSL v2
   (`schema_version: 2`). Keep `kind: http` and request fields on the step. A catalog
   call uses `api` and `bindings`. HTTP-only drafts need no datasource profiles.
+- Suggest `.flow.yml` for new files. Open uses `schema_version` regardless of suffix.
+  Reopen v2 as `Snapshot::HttpV2` only when all steps are editable, there are no includes
+  or anchors, and the native serializer reproduces the entire file byte for byte.
+  Otherwise `Snapshot::Source` permits supported field edits but disables adding,
+  moving and removing steps to protect unrepresented content and formatting.
 - `FlowLibrary` owns a `FlowDraft` per `FlowId`. Its snapshot includes the editable
   document and any source YAML. Patch only the edited field. Check, Run, YAML preview,
   Copy, Save and Export must use the same complete document, including read-only steps.

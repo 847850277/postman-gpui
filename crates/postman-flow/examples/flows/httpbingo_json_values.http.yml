@@ -38,7 +38,8 @@ flow:
           object:
             array: {input: array}
             boolean_string: {input: boolean_string}
-            decimal: {input: decimal}
+            # Normalize integer overrides to Decimal so the JSON field stays a string.
+            decimal: {calc: decimal}
             enabled: {input: enabled}
             integer: {input: integer}
             null_string: {input: null_string}

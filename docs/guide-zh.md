@@ -99,8 +99,8 @@ Form-data、非空白的 Scripts 或 Tests，以及无效 URL、请求头或 JSO
 ### 输入定义与运行覆盖值
 
 在 **Inputs → Definitions** 声明名称、可选默认值和敏感标记。没有默认值的输入为必填项。
-Text 原样保留 `00123` 这样的字符串。JSON 保留类型，包括 `null`、`false`、`0`、数组和对象。
-变量提示只显示名称。
+Text 原样保留 `00123` 这样的字符串。JSON 保留类型，包括 `null`、`false`、`0`、数组和普通对象。
+有关 `literal` 和 `typed` 这两种保留写法，参见[升级清单](#从-v1-手动升级-http-流程到-v2)。变量提示只显示名称。
 
 **Run inputs** 优先使用显式 **Override**，其次为已声明的 `base_url` 使用所选环境地址，
 最后使用默认值。**Reset** 恢复继承。空 Text 表示空字符串。缺少必填值或 JSON 格式错误会阻止运行。
@@ -155,8 +155,11 @@ MySQL 和 PostgreSQL 须在 `url_env` 与 `url` 中二选一。含 SQL 的流程
 ### Flow 文件与未保存保护
 
 - **Save**（Cmd/Ctrl+S）首次保存时选择路径。**Save as…**（Cmd/Ctrl+Shift+S）切换关联文件。
-  **Export…** 写入副本，保留关联路径与保存状态。新建的 HTTP 草稿保存为 v2 YAML。
-  编辑已有的 v2 文件时保留无关源码和注释。
+  **Export…** 写入副本，保留关联路径与保存状态。新建的 HTTP 草稿保存为 v2 YAML，
+  默认建议使用 `.flow.yml` 后缀。文件版本由文档中的 `schema_version` 决定，与文件名无关。
+- 重新打开 v2 草稿时，只有编辑器能逐字节还原整个文件，才可继续添加、移动或删除步骤。
+  即使只添加注释或调整格式，也可能使这些操作不可用。此时可用表单修改受支持的字段，
+  其他源码和注释会保留。如需调整结构，请直接编辑源文件。
 - 文件被外部修改时，可明确选择 **Replace file**，或取消后用 **Save as…** 保留两个版本。
   重启后用 **Recent flows…** 打开已保存路径。移除条目不会删除文件。索引损坏可修复后点击 **Reload**。
 - 请求体文件在执行时读取。相对路径以进程工作目录为基准。另存和导出不改写路径。
@@ -211,6 +214,7 @@ v0.1.9 计划停止支持 v1。CLI 没有 `migrate` 子命令，请手动修改 
 | 内联步骤 | `{id: ping, request: {kind: http, method: GET, url: {literal: https://httpbingo.org/get}}}` | `{id: ping, kind: http, method: GET, url: https://httpbingo.org/get}` |
 | 调用 API | `request.kind: api` | 把 `kind: http`、`api` 和 `bindings` 写在步骤下，保留 `apis.<id>.request`。 |
 | 循环 | 可省略限制值 | 两种循环都要写 `max_iterations`，`repeat_until` 还要写 `interval_ms` 和 `timeout_ms`。 |
+| 输入默认值和覆盖值 | `{literal: 42}` 和 `{typed: hi}` 都是普通对象 | v2 为这两种单键对象保留了特殊含义。`{literal: 42}` 会解包为整数 `42`，`{typed: hi}` 会因 `hi` 不符合类型化值格式而报错。要保留原对象，请分别写成 `{literal: {literal: 42}}` 和 `{literal: {typed: hi}}`。 |
 | 数值 | `calc` 使用 `f64`，接受数字字符串 | `calc` 使用 Decimal 运算，只接受 Int 或 Decimal。结构化 HTTP JSON 把 Decimal 编码为字符串。编号保留引号，断言时核对响应类型。 |
 | 敏感信息 | 显式标记 | 保留敏感标记。敏感名称、输入和条件也会把敏感性传递给派生输出。 |
 | 内置变量 | 可覆盖 | 重命名与保留名称 `$timestamp`、`$timestamp_ms`、`$uuid`、`$guid`、`$randomInt` 冲突的绑定。 |

@@ -264,7 +264,7 @@ fn api_sources_are_readonly_and_inline_expressions_are_editable(cx: &mut TestApp
     cx.update(|w, cx| {
         flows.update(cx, |view, cx| {
             let document = postman_flow::parse_flow_yaml(include_str!(
-                "../../../../crates/postman-flow/examples/flows/httpbingo_catalog.http.yml"
+                "../../../../crates/postman-flow/tests/fixtures/v1/httpbingo_catalog.yml"
             ))
             .unwrap();
             view.library.insert(document);
