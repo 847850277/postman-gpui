@@ -60,12 +60,18 @@ pub enum MultiEvent {
 // A fresh attachment point per run, even when sessions share SQL pools.
 // The kernel freezes attachment before calling the start hooks.
 #[cfg(feature = "sql")]
-type SqlObserverSlot = Arc<std::sync::OnceLock<Arc<dyn sql_flow::SqlObserver>>>;
+#[derive(Default)]
+pub(super) struct SqlObserverSlot {
+    pub(super) observer: std::sync::OnceLock<Arc<dyn sql_flow::SqlObserver>>,
+    pub(super) control: Arc<sql_flow::SqlControl>,
+}
 
 pub struct MultiRun<'a> {
     pub(super) observer: core::observation::ObserverHandle,
     #[cfg(feature = "sql")]
-    pub(super) sql_observer: SqlObserverSlot,
+    pub(super) sql_observer: Arc<SqlObserverSlot>,
+    #[cfg(feature = "sql")]
+    standalone_observers: bool,
     events: Pin<Box<dyn Stream<Item = Result<MultiEvent, String>> + Send + 'a>>,
     token: core::CancellationToken,
     #[cfg(feature = "http")]
@@ -88,8 +94,25 @@ impl MultiRun<'_> {
 impl Stream for MultiRun<'_> {
     type Item = Result<MultiEvent, String>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // An attached trace forwards decisions itself. Standalone SQL
+        // observers need the same evidence even with tracing disabled.
+        #[cfg(feature = "sql")]
+        if std::mem::take(&mut self.standalone_observers)
+            && self.sql_observer.observer.get().is_none()
+        {
+            self.observer.attach(self.sql_observer.control.clone());
+        }
         #[cfg_attr(not(feature = "http"), allow(unused_mut))]
         let mut event = self.events.as_mut().poll_next(cx);
+        #[cfg(feature = "sql")]
+        if matches!(
+            event,
+            Poll::Ready(Some(Ok(MultiEvent::Kernel(
+                core::FlowEvent::StepFailed { .. }
+            ))))
+        ) {
+            self.sql_observer.control.note_step_failure();
+        }
         // Final expressions can introduce credentials absent from all earlier
         // bindings. Discover them before any host or Debug consumer inspects
         // sibling outputs or report labels.
@@ -113,7 +136,7 @@ impl Stream for MultiRun<'_> {
 
 struct Hooks {
     #[cfg(feature = "sql")]
-    sql_observer: SqlObserverSlot,
+    sql_observer: Arc<SqlObserverSlot>,
     #[cfg(feature = "sql")]
     sql: Option<sql_flow::SqlRuntime>,
     #[cfg(feature = "http")]
@@ -144,7 +167,7 @@ impl core::RunHooks for Hooks {
             _resources.insert(self.http.clone());
             #[cfg(feature = "sql")]
             if let Some(sql) = &self.sql {
-                if let Some(observer) = self.sql_observer.get() {
+                if let Some(observer) = self.sql_observer.observer.get() {
                     sql.clone()
                         .with_observer(observer.clone())
                         .on_run_start(_resources)
@@ -175,7 +198,7 @@ fn start(
     session: MultiSession,
     plan: core::FlowPlan,
     #[cfg(feature = "sql")] datasources: &sql_flow::SqlCompileCatalog,
-    #[cfg(feature = "sql")] sql_observer: &SqlObserverSlot,
+    #[cfg(feature = "sql")] sql_observer: &Arc<SqlObserverSlot>,
     #[cfg(feature = "http")] http: HttpSession,
 ) -> Result<core::RunStream, String> {
     #[cfg(feature = "sql")]
@@ -187,11 +210,25 @@ fn start(
         super::sql::validate_datasource_catalog(datasources, &runtime.catalog())
             .map_err(|e| e.to_string())?;
     }
+    #[cfg(feature = "sql")]
+    let sql = session
+        .sql
+        .map(|runtime| runtime.with_control(sql_observer.control.clone()));
+    #[cfg(all(feature = "sql", feature = "http"))]
+    let sql = sql.map(|runtime| {
+        let inspector = http.inspector.clone();
+        runtime.with_observation_secret_matcher(move |value| {
+            inspector
+                .lock()
+                .expect("HTTP inspection")
+                .is_sensitive("", &value.to_json())
+        })
+    });
     let hooks = Hooks {
         #[cfg(feature = "sql")]
         sql_observer: sql_observer.clone(),
         #[cfg(feature = "sql")]
-        sql: session.sql,
+        sql,
         #[cfg(feature = "http")]
         http,
     };
@@ -214,7 +251,12 @@ pub fn execute_document(
     session: MultiSession,
 ) -> Result<MultiRun<'static>, String> {
     #[cfg(feature = "sql")]
-    let sql_observer = SqlObserverSlot::default();
+    let sql_observer = Arc::new(SqlObserverSlot::default());
+    #[cfg(feature = "sql")]
+    let standalone_observers = session
+        .sql
+        .as_ref()
+        .is_some_and(sql_flow::SqlRuntime::has_observers);
     let kernel = start(
         session,
         compiled.plan,
@@ -226,6 +268,8 @@ pub fn execute_document(
     Ok(MultiRun {
         #[cfg(feature = "sql")]
         sql_observer,
+        #[cfg(feature = "sql")]
+        standalone_observers,
         observer: kernel.observer_handle(),
         token: kernel.cancellation_token(),
         events: Box::pin(kernel.map(|e| Ok(MultiEvent::Kernel(e)))),
@@ -301,7 +345,12 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
     };
     let inspector = http.inspector.clone();
     #[cfg(feature = "sql")]
-    let sql_observer = SqlObserverSlot::default();
+    let sql_observer = Arc::new(SqlObserverSlot::default());
+    #[cfg(feature = "sql")]
+    let standalone_observers = session
+        .sql
+        .as_ref()
+        .is_some_and(sql_flow::SqlRuntime::has_observers);
     let kernel = start(
         session,
         compiled.plan,
@@ -342,6 +391,8 @@ pub fn execute_document<'a, T: HttpTransport + 'a>(
     Ok(MultiRun {
         #[cfg(feature = "sql")]
         sql_observer,
+        #[cfg(feature = "sql")]
+        standalone_observers,
         observer,
         events: Box::pin(events),
         token,

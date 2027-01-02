@@ -104,6 +104,9 @@ impl SqlStep {
                 },
             );
         }
+        let unverified_dependencies = reads
+            .values()
+            .any(crate::inspection::has_unverified_dependencies);
         Ok(StepContract {
             reads,
             writes,
@@ -111,6 +114,7 @@ impl SqlStep {
                 definition: d.clone(),
                 sql: binding.sql,
                 operation,
+                unverified_dependencies,
                 order: binding.order,
                 read_names,
                 spec: spec.clone(),
@@ -423,10 +427,16 @@ pub(crate) fn validate_sql(
         return Err("SqlReadOnly");
     }
     let operation = match statement {
-        Statement::Query(query) => match query.body.as_ref() {
-            SetExpr::Values(_) => SqlOperation::Values,
-            _ => SqlOperation::Select,
-        },
+        Statement::Query(query) => {
+            let mut body = query.body.as_ref();
+            while let SetExpr::Query(inner) = body {
+                body = inner.body.as_ref();
+            }
+            match body {
+                SetExpr::Values(_) => SqlOperation::Values,
+                _ => SqlOperation::Select,
+            }
+        }
         Statement::Insert(insert) => {
             if !policy.insert
                 || insert.overwrite
@@ -691,6 +701,25 @@ impl Visitor for SafetyVisitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classify_the_inner_operation_of_parenthesized_queries() {
+        for (statement, operation) in [
+            ("(VALUES (1))", SqlOperation::Values),
+            ("((VALUES (1)))", SqlOperation::Values),
+            ("((SELECT 1))", SqlOperation::Select),
+        ] {
+            assert_eq!(
+                validate_sql(
+                    statement,
+                    ExecutionMode::ReadOnly,
+                    SqlDialect::Postgres,
+                    &WritePolicy::default()
+                ),
+                Ok(operation)
+            );
+        }
+    }
 
     #[test]
     fn write_targets_respect_the_dialects_identifier_case() {

@@ -13,7 +13,6 @@ impl Recorder {
         record: SqlObservation,
         frame: &mut Frame<'_>,
         root: Option<SpanId>,
-        private: bool,
     ) {
         use Attribute as A;
         let id = frame.span;
@@ -45,12 +44,10 @@ impl Recorder {
                 affected_rows,
                 column_count,
             } => {
-                if !private {
-                    frame.suppress_previews = false;
-                    self.attribute(id, A::SqlRowCount(row_count));
-                    self.attribute(id, A::SqlAffectedRows(affected_rows));
-                    self.attribute(id, A::SqlColumnCount(column_count));
-                }
+                frame.suppress_previews = false;
+                self.attribute(id, A::SqlRowCount(row_count));
+                self.attribute(id, A::SqlAffectedRows(affected_rows));
+                self.attribute(id, A::SqlColumnCount(column_count));
             }
             SqlObservation::Assertion {
                 index,
@@ -85,10 +82,8 @@ impl Recorder {
                         AssertionFailure::UnavailableInput => "unavailable_input",
                     }));
                 }
-                if !private {
-                    attrs.extend(expected_type.map(A::AssertionExpectedType));
-                    attrs.extend(actual_type.map(A::AssertionActualType));
-                }
+                attrs.extend(expected_type.map(A::AssertionExpectedType));
+                attrs.extend(actual_type.map(A::AssertionActualType));
                 self.event(id, "flow.sql.assertion", &attrs);
             }
             SqlObservation::Transaction {
@@ -110,6 +105,7 @@ impl Recorder {
                         TransactionOutcome::Began => "began",
                         TransactionOutcome::Committed => "committed",
                         TransactionOutcome::RolledBack => "rolled_back",
+                        TransactionOutcome::Discarded => "discarded",
                         TransactionOutcome::Failed => "failed",
                     }),
                     A::SqlTransactionPriorFailure(prior_failure),
@@ -133,16 +129,16 @@ impl Recorder {
                 }
                 // Name a confirmed action by its actual outcome. On error the
                 // event describes the attempted request and carries "failed".
-                let action = match outcome {
-                    TransactionOutcome::Began => TransactionAction::Begin,
-                    TransactionOutcome::Committed => TransactionAction::Commit,
-                    TransactionOutcome::RolledBack => TransactionAction::Rollback,
-                    TransactionOutcome::Failed => requested,
-                };
-                let name = match action {
-                    TransactionAction::Begin => "flow.sql.transaction.begin",
-                    TransactionAction::Commit => "flow.sql.transaction.commit",
-                    TransactionAction::Rollback => "flow.sql.transaction.rollback",
+                let name = match outcome {
+                    TransactionOutcome::Began => "flow.sql.transaction.begin",
+                    TransactionOutcome::Committed => "flow.sql.transaction.commit",
+                    TransactionOutcome::RolledBack => "flow.sql.transaction.rollback",
+                    TransactionOutcome::Discarded => "flow.sql.transaction.cleanup",
+                    TransactionOutcome::Failed => match requested {
+                        TransactionAction::Begin => "flow.sql.transaction.begin",
+                        TransactionAction::Commit => "flow.sql.transaction.commit",
+                        TransactionAction::Rollback => "flow.sql.transaction.rollback",
+                    },
                 };
                 self.event(id, name, &attrs);
             }
@@ -162,5 +158,47 @@ fn mode_name(mode: ExecutionMode) -> &'static str {
     match mode {
         ExecutionMode::ReadOnly => "read_only",
         ExecutionMode::Write => "write",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discarded_connections_never_publish_a_confirmed_rollback() {
+        let mut recorder = Recorder::new(Default::default());
+        let root = recorder.span(0, None, "flow.run");
+        let mut frame = Frame {
+            span: recorder.span(1, root, "flow.step.sql"),
+            ..Default::default()
+        };
+        for scope in [TransactionScope::Statement, TransactionScope::Cleanup] {
+            recorder.sql(
+                SqlObservation::Transaction {
+                    dialect: SqlDialect::MySql,
+                    mode: ExecutionMode::ReadOnly,
+                    dry_run: false,
+                    scope,
+                    requested: TransactionAction::Rollback,
+                    outcome: TransactionOutcome::Discarded,
+                    prior_failure: true,
+                },
+                &mut frame,
+                root,
+            );
+        }
+        for span in &recorder.trace.spans {
+            let [event] = &span.events[..] else {
+                panic!("expected one cleanup event")
+            };
+            assert_eq!(event.name, "flow.sql.transaction.cleanup");
+            assert!(event
+                .attributes
+                .contains(&Attribute::SqlTransactionRequested("rollback")));
+            assert!(event
+                .attributes
+                .contains(&Attribute::SqlTransactionOutcome("discarded")));
+        }
     }
 }

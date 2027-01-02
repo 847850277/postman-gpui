@@ -4,6 +4,7 @@
 
 mod compiler;
 mod drivers;
+mod inspection;
 mod model;
 mod observation;
 mod runtime;

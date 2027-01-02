@@ -1,6 +1,6 @@
 mod codec;
 
-use super::{lock, value_contains, PoolState, QueryRequest};
+use super::{lock, value_contains, FinishStatus, PoolState, QueryRequest};
 use crate::{
     model::{ExecutionMode, IsolationLevel},
     runtime::{driver_error, error, PoolSnapshot, SensitiveString},
@@ -239,10 +239,10 @@ impl PostgresLease {
         Ok(())
     }
 
-    pub async fn finish(&mut self, commit: bool) -> Result<(), StepError> {
+    pub async fn finish(&mut self, commit: bool) -> Result<FinishStatus, StepError> {
         if !commit && self.poisoned {
             self.discard_session();
-            return Ok(());
+            return Ok(FinishStatus::Discarded);
         }
         self.start()?
             .batch_execute(if commit { "COMMIT" } else { "ROLLBACK" })
@@ -250,7 +250,7 @@ impl PostgresLease {
             .map_err(|_| driver_error())?;
         self.in_transaction = false;
         self.poisoned = false;
-        Ok(())
+        Ok(FinishStatus::Acknowledged)
     }
 
     pub async fn query(&mut self, request: QueryRequest) -> Result<QueryData, StepError> {
@@ -337,6 +337,19 @@ impl Drop for PostgresLease {
 mod tests {
     use super::*;
     use tokio_postgres::error::SqlState;
+
+    #[tokio::test]
+    async fn poisoned_finish_cannot_confirm_a_rollback() {
+        let mut lease = PostgresLease {
+            session: None,
+            pool: Arc::new(Mutex::new(PoolState::default())),
+            in_transaction: true,
+            poisoned: true,
+        };
+        assert_eq!(lease.finish(true).await.unwrap_err().code, "SqlDriver");
+        assert_eq!(lease.finish(false).await.unwrap(), FinishStatus::Discarded);
+        assert_eq!(lock(&lease.pool).snapshot(), PoolSnapshot::default());
+    }
 
     #[test]
     fn masks_original_normalized_and_decoded_userinfo() {

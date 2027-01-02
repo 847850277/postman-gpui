@@ -32,8 +32,6 @@ struct Frame<'a> {
     reported: bool,
     // SQL output types require positive evidence from the SQL observer.
     suppress_previews: bool,
-    #[cfg(feature = "sql")]
-    private_control: bool,
     #[cfg(feature = "http")]
     checks: usize,
 }

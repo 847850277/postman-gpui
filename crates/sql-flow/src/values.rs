@@ -164,34 +164,6 @@ impl QueryData {
             }
         })
     }
-    // Decide before evaluating the first assertion. A later export can mark
-    // an alias of an earlier cell private, even if we never reach that export.
-    pub fn private_result(
-        &self,
-        definition: &SqlStepDefinition,
-        inputs: &FlowInputs,
-        contains_secret: impl Fn(&FlowValue) -> bool,
-    ) -> bool {
-        let private_name = |name: &String| common_flow::sensitive_name(name);
-        definition
-            .exports
-            .iter()
-            .any(|(name, e)| e.sensitive || private_name(name))
-            || matches!(&definition.params, SqlParams::Named(params) if params.keys().any(private_name))
-            || self.columns.iter().any(private_name)
-            || [
-                self.rows.len() as i128,
-                self.affected_rows as i128,
-                self.columns.len() as i128,
-            ]
-            .into_iter()
-            .any(|count| contains_secret(&FlowValue::from(count)))
-            || inputs
-                .values()
-                .chain(self.rows.iter().flatten())
-                .any(|value| value.is_sensitive() || contains_secret(value))
-    }
-
     pub fn outputs(
         &self,
         definition: &SqlStepDefinition,

@@ -1463,6 +1463,7 @@ async fn observer_withholds_result_and_both_types_even_before_a_private_failure(
         "column",
         "profile",
         "credential",
+        "alias",
     ] {
         let recording = std::sync::Arc::new(Recording::default());
         let profile = DatasourceProfile::sqlite(
@@ -1483,7 +1484,7 @@ async fn observer_withholds_result_and_both_types_even_before_a_private_failure(
                     "other".into(),
                     DatasourceProfile::mysql(
                         SensitiveString::new(
-                            "mysql://userCANARY:passwordCANARY@host.invalid/dbCANARY",
+                            "mysql://userCANARY:opaqueCANARY@host.invalid/dbCANARY",
                         ),
                         WritePolicy::default(),
                     ),
@@ -1515,7 +1516,8 @@ async fn observer_withholds_result_and_both_types_even_before_a_private_failure(
                 );
             }
             "column" => d.sql = "SELECT ? AS password".into(),
-            "credential" => d.sql = "SELECT ? AS item, 'passwordCANARY' AS echo".into(),
+            "credential" => d.sql = "SELECT ? AS item, 'opaqueCANARY' AS echo".into(),
+            "alias" => d.sql = "SELECT ? AS item, 1 AS opaqueCANARY".into(),
             _ => {}
         }
         d.params = SqlParams::Positional(vec![SqlValueRef::literal(value)]);
@@ -1575,4 +1577,200 @@ async fn failed_commit_is_never_reported_as_completed() {
     ));
     assert_eq!(fixture.count(), 0);
     assert_eq!(fixture.profile.pool_snapshot().discarded, 1);
+}
+
+fn assert_private_assertion(records: &[SqlObservation]) {
+    assert!(!records
+        .iter()
+        .any(|r| matches!(r, SqlObservation::Result { .. })));
+    let types: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            SqlObservation::Assertion {
+                expected_type,
+                actual_type,
+                ..
+            } => Some((*expected_type, *actual_type)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(types, [(None, None)]);
+}
+
+#[tokio::test]
+async fn standalone_observer_respects_guard_loop_and_missing_sensitive_export() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    for dependency in ["guard", "literal", "loop", "fallback"] {
+        for expected in [1_i64, 2] {
+            let mut d = query("SELECT 1 AS value", SqlDialect::Sqlite);
+            d.assertions
+                .push(assert_eq_projection(Projection::RowCount, expected));
+            let mut plan = flow(vec![]);
+            match dependency {
+                "guard" => {
+                    plan.inputs
+                        .push(FlowInputSpec::with_default("guard", true).sensitive());
+                    plan.steps
+                        .push(sql("read", d, &runtime).when(ConditionExpr::Eq(
+                            ValueReference::input("guard"),
+                            ValueReference::literal(true),
+                        )));
+                }
+                "literal" => {
+                    plan.steps
+                        .push(sql("read", d, &runtime).when(ConditionExpr::Eq(
+                            ValueReference::literal(FlowValue::from(true).sensitive()),
+                            ValueReference::literal(true),
+                        )));
+                }
+                "loop" => {
+                    let mut outer = continue_once(vec![sql("read", d, &runtime)]);
+                    let StepAction::ForEach(body) = &mut outer.action else {
+                        unreachable!()
+                    };
+                    body.items = ValueReference::literal(
+                        FlowValue::new(FlowValueKind::Array(vec!["itemCANARY".into()])).sensitive(),
+                    );
+                    plan.steps.push(outer);
+                }
+                _ => {
+                    let mut source = query("SELECT 'secretCANARY'", SqlDialect::Sqlite);
+                    source.exports.insert(
+                        "protected".into(),
+                        SqlExport {
+                            projection: Projection::Scalar,
+                            sensitive: true,
+                        },
+                    );
+                    plan.steps
+                        .push(sql("source", source, &runtime).when(ConditionExpr::Eq(
+                            ValueReference::literal(false),
+                            ValueReference::literal(true),
+                        )));
+                    d.sql = "SELECT ? AS value".into();
+                    d.params = SqlParams::Positional(vec![ValueReference::coalesce([
+                        ValueReference::step_output("source", "protected"),
+                        ValueReference::literal(1_i64),
+                    ])
+                    .into()]);
+                    plan.steps.push(sql("read", d, &runtime));
+                }
+            }
+            let (events, report) = run(&plan, &runtime).await;
+            if expected == 1 {
+                assert_eq!(report.outcome, RunOutcome::Succeeded);
+                assert!(exported(&events, "read", "row_count").is_sensitive());
+            } else {
+                assert_eq!(report.failures[0].code, "SqlAssertion");
+            }
+            assert_private_assertion(&recording.take());
+        }
+    }
+}
+
+#[tokio::test]
+async fn blob_credential_echo_suppresses_counts_and_assertion_types() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let bytes = FlowValue::new(FlowValueKind::Bytes(vec![0x41, 0x42]));
+    let mut d = query("SELECT X'4142' AS item", SqlDialect::Sqlite);
+    d.assertions
+        .push(assert_eq_projection(Projection::Scalar, bytes.clone()));
+    let mut plan = flow(vec![sql("read", d, &runtime)]);
+    plan.inputs
+        .push(FlowInputSpec::with_default("opaque", bytes).sensitive());
+    let (events, report) = run(&plan, &runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert!(exported(&events, "read", "scalar").is_sensitive());
+    assert_private_assertion(&recording.take());
+}
+
+#[tokio::test]
+async fn large_public_query_still_projects_and_asserts_after_inspection_budget_expires() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let mut d = query("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<10000) SELECT n FROM nums", SqlDialect::Sqlite);
+    d.assertions
+        .push(assert_eq_projection(Projection::RowCount, 10_000_i64));
+    let (events, report) = run(&flow(vec![sql("read", d, &runtime)]), &runtime).await;
+    assert_eq!(report.outcome, RunOutcome::Succeeded);
+    assert_eq!(exported(&events, "read", "row_count"), 10_000_i64.into());
+    assert_private_assertion(&recording.take());
+}
+
+#[tokio::test]
+async fn cleanup_only_attributes_failures_since_begin() {
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let fail = |id| {
+        sql(
+            id,
+            query("SELECT value FROM missing", SqlDialect::Sqlite),
+            &runtime,
+        )
+    };
+    for later in [false, true] {
+        let mut plan = flow(vec![
+            continue_once(vec![fail("earlier")]),
+            tx(
+                "begin",
+                TransactionAction::Begin,
+                ExecutionMode::Write,
+                false,
+                SqlDialect::Sqlite,
+                &runtime,
+            ),
+        ]);
+        if later {
+            let mut after = continue_once(vec![fail("later")]);
+            after.id = "after".into();
+            plan.steps.push(after);
+        }
+        let (_, report) = run(&plan, &runtime).await;
+        assert_eq!(report.outcome, RunOutcome::CompletedWithErrors);
+        assert_eq!(report.failures.len(), 1 + usize::from(later));
+        assert!(
+            matches!(recording.take().last(), Some(SqlObservation::Transaction {
+            scope: TransactionScope::Cleanup, outcome: TransactionOutcome::RolledBack,
+            prior_failure, ..
+        }) if *prior_failure == later)
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_kernel_evidence_fails_closed_without_losing_assertion_identity() {
+    use futures::StreamExt;
+    let fixture = Fixture::new();
+    let recording = std::sync::Arc::new(Recording::default());
+    let runtime = fixture.runtime.clone().with_observer(recording.clone());
+    let mut step = query("SELECT 1 AS item", SqlDialect::Sqlite);
+    step.assertions
+        .push(assert_eq_projection(Projection::Scalar, 1_i64));
+    let plan = flow(vec![sql("read", step, &runtime)]);
+    let mut stream = execute_flow(
+        compile_flow(&plan, &Default::default()).unwrap(),
+        FlowSessionEnvironment {
+            hooks: std::sync::Arc::new(runtime),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    while stream.next().await.is_some() {}
+    assert_eq!(stream.report().unwrap().outcome, RunOutcome::Succeeded);
+    let records = recording.take();
+    assert_private_assertion(&records);
+    assert!(records.iter().any(|record| matches!(
+        record,
+        SqlObservation::Assertion {
+            index: 0,
+            failure: None,
+            ..
+        }
+    )));
 }

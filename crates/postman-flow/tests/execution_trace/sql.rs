@@ -1,5 +1,7 @@
 use super::*;
-use postman_flow::sql::{DatasourceProfile, SensitiveString, SqlRuntime, WritePolicy};
+use postman_flow::sql::{
+    DatasourceProfile, SensitiveString, SqlObservation, SqlObserver, SqlRuntime, WritePolicy,
+};
 use Attribute as A;
 
 struct Boundary {
@@ -57,6 +59,14 @@ fn start(
     steps: Value,
     private: &str,
 ) -> (tempfile::TempDir, CompiledFlow, multi::MultiRun<'static>) {
+    start_observed(steps, private, None)
+}
+
+fn start_observed(
+    steps: Value,
+    private: &str,
+    observer: Option<Arc<dyn SqlObserver>>,
+) -> (tempfile::TempDir, CompiledFlow, multi::MultiRun<'static>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pathSYNTH.db");
     rusqlite::Connection::open(&path)
@@ -77,10 +87,10 @@ fn start(
             (
                 "otherSYNTH".into(),
                 DatasourceProfile::mysql(
-                    SensitiveString::new(if private == "count" {
-                        "mysql://userSYNTH:3@host.invalid/dbSYNTH"
-                    } else {
-                        "mysql://userSYNTH:passwordSYNTH@host.invalid/dbSYNTH"
+                    SensitiveString::new(match private {
+                        "count" => "mysql://userSYNTH:3@host.invalid/dbSYNTH",
+                        "unsupported" => "mysql://reader:503@host.invalid/db?unsupported=1",
+                        _ => "mysql://userSYNTH:opaqueSYNTH@host.invalid/dbSYNTH",
                     }),
                     Default::default(),
                 ),
@@ -88,6 +98,10 @@ fn start(
         ]
         .into(),
     );
+    let runtime = match observer {
+        Some(observer) => runtime.with_observer(observer),
+        None => runtime,
+    };
     let document = json!({
         "schema_version":2,
         "datasources":{"sourceSYNTH":{"dialect":"sqlite","write_policy":{"insert":true,"table_allowlist":["tableSYNTH"]}}},
@@ -98,7 +112,7 @@ fn start(
     let run = multi::execute_document(
         plan.clone(),
         #[cfg(feature = "http")]
-        support::FakeTransport::new([]),
+        support::FakeTransport::new([support::response(json!({"password":503}))]),
         MultiSession {
             sql: Some(runtime),
             ..Default::default()
@@ -250,6 +264,7 @@ async fn private_counts_types_and_previews_never_reach_a_sink_or_exporter() {
         "export",
         "column",
         "credential",
+        "alias",
         "guard",
         "count",
         "echo",
@@ -263,7 +278,8 @@ async fn private_counts_types_and_previews_never_reach_a_sink_or_exporter() {
                     json!({"aliasSYNTH":{"projection":{"kind":"scalar"},"sensitive":true}})
             }
             "column" => step["sql"] = json!("SELECT :p AS colSYNTH, 'valueSYNTH' AS password"),
-            "credential" => step["sql"] = json!("SELECT :p AS colSYNTH, 'passwordSYNTH' AS echo"),
+            "credential" => step["sql"] = json!("SELECT :p AS colSYNTH, 'opaqueSYNTH' AS echo"),
+            "alias" => step["sql"] = json!("SELECT :p AS colSYNTH, 1 AS opaqueSYNTH"),
             "guard" => step["when"] = json!({"eq":[{"input":"v"},"guardSYNTH"]}),
             _ => {}
         }
@@ -472,5 +488,247 @@ async fn server_dialects_report_validated_operations_before_checkout() {
         assert!(step.attributes.contains(&A::DbSystemName(system)));
         assert!(step.attributes.contains(&A::DbOperationName(operation)));
         assert!(assertions(step).is_empty());
+    }
+}
+
+fn counted_query() -> Value {
+    json!({
+        "id":"countSYNTH","kind":"sql","datasource":"sourceSYNTH","dialect":"sqlite",
+        "sql":"WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<503) SELECT 7 AS colSYNTH FROM nums",
+        "assertions":[{"actual":{"kind":"row_count"},"predicate":"gt","expected":{"literal":0}}]
+    })
+}
+
+#[tokio::test]
+async fn unsupported_mysql_options_cannot_disable_numeric_password_masking() {
+    let public = trace(json!([counted_query()]), "", Default::default()).await;
+    assert!(public.spans[1].attributes.contains(&A::SqlRowCount(503)));
+    let masked = trace(json!([counted_query()]), "unsupported", Default::default()).await;
+    assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
+    assert_eq!(assertions(&masked.spans[1]).len(), 1);
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn http_credentials_mask_sql_counts_bindings_values_and_aliases_before_publication() {
+    let http = json!({"kind":"http","id":"fetch","method":"GET","url":{"literal":"https://example.test/"}});
+    for candidate in ["count", "binding", "cell", "alias"] {
+        let mut sql = counted_query();
+        match candidate {
+            "binding" => {
+                sql["params"] = json!({"p":{"literal":503}});
+                sql["sql"] = json!("SELECT :p - 500 AS colSYNTH");
+            }
+            "cell" => sql["sql"] = json!("SELECT 503 AS colSYNTH"),
+            "alias" => sql["sql"] = json!("SELECT 1 AS \"503\""),
+            _ => {}
+        }
+        let masked = trace(json!([http, sql]), "http", Default::default()).await;
+        assert_eq!(masked.summary.outcome, Some(RunOutcome::Succeeded));
+        assert_eq!(assertions(&masked.spans[2]).len(), 1);
+    }
+}
+
+fn after_skips(count: usize, step: Value) -> Value {
+    let mut steps: Vec<_> = (0..count)
+        .map(|i| {
+            json!({
+                "kind":"iteration_outcome","id":format!("skip{i}"),
+                "when":{"eq":[{"literal":false},{"literal":true}]}
+            })
+        })
+        .collect();
+    steps.push(step);
+    Value::Array(steps)
+}
+
+#[tokio::test]
+async fn overflowed_control_decisions_protect_sql_through_nested_starts() {
+    let mut guarded = query();
+    guarded["when"] = json!({"eq":[{"input":"v"},"guardSYNTH"]});
+    // Public loop inputs isolate the missing-evidence case from the kernel's
+    // own value sensitivity. Both body starts must inherit the veto.
+    let items = json!({
+        "id":"loop","kind":"for_each","as":"item","max_iterations":2,
+        "items":{"literal":[1,2]},"steps":[query()]
+    });
+    let carry = json!({
+        "id":"poll","kind":"repeat_until","max_iterations":1,"interval_ms":1,"timeout_ms":1000,
+        "carry":[{"name":"n","initial":{"literal":0},"from":{"step":"querySYNTH","name":"row_count"}}],
+        "steps":[query()],"until":{"eq":[{"literal":1},{"literal":1}]}
+    });
+    for (step, private, count) in [(guarded, "guard", 1), (items, "", 2), (carry, "", 1)] {
+        let (_dir, plan, mut run) = start(after_skips(85, step), private);
+        let mut builder = ExecutionTraceBuilder::new(
+            &plan,
+            TraceOptions {
+                inspection: TraceInspection::OutputTypes,
+                ..Default::default()
+            },
+        );
+        assert!(builder.attach(&run));
+        let items = run.by_ref().collect::<Vec<_>>().await;
+        let mut boundary = Boundary { private: true };
+        for item in &items {
+            for update in builder.observe_updates(item, Some(&run)) {
+                boundary.on_update(&update).unwrap();
+            }
+        }
+        let trace = builder.finish();
+        boundary.export(&trace).unwrap();
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::Succeeded));
+        assert!(trace.summary.omitted.observations > 0);
+        let queries: Vec<_> = trace
+            .spans
+            .iter()
+            .filter(|s| s.name == "flow.step.sql")
+            .collect();
+        assert_eq!(queries.len(), count);
+        for span in queries {
+            assert_eq!(assertions(span).len(), 3);
+        }
+    }
+}
+
+#[tokio::test]
+async fn omitted_starts_cannot_shift_later_sql_onto_a_skipped_span() {
+    let (_dir, plan, mut run) = start(after_skips(94, query()), "");
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    // FlowStarted and 94 skips exceed even the lifecycle reserve. Release
+    // a few slots before polling the query, leaving the omitted skip pending.
+    let mut items = run.by_ref().take(95).collect::<Vec<_>>().await;
+    assert!(matches!(
+        items.last(),
+        Some(Ok(MultiEvent::Kernel(K::StepSkipped { .. })))
+    ));
+    for item in items.drain(..6) {
+        builder.observe(&item, None);
+    }
+    items.extend(run.collect::<Vec<_>>().await);
+    for item in items {
+        builder.observe(&item, None);
+    }
+    let trace = builder.finish();
+    assert!(trace.summary.omitted.observations > 0);
+    assert_eq!(trace.spans.len(), 96);
+    for span in &trace.spans[1..95] {
+        assert!(span.skipped && assertions(span).is_empty());
+        assert!(!span
+            .attributes
+            .iter()
+            .any(|a| matches!(a, A::DbOperationName(_))));
+    }
+    let sql = &trace.spans[95];
+    assert_eq!(sql.name, "flow.step.sql");
+    assert_eq!(assertions(sql).len(), 3);
+    assert!(sql.attributes.contains(&A::SqlRowCount(1)));
+}
+
+#[tokio::test]
+async fn run_cleanup_has_reserved_space_after_sql_buffer_saturation() {
+    let mut step = query();
+    step["transaction"] = json!("txSYNTH");
+    step["assertions"] = json!(vec![step["assertions"][0].clone(); 300]);
+    let (_dir, plan, run) = start(json!([tx("begin"), step]), "");
+    let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+    assert!(builder.attach(&run));
+    let items = run.collect::<Vec<_>>().await;
+    for item in &items {
+        builder.observe(item, None);
+    }
+    let trace = builder.finish();
+    assert!(trace.summary.omitted.observations >= 44);
+    assert!(!assertions(&trace.spans[2]).is_empty());
+    assert!(trace.spans[0].events.iter().any(|event| {
+        event.name == "flow.sql.transaction.cleanup"
+            && event
+                .attributes
+                .contains(&A::SqlTransactionOutcome("rolled_back"))
+    }));
+}
+
+#[tokio::test]
+async fn hosted_recording_observers_get_the_same_control_privacy_with_and_without_tracing() {
+    #[derive(Default)]
+    struct Records(std::sync::Mutex<Vec<SqlObservation>>);
+    impl SqlObserver for Records {
+        fn observe(&self, record: SqlObservation) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+    for trace in [false, true] {
+        let recording = Arc::new(Records::default());
+        let mut guarded = counted_query();
+        guarded["when"] = json!({"eq":[{"input":"v"},"guardSYNTH"]});
+        // Fail before exporting private values so the public step cannot
+        // echo any of those exports. A protected guard must end with its step.
+        guarded["assertions"][0]["predicate"] = json!("lt");
+        let steps = json!([{
+            "id":"loop","kind":"for_each","as":"item","max_iterations":1,"on_error":"continue",
+            "items":{"literal":[1]},"steps":[guarded, query()]
+        }]);
+        let (_dir, plan, mut run) = start_observed(steps, "guard", Some(recording.clone()));
+        let mut builder = ExecutionTraceBuilder::new(&plan, Default::default());
+        if trace {
+            assert!(builder.attach(&run));
+        }
+        while let Some(item) = run.next().await {
+            if trace {
+                builder.observe(&item, Some(&run));
+            }
+            item.unwrap();
+        }
+        // The second step is independent of the protected guard.
+        let records = recording.0.lock().unwrap();
+        let counts: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                SqlObservation::Result { row_count, .. } => Some(*row_count),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(counts, [1]);
+        let types: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                SqlObservation::Assertion {
+                    expected_type,
+                    actual_type,
+                    ..
+                } => Some((*expected_type, *actual_type)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(types[0], (None, None));
+        assert_eq!(types[1], (Some("integer"), Some("integer")));
+    }
+}
+
+#[tokio::test]
+async fn cleanup_ignores_recovered_errors_before_begin_and_counts_later_kernel_errors() {
+    let recover = |id: &str| {
+        json!({
+            "id":id,"kind":"for_each","as":"item","max_iterations":1,"on_error":"continue",
+            "items":{"literal":[1]},"steps":[{
+                "id":format!("{id}_fail"),"kind":"iteration_outcome",
+                "when":{"eq":[{"calc":"1 / 0"},{"literal":0}]}
+            }]
+        })
+    };
+    for later in [false, true] {
+        let mut steps = vec![recover("before"), tx("begin")];
+        if later {
+            steps.push(recover("after"));
+        }
+        let trace = trace(Value::Array(steps), "", Default::default()).await;
+        assert_eq!(trace.summary.outcome, Some(RunOutcome::CompletedWithErrors));
+        assert_eq!(trace.summary.failure_count, 1 + usize::from(later));
+        assert!(trace.spans[0].events.iter().any(|event| {
+            event.name == "flow.sql.transaction.cleanup"
+                && event
+                    .attributes
+                    .contains(&A::SqlTransactionPriorFailure(later))
+        }));
     }
 }

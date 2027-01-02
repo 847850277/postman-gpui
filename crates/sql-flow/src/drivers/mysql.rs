@@ -1,4 +1,4 @@
-use super::{lock, value_contains, PoolState, QueryRequest};
+use super::{lock, value_contains, FinishStatus, PoolState, QueryRequest};
 use crate::{
     model::{ExecutionMode, IsolationLevel},
     runtime::{driver_error, error, type_error, PoolSnapshot, SensitiveString},
@@ -14,15 +14,44 @@ use std::sync::{Arc, Mutex};
 /// it from every possible reuse path, regardless of driver disconnect scheduling.
 #[derive(Clone)]
 pub(crate) struct MySqlPool {
-    url: SensitiveString,
+    secrets: Arc<Vec<SensitiveString>>,
     opts: Option<Opts>,
     state: Arc<Mutex<PoolState<Conn>>>,
 }
 impl MySqlPool {
     pub fn new(url: SensitiveString) -> Self {
         let opts = Opts::from_url(url.expose()).ok();
+        // Driver option validation and credential discovery are independent.
+        // A profile unusable for checkout may still contain a real password.
+        let mut secrets = std::collections::BTreeSet::new();
+        if let Ok(uri) = url::Url::parse(url.expose()) {
+            for part in [Some(uri.username()), uri.password()].into_iter().flatten() {
+                secrets.insert(part.to_owned());
+                // Userinfo treats '+' and '&' as data, unlike form decoding.
+                let encoded = format!("v={}", part.replace('+', "%2B").replace('&', "%26"));
+                if let Some((_, decoded)) = url::form_urlencoded::parse(encoded.as_bytes()).next() {
+                    secrets.insert(decoded.into_owned());
+                }
+            }
+        }
+        if let Some(opts) = &opts {
+            secrets.extend(
+                [opts.user(), opts.pass()]
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned),
+            );
+        }
+        let mut secrets: Vec<_> = secrets
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(SensitiveString::new)
+            .collect();
+        if !url.expose().is_empty() {
+            secrets.push(url);
+        }
         Self {
-            url,
+            secrets: Arc::new(secrets),
             opts,
             state: Arc::new(Mutex::new(PoolState::default())),
         }
@@ -31,11 +60,9 @@ impl MySqlPool {
         lock(&self.state).snapshot()
     }
     pub fn contains_secret(&self, value: &FlowValue) -> bool {
-        let contains = |secret: &str| !secret.is_empty() && value_contains(value, secret);
-        contains(self.url.expose())
-            || self.opts.as_ref().is_some_and(|opts| {
-                opts.pass().is_some_and(contains) || opts.user().is_some_and(contains)
-            })
+        self.secrets
+            .iter()
+            .any(|s| value_contains(value, s.expose()))
     }
 
     pub async fn acquire(&self) -> Result<MySqlLease, StepError> {
@@ -137,10 +164,10 @@ impl<C> MySqlLease<C> {
             &'c mut C,
             &'static str,
         ) -> futures::future::BoxFuture<'c, mysql_async::Result<()>>,
-    ) -> Result<(), StepError> {
+    ) -> Result<FinishStatus, StepError> {
         if !commit && self.poisoned {
             self.discard_connection();
-            return Ok(());
+            return Ok(FinishStatus::Discarded);
         }
         let mut operation = self.operation()?;
         send(
@@ -151,7 +178,7 @@ impl<C> MySqlLease<C> {
         .map_err(|_| driver_error())?;
         operation.complete();
         self.in_transaction = false;
-        Ok(())
+        Ok(FinishStatus::Acknowledged)
     }
 }
 impl MySqlLease {
@@ -188,7 +215,7 @@ impl MySqlLease {
         self.in_transaction = true;
         Ok(())
     }
-    pub async fn finish(&mut self, commit: bool) -> Result<(), StepError> {
+    pub async fn finish(&mut self, commit: bool) -> Result<FinishStatus, StepError> {
         self.finish_with(commit, |connection, sql| connection.query_drop(sql))
             .await
     }
@@ -417,12 +444,13 @@ mod tests {
             operation.start_io();
             assert_eq!(operation.error_before_result(err).code, "SqlDriver");
             assert!(lease.poisoned);
-            lease
+            let status = lease
                 .finish_with(false, |_, _| {
                     panic!("sent a command on a poisoned connection")
                 })
                 .await
                 .unwrap();
+            assert_eq!(status, FinishStatus::Discarded);
             assert_poisoned_and_discarded(lease);
         }
     }
@@ -464,7 +492,7 @@ mod tests {
             }
         );
         ack.send(()).unwrap();
-        rollback.await.unwrap();
+        assert_eq!(rollback.await.unwrap(), FinishStatus::Acknowledged);
         assert!(!lease.in_transaction);
         drop(lease);
         let pool = lock(&pool);
@@ -504,8 +532,21 @@ mod tests {
         };
         assert_eq!(lease.query(request).await.err().unwrap().code, "SqlDriver");
         assert_eq!(lease.finish(true).await.unwrap_err().code, "SqlDriver");
-        lease.finish(false).await.unwrap();
+        assert_eq!(lease.finish(false).await.unwrap(), FinishStatus::Discarded);
         assert_eq!(lock(&lease.pool).snapshot(), PoolSnapshot::default());
+    }
+
+    #[test]
+    fn unsupported_options_do_not_disable_credential_masking() {
+        for password in ["503", "%35%30%33"] {
+            let pool = MySqlPool::new(SensitiveString::new(format!(
+                "mysql://reader:{password}@host.invalid/db?unsupported=1"
+            )));
+            assert!(pool.opts.is_none());
+            assert!(pool.contains_secret(&FlowValue::from(503_i64)));
+            assert!(pool.contains_secret(&FlowValue::from("reader")));
+            assert!(!pool.contains_secret(&FlowValue::from(502_i64)));
+        }
     }
 
     #[test]

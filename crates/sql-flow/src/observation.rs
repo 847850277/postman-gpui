@@ -2,8 +2,11 @@
 //! a statement, identifier, diagnostic, binding or database value.
 
 use crate::{ExecutionMode, Predicate, Projection, SqlAssertion, SqlDialect, TransactionAction};
-use common_flow::{FlowValue, FlowValueKind};
-use std::sync::Arc;
+use common_flow::{
+    observation::{DecisionResult, Field, InvocationId, Observation, Operation, RunObserver},
+    FlowValue, FlowValueKind,
+};
+use std::sync::{Arc, Mutex};
 
 /// The outer operation accepted by the SQL validator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +46,8 @@ pub enum TransactionOutcome {
     Began,
     Committed,
     RolledBack,
+    /// A poisoned connection was discarded without a rollback acknowledgement.
+    Discarded,
     Failed,
 }
 
@@ -86,6 +91,91 @@ pub enum SqlObservation {
 /// The host controls retention, including any limit on recorded assertions.
 pub trait SqlObserver: Send + Sync {
     fn observe(&self, observation: SqlObservation);
+}
+
+/// Run-local control evidence for SQL observers. Forward the kernel's
+/// observations synchronously, before retaining or exporting any detail.
+/// This companion stores no expressions, labels or execution values.
+#[derive(Default)]
+pub struct SqlControl(Mutex<Control>);
+
+#[derive(Default)]
+struct Control {
+    in_step: bool,
+    private: Option<InvocationId>,
+    decisions: usize,
+    failures: usize,
+    started: bool,
+    ambiguous: bool,
+}
+
+impl SqlControl {
+    /// Hosts with a bounded buffer should pass `retained = false` when a
+    /// decision is dropped. Its enclosing scope then stays private even if
+    /// later child starts fit in the lifecycle reserve.
+    pub fn observe_kernel(&self, record: Observation, retained: bool) {
+        let mut state = self.0.lock().expect("SQL control");
+        match record {
+            Observation::Started { operation, .. } => {
+                if operation == Operation::Flow {
+                    // Control evidence must never cross run boundaries.
+                    if state.started {
+                        state.ambiguous = true;
+                    }
+                    state.started = true;
+                }
+                state.in_step = retained && matches!(operation, Operation::Step(_));
+            }
+            Observation::Decision {
+                site,
+                field,
+                result,
+                ..
+            } => {
+                state.decisions += 1;
+                if matches!(field, Field::When | Field::Items | Field::CarryInitial(_))
+                    && (!retained || result == DecisionResult::Redacted)
+                {
+                    // The outermost protected invocation covers its entire subtree.
+                    state.private.get_or_insert(site.invocation);
+                }
+            }
+            Observation::Finished { invocation, .. } => {
+                state.in_step = false;
+                if state.private == Some(invocation) {
+                    state.private = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Record a kernel StepFailed event without retaining the failure. This
+    /// lets composite hosts account for other domains after the last SQL step.
+    pub fn note_step_failure(&self) {
+        self.0.lock().expect("SQL control").failures += 1;
+    }
+
+    pub(crate) fn failures(&self) -> usize {
+        self.0.lock().expect("SQL control").failures
+    }
+
+    pub(crate) fn public_step(&self) -> bool {
+        let state = self.0.lock().expect("SQL control");
+        // The kernel's own detail budget can stop sending decisions before
+        // reporting omissions at run finish. Stop relying on it proactively.
+        state.started
+            && !state.ambiguous
+            && state.in_step
+            && state.private.is_none()
+            && state.decisions < 65_536
+    }
+}
+
+impl RunObserver for SqlControl {
+    fn observe(&self, record: Observation) {
+        self.observe_kernel(record, true);
+    }
 }
 
 #[derive(Clone, Default)]
